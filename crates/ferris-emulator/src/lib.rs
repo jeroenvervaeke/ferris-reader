@@ -14,13 +14,17 @@ mod panel;
 mod profile;
 mod snapshot;
 
+use std::fmt;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation};
 use ferris_hal::{Button, InputEvent, RefreshMode, TiltDirection};
 
 pub use panel::{EmulatedPanel, RecordedFrame};
 pub use profile::{DeviceProfile, RefreshTimings};
-pub use snapshot::write_png;
 
 /// Errors the emulator can report. The emulator is strict about device
 /// capabilities: injecting a tilt on an IMU-less X4 is a test bug, not a
@@ -29,6 +33,36 @@ pub use snapshot::write_png;
 pub enum EmulatorError {
     /// The device profile has no IMU (X4) so tilt input cannot exist.
     NoImu,
+}
+
+impl fmt::Display for EmulatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EmulatorError::NoImu => write!(f, "device profile has no IMU; tilt input impossible"),
+        }
+    }
+}
+
+impl std::error::Error for EmulatorError {}
+
+/// The screen as the reader sees it: logical (rotation-applied) grayscale
+/// pixels, 0 = black ink, 255 = white paper, row-major.
+pub struct GrayFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Resolve a future that must not actually await (the emulated panel).
+/// Polling once with a no-op waker keeps the harness synchronous and
+/// deterministic — no executor, no time.
+fn expect_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let waker = Waker::noop();
+    match fut.as_mut().poll(&mut Context::from_waker(waker)) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("EmulatedPanel::push_frame never awaits"),
+    }
 }
 
 /// Deterministic harness around the real application core.
@@ -52,7 +86,7 @@ impl Emulator {
             panel: EmulatedPanel::new(profile),
         };
         // Paint the boot splash, like the shell does on power-on.
-        emu.app.render_if_needed(&mut emu.fb, &mut emu.panel);
+        emu.present();
         emu
     }
 
@@ -67,12 +101,12 @@ impl Emulator {
 
     /// Press and release a button.
     pub fn press(&mut self, button: Button) {
-        self.dispatch(Event::Input(InputEvent::Press(button)));
+        self.dispatch(InputEvent::Press(button).into());
     }
 
     /// Long-press a button.
     pub fn long_press(&mut self, button: Button) {
-        self.dispatch(Event::Input(InputEvent::LongPress(button)));
+        self.dispatch(InputEvent::LongPress(button).into());
     }
 
     /// Tilt gesture — only valid on IMU-equipped profiles (X3).
@@ -80,13 +114,18 @@ impl Emulator {
         if !self.profile.caps.imu {
             return Err(EmulatorError::NoImu);
         }
-        self.dispatch(Event::Input(InputEvent::Tilt(direction)));
+        self.dispatch(InputEvent::Tilt(direction).into());
         Ok(())
     }
 
     fn dispatch(&mut self, event: Event) {
         self.app.handle_event(event);
-        self.app.render_if_needed(&mut self.fb, &mut self.panel);
+        self.present();
+    }
+
+    fn present(&mut self) {
+        let result = expect_ready(self.app.render_if_needed(&mut self.fb, &mut self.panel));
+        let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 
     /// Name of the activity currently on screen.
@@ -106,15 +145,11 @@ impl Emulator {
     }
 
     /// Fraction of black pixels on screen — a cheap "is something drawn"
-    /// probe for tests.
+    /// probe for tests. Rotation-invariant, so it counts over the packed
+    /// buffer directly.
     pub fn ink_coverage(&self) -> f32 {
+        let black: u32 = self.fb.packed().iter().map(|b| b.count_ones()).sum();
         let (w, h) = self.fb.size();
-        let mut black = 0u32;
-        for y in 0..h {
-            for x in 0..w {
-                black += self.fb.pixel(x, y) as u32;
-            }
-        }
         black as f32 / (w * h) as f32
     }
 
@@ -136,19 +171,22 @@ impl Emulator {
 
     /// Save the current screen as a PNG (logical orientation, 1x scale).
     pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        snapshot::write_png(&self.fb, path)
+        snapshot::write_png(&self.gray_frame(), path)
     }
 
-    /// Raw logical-orientation grayscale pixels (0 = black, 255 = white),
-    /// row-major — for encoders and diffing.
-    pub fn gray_pixels(&self) -> (u32, u32, Vec<u8>) {
-        let (w, h) = self.fb.size();
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                out.push(if self.fb.pixel(x, y) { 0u8 } else { 255u8 });
+    /// The screen as the reader sees it — for encoders and pixel diffing.
+    pub fn gray_frame(&self) -> GrayFrame {
+        let (width, height) = self.fb.size();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(if self.fb.pixel(x, y) { 0u8 } else { 255u8 });
             }
         }
-        (w, h, out)
+        GrayFrame {
+            width,
+            height,
+            pixels,
+        }
     }
 }

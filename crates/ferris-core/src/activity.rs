@@ -2,14 +2,15 @@
 //!
 //! Same lifecycle idea as the C++ firmware (`src/activities/`, onEnter /
 //! loop / onExit) but as a pure state machine: activities receive [`Event`]s
-//! and answer with a [`Transition`] and a [`RenderRequest`]. No activity
-//! ever touches hardware or time directly.
+//! and answer with an [`Outcome`]. No activity ever touches hardware or
+//! time directly.
 
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode};
 
 use crate::framebuffer::FrameBuffer;
 
-/// Immutable device/session facts available to every activity.
+/// Immutable device/session facts available to every activity. Small and
+/// `Copy` — passed by value.
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx {
     pub model: DeviceModel,
@@ -26,6 +27,12 @@ pub enum Event {
     Tick,
 }
 
+impl From<InputEvent> for Event {
+    fn from(event: InputEvent) -> Self {
+        Event::Input(event)
+    }
+}
+
 /// Which activity to construct when navigating. A closed enum (rather than a
 /// dynamic registry) keeps navigation exhaustively checkable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +42,15 @@ pub enum ActivityKind {
     About,
 }
 
-/// Result of handling an event.
+/// Result of handling an event: either stay (with an optional screen
+/// update), or navigate. Navigation always repaints with a full flash to
+/// clear ghosting — that policy is structural here, not something each
+/// activity re-decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    /// Stay on this activity.
-    None,
+pub enum Outcome {
+    /// Stay on this activity, updating the screen as requested
+    /// (`Stay(RenderRequest::None)` = event consumed, nothing to redraw).
+    Stay(RenderRequest),
     /// Push a child activity (Back pops it).
     Push(ActivityKind),
     /// Pop back to the parent activity.
@@ -48,17 +59,18 @@ pub enum Transition {
     Replace(ActivityKind),
 }
 
-/// Whether and how the screen should update after an event.
+/// How the screen should update after an event that stays on-screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderRequest {
     None,
     /// Fast differential update within a screen.
     Fast,
-    /// Full flash, used on activity changes to clear ghosting.
+    /// Full flash (e.g. a screen decides it accumulated too much ghosting).
     Full,
 }
 
 impl RenderRequest {
+    #[must_use]
     pub fn mode(self) -> Option<RefreshMode> {
         match self {
             RenderRequest::None => None,
@@ -69,17 +81,14 @@ impl RenderRequest {
 }
 
 /// One screen of UI.
-///
-/// `Send` so the app can be driven from whichever thread/task the shell
-/// chooses (the emulator front-end holds it behind a mutex).
-pub trait Activity: Send {
+pub trait Activity {
     /// Stable name, used by tests and debug overlays.
     fn name(&self) -> &'static str;
 
-    /// Handle one event. Returns where to navigate and whether to redraw.
-    fn on_event(&mut self, ctx: &Ctx, event: Event) -> (Transition, RenderRequest);
+    /// Handle one event.
+    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
     /// Draw the full screen into the framebuffer. Must be a pure function of
     /// the activity's current state.
-    fn render(&self, ctx: &Ctx, fb: &mut FrameBuffer);
+    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer);
 }

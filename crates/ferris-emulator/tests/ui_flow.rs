@@ -125,8 +125,8 @@ fn about_screen_differs_between_x3_and_x4() {
         assert_eq!(emu.activity(), "about");
     }
     assert_ne!(
-        x3.gray_pixels().2,
-        x4.gray_pixels().2,
+        x3.gray_frame().pixels,
+        x4.gray_frame().pixels,
         "About must show device-specific capabilities"
     );
 }

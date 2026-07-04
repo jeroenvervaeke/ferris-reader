@@ -144,8 +144,10 @@ async fn main(spawner: Spawner) {
         InputConfig::default().with_pull(Pull::None),
     );
 
-    let mut panel = panel::Uc8253X3Panel::new(spi, cs, dc, rst, busy);
-    panel.begin().await;
+    let mut panel = match panel::Uc8253X3Panel::new(spi, cs, dc, rst, busy).await {
+        Ok(panel) => panel,
+        Err(e) => panic!("UC8253 init failed (SPI): {e:?}"),
+    };
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
@@ -160,22 +162,16 @@ async fn main(spawner: Spawner) {
         },
     };
 
-    let mut app = App::new(ctx);
+    let app = App::new(ctx);
     let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");
 
-    // The async flavour of ferris_core::runner::run_app: same structure, but
-    // presenting awaits the panel so the input task keeps polling during
-    // multi-second e-ink refreshes.
-    if let Some(mode) = app.render_pending(&mut fb) {
-        panel.display(fb.packed(), mode, false).await;
-    }
-    loop {
-        let event = EVENTS.receive().await;
-        app.handle_event(event);
-        if let Some(mode) = app.render_pending(&mut fb) {
-            println!("[APP] {} -> {:?} refresh", app.current_activity(), mode);
-            panel.display(fb.packed(), mode, false).await;
-        }
+    // run_app awaits the panel's busy waits, so the input task keeps
+    // polling during multi-second refreshes. It only returns on a panel
+    // transport error. Bring-up policy: panic so esp-backtrace prints where
+    // the SPI died; a production build would re-init the panel instead.
+    match ferris_core::runner::run_app(app, &EVENTS, &mut fb, &mut panel).await {
+        Ok(never) => match never {},
+        Err(e) => panic!("panel SPI error in app loop: {e:?}"),
     }
 }

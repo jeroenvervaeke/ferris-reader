@@ -39,7 +39,11 @@ impl EmulatedPanel {
 }
 
 impl EinkPanel for EmulatedPanel {
-    fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) {
+    type Error = std::convert::Infallible;
+
+    // No awaits: the future is always immediately ready, which is what lets
+    // the emulator drive the app deterministically (see `Emulator::present`).
+    async fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) -> Result<(), Self::Error> {
         assert_eq!(
             frame.len(),
             self.profile.geometry().frame_bytes(),
@@ -50,5 +54,6 @@ impl EinkPanel for EmulatedPanel {
             bits: frame.to_vec(),
             mode,
         });
+        Ok(())
     }
 }

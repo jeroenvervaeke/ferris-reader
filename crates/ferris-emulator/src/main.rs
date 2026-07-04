@@ -69,7 +69,11 @@ fn main() {
     for stream in listener.incoming().flatten() {
         let emulator = Arc::clone(&emulator);
         std::thread::spawn(move || {
-            let _ = handle(stream, &emulator);
+            if let Err(e) = handle(stream, &emulator) {
+                // Client disconnects land here too; log rather than die so
+                // real bugs (encoding failures) stay visible.
+                eprintln!("connection error: {e}");
+            }
         });
     }
 }
@@ -177,14 +181,14 @@ fn apply_input(emu: &mut Emulator, key: &str) -> bool {
 }
 
 fn encode_frame(emu: &Emulator) -> Vec<u8> {
-    let (w, h, gray) = emu.gray_pixels();
+    let frame = emu.gray_frame();
     let mut out = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut out, w, h);
+        let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("png header");
-        writer.write_image_data(&gray).expect("png data");
+        writer.write_image_data(&frame.pixels).expect("png data");
     }
     out
 }

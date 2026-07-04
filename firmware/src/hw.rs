@@ -6,24 +6,33 @@
 //! freeink-sdk `InputManager` / `EInkDisplay` sources and are marked TODO at
 //! their use sites.
 
-// The pin numbers are reference documentation: esp-hal binds pins as typed
-// peripheral singletons (`peripherals.GPIO8`), so these constants cannot be
-// consumed in code — main.rs must stay in sync with this table.
-#![allow(dead_code)]
+/// Pin reference table. esp-hal binds pins as typed peripheral singletons
+/// (`peripherals.GPIO8`), so these numbers cannot be consumed in code —
+/// they document the wiring that main.rs must stay in sync with, which is
+/// why the module is `dead_code`-scoped rather than the whole file.
+#[allow(dead_code)]
+pub mod pins {
+    /// Display SPI pins (custom pins, not hardware SPI defaults).
+    pub const EPD_SCLK: u8 = 8;
+    pub const EPD_MOSI: u8 = 10;
+    pub const EPD_CS: u8 = 21;
+    pub const EPD_DC: u8 = 4;
+    pub const EPD_RST: u8 = 5;
+    pub const EPD_BUSY: u8 = 6;
+    /// Shared between SD card and display.
+    pub const SPI_MISO: u8 = 7;
 
-/// Display SPI pins (custom pins, not hardware SPI defaults).
-pub const EPD_SCLK: u8 = 8;
-pub const EPD_MOSI: u8 = 10;
-pub const EPD_CS: u8 = 21;
-pub const EPD_DC: u8 = 4;
-pub const EPD_RST: u8 = 5;
-pub const EPD_BUSY: u8 = 6;
-/// Shared between SD card and display.
-pub const SPI_MISO: u8 = 7;
+    /// Button ADC ladder groups + power button (freeink-sdk InputManager).
+    pub const BUTTON_ADC_GROUP1: u8 = 1;
+    pub const BUTTON_ADC_GROUP2: u8 = 2;
+    pub const POWER_BUTTON: u8 = 3;
 
-/// X3 I2C bus (fuel gauge + RTC + IMU).
-pub const X3_I2C_SDA: u8 = 20;
-pub const X3_I2C_SCL: u8 = 0;
+    /// X3 I2C bus (fuel gauge + RTC + IMU).
+    pub const X3_I2C_SDA: u8 = 20;
+    pub const X3_I2C_SCL: u8 = 0;
+}
+
+/// X3 I2C bus clock (`HalGPIO.h` X3_I2C_FREQ).
 pub const X3_I2C_FREQ_KHZ: u32 = 400;
 
 /// TI BQ27220 fuel gauge.

@@ -10,31 +10,63 @@ use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::{Button, InputEvent, TiltDirection};
 
-use crate::activity::{Activity, ActivityKind, Ctx, Event, RenderRequest, Transition};
+use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 
-const ITEMS: &[&str] = &["Library", "Recent Books", "Settings", "About"];
-const ABOUT_INDEX: usize = 3;
+/// The home menu's entries: a closed set, so labels, navigation targets,
+/// and ordering can never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuItem {
+    Library,
+    RecentBooks,
+    Settings,
+    About,
+}
 
+impl MenuItem {
+    const ALL: [MenuItem; 4] = [
+        MenuItem::Library,
+        MenuItem::RecentBooks,
+        MenuItem::Settings,
+        MenuItem::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MenuItem::Library => "Library",
+            MenuItem::RecentBooks => "Recent Books",
+            MenuItem::Settings => "Settings",
+            MenuItem::About => "About",
+        }
+    }
+
+    /// Where Confirm navigates; `None` while the target activity is
+    /// not yet ported.
+    fn target(self) -> Option<ActivityKind> {
+        match self {
+            MenuItem::About => Some(ActivityKind::About),
+            MenuItem::Library | MenuItem::RecentBooks | MenuItem::Settings => None,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct HomeActivity {
     selected: usize,
 }
 
 impl HomeActivity {
-    pub fn new() -> Self {
-        Self { selected: 0 }
+    fn move_selection(&mut self, delta: isize) -> Outcome {
+        let len = MenuItem::ALL.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        Outcome::Stay(RenderRequest::Fast)
     }
 
-    fn move_selection(&mut self, delta: isize) -> (Transition, RenderRequest) {
-        let len = ITEMS.len() as isize;
-        self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
-        (Transition::None, RenderRequest::Fast)
-    }
-}
-
-impl Default for HomeActivity {
-    fn default() -> Self {
-        Self::new()
+    fn confirm(&self) -> Outcome {
+        match MenuItem::ALL[self.selected].target() {
+            Some(kind) => Outcome::Push(kind),
+            None => Outcome::Stay(RenderRequest::None), // not yet ported
+        }
     }
 }
 
@@ -43,31 +75,22 @@ impl Activity for HomeActivity {
         "home"
     }
 
-    fn on_event(&mut self, ctx: &Ctx, event: Event) -> (Transition, RenderRequest) {
+    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Down))
-            | Event::Input(InputEvent::Press(Button::Right)) => self.move_selection(1),
-            Event::Input(InputEvent::Press(Button::Up))
-            | Event::Input(InputEvent::Press(Button::Left)) => self.move_selection(-1),
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.move_selection(1),
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.move_selection(-1),
             // Tilt only exists on IMU-equipped devices (X3); the guard is
             // defense in depth — the shell never delivers Tilt otherwise.
             Event::Input(InputEvent::Tilt(dir)) if ctx.caps.imu => match dir {
                 TiltDirection::Forward => self.move_selection(1),
                 TiltDirection::Backward => self.move_selection(-1),
             },
-            Event::Input(InputEvent::Press(Button::Confirm)) => {
-                if self.selected == ABOUT_INDEX {
-                    (Transition::Push(ActivityKind::About), RenderRequest::Full)
-                } else {
-                    // Not yet ported — stay put.
-                    (Transition::None, RenderRequest::None)
-                }
-            }
-            _ => (Transition::None, RenderRequest::None),
+            Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),
+            _ => Outcome::Stay(RenderRequest::None),
         }
     }
 
-    fn render(&self, ctx: &Ctx, fb: &mut FrameBuffer) {
+    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         fb.clear_white();
         let (w, h) = fb.size();
         let title = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
@@ -84,31 +107,26 @@ impl Activity for HomeActivity {
 
         let row_height: i32 = 48;
         let top: i32 = 90;
-        for (i, label) in ITEMS.iter().enumerate() {
+        for (i, item) in MenuItem::ALL.iter().enumerate() {
             let y = top + i as i32 * row_height;
-            if i == self.selected {
+            let style = if i == self.selected {
                 let _ = Rectangle::new(
                     Point::new(20, y - 30),
                     Size::new(w - 40, row_height as u32 - 6),
                 )
                 .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
                 .draw(fb);
-                let _ = Text::with_alignment(
-                    label,
-                    Point::new((w / 2) as i32, y),
-                    inverted,
-                    Alignment::Center,
-                )
-                .draw(fb);
+                inverted
             } else {
-                let _ = Text::with_alignment(
-                    label,
-                    Point::new((w / 2) as i32, y),
-                    title,
-                    Alignment::Center,
-                )
-                .draw(fb);
-            }
+                title
+            };
+            let _ = Text::with_alignment(
+                item.label(),
+                Point::new((w / 2) as i32, y),
+                style,
+                Alignment::Center,
+            )
+            .draw(fb);
         }
 
         let _ = Text::with_alignment(

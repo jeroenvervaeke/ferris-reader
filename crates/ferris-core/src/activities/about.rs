@@ -2,6 +2,8 @@
 //! device-specific capabilities flow through to the UI (and are testable in
 //! the emulator).
 
+use core::fmt::Write;
+
 use embedded_graphics::mono_font::ascii::{FONT_10X20, FONT_6X10};
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::BinaryColor;
@@ -9,37 +11,26 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::{Button, InputEvent};
 
-use crate::activity::{Activity, Ctx, Event, RenderRequest, Transition};
+use crate::activity::{Activity, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
+#[derive(Default)]
 pub struct AboutActivity;
-
-impl AboutActivity {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for AboutActivity {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl Activity for AboutActivity {
     fn name(&self) -> &'static str {
         "about"
     }
 
-    fn on_event(&mut self, _ctx: &Ctx, event: Event) -> (Transition, RenderRequest) {
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Back)) => (Transition::Pop, RenderRequest::Full),
-            _ => (Transition::None, RenderRequest::None),
+            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            _ => Outcome::Stay(RenderRequest::None),
         }
     }
 
-    fn render(&self, ctx: &Ctx, fb: &mut FrameBuffer) {
+    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         fb.clear_white();
         let (w, _h) = fb.size();
         let title = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
@@ -50,10 +41,7 @@ impl Activity for AboutActivity {
             .draw(fb);
 
         let mut line = heapless::String::<64>::new();
-        let _ = core::fmt::write(
-            &mut line,
-            format_args!("{FIRMWARE_NAME} v{FIRMWARE_VERSION}"),
-        );
+        let _ = write!(line, "{FIRMWARE_NAME} v{FIRMWARE_VERSION}");
         let _ = Text::with_alignment(&line, Point::new(center_x, 90), small, Alignment::Center)
             .draw(fb);
 
@@ -72,10 +60,7 @@ impl Activity for AboutActivity {
         ];
         for (i, (label, present)) in caps.iter().enumerate() {
             let mut row = heapless::String::<64>::new();
-            let _ = core::fmt::write(
-                &mut row,
-                format_args!("{label}: {}", if *present { "yes" } else { "no" }),
-            );
+            let _ = write!(row, "{label}: {}", if *present { "yes" } else { "no" });
             let _ = Text::with_alignment(
                 &row,
                 Point::new(center_x, 150 + i as i32 * 18),

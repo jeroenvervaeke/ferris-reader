@@ -24,6 +24,7 @@ pub enum DeviceModel {
 }
 
 impl DeviceModel {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             DeviceModel::X3 => "Xteink X3",
@@ -34,6 +35,7 @@ impl DeviceModel {
     /// Native panel geometry. Values from the freeink-sdk board profiles
     /// (`BoardConfig.h`: XTEINK_X3 = UC8253 792x528, XTEINK_X4 = SSD1677
     /// 800x480).
+    #[must_use]
     pub const fn geometry(self) -> PanelGeometry {
         match self {
             DeviceModel::X3 => PanelGeometry {
@@ -58,11 +60,13 @@ pub struct PanelGeometry {
 
 impl PanelGeometry {
     /// Bytes per packed 1bpp row.
+    #[must_use]
     pub const fn stride(self) -> usize {
         (self.width as usize) / 8
     }
 
     /// Total packed 1bpp frame size (X4: 48,000 bytes; X3: 52,272 bytes).
+    #[must_use]
     pub const fn frame_bytes(self) -> usize {
         self.stride() * self.height as usize
     }
@@ -86,17 +90,35 @@ pub struct DeviceCapabilities {
 /// Logical remapping (Back/Confirm swap, page-turn side swap) is an
 /// application-core concern layered on top, exactly like C++
 /// `MappedInputManager`.
+///
+/// The discriminants are the `InputManager` BTN_* indices; bitmask-based
+/// input code derives bit positions from them (`1 << button as u8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Button {
-    Back,
-    Confirm,
-    Left,
-    Right,
+    Back = 0,
+    Confirm = 1,
+    Left = 2,
+    Right = 3,
     /// Side button (upper).
-    Up,
+    Up = 4,
     /// Side button (lower).
-    Down,
-    Power,
+    Down = 5,
+    Power = 6,
+}
+
+impl Button {
+    /// Every button, in discriminant order. Keep in sync with the enum —
+    /// input drivers iterate this to translate edge masks back to buttons.
+    pub const ALL: [Button; 7] = [
+        Button::Back,
+        Button::Confirm,
+        Button::Left,
+        Button::Right,
+        Button::Up,
+        Button::Down,
+        Button::Power,
+    ];
 }
 
 /// Tilt gesture direction reported by the IMU (X3 only).
@@ -134,11 +156,20 @@ pub enum RefreshMode {
 ///
 /// The core owns the framebuffer (as on hardware: one buffer, single-buffer
 /// mode) and hands the packed native-orientation bits to the panel to
-/// display. Implementations: SPI panel driver in firmware, frame recorder in
-/// the emulator.
+/// display. Implementations: the UC8253 SPI driver in firmware (real awaits
+/// for multi-second busy waits, real SPI errors), the frame recorder in the
+/// emulator (resolves immediately, `Error = Infallible`).
+// Plain `async fn` (no Send bound on the returned future) is deliberate,
+// matching embedded-hal-async: both implementors run on single-threaded
+// executors (Embassy thread-mode on device, poll-once in the emulator), so
+// demanding Send would only constrain drivers for no consumer.
+#[allow(async_fn_in_trait)]
 pub trait EinkPanel {
+    /// Transport/controller error reported by [`EinkPanel::push_frame`].
+    type Error;
+
     /// Present a packed 1bpp frame (row-major, MSB-first, bit set = black
     /// ink) of exactly `geometry().frame_bytes()` bytes for the panel's
     /// device, using the given refresh mode.
-    fn push_frame(&mut self, frame: &[u8], mode: RefreshMode);
+    async fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) -> Result<(), Self::Error>;
 }
