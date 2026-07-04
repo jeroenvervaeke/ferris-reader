@@ -13,32 +13,66 @@
 //! Press edges are pushed into the core's event channel. Long-press
 //! semantics land later with the settings/sleep work.
 
+use crate::runner::EventChannel;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcChannel, AdcPin};
 use esp_hal::gpio::Input;
 use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
 use esp_hal::Blocking;
-use ferris_core::runner::EventChannel;
 use ferris_hal::{Button, InputEvent};
 
-/// Band tables from InputManager.cpp (`ADC_RANGES_1/2`), paired with the
-/// buttons they decode to — one source of truth per group, so a band index
-/// can never silently map to the wrong button. A reading v matches band i
-/// when `ranges[i+1] < v <= ranges[i]`; idle (pulled high) reads above 3900
-/// and matches nothing.
-const GROUP1_RANGES: [i32; 5] = [3900, 3100, 2090, 750, i32::MIN];
-const GROUP1_BUTTONS: [Button; 4] = [Button::Back, Button::Confirm, Button::Left, Button::Right];
-const GROUP2_RANGES: [i32; 3] = [3900, 1120, i32::MIN];
-const GROUP2_BUTTONS: [Button; 2] = [Button::Up, Button::Down];
+/// One resistor-divider band: readings in `(floor, upper]` decode to
+/// `button`, where `floor` is the next band's `upper` (or `i32::MIN` for
+/// the last band). Pairing threshold and button in one struct makes the
+/// classic parallel-array off-by-one unrepresentable — there is no index
+/// relationship left to get wrong.
+struct Band {
+    upper: i32,
+    button: Button,
+}
+
+/// Band values from InputManager.cpp (`ADC_RANGES_1/2`). Idle (pulled
+/// high) reads above the first band's upper bound and matches nothing.
+const GROUP1_BANDS: [Band; 4] = [
+    Band {
+        upper: 3900,
+        button: Button::Back,
+    },
+    Band {
+        upper: 3100,
+        button: Button::Confirm,
+    },
+    Band {
+        upper: 2090,
+        button: Button::Left,
+    },
+    Band {
+        upper: 750,
+        button: Button::Right,
+    },
+];
+const GROUP2_BANDS: [Band; 2] = [
+    Band {
+        upper: 3900,
+        button: Button::Up,
+    },
+    Band {
+        upper: 1120,
+        button: Button::Down,
+    },
+];
 
 const DEBOUNCE: Duration = Duration::from_millis(5);
 const POLL: Duration = Duration::from_millis(15);
 
-fn classify(value: i32, ranges: &[i32], buttons: &[Button]) -> Option<Button> {
-    debug_assert_eq!(ranges.len(), buttons.len() + 1);
-    (0..buttons.len())
-        .find(|&i| ranges[i + 1] < value && value <= ranges[i])
-        .map(|i| buttons[i])
+fn classify(value: i32, bands: &[Band]) -> Option<Button> {
+    for (i, band) in bands.iter().enumerate() {
+        let floor = bands.get(i + 1).map_or(i32::MIN, |next| next.upper);
+        if floor < value && value <= band.upper {
+            return Some(band.button);
+        }
+    }
+    None
 }
 
 /// A set of currently-held buttons. Bit positions come from the `Button`
@@ -71,18 +105,10 @@ impl LadderPins {
     /// InputManager::getState for the ADC ladder: the set of held buttons.
     fn state(&mut self) -> ButtonSet {
         let mut state = ButtonSet::default();
-        if let Some(b) = classify(
-            read_adc(&mut self.adc, &mut self.group1),
-            &GROUP1_RANGES,
-            &GROUP1_BUTTONS,
-        ) {
+        if let Some(b) = classify(read_adc(&mut self.adc, &mut self.group1), &GROUP1_BANDS) {
             state.insert(b);
         }
-        if let Some(b) = classify(
-            read_adc(&mut self.adc, &mut self.group2),
-            &GROUP2_RANGES,
-            &GROUP2_BUTTONS,
-        ) {
+        if let Some(b) = classify(read_adc(&mut self.adc, &mut self.group2), &GROUP2_BANDS) {
             state.insert(b);
         }
         if self.power.is_low() {
@@ -111,25 +137,27 @@ fn read_adc<P: AdcChannel>(
 
 #[embassy_executor::task]
 pub async fn input_task(mut pins: LadderPins, events: &'static EventChannel) -> ! {
-    let mut last_state = ButtonSet::default();
-    let mut current_state = ButtonSet::default();
+    // Last raw (un-debounced) sample; changes reset the debounce clock.
+    let mut last_raw = ButtonSet::default();
+    // The debounced state edges are computed against.
+    let mut debounced = ButtonSet::default();
     let mut last_change = Instant::now();
 
     loop {
-        let state = pins.state();
+        let raw = pins.state();
 
         // InputManager::update() debounce: the raw state must hold for
         // DEBOUNCE before edges are applied.
-        if state != last_state {
+        if raw != last_raw {
             last_change = Instant::now();
-            last_state = state;
-        } else if state != current_state && last_change.elapsed() >= DEBOUNCE {
-            for button in state.newly_pressed(current_state) {
+            last_raw = raw;
+        } else if raw != debounced && last_change.elapsed() >= DEBOUNCE {
+            for button in raw.newly_pressed(debounced) {
                 // try_send: if the app is mid-refresh and the queue is
                 // full, dropping is better than blocking the poller.
                 let _ = events.try_send(InputEvent::Press(button).into());
             }
-            current_state = state;
+            debounced = raw;
         }
 
         Timer::after(POLL).await;

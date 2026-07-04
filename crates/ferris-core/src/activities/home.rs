@@ -48,22 +48,51 @@ impl MenuItem {
             MenuItem::Library | MenuItem::RecentBooks | MenuItem::Settings => None,
         }
     }
+
+    /// Wrapping successor. Exhaustive on purpose: a new menu entry must be
+    /// routed into the cycle explicitly or the build fails.
+    fn next(self) -> Self {
+        match self {
+            MenuItem::Library => MenuItem::RecentBooks,
+            MenuItem::RecentBooks => MenuItem::Settings,
+            MenuItem::Settings => MenuItem::About,
+            MenuItem::About => MenuItem::Library,
+        }
+    }
+
+    /// Wrapping predecessor.
+    fn prev(self) -> Self {
+        match self {
+            MenuItem::Library => MenuItem::About,
+            MenuItem::RecentBooks => MenuItem::Library,
+            MenuItem::Settings => MenuItem::RecentBooks,
+            MenuItem::About => MenuItem::Settings,
+        }
+    }
 }
 
-#[derive(Default)]
+/// The selection is a `MenuItem`, not an index — an out-of-range selection
+/// is unrepresentable and there is no array indexing to defend.
 pub struct HomeActivity {
-    selected: usize,
+    selected: MenuItem,
+}
+
+impl Default for HomeActivity {
+    fn default() -> Self {
+        Self {
+            selected: MenuItem::Library,
+        }
+    }
 }
 
 impl HomeActivity {
-    fn move_selection(&mut self, delta: isize) -> Outcome {
-        let len = MenuItem::ALL.len() as isize;
-        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    fn select(&mut self, item: MenuItem) -> Outcome {
+        self.selected = item;
         Outcome::Stay(RenderRequest::Fast)
     }
 
     fn confirm(&self) -> Outcome {
-        match MenuItem::ALL[self.selected].target() {
+        match self.selected.target() {
             Some(kind) => Outcome::Push(kind),
             None => Outcome::Stay(RenderRequest::None), // not yet ported
         }
@@ -75,16 +104,23 @@ impl Activity for HomeActivity {
         "home"
     }
 
-    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.move_selection(1),
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.move_selection(-1),
-            // Tilt only exists on IMU-equipped devices (X3); the guard is
-            // defense in depth — the shell never delivers Tilt otherwise.
-            Event::Input(InputEvent::Tilt(dir)) if ctx.caps.imu => match dir {
-                TiltDirection::Forward => self.move_selection(1),
-                TiltDirection::Backward => self.move_selection(-1),
-            },
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                self.select(self.selected.next())
+            }
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                self.select(self.selected.prev())
+            }
+            // Tilt is only producible on IMU-equipped devices: the emulator
+            // rejects it on an X4 profile and the firmware only spawns an
+            // IMU task when the model has one, so no per-event guard here.
+            Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
+                self.select(self.selected.next())
+            }
+            Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => {
+                self.select(self.selected.prev())
+            }
             Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),
             _ => Outcome::Stay(RenderRequest::None),
         }
@@ -98,7 +134,7 @@ impl Activity for HomeActivity {
         let inverted = MonoTextStyle::new(&FONT_10X20, BinaryColor::Off);
 
         let _ = Text::with_alignment(
-            "ferris-reader",
+            crate::FIRMWARE_NAME,
             Point::new((w / 2) as i32, 40),
             title,
             Alignment::Center,
@@ -109,7 +145,7 @@ impl Activity for HomeActivity {
         let top: i32 = 90;
         for (i, item) in MenuItem::ALL.iter().enumerate() {
             let y = top + i as i32 * row_height;
-            let style = if i == self.selected {
+            let style = if *item == self.selected {
                 let _ = Rectangle::new(
                     Point::new(20, y - 30),
                     Size::new(w - 40, row_height as u32 - 6),

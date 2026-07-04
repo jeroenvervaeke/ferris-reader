@@ -48,6 +48,27 @@ impl DeviceModel {
             },
         }
     }
+
+    /// Peripheral capabilities are facts about the model, derived here so a
+    /// contradictory pairing (an X4 with an IMU) is unrepresentable and
+    /// exactly one place changes when a device is added. Facts from the
+    /// freeink-sdk `BoardConfig.h` XTEINK_X3/X4 profiles, cross-checked by
+    /// the firmware's boot-time I2C probe.
+    #[must_use]
+    pub const fn caps(self) -> DeviceCapabilities {
+        match self {
+            DeviceModel::X3 => DeviceCapabilities {
+                imu: true,
+                fuel_gauge: true,
+                rtc: true,
+            },
+            DeviceModel::X4 => DeviceCapabilities {
+                imu: false,
+                fuel_gauge: false,
+                rtc: false,
+            },
+        }
+    }
 }
 
 /// Native (landscape) panel dimensions in pixels. Width is always a multiple
@@ -108,8 +129,8 @@ pub enum Button {
 }
 
 impl Button {
-    /// Every button, in discriminant order. Keep in sync with the enum —
-    /// input drivers iterate this to translate edge masks back to buttons.
+    /// Every button, in discriminant order. Input drivers iterate this to
+    /// translate edge masks back to buttons.
     pub const ALL: [Button; 7] = [
         Button::Back,
         Button::Confirm,
@@ -120,6 +141,19 @@ impl Button {
         Button::Power,
     ];
 }
+
+// Compile-time enforcement of the ALL/discriminant contract: the table must
+// be dense and in discriminant order, and every discriminant must fit a u8
+// bitmask. A misordered ALL or a discriminant >= 8 fails the build instead
+// of aliasing buttons at runtime.
+const _: () = {
+    let mut i = 0;
+    while i < Button::ALL.len() {
+        assert!(Button::ALL[i] as usize == i);
+        i += 1;
+    }
+    assert!(Button::ALL.len() <= 8);
+};
 
 /// Tilt gesture direction reported by the IMU (X3 only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +193,35 @@ pub enum RefreshMode {
 /// display. Implementations: the UC8253 SPI driver in firmware (real awaits
 /// for multi-second busy waits, real SPI errors), the frame recorder in the
 /// emulator (resolves immediately, `Error = Infallible`).
+/// A packed 1bpp frame (row-major, MSB-first, bit set = black ink) that
+/// carries the geometry it was rendered for. Constructible only when the
+/// byte length matches the geometry, so "frame of the wrong size for this
+/// panel" is caught at construction, not deep inside a driver — the driver's
+/// residual check shrinks to one geometry equality.
+#[derive(Clone, Copy)]
+pub struct PackedFrame<'a> {
+    bits: &'a [u8],
+    geometry: PanelGeometry,
+}
+
+impl<'a> PackedFrame<'a> {
+    /// Returns `None` unless `bits.len() == geometry.frame_bytes()`.
+    #[must_use]
+    pub fn new(bits: &'a [u8], geometry: PanelGeometry) -> Option<Self> {
+        (bits.len() == geometry.frame_bytes()).then_some(Self { bits, geometry })
+    }
+
+    #[must_use]
+    pub fn bits(&self) -> &'a [u8] {
+        self.bits
+    }
+
+    #[must_use]
+    pub fn geometry(&self) -> PanelGeometry {
+        self.geometry
+    }
+}
+
 // Plain `async fn` (no Send bound on the returned future) is deliberate,
 // matching embedded-hal-async: both implementors run on single-threaded
 // executors (Embassy thread-mode on device, poll-once in the emulator), so
@@ -168,8 +231,15 @@ pub trait EinkPanel {
     /// Transport/controller error reported by [`EinkPanel::push_frame`].
     type Error;
 
-    /// Present a packed 1bpp frame (row-major, MSB-first, bit set = black
-    /// ink) of exactly `geometry().frame_bytes()` bytes for the panel's
-    /// device, using the given refresh mode.
-    async fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) -> Result<(), Self::Error>;
+    /// The panel's native geometry. Shells construct the framebuffer from
+    /// this, so buffer and panel cannot disagree about dimensions.
+    fn geometry(&self) -> PanelGeometry;
+
+    /// Present a frame using the given refresh mode. The frame's geometry
+    /// must match [`EinkPanel::geometry`]; implementations assert it.
+    async fn push_frame(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+    ) -> Result<(), Self::Error>;
 }

@@ -9,5 +9,4 @@ repository.workspace = true
 [dependencies]
 ferris-hal = { workspace = true }
 embedded-graphics = { workspace = true }
-embassy-sync = { workspace = true }
 heapless = { workspace = true }

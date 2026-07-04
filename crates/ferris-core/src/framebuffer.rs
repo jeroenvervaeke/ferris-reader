@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
-use ferris_hal::PanelGeometry;
+use ferris_hal::{PackedFrame, PanelGeometry};
 
 /// Logical screen rotation. The panel is natively landscape; portrait is the
 /// default reading orientation, as in the C++ firmware (`GfxRenderer.h`).
@@ -76,9 +76,13 @@ impl FrameBuffer {
         self.bits.fill(0);
     }
 
-    /// The packed native-orientation bits, ready for [`ferris_hal::EinkPanel::push_frame`].
-    pub fn packed(&self) -> &[u8] {
-        &self.bits
+    /// The packed native-orientation bits as a geometry-carrying frame,
+    /// ready for [`ferris_hal::EinkPanel::push_frame`].
+    pub fn packed(&self) -> PackedFrame<'_> {
+        // Constructor fact: `new` allocates exactly geometry.frame_bytes()
+        // and the buffer is never resized.
+        PackedFrame::new(&self.bits, self.geometry)
+            .expect("FrameBuffer allocates exactly frame_bytes")
     }
 
     /// Map logical coordinates to native panel coordinates.

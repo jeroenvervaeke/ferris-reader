@@ -31,12 +31,17 @@ Three rules keep this honest:
    is expressed as events (`Event::Tick`) delivered by the shell. Tests
    collapse time to zero; firmware uses Embassy timers.
 2. **The framebuffer is the interface to the display.** The core draws into
-   the single 48KB 1bpp buffer (single-buffer mode, exactly like the C++
-   firmware) and hands packed bits plus a `RefreshMode` to an `EinkPanel`
-   implementation. Refresh policy (full flash on activity change, partial
-   within a screen) lives in `App` and is asserted by tests.
-3. **Device differences are data, not #ifdefs.** `DeviceModel` +
-   `DeviceCapabilities` flow through `Ctx`; the emulator refuses impossible
+   the single per-device 1bpp buffer (48,000 B on X4, 52,272 B on X3;
+   single-buffer mode, exactly like the C++ firmware) and hands a
+   geometry-carrying `PackedFrame` plus a `RefreshMode` to an `EinkPanel`
+   implementation. Refresh policy (full flash on navigation, fast within a
+   screen) lives in `App` and is asserted by tests; the panel driver may
+   additionally *escalate* the mode for hardware reasons (wake transition,
+   un-synced DTM planes) — see `firmware/src/panel.rs::display`.
+3. **Device differences are data, not #ifdefs.** Capabilities derive from
+   `DeviceModel` in ferris-hal (`caps()`, next to `geometry()`), so a
+   contradictory model/capability pairing is unrepresentable and exactly one
+   crate changes when a device is added; the emulator refuses impossible
    input (tilt on an IMU-less X4) so tests can't drift from reality.
 
 ## Async model
@@ -46,11 +51,15 @@ Three rules keep this honest:
 `esp-hal-embassy` for esp-hal ≥ 1.0 and provides the executor + time driver).
 
 The split is deliberate: **async at the edges, pure state machine at the
-core.** Input ISRs/tasks push `InputEvent`s into an `embassy-sync` channel;
-`ferris_core::runner::run_app` receives, updates `App`, repaints. Long-running
-work that comes later (EPUB section layout, Wi-Fi transfers, OPDS) becomes
-Embassy tasks that communicate with the core through the same event mechanism,
-never by reaching into it.
+core.** Input tasks push `InputEvent`s into an `embassy-sync` channel and the
+firmware's shell loop (`firmware/src/runner.rs::run_app`) receives, updates
+`App`, and presents frames — awaiting the panel's multi-second busy waits so
+input keeps polling during refreshes. The channel and loop live in the
+firmware crate, not ferris-core: queue depth and loop policy are firmware
+wiring, and the core stays executor- and channel-free. Long-running work that
+comes later (EPUB section layout, Wi-Fi transfers, OPDS) becomes Embassy
+tasks that communicate with the core through the same event mechanism, never
+by reaching into it.
 
 Headless tests bypass the executor entirely and drive `App` synchronously —
 determinism is the point. The emulator's interactive front-end and the
@@ -112,21 +121,29 @@ simulation of it.
 Each phase lands with emulator tests first; hardware bring-up can lag behind
 without blocking UI work.
 
-1. **Foundation (this scaffold)** — HAL traits, framebuffer/orientations,
-   activity stack, X3/X4 profiles, flow-test harness, firmware shell.
+1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
+   X3/X4 profiles, flow-test harness, firmware shell.
 2. **Input & settings** — long-press semantics, `MappedInputManager`-style
-   logical remapping, settings store (NVS on device, file/memory in emulator).
+   logical remapping, settings store (NVS on device, file/memory in
+   emulator). (ADC-ladder press input: ✅ landed with the driver.)
 3. **Storage & library** — storage trait (SD/SPI on device, host FS in
    emulator), file browser, recent books; `.crosspoint/`-style cache layout.
+   Trigger for splitting a `Board` bring-up struct out of firmware
+   `main.rs`: the SD card shares the display's MISO (GPIO7).
 4. **Text rendering** — font engine (the C++ EpdFont format or embedded
-   fonts), UTF-8 shaping, the UITheme-equivalent styling layer.
+   fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
+   a shared list-menu widget: the second list screen (Library/Settings).
 5. **Reader engine** — TXT first (simplest, mirrors `TxtReaderActivity`),
    then EPUB: zip + XML streaming parse, section layout cache, pagination,
    progress persistence. This is the largest phase; the C++
    `lib/Epub` is the reference.
-6. **E-ink driver** — SPI panel driver in `firmware/`, X3 panel mode +
-   preconditioning quirks, grayscale.
-7. **Device services** — battery (BQ27220 vs ADC), sleep/wake, RTC, IMU tilt.
+6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
+   banks, DTM plane discipline, busy-timeout errors); grayscale banks and
+   the windowed preconditioning path remain. Trigger for extracting a
+   shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
+7. **Device services** — battery (BQ27220 readout: ✅ logged at boot; UI
+   pending), sleep/wake (pair with the `deep_sleep -> SleepingPanel`
+   typestate), RTC, IMU tilt input.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate as the C++ project does: reading experience first.
 

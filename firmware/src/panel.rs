@@ -9,9 +9,11 @@
 //! Deliberate differences from the C++ original:
 //! - Busy/settle waits are `async` (Embassy timers), so the input task keeps
 //!   polling during multi-second refreshes instead of losing presses.
-//! - SPI errors propagate as `Result` instead of being dropped — a failed
-//!   write mid-sequence desynchronizes the controller from the driver's
-//!   plane bookkeeping, which the shell must handle by re-initializing.
+//! - SPI errors and busy-wait timeouts propagate as [`PanelError`] instead
+//!   of being dropped — either desynchronizes the controller from the
+//!   driver's plane bookkeeping. The shell's bring-up policy on any panel
+//!   error is log + panic with a backtrace (see `main.rs`); a production
+//!   build would reset and re-run the init sequence instead.
 //! - `ferris-core`'s framebuffer uses bit=1 for black ink; the UC8253 DTM
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
@@ -21,12 +23,28 @@ use esp_hal::gpio::{Input, Level, Output};
 use esp_hal::spi::master::Spi;
 use esp_hal::Blocking;
 use esp_println::println;
-use ferris_hal::{DeviceModel, EinkPanel, PanelGeometry, RefreshMode};
+use ferris_hal::{DeviceModel, EinkPanel, PackedFrame, PanelGeometry, RefreshMode};
 
 use crate::luts::{self, LutBank};
 
-/// Transport errors surfaced by the driver (SPI faults).
-pub type PanelError = esp_hal::spi::Error;
+/// Everything that can go wrong talking to the panel. A `BusyTimeout` means
+/// the controller stopped answering mid-refresh — continuing to stream
+/// commands at it would silently corrupt the DTM plane state, so it is an
+/// error, not a log line.
+#[derive(Debug)]
+pub enum PanelError {
+    // The payload is read only through the Debug impl (shell logs `{e:?}`),
+    // which the dead_code lint doesn't count as a use.
+    Spi(#[allow(dead_code)] esp_hal::spi::Error),
+    BusyTimeout,
+}
+
+impl From<esp_hal::spi::Error> for PanelError {
+    fn from(e: esp_hal::spi::Error) -> Self {
+        PanelError::Spi(e)
+    }
+}
+
 type PanelResult = Result<(), PanelError>;
 
 // UC8253 command set (Uc8253X3Driver.cpp).
@@ -68,25 +86,23 @@ pub enum PowerAfter {
     PowerOff,
 }
 
-/// Result of a two-phase busy wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BusyOutcome {
-    Completed,
-    /// BUSY never dropped within 1s — treated as "nothing to wait for"
-    /// (matches the SDK's early-out).
-    NeverBusy,
-    /// BUSY stuck low past the 30s cap — a hung panel.
-    TimedOut,
-}
-
 pub struct Uc8253X3Panel<'d> {
     spi: Spi<'d, Blocking>,
     cs: Output<'d>,
     dc: Output<'d>,
     rst: Output<'d>,
     busy: Input<'d>,
+    /// Charge pump state. Off after init/deep-sleep/PowerOff; a refresh
+    /// powers it on first, and a full sync re-powers even if already on
+    /// (higher current draw).
     is_screen_on: bool,
+    /// True when DTM1 ("old" plane RAM) mirrors the currently displayed
+    /// frame, which is what makes a Fast differential valid. Cleared by
+    /// init and deep sleep; every successful `display` re-establishes it.
     red_ram_synced: bool,
+    /// The first two refreshes after init must be full syncs (OEM boot
+    /// conditioning); the last one runs an extra windowed settle pass.
+    /// Range 0..=2.
     initial_full_syncs_remaining: u8,
 }
 
@@ -133,7 +149,7 @@ impl<'d> Uc8253X3Panel<'d> {
         self.cs.set_low();
         let result = self.spi.write(&[c]);
         self.cs.set_high(); // release CS even on error
-        result
+        result.map_err(PanelError::Spi)
     }
 
     fn data(&mut self, d: u8) -> PanelResult {
@@ -141,7 +157,7 @@ impl<'d> Uc8253X3Panel<'d> {
         self.cs.set_low();
         let result = self.spi.write(&[d]);
         self.cs.set_high();
-        result
+        result.map_err(PanelError::Spi)
     }
 
     fn cmd_data(&mut self, c: u8, d: &[u8]) -> PanelResult {
@@ -153,7 +169,7 @@ impl<'d> Uc8253X3Panel<'d> {
             result = self.spi.write(d);
         }
         self.cs.set_high();
-        result
+        result.map_err(PanelError::Spi)
     }
 
     /// EpdBus::sendPlaneFlipped: rows transmitted bottom-first in one CS-low
@@ -174,7 +190,7 @@ impl<'d> Uc8253X3Panel<'d> {
             }
         }
         self.cs.set_high();
-        result
+        result.map_err(PanelError::Spi)
     }
 
     /// EpdBus::fillPlane. 0xFF = all white in UC8253 plane polarity.
@@ -191,10 +207,11 @@ impl<'d> Uc8253X3Panel<'d> {
             }
         }
         self.cs.set_high();
-        result
+        result.map_err(PanelError::Spi)
     }
 
-    /// EpdBus::reset with the X3's extra 50ms settle (begin() passes 50).
+    /// EpdBus::reset with the X3's extra 50ms settle (the C++
+    /// `Uc8253X3Driver::begin()` passes 50 to `EpdBus::reset`).
     async fn reset(&mut self) {
         self.rst.set_high();
         Timer::after(Duration::from_millis(20)).await;
@@ -206,8 +223,10 @@ impl<'d> Uc8253X3Panel<'d> {
     }
 
     /// EpdBus::waitBusy, BusyPolarity::X3TwoPhase: wait for the LOW edge
-    /// (≤1s), then wait back to HIGH (≤30s).
-    async fn wait_busy(&mut self, tag: &str) -> BusyOutcome {
+    /// (≤1s), then wait back to HIGH (≤30s). "Never went busy" is a success
+    /// (the SDK's deliberate early-out); BUSY stuck low past the cap is a
+    /// hung panel and comes back as [`PanelError::BusyTimeout`].
+    async fn wait_busy(&mut self, tag: &str) -> PanelResult {
         let start = Instant::now();
         while self.busy.level() == Level::High {
             Timer::after(Duration::from_millis(1)).await;
@@ -216,13 +235,13 @@ impl<'d> Uc8253X3Panel<'d> {
             }
         }
         if self.busy.level() != Level::Low {
-            return BusyOutcome::NeverBusy; // same early-out as the SDK
+            return Ok(()); // never went busy
         }
         while self.busy.level() == Level::Low {
             Timer::after(Duration::from_millis(1)).await;
             if start.elapsed() > Duration::from_secs(30) {
-                println!("[PANEL] BUSY TIMEOUT: {tag} — panel may be hung");
-                return BusyOutcome::TimedOut;
+                println!("[PANEL] BUSY TIMEOUT: {tag} — panel hung");
+                return Err(PanelError::BusyTimeout);
             }
         }
         println!(
@@ -230,7 +249,7 @@ impl<'d> Uc8253X3Panel<'d> {
             tag,
             start.elapsed().as_millis()
         );
-        BusyOutcome::Completed
+        Ok(())
     }
 
     // --- UC8253 driver (Uc8253X3Driver.cpp) ------------------------------
@@ -251,14 +270,14 @@ impl<'d> Uc8253X3Panel<'d> {
     async fn trigger_refresh(&mut self, power: PowerAfter) -> PanelResult {
         if !self.is_screen_on {
             self.cmd(CMD_POWER_ON)?;
-            self.wait_busy("X3_PON").await;
+            self.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
         self.cmd(CMD_DISPLAY_REFRESH)?;
-        self.wait_busy("X3_DRF").await;
+        self.wait_busy("X3_DRF").await?;
         if power == PowerAfter::PowerOff {
             self.cmd(CMD_POWER_OFF)?;
-            self.wait_busy("X3_POF").await;
+            self.wait_busy("X3_POF").await?;
             self.is_screen_on = false;
         }
         Ok(())
@@ -311,16 +330,60 @@ impl<'d> Uc8253X3Panel<'d> {
         Ok(())
     }
 
-    /// Present a frame. Port of Uc8253X3Driver::display() minus the
-    /// grayscale branches (later phase). `frame` is ferris-core packed
-    /// native-orientation bits (bit=1 black).
+    /// Boot conditioning (SDK: postConditionPasses): the last of the two
+    /// initial full syncs gets one full-screen windowed NORMAL-bank settle
+    /// pass.
+    async fn boot_conditioning_pass(&mut self, frame: &[u8]) -> PanelResult {
+        let x_end = (Self::GEOMETRY.width - 1) as u16;
+        let y_end = (Self::GEOMETRY.height - 1) as u16;
+        let win = [
+            0x00,
+            0x00,
+            (x_end >> 8) as u8,
+            (x_end & 0xFF) as u8,
+            0x00,
+            0x00,
+            (y_end >> 8) as u8,
+            (y_end & 0xFF) as u8,
+            0x01,
+        ];
+        self.load_bank_cdi(CDI_SCRUB, &luts::NORMAL)?;
+        self.cmd(CMD_PARTIAL_IN)?;
+        self.cmd_data(CMD_PARTIAL_WINDOW, &win)?;
+        self.send_plane_flipped(CMD_DTM2, frame)?;
+        self.cmd(CMD_PARTIAL_OUT)?;
+        self.trigger_refresh(PowerAfter::StayOn).await
+    }
+
+    /// First differential after a full garbles on X3; spend a no-op fast
+    /// settle of the just-displayed frame so the next diff is clean.
+    async fn post_full_settle_refresh(&mut self, frame: &[u8], power: PowerAfter) -> PanelResult {
+        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST)?;
+        self.send_plane_flipped(CMD_DTM2, frame)?;
+        self.trigger_refresh(power).await?;
+        self.send_plane_flipped(CMD_DTM1, frame)?;
+        self.cmd(CMD_DATA_STOP)
+    }
+
+    /// Present a frame: one refresh transaction. Port of
+    /// Uc8253X3Driver::display() minus the grayscale branches (later
+    /// phase). The spine: escalate mode -> pick bank + send plane ->
+    /// power/refresh -> (boot conditioning) -> sync DTM1 -> (post-full
+    /// settle).
     pub async fn display(
         &mut self,
-        frame: &[u8],
+        frame: PackedFrame<'_>,
         mode: RefreshMode,
         power: PowerAfter,
     ) -> PanelResult {
-        debug_assert_eq!(frame.len(), Self::GEOMETRY.frame_bytes());
+        // Real (non-debug) check: a frame built for another device panics
+        // loudly instead of desyncing the DTM write pointer. Two compares
+        // per multi-hundred-ms refresh.
+        assert!(
+            frame.geometry() == Self::GEOMETRY,
+            "frame rendered for a different panel geometry"
+        );
+        let frame = frame.bits();
         let mode = if !self.is_screen_on && power == PowerAfter::StayOn {
             RefreshMode::Half // wake transition gets a stronger waveform
         } else {
@@ -353,14 +416,14 @@ impl<'d> Uc8253X3Panel<'d> {
         // A full sync re-powers the charge pump even if already on.
         if !self.is_screen_on || do_full_sync {
             self.cmd(CMD_POWER_ON)?;
-            self.wait_busy("X3_PON").await;
+            self.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
         self.cmd(CMD_DISPLAY_REFRESH)?;
-        self.wait_busy("X3_DRF").await;
+        self.wait_busy("X3_DRF").await?;
         if power == PowerAfter::PowerOff {
             self.cmd(CMD_POWER_OFF)?;
-            self.wait_busy("X3_POF").await;
+            self.wait_busy("X3_POF").await?;
             self.is_screen_on = false;
         }
 
@@ -368,28 +431,8 @@ impl<'d> Uc8253X3Panel<'d> {
             Timer::after(Duration::from_millis(200)).await;
         }
 
-        // Boot conditioning: the last of the two initial full syncs gets one
-        // windowed NORMAL-bank settle pass (SDK: postConditionPasses).
         if do_full_sync && self.initial_full_syncs_remaining == 1 {
-            let x_end = (Self::GEOMETRY.width - 1) as u16;
-            let y_end = (Self::GEOMETRY.height - 1) as u16;
-            let win = [
-                0x00,
-                0x00,
-                (x_end >> 8) as u8,
-                (x_end & 0xFF) as u8,
-                0x00,
-                0x00,
-                (y_end >> 8) as u8,
-                (y_end & 0xFF) as u8,
-                0x01,
-            ];
-            self.load_bank_cdi(CDI_SCRUB, &luts::NORMAL)?;
-            self.cmd(CMD_PARTIAL_IN)?;
-            self.cmd_data(CMD_PARTIAL_WINDOW, &win)?;
-            self.send_plane_flipped(CMD_DTM2, frame)?;
-            self.cmd(CMD_PARTIAL_OUT)?;
-            self.trigger_refresh(PowerAfter::StayOn).await?;
+            self.boot_conditioning_pass(frame).await?;
         }
 
         // Sync DTM1 ("old" RAM) with the current frame for the next fast diff.
@@ -397,14 +440,8 @@ impl<'d> Uc8253X3Panel<'d> {
         self.cmd(CMD_DATA_STOP)?;
         self.red_ram_synced = true;
 
-        // First differential after a full garbles on X3; spend a no-op fast
-        // settle of the just-displayed frame so the next diff is clean.
         if do_full_sync {
-            self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST)?;
-            self.send_plane_flipped(CMD_DTM2, frame)?;
-            self.trigger_refresh(power).await?;
-            self.send_plane_flipped(CMD_DTM1, frame)?;
-            self.cmd(CMD_DATA_STOP)?;
+            self.post_full_settle_refresh(frame, power).await?;
         }
 
         if do_full_sync && self.initial_full_syncs_remaining > 0 {
@@ -413,23 +450,34 @@ impl<'d> Uc8253X3Panel<'d> {
         Ok(())
     }
 
-    /// Uc8253X3Driver::deepSleep — call before device deep sleep.
+    /// Uc8253X3Driver::deepSleep — call before device deep sleep. Only a
+    /// hardware reset + re-init wakes the controller afterwards, and its
+    /// DTM RAM is lost, so the sync flag is cleared here: a later `display`
+    /// escalates to a full sync instead of diffing against RAM that no
+    /// longer exists. (A typestate split — `deep_sleep(self) ->
+    /// SleepingPanel` — should land together with the sleep activity.)
     #[allow(dead_code)] // wired up when the sleep activity lands
     pub async fn deep_sleep(&mut self) -> PanelResult {
         if self.is_screen_on {
             self.cmd(CMD_POWER_OFF)?;
-            self.wait_busy("X3_POF").await;
+            self.wait_busy("X3_POF").await?;
             self.is_screen_on = false;
         }
         self.cmd(CMD_DEEP_SLEEP)?;
-        self.data(0xA5)
+        self.data(0xA5)?;
+        self.red_ram_synced = false;
+        Ok(())
     }
 }
 
 impl EinkPanel for Uc8253X3Panel<'_> {
     type Error = PanelError;
 
-    async fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) -> Result<(), Self::Error> {
+    fn geometry(&self) -> PanelGeometry {
+        Self::GEOMETRY
+    }
+
+    async fn push_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
         self.display(frame, mode, PowerAfter::StayOn).await
     }
 }

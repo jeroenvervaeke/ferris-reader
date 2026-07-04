@@ -3,6 +3,18 @@
 The Embassy shell around `ferris-core` for the Xteink X4/X3. Separate cargo
 workspace because it targets `riscv32imc-unknown-none-elf`.
 
+File map:
+
+| File | Owns |
+|---|---|
+| `main.rs` | bring-up + wiring: RTOS/heap, buses, pins, task spawns, app loop policy |
+| `runner.rs` | the event channel + receive/update/present loop |
+| `panel.rs` | UC8253 driver (init, LUT/CDI selection, DTM planes, busy waits) |
+| `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
+| `input.rs` | ADC-ladder buttons: band tables, debounce, press edges |
+| `probe.rs` | X3 I2C fingerprint (BQ27220/DS3231/QMI8658) + battery readout |
+| `hw.rs` | pin/register constants (pins are documentation; I2C constants are consumed) |
+
 ```bash
 rustup target add riscv32imc-unknown-none-elf
 cargo build --release

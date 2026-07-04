@@ -21,7 +21,7 @@ use std::task::{Context, Poll, Waker};
 
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation};
-use ferris_hal::{Button, InputEvent, RefreshMode, TiltDirection};
+use ferris_hal::{Button, EinkPanel, InputEvent, RefreshMode, TiltDirection};
 
 pub use panel::{EmulatedPanel, RecordedFrame};
 pub use profile::{DeviceProfile, RefreshTimings};
@@ -53,6 +53,15 @@ pub struct GrayFrame {
     pub pixels: Vec<u8>,
 }
 
+impl GrayFrame {
+    /// Encode as an 8-bit grayscale PNG (shared by snapshots and the web
+    /// front-end).
+    #[must_use]
+    pub fn to_png(&self) -> Vec<u8> {
+        snapshot::encode_png(self)
+    }
+}
+
 /// Resolve a future that must not actually await (the emulated panel).
 /// Polling once with a no-op waker keeps the harness synchronous and
 /// deterministic — no executor, no time.
@@ -75,15 +84,16 @@ pub struct Emulator {
 
 impl Emulator {
     pub fn new(profile: DeviceProfile) -> Self {
-        let ctx = Ctx {
-            model: profile.model,
-            caps: profile.caps,
-        };
+        let panel = EmulatedPanel::new(profile);
         let mut emu = Self {
             profile,
-            app: App::new(ctx),
-            fb: FrameBuffer::new(profile.geometry(), Rotation::Portrait),
-            panel: EmulatedPanel::new(profile),
+            app: App::new(Ctx {
+                model: profile.model,
+            }),
+            // The buffer takes its geometry from the panel, so the pair
+            // cannot disagree about dimensions.
+            fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
+            panel,
         };
         // Paint the boot splash, like the shell does on power-on.
         emu.present();
@@ -109,9 +119,9 @@ impl Emulator {
         self.dispatch(InputEvent::LongPress(button).into());
     }
 
-    /// Tilt gesture — only valid on IMU-equipped profiles (X3).
+    /// Tilt gesture — only valid on IMU-equipped models (X3).
     pub fn tilt(&mut self, direction: TiltDirection) -> Result<(), EmulatorError> {
-        if !self.profile.caps.imu {
+        if !self.profile.model.caps().imu {
             return Err(EmulatorError::NoImu);
         }
         self.dispatch(InputEvent::Tilt(direction).into());
@@ -148,7 +158,7 @@ impl Emulator {
     /// probe for tests. Rotation-invariant, so it counts over the packed
     /// buffer directly.
     pub fn ink_coverage(&self) -> f32 {
-        let black: u32 = self.fb.packed().iter().map(|b| b.count_ones()).sum();
+        let black: u32 = self.fb.packed().bits().iter().map(|b| b.count_ones()).sum();
         let (w, h) = self.fb.size();
         black as f32 / (w * h) as f32
     }

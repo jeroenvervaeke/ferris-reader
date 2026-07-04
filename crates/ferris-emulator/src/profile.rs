@@ -12,7 +12,7 @@
 //! against real hardware measurements; the emulator uses them for busy-time
 //! accounting, not for wall-clock delays.
 
-use ferris_hal::{DeviceCapabilities, DeviceModel, PanelGeometry, RefreshMode};
+use ferris_hal::{DeviceModel, PanelGeometry, RefreshMode};
 
 /// Per-mode refresh durations in milliseconds (approximate, see module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +32,12 @@ impl RefreshTimings {
     }
 }
 
+/// A device to emulate: the model (which determines geometry and
+/// capabilities via `ferris-hal`) plus emulation-only parameters (refresh
+/// timings used for busy-time accounting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceProfile {
     pub model: DeviceModel,
-    pub caps: DeviceCapabilities,
     pub timings: RefreshTimings,
 }
 
@@ -43,11 +45,6 @@ impl DeviceProfile {
     pub const fn x4() -> Self {
         Self {
             model: DeviceModel::X4,
-            caps: DeviceCapabilities {
-                imu: false,
-                fuel_gauge: false,
-                rtc: false,
-            },
             timings: RefreshTimings {
                 full_ms: 900,
                 half_ms: 500,
@@ -59,11 +56,6 @@ impl DeviceProfile {
     pub const fn x3() -> Self {
         Self {
             model: DeviceModel::X3,
-            caps: DeviceCapabilities {
-                imu: true,
-                fuel_gauge: true,
-                rtc: true,
-            },
             // X3 full syncs measured at ~770ms in the C++ firmware
             // (HalDisplay.h); half/fast remain approximate.
             timings: RefreshTimings {

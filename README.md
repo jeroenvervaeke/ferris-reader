@@ -23,8 +23,10 @@ Because the emulator runs the *real* application, a UI-flow test is just:
 ```rust
 let mut emu = Emulator::new(DeviceProfile::x3());
 emu.finish_boot();
-emu.tilt(TiltDirection::Forward)?;   // X3-only input — rejected on an X4 profile
-emu.press(Button::Confirm);
+for _ in 0..3 {
+    emu.tilt(TiltDirection::Forward)?; // X3-only input — rejected on an X4 profile
+}
+emu.press(Button::Confirm);            // Library -> ... -> About, then enter it
 assert_eq!(emu.activity(), "about");
 assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
 ```
@@ -36,13 +38,16 @@ screen exactly as a reader would see it.
 
 ```
 crates/
-  ferris-hal        no_std   traits + types: buttons, tilt, refresh modes, EinkPanel
+  ferris-hal        no_std   the core<->platform contract: device models +
+                             derived capabilities/geometry, buttons, tilt,
+                             refresh modes, PackedFrame, the EinkPanel trait
   ferris-core       no_std   framebuffer (1bpp, orientation-aware), activities,
-                             App state machine, Embassy-compatible async runner
+                             App state machine (no executors, channels, or time)
   ferris-emulator   std      X3/X4 device profiles, recording panel, UI-flow test
                              harness, PNG snapshots, interactive web front-end
 firmware/           no_std   ESP32-C3 shell: esp-hal + esp-rtos (Embassy executor),
-                             separate cargo workspace (riscv32imc target)
+                             UC8253 driver, input task, event loop; separate cargo
+                             workspace (riscv32imc target) — see firmware/README.md
 ```
 
 ## Quickstart
@@ -79,10 +84,13 @@ porting roadmap from the C++ firmware, and the emulator fidelity roadmap.
 
 ## Status
 
-Early scaffold with a working vertical slice: boot → home menu → about,
-navigable on device profiles for both X3 and X4, with 15 passing tests.
-The EPUB engine, storage, and the real e-ink driver are next — see the
-roadmap.
+Working vertical slice: boot → home menu → about, navigable on device
+profiles for both X3 and X4, with 16 passing tests. The firmware carries a
+real UC8253 e-ink driver and ADC-ladder button input ported from the
+freeink-sdk production sources ([firmware/README.md](firmware/README.md)
+has the file map and expected serial output) — compiled and reviewed, not
+yet verified on a physical device. The EPUB engine, storage, grayscale, and
+IMU tilt input are next — see the roadmap.
 
 ## License
 

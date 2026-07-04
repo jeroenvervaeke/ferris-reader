@@ -155,7 +155,8 @@ fn full_flow_x3_boot_to_about_and_back_home() {
     assert_eq!(emu.activity(), "about");
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
-    // Sanity on refresh economics: 3 activity paints (full) + 1 menu move (partial).
+    // Sanity on refresh economics: 4 activity paints (boot splash, home,
+    // about, home again — all full) + 1 menu move (fast).
     let fulls = emu
         .frames()
         .iter()

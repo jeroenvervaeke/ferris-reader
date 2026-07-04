@@ -5,9 +5,10 @@
 //! pushes to an [`EinkPanel`] (which may await real hardware busy waits);
 //! headless tests can also inspect state between the two steps.
 //!
-//! The stack is a fixed-capacity `heapless::Vec` of [`ActivityState`] —
-//! navigation never touches the heap (see `activities` module docs for why
-//! that matters on this hardware).
+//! The stack is a root activity plus a fixed-capacity overlay `Vec` — never
+//! empty *by construction* (no runtime "stack never empty" checks), and
+//! navigation never touches the heap (see the `activities` module docs for
+//! why that matters on this hardware).
 
 use ferris_hal::{EinkPanel, RefreshMode};
 
@@ -15,26 +16,30 @@ use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
 
-/// Deepest legal activity nesting. The C++ firmware's deepest real flow is
-/// ~4 (home -> reader -> menu -> sub-dialog); 8 leaves headroom and turns a
-/// runaway push loop into a visible dropped navigation instead of memory
-/// growth.
+/// Deepest legal activity nesting (root + overlays). The C++ firmware's
+/// deepest real flow is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
+/// headroom and turns a runaway push loop into a visible dropped navigation
+/// instead of memory growth.
 pub const MAX_STACK_DEPTH: usize = 8;
+const OVERLAY_DEPTH: usize = MAX_STACK_DEPTH - 1;
 
 pub struct App {
     ctx: Ctx,
-    stack: heapless::Vec<ActivityState, MAX_STACK_DEPTH>,
+    /// The bottom of the stack. Kept separate from `overlay` so an empty
+    /// stack is unrepresentable and popping the root is structurally a
+    /// no-op.
+    root: ActivityState,
+    overlay: heapless::Vec<ActivityState, OVERLAY_DEPTH>,
     pending: Option<RefreshMode>,
 }
 
 impl App {
     #[must_use]
     pub fn new(ctx: Ctx) -> Self {
-        let mut stack = heapless::Vec::new();
-        let _infallible = stack.push(ActivityState::create(ActivityKind::Boot));
         Self {
             ctx,
-            stack,
+            root: ActivityState::create(ActivityKind::Boot),
+            overlay: heapless::Vec::new(),
             // The boot splash needs an initial full paint.
             pending: Some(RefreshMode::Full),
         }
@@ -46,13 +51,11 @@ impl App {
     }
 
     fn top(&self) -> &ActivityState {
-        self.stack.last().expect("activity stack is never empty")
+        self.overlay.last().unwrap_or(&self.root)
     }
 
     fn top_mut(&mut self) -> &mut ActivityState {
-        self.stack
-            .last_mut()
-            .expect("activity stack is never empty")
+        self.overlay.last_mut().unwrap_or(&mut self.root)
     }
 
     /// Name of the activity currently on top of the stack (for tests and
@@ -64,7 +67,7 @@ impl App {
 
     #[must_use]
     pub fn stack_depth(&self) -> usize {
-        self.stack.len()
+        1 + self.overlay.len()
     }
 
     /// Feed one event through the active activity and apply any navigation.
@@ -75,17 +78,23 @@ impl App {
         match self.top_mut().on_event(ctx, event) {
             Outcome::Stay(request) => self.request(request.mode()),
             Outcome::Push(kind) => {
-                // A push beyond MAX_STACK_DEPTH is dropped: a bounded,
-                // visible failure (nothing happens on screen) instead of
-                // unbounded growth.
-                if self.stack.push(ActivityState::create(kind)).is_ok() {
+                // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
+                // bounded, visible failure (nothing happens on screen)
+                // instead of unbounded growth. The emulator's debug builds
+                // turn it into a test failure so a runaway loop is caught.
+                let pushed = self.overlay.push(ActivityState::create(kind));
+                debug_assert!(
+                    pushed.is_ok(),
+                    "activity stack overflow: navigation dropped"
+                );
+                if pushed.is_ok() {
                     self.request(Some(RefreshMode::Full));
                 }
             }
             Outcome::Pop => {
-                // Popping the root is a no-op and must not burn a refresh.
-                if self.stack.len() > 1 {
-                    self.stack.pop();
+                // Popping with no overlay (i.e. at the root) is a no-op and
+                // must not burn a refresh.
+                if self.overlay.pop().is_some() {
                     self.request(Some(RefreshMode::Full));
                 }
             }
@@ -120,8 +129,9 @@ impl App {
         panel: &mut P,
     ) -> Result<Option<RefreshMode>, P::Error> {
         // Note: `pending` is consumed before the panel push; a failed push
-        // is a transport error the shell must handle (re-init / reset), not
-        // a state to retry from here.
+        // is a transport error the shell must handle (currently: log +
+        // panic with backtrace during bring-up), not a state to retry from
+        // here.
         let Some(mode) = self.pending.take() else {
             return Ok(None);
         };

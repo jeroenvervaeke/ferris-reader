@@ -20,6 +20,7 @@ mod input;
 mod luts;
 mod panel;
 mod probe;
+mod runner;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -31,9 +32,10 @@ use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
 use esp_println::println;
 use ferris_core::activity::{Ctx, Event};
-use ferris_core::runner::EventChannel;
 use ferris_core::{App, FrameBuffer, Rotation};
-use ferris_hal::{DeviceCapabilities, DeviceModel};
+use ferris_hal::{DeviceModel, EinkPanel};
+
+use crate::runner::EventChannel;
 
 // Pull in the panic handler (prints a backtrace over the same serial).
 use esp_backtrace as _;
@@ -79,7 +81,10 @@ async fn main(spawner: Spawner) {
         .with_scl(peripherals.GPIO0);
 
     // Two probe passes, like the C++ fingerprint (defends against a flaky
-    // first transaction on a just-powered bus).
+    // first transaction on a just-powered bus). The probe cross-checks the
+    // hardcoded model below against measured reality: the single source of
+    // capability truth is DeviceModel::caps(), and this warns if the board
+    // disagrees with it.
     let pass1 = probe::run_probe_pass(&mut i2c);
     Timer::after(Duration::from_millis(2)).await;
     let pass2 = probe::run_probe_pass(&mut i2c);
@@ -146,32 +151,28 @@ async fn main(spawner: Spawner) {
 
     let mut panel = match panel::Uc8253X3Panel::new(spi, cs, dc, rst, busy).await {
         Ok(panel) => panel,
-        Err(e) => panic!("UC8253 init failed (SPI): {e:?}"),
+        Err(e) => panic!("UC8253 init failed: {e:?}"),
     };
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
     // ---- Application ------------------------------------------------------
-    // Hardcoded X3, matching the probe above (this build targets the X3).
-    let ctx = Ctx {
+    // Hardcoded X3 (this build targets the X3; capabilities derive from the
+    // model in ferris-hal, cross-checked by the probe above). The buffer
+    // takes its geometry from the panel, so the pair cannot disagree.
+    let app = App::new(Ctx {
         model: DeviceModel::X3,
-        caps: DeviceCapabilities {
-            imu: true,
-            fuel_gauge: true,
-            rtc: true,
-        },
-    };
-
-    let app = App::new(ctx);
-    let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+    });
+    let mut fb = FrameBuffer::new(panel.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");
 
     // run_app awaits the panel's busy waits, so the input task keeps
     // polling during multi-second refreshes. It only returns on a panel
-    // transport error. Bring-up policy: panic so esp-backtrace prints where
-    // the SPI died; a production build would re-init the panel instead.
-    match ferris_core::runner::run_app(app, &EVENTS, &mut fb, &mut panel).await {
+    // error (SPI fault or busy timeout). Bring-up policy: panic so
+    // esp-backtrace prints where it died; a production build would reset
+    // and re-init the panel instead.
+    match runner::run_app(app, &EVENTS, &mut fb, &mut panel).await {
         Ok(never) => match never {},
-        Err(e) => panic!("panel SPI error in app loop: {e:?}"),
+        Err(e) => panic!("panel error in app loop: {e:?}"),
     }
 }

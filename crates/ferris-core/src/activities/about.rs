@@ -54,9 +54,9 @@ impl Activity for AboutActivity {
         .draw(fb);
 
         let caps = [
-            ("IMU (tilt page turn)", ctx.caps.imu),
-            ("BQ27220 fuel gauge", ctx.caps.fuel_gauge),
-            ("External RTC", ctx.caps.rtc),
+            ("IMU (tilt page turn)", ctx.caps().imu),
+            ("BQ27220 fuel gauge", ctx.caps().fuel_gauge),
+            ("External RTC", ctx.caps().rtc),
         ];
         for (i, (label, present)) in caps.iter().enumerate() {
             let mut row = heapless::String::<64>::new();

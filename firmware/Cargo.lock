@@ -792,7 +792,6 @@ dependencies = [
 name = "ferris-core"
 version = "0.1.0"
 dependencies = [
- "embassy-sync 0.8.0",
  "embedded-graphics",
  "ferris-hal",
  "heapless 0.9.3",

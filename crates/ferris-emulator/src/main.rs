@@ -120,7 +120,7 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
         ("GET", "/frame.png") => {
             let png = {
                 let emu = emulator.lock().unwrap();
-                encode_frame(&emu)
+                emu.gray_frame().to_png()
             };
             respond(&mut stream, "200 OK", "image/png", &png)
         }
@@ -180,19 +180,6 @@ fn apply_input(emu: &mut Emulator, key: &str) -> bool {
     }
 }
 
-fn encode_frame(emu: &Emulator) -> Vec<u8> {
-    let frame = emu.gray_frame();
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
-        encoder.set_color(png::ColorType::Grayscale);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("png header");
-        writer.write_image_data(&frame.pixels).expect("png data");
-    }
-    out
-}
-
 fn respond(
     stream: &mut TcpStream,
     status: &str,
@@ -208,59 +195,15 @@ fn respond(
 }
 
 fn index_html(emu: &Emulator) -> String {
-    let device = emu.profile().model.name();
-    let has_imu = emu.profile().caps.imu;
-    let tilt_controls = if has_imu {
+    let tilt_controls = if emu.profile().model.caps().imu {
         r#"<button data-b="tilt_backward" title="Tilt back (T)">&#8630; tilt</button>
            <button data-b="tilt_forward" title="Tilt forward (G)">tilt &#8631;</button>"#
     } else {
         ""
     };
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>{device} — ferris-reader emulator</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; background:#2b2b2b; color:#ddd;
-         display:flex; flex-direction:column; align-items:center; gap:12px; padding:24px; }}
-  .device {{ background:#111; padding:26px 20px; border-radius:18px; box-shadow:0 8px 30px #0008; }}
-  img {{ width:300px; image-rendering:pixelated; background:#fff; display:block; border-radius:2px; }}
-  .row {{ display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }}
-  button {{ background:#444; color:#eee; border:1px solid #666; border-radius:8px;
-            padding:8px 14px; cursor:pointer; font-size:14px; }}
-  button:active {{ background:#777; }}
-  #status {{ font-size:12px; color:#999; }}
-</style></head>
-<body>
-  <h3>{device} &mdash; ferris-reader emulator</h3>
-  <div class="device"><img id="screen" src="/frame.png" alt="screen"></div>
-  <div class="row">
-    <button data-b="back" title="Backspace / Esc">Back</button>
-    <button data-b="confirm" title="Enter">Confirm</button>
-    <button data-b="left" title="ArrowLeft">&larr;</button>
-    <button data-b="right" title="ArrowRight">&rarr;</button>
-    <button data-b="up" title="ArrowUp">Side &uarr;</button>
-    <button data-b="down" title="ArrowDown">Side &darr;</button>
-    <button data-b="power" title="P">Power</button>
-    {tilt_controls}
-  </div>
-  <div id="status"></div>
-<script>
-  const send = b => fetch('/input?b=' + b, {{method:'POST'}}).then(refresh);
-  const refresh = () => {{
-    document.getElementById('screen').src = '/frame.png?t=' + Date.now();
-    fetch('/status').then(r => r.json()).then(s => {{
-      document.getElementById('status').textContent =
-        s.activity + ' | ' + s.refreshes + ' refreshes | ' + s.busy_ms + 'ms display-busy';
-    }});
-  }};
-  document.querySelectorAll('button').forEach(el =>
-    el.addEventListener('click', () => send(el.dataset.b)));
-  const keys = {{ArrowLeft:'left', ArrowRight:'right', ArrowUp:'up', ArrowDown:'down',
-               Enter:'confirm', Backspace:'back', Escape:'back', p:'power',
-               t:'tilt_backward', g:'tilt_forward'}};
-  window.addEventListener('keydown', e => {{ if (keys[e.key]) {{ e.preventDefault(); send(keys[e.key]); }} }});
-  setInterval(refresh, 400);
-</script>
-</body></html>"##
-    )
+    // The page is a plain HTML asset (syntax-highlightable, no brace
+    // escaping) with two placeholder tokens substituted at serve time.
+    include_str!("index.html")
+        .replace("__DEVICE__", emu.profile().model.name())
+        .replace("__TILT_CONTROLS__", tilt_controls)
 }

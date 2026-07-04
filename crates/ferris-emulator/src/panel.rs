@@ -2,7 +2,7 @@
 //! refresh mode, and accounts emulated display-busy time from the device
 //! profile's timings.
 
-use ferris_hal::{EinkPanel, RefreshMode};
+use ferris_hal::{EinkPanel, PackedFrame, PanelGeometry, RefreshMode};
 
 use crate::profile::DeviceProfile;
 
@@ -41,17 +41,25 @@ impl EmulatedPanel {
 impl EinkPanel for EmulatedPanel {
     type Error = std::convert::Infallible;
 
+    fn geometry(&self) -> PanelGeometry {
+        self.profile.geometry()
+    }
+
     // No awaits: the future is always immediately ready, which is what lets
     // the emulator drive the app deterministically (see `Emulator::present`).
-    async fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) -> Result<(), Self::Error> {
+    async fn push_frame(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+    ) -> Result<(), Self::Error> {
         assert_eq!(
-            frame.len(),
-            self.profile.geometry().frame_bytes(),
-            "frame size must match the device's panel (X4 48,000B / X3 52,272B)"
+            frame.geometry(),
+            self.geometry(),
+            "frame rendered for a different device than this panel emulates"
         );
         self.busy_ms += self.profile.timings.for_mode(mode);
         self.frames.push(RecordedFrame {
-            bits: frame.to_vec(),
+            bits: frame.bits().to_vec(),
             mode,
         });
         Ok(())

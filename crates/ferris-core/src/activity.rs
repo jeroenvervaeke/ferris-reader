@@ -10,11 +10,19 @@ use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode};
 use crate::framebuffer::FrameBuffer;
 
 /// Immutable device/session facts available to every activity. Small and
-/// `Copy` — passed by value.
+/// `Copy` — passed by value. Capabilities are derived from the model
+/// ([`DeviceModel::caps`]), never stored, so a contradictory pairing cannot
+/// exist.
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx {
     pub model: DeviceModel,
-    pub caps: DeviceCapabilities,
+}
+
+impl Ctx {
+    #[must_use]
+    pub const fn caps(self) -> DeviceCapabilities {
+        self.model.caps()
+    }
 }
 
 /// Events delivered to the active activity.
@@ -60,6 +68,11 @@ pub enum Outcome {
 }
 
 /// How the screen should update after an event that stays on-screen.
+///
+/// There is deliberately no `Half` variant: the scrub waveform is a
+/// panel-internal concern (e.g. the X3's wake transition — see the firmware
+/// panel driver), never something a screen requests. Activities can only
+/// ask for a fast differential or a full flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderRequest {
     None,

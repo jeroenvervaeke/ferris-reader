@@ -1,10 +1,8 @@
 //! Xteink X3/X4 hardware constants.
 //!
-//! Every value here is lifted verbatim from the CrossPoint C++ firmware,
-//! `crosspoint-reader/lib/hal/HalGPIO.h` — do not invent pins. Values that
-//! are NOT known yet (button GPIOs, panel controller init) live in the
-//! freeink-sdk `InputManager` / `EInkDisplay` sources and are marked TODO at
-//! their use sites.
+//! Every value here is lifted verbatim from the CrossPoint C++ firmware
+//! (`crosspoint-reader/lib/hal/HalGPIO.h`) and the freeink-sdk board
+//! profiles (`BoardConfig.h`) — do not invent pins.
 
 /// Pin reference table. esp-hal binds pins as typed peripheral singletons
 /// (`peripherals.GPIO8`), so these numbers cannot be consumed in code —
