@@ -1,0 +1,16 @@
+[package]
+name = "ferris-emulator"
+description = "Host-side Xteink X3/X4 emulator: headless UI-flow test harness + interactive web front-end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ferris-hal = { workspace = true }
+ferris-core = { workspace = true }
+png = "0.18"
+
+[[bin]]
+name = "ferris-emulator"
+path = "src/main.rs"

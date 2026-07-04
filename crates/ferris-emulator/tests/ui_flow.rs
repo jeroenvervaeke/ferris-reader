@@ -1,0 +1,170 @@
+//! Full UI-flow tests: the real `ferris-core` application driven through the
+//! emulator, headless and fully deterministic. Every step can also dump a
+//! PNG snapshot (see `target/tmp/ui-snapshots/` after a run) so a human can
+//! review what each screen actually looked like.
+
+use std::path::PathBuf;
+
+use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
+use ferris_hal::{Button, RefreshMode, TiltDirection};
+
+fn snapshot(emu: &Emulator, name: &str) {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("ui-snapshots")
+        .join(format!("{name}.png"));
+    emu.save_png(&path).expect("write snapshot png");
+}
+
+#[test]
+fn boot_splash_renders_with_full_refresh() {
+    let emu = Emulator::new(DeviceProfile::x4());
+    assert_eq!(emu.activity(), "boot");
+    assert_eq!(emu.frames().len(), 1, "power-on paints exactly one frame");
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
+    assert!(emu.ink_coverage() > 0.001, "splash must draw something");
+    snapshot(&emu, "x4-boot");
+}
+
+#[test]
+fn boot_completes_to_home() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    assert_eq!(emu.activity(), "home");
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Full),
+        "activity change flashes full"
+    );
+    snapshot(&emu, "x4-home");
+}
+
+#[test]
+fn menu_moves_use_partial_refresh_within_activity() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    let before = emu.frames().len();
+    emu.press(Button::Down);
+    assert_eq!(emu.frames().len(), before + 1);
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Partial),
+        "intra-screen updates are fast"
+    );
+}
+
+#[test]
+fn navigating_to_about_and_back() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    // Home menu: Library, Recent Books, Settings, About — About is 3 down.
+    for _ in 0..3 {
+        emu.press(Button::Down);
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "about");
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
+    snapshot(&emu, "x4-about");
+
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn menu_selection_wraps_around() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    // Up from the first item wraps to the last (About); Confirm proves it.
+    emu.press(Button::Up);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "about");
+}
+
+#[test]
+fn unported_menu_items_do_not_navigate_or_refresh() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    let frames = emu.frames().len();
+    emu.press(Button::Confirm); // "Library" — not ported yet
+    assert_eq!(emu.activity(), "home");
+    assert_eq!(
+        emu.frames().len(),
+        frames,
+        "no-op input must not burn an e-ink refresh"
+    );
+}
+
+#[test]
+fn tilt_is_rejected_on_x4() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    assert_eq!(emu.tilt(TiltDirection::Forward), Err(EmulatorError::NoImu));
+}
+
+#[test]
+fn tilt_navigates_the_menu_on_x3() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    for _ in 0..3 {
+        emu.tilt(TiltDirection::Forward).expect("X3 has an IMU");
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "about");
+    snapshot(&emu, "x3-about");
+}
+
+#[test]
+fn about_screen_differs_between_x3_and_x4() {
+    let mut x3 = Emulator::new(DeviceProfile::x3());
+    let mut x4 = Emulator::new(DeviceProfile::x4());
+    for emu in [&mut x3, &mut x4] {
+        emu.finish_boot();
+        for _ in 0..3 {
+            emu.press(Button::Down);
+        }
+        emu.press(Button::Confirm);
+        assert_eq!(emu.activity(), "about");
+    }
+    assert_ne!(
+        x3.gray_pixels().2,
+        x4.gray_pixels().2,
+        "About must show device-specific capabilities"
+    );
+}
+
+#[test]
+fn display_busy_time_uses_profile_timings() {
+    // X3 full syncs cost ~770ms (HalDisplay.h in the C++ firmware).
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    assert_eq!(emu.display_busy_ms(), 770, "boot splash = one full refresh");
+    emu.finish_boot();
+    assert_eq!(
+        emu.display_busy_ms(),
+        770 * 2,
+        "home entry = second full refresh"
+    );
+}
+
+#[test]
+fn full_flow_x3_boot_to_about_and_back_home() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    assert_eq!(emu.activity(), "boot");
+    emu.finish_boot();
+    assert_eq!(emu.activity(), "home");
+    emu.press(Button::Up); // wrap to About
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "about");
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+    // Sanity on refresh economics: 3 activity paints (full) + 1 menu move (partial).
+    let fulls = emu
+        .frames()
+        .iter()
+        .filter(|f| f.mode == ferris_hal::RefreshMode::Full)
+        .count();
+    let partials = emu
+        .frames()
+        .iter()
+        .filter(|f| f.mode == ferris_hal::RefreshMode::Partial)
+        .count();
+    assert_eq!((fulls, partials), (4, 1));
+}

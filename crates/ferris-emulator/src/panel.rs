@@ -1,0 +1,54 @@
+//! Emulated e-ink panel: records every frame the app pushes, with its
+//! refresh mode, and accounts emulated display-busy time from the device
+//! profile's timings.
+
+use ferris_hal::{EinkPanel, RefreshMode, FRAME_BYTES};
+
+use crate::profile::DeviceProfile;
+
+/// One panel update as the hardware would have seen it.
+pub struct RecordedFrame {
+    /// Packed native-orientation 1bpp bits (copy of the framebuffer at push
+    /// time).
+    pub bits: Vec<u8>,
+    pub mode: RefreshMode,
+}
+
+pub struct EmulatedPanel {
+    profile: DeviceProfile,
+    frames: Vec<RecordedFrame>,
+    busy_ms: u32,
+}
+
+impl EmulatedPanel {
+    pub fn new(profile: DeviceProfile) -> Self {
+        Self {
+            profile,
+            frames: Vec::new(),
+            busy_ms: 0,
+        }
+    }
+
+    pub fn frames(&self) -> &[RecordedFrame] {
+        &self.frames
+    }
+
+    pub fn busy_ms(&self) -> u32 {
+        self.busy_ms
+    }
+}
+
+impl EinkPanel for EmulatedPanel {
+    fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) {
+        assert_eq!(
+            frame.len(),
+            FRAME_BYTES,
+            "panel expects exactly one packed 800x480 1bpp frame"
+        );
+        self.busy_ms += self.profile.timings.for_mode(mode);
+        self.frames.push(RecordedFrame {
+            bits: frame.to_vec(),
+            mode,
+        });
+    }
+}
