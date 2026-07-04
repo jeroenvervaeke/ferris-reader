@@ -812,6 +812,7 @@ dependencies = [
  "esp-rtos",
  "ferris-core",
  "ferris-hal",
+ "nb 1.1.0",
 ]
 
 [[package]]

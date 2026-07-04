@@ -47,7 +47,7 @@ fn menu_moves_use_partial_refresh_within_activity() {
     assert_eq!(emu.frames().len(), before + 1);
     assert_eq!(
         emu.last_refresh(),
-        Some(RefreshMode::Partial),
+        Some(RefreshMode::Fast),
         "intra-screen updates are fast"
     );
 }
@@ -164,7 +164,7 @@ fn full_flow_x3_boot_to_about_and_back_home() {
     let partials = emu
         .frames()
         .iter()
-        .filter(|f| f.mode == ferris_hal::RefreshMode::Partial)
+        .filter(|f| f.mode == ferris_hal::RefreshMode::Fast)
         .count();
     assert_eq!((fulls, partials), (4, 1));
 }

@@ -61,7 +61,9 @@ firmware are the two places where real time exists.
 | Fact | Source |
 |---|---|
 | ESP32-C3, ~380KB usable RAM, no PSRAM, 16MB flash | `crosspoint-reader/CLAUDE.md` hardware specs |
-| 800x480 1bpp panel, 48,000-byte framebuffer, single-buffer mode | `lib/GfxRenderer/GfxRenderer.h`, `-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1` |
+| X4 panel: SSD1677, 800x480 (48,000-byte frame); X3 panel: UC8253, 792x528 (52,272-byte frame); single-buffer mode | freeink-sdk `BoardConfig.h` (XTEINK_X3/X4 profiles), `-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1` |
+| Buttons: ADC resistor ladder — GPIO1 (Back/Confirm/Left/Right), GPIO2 (Up/Down), power GPIO3 active-low; shared by X3/X4 | freeink-sdk `InputManager.h/.cpp`, `BoardConfig.h` |
+| UC8253 driver: OEM init, LUT banks, DTM1/DTM2 plane discipline, two-phase BUSY | freeink-sdk `Uc8253X3Driver.cpp`, `Uc8253X3Luts.h`, `EpdBus.cpp` |
 | Portrait 480x800 logical default, 4 orientations | `lib/GfxRenderer/GfxRenderer.h:34-37` |
 | 7 physical buttons (Back/Confirm/Left/Right/Up/Down/Power) | `lib/hal/HalGPIO.h:94-100` |
 | X3 detection = probe for BQ27220 + RTC + IMU, cached in NVS | `lib/hal/HalGPIO.cpp` (`NVS_KEY_DEV_*`, probe scores) |

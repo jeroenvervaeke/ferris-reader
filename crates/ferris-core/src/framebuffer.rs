@@ -1,21 +1,21 @@
 //! The single 1bpp framebuffer, with orientation-aware logical coordinates.
 //!
-//! Mirrors the hardware reality of the X3/X4: one 48KB buffer (single-buffer
-//! mode, no double buffering), packed 1 bit per pixel in native landscape
-//! orientation (800x480). All drawing happens in *logical* coordinates that
-//! depend on the current [`Rotation`], like the C++ `GfxRenderer` orientation
-//! handling — never hardcode 800/480 in activity code.
+//! Mirrors the hardware reality of the X3/X4: one packed 1bpp buffer
+//! (single-buffer mode, no double buffering) in native landscape orientation
+//! — 792x528 on the X3 (UC8253), 800x480 on the X4 (SSD1677). All drawing
+//! happens in *logical* coordinates that depend on the current [`Rotation`],
+//! like the C++ `GfxRenderer` orientation handling — never hardcode panel
+//! dimensions in activity code.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
-use ferris_hal::{FRAME_BYTES, PANEL_HEIGHT, PANEL_WIDTH};
+use ferris_hal::PanelGeometry;
 
-/// Logical screen rotation. The panel is natively landscape (800x480);
-/// portrait (480x800) is the default reading orientation, as in the C++
-/// firmware (`GfxRenderer.h`).
+/// Logical screen rotation. The panel is natively landscape; portrait is the
+/// default reading orientation, as in the C++ firmware (`GfxRenderer.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Rotation {
     #[default]
@@ -27,32 +27,28 @@ pub enum Rotation {
     LandscapeCw,
 }
 
-impl Rotation {
-    pub const fn logical_size(self) -> (u32, u32) {
-        match self {
-            Rotation::Portrait | Rotation::PortraitInverted => (PANEL_HEIGHT, PANEL_WIDTH),
-            Rotation::LandscapeCcw | Rotation::LandscapeCw => (PANEL_WIDTH, PANEL_HEIGHT),
-        }
-    }
-}
-
 /// Packed 1bpp framebuffer. Bit set = black ink, bit clear = white paper.
 /// Row-major in native orientation, MSB-first within each byte.
 pub struct FrameBuffer {
     bits: Vec<u8>,
+    geometry: PanelGeometry,
     rotation: Rotation,
 }
 
-const STRIDE: usize = (PANEL_WIDTH as usize) / 8;
-
 impl FrameBuffer {
-    /// Allocates the single frame buffer. This is the one large allocation
-    /// the core makes; it lives for the whole application lifetime.
-    pub fn new(rotation: Rotation) -> Self {
+    /// Allocates the single frame buffer for the given panel. This is the
+    /// one large allocation the core makes; it lives for the whole
+    /// application lifetime.
+    pub fn new(geometry: PanelGeometry, rotation: Rotation) -> Self {
         Self {
-            bits: vec![0u8; FRAME_BYTES],
+            bits: vec![0u8; geometry.frame_bytes()],
+            geometry,
             rotation,
         }
+    }
+
+    pub fn geometry(&self) -> PanelGeometry {
+        self.geometry
     }
 
     pub fn rotation(&self) -> Rotation {
@@ -65,7 +61,14 @@ impl FrameBuffer {
 
     /// Logical width/height for the current rotation.
     pub fn size(&self) -> (u32, u32) {
-        self.rotation.logical_size()
+        match self.rotation {
+            Rotation::Portrait | Rotation::PortraitInverted => {
+                (self.geometry.height, self.geometry.width)
+            }
+            Rotation::LandscapeCcw | Rotation::LandscapeCw => {
+                (self.geometry.width, self.geometry.height)
+            }
+        }
     }
 
     /// Clear to white paper.
@@ -80,11 +83,12 @@ impl FrameBuffer {
 
     /// Map logical coordinates to native panel coordinates.
     fn to_native(&self, x: u32, y: u32) -> (u32, u32) {
+        let (w, h) = (self.geometry.width, self.geometry.height);
         match self.rotation {
             Rotation::LandscapeCcw => (x, y),
-            Rotation::LandscapeCw => (PANEL_WIDTH - 1 - x, PANEL_HEIGHT - 1 - y),
-            Rotation::Portrait => (y, PANEL_HEIGHT - 1 - x),
-            Rotation::PortraitInverted => (PANEL_WIDTH - 1 - y, x),
+            Rotation::LandscapeCw => (w - 1 - x, h - 1 - y),
+            Rotation::Portrait => (y, h - 1 - x),
+            Rotation::PortraitInverted => (w - 1 - y, x),
         }
     }
 
@@ -96,7 +100,7 @@ impl FrameBuffer {
             return;
         }
         let (nx, ny) = self.to_native(x, y);
-        let idx = ny as usize * STRIDE + (nx as usize / 8);
+        let idx = ny as usize * self.geometry.stride() + (nx as usize / 8);
         let mask = 0x80u8 >> (nx % 8);
         if black {
             self.bits[idx] |= mask;
@@ -112,7 +116,7 @@ impl FrameBuffer {
             return false;
         }
         let (nx, ny) = self.to_native(x, y);
-        let idx = ny as usize * STRIDE + (nx as usize / 8);
+        let idx = ny as usize * self.geometry.stride() + (nx as usize / 8);
         (self.bits[idx] & (0x80u8 >> (nx % 8))) != 0
     }
 }
@@ -144,37 +148,51 @@ impl DrawTarget for FrameBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferris_hal::DeviceModel;
+
+    const ALL_ROTATIONS: [Rotation; 4] = [
+        Rotation::Portrait,
+        Rotation::PortraitInverted,
+        Rotation::LandscapeCcw,
+        Rotation::LandscapeCw,
+    ];
 
     #[test]
-    fn logical_sizes_per_rotation() {
-        assert_eq!(Rotation::Portrait.logical_size(), (480, 800));
-        assert_eq!(Rotation::PortraitInverted.logical_size(), (480, 800));
-        assert_eq!(Rotation::LandscapeCcw.logical_size(), (800, 480));
-        assert_eq!(Rotation::LandscapeCw.logical_size(), (800, 480));
+    fn logical_sizes_per_device_and_rotation() {
+        let x4 = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        assert_eq!(x4.size(), (480, 800));
+        let x3 = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+        assert_eq!(x3.size(), (528, 792));
+        let x3l = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::LandscapeCcw);
+        assert_eq!(x3l.size(), (792, 528));
     }
 
     #[test]
-    fn set_then_read_roundtrips_in_every_rotation() {
-        for rotation in [
-            Rotation::Portrait,
-            Rotation::PortraitInverted,
-            Rotation::LandscapeCcw,
-            Rotation::LandscapeCw,
-        ] {
-            let mut fb = FrameBuffer::new(rotation);
-            let (w, h) = fb.size();
-            for (x, y) in [
-                (0, 0),
-                (w - 1, 0),
-                (0, h - 1),
-                (w - 1, h - 1),
-                (w / 3, h / 5),
-            ] {
-                assert!(!fb.pixel(x, y));
-                fb.set_pixel(x, y, true);
-                assert!(fb.pixel(x, y), "({x},{y}) lost in {rotation:?}");
-                fb.set_pixel(x, y, false);
-                assert!(!fb.pixel(x, y));
+    fn frame_sizes_match_the_hardware_buffers() {
+        // X4: 800*480/8; X3: 792*528/8 (UC8253, freeink-sdk BoardConfig.h).
+        assert_eq!(DeviceModel::X4.geometry().frame_bytes(), 48_000);
+        assert_eq!(DeviceModel::X3.geometry().frame_bytes(), 52_272);
+    }
+
+    #[test]
+    fn set_then_read_roundtrips_in_every_rotation_on_both_devices() {
+        for geometry in [DeviceModel::X3.geometry(), DeviceModel::X4.geometry()] {
+            for rotation in ALL_ROTATIONS {
+                let mut fb = FrameBuffer::new(geometry, rotation);
+                let (w, h) = fb.size();
+                for (x, y) in [
+                    (0, 0),
+                    (w - 1, 0),
+                    (0, h - 1),
+                    (w - 1, h - 1),
+                    (w / 3, h / 5),
+                ] {
+                    assert!(!fb.pixel(x, y));
+                    fb.set_pixel(x, y, true);
+                    assert!(fb.pixel(x, y), "({x},{y}) lost in {rotation:?}");
+                    fb.set_pixel(x, y, false);
+                    assert!(!fb.pixel(x, y));
+                }
             }
         }
     }
@@ -184,13 +202,8 @@ mod tests {
         // Logical (0,0) must land on a different native corner per rotation —
         // that's the whole point of orientation support.
         let mut natives = alloc::vec::Vec::new();
-        for rotation in [
-            Rotation::Portrait,
-            Rotation::PortraitInverted,
-            Rotation::LandscapeCcw,
-            Rotation::LandscapeCw,
-        ] {
-            let fb = FrameBuffer::new(rotation);
+        for rotation in ALL_ROTATIONS {
+            let fb = FrameBuffer::new(DeviceModel::X4.geometry(), rotation);
             natives.push(fb.to_native(0, 0));
         }
         natives.sort_unstable();
@@ -200,7 +213,7 @@ mod tests {
 
     #[test]
     fn out_of_bounds_writes_are_clipped() {
-        let mut fb = FrameBuffer::new(Rotation::Portrait);
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
         fb.set_pixel(9999, 9999, true); // must not panic
         assert!(!fb.pixel(9999, 9999));
     }

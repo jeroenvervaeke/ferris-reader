@@ -53,7 +53,7 @@ pub enum Transition {
 pub enum RenderRequest {
     None,
     /// Fast differential update within a screen.
-    Partial,
+    Fast,
     /// Full flash, used on activity changes to clear ghosting.
     Full,
 }
@@ -62,7 +62,7 @@ impl RenderRequest {
     pub fn mode(self) -> Option<RefreshMode> {
         match self {
             RenderRequest::None => None,
-            RenderRequest::Partial => Some(RefreshMode::Partial),
+            RenderRequest::Fast => Some(RefreshMode::Fast),
             RenderRequest::Full => Some(RefreshMode::Full),
         }
     }

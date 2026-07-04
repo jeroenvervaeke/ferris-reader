@@ -1,15 +1,14 @@
-//! ESP32-C3 firmware shell for ferris-reader, targeting the Xteink X3.
+//! ESP32-C3 firmware for ferris-reader, targeting the Xteink X3.
 //!
 //! This is the Embassy side of the architecture: it owns time, tasks, and
 //! real peripherals, and drives the exact same `ferris_core::App` the
 //! emulator exercises in UI-flow tests.
 //!
-//! Working on real hardware today: serial logging over USB-Serial-JTAG,
-//! panic backtraces, the X3 I2C bus with the peripheral fingerprint probe
-//! (fuel gauge / RTC / IMU) and battery readout, and the e-ink SPI bus with
-//! reset/BUSY observation. Pending the freeink-sdk sources: the panel
-//! controller init sequence and the button pin map (see panel.rs and the
-//! input TODO below).
+//! Hardware wired up: USB-Serial-JTAG logging + panic backtraces, the X3
+//! I2C peripheral probe (fuel gauge / RTC / IMU) and battery readout, the
+//! UC8253 e-ink driver (ported from the freeink-sdk production driver), and
+//! the ADC-ladder button input task. IMU tilt input and grayscale are the
+//! next phases.
 
 #![no_std]
 #![no_main]
@@ -17,11 +16,14 @@
 extern crate alloc;
 
 mod hw;
+mod input;
+mod luts;
 mod panel;
 mod probe;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
+use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::I2c;
 use esp_hal::spi::master::Spi;
@@ -36,7 +38,7 @@ use ferris_hal::{DeviceCapabilities, DeviceModel};
 // Pull in the panic handler (prints a backtrace over the same serial).
 use esp_backtrace as _;
 
-/// Input events flow from ISR/driver tasks into the app loop through here.
+/// Input events flow from the input/tick tasks into the app loop through here.
 static EVENTS: EventChannel = EventChannel::new();
 
 #[embassy_executor::task]
@@ -51,8 +53,8 @@ async fn boot_ticker() {
 async fn main(spawner: Spawner) {
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
-    // The framebuffer (48KB) plus activity allocations live on this heap.
-    esp_alloc::heap_allocator!(size: 96 * 1024);
+    // The framebuffer (52,272B on X3) plus activity allocations live here.
+    esp_alloc::heap_allocator!(size: 128 * 1024);
 
     // esp-rtos needs a timer and the FROM_CPU0 software interrupt
     // (see esp-rtos crate docs); it also provides the embassy time driver.
@@ -103,11 +105,30 @@ async fn main(spawner: Spawner) {
         None => println!("[BAT] BQ27220 read failed"),
     }
 
-    // ---- E-ink SPI bus ---------------------------------------------------
-    // Pins from crosspoint-reader lib/hal/HalGPIO.h (EPD_*). 4MHz is a
-    // conservative placeholder until the SDK's clock choice is confirmed.
+    // ---- Buttons: ADC ladder + power GPIO --------------------------------
+    // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3
+    // active-low with pullup.
+    let mut adc_config = AdcConfig::new();
+    let group1 = adc_config.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
+    let group2 = adc_config.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
+    let adc = Adc::new(peripherals.ADC1, adc_config);
+    let power_btn = Input::new(
+        peripherals.GPIO3,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    let ladder = input::LadderPins {
+        adc,
+        group1,
+        group2,
+        power: power_btn,
+    };
+    spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
+
+    // ---- E-ink: UC8253 over SPI ------------------------------------------
+    // Pins from the shared Xteink pin map (HalGPIO.h / BoardConfig.h);
+    // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz).
     let spi_config = esp_hal::spi::master::Config::default()
-        .with_frequency(Rate::from_mhz(4))
+        .with_frequency(Rate::from_mhz(16))
         .with_mode(Mode::_0);
     let spi = Spi::new(peripherals.SPI2, spi_config)
         .expect("spi config")
@@ -115,23 +136,20 @@ async fn main(spawner: Spawner) {
         .with_mosi(peripherals.GPIO10)
         .with_miso(peripherals.GPIO7);
     let cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
-    let dc = Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default());
+    let dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
+    // X3TwoPhase busy handling reads the pin raw: no pull (EpdBus::begin).
     let busy = Input::new(
         peripherals.GPIO6,
         InputConfig::default().with_pull(Pull::None),
     );
 
-    let mut panel = panel::X3Panel::new(spi, cs, dc, rst, busy);
-    panel.hardware_reset().await;
+    let mut panel = panel::Uc8253X3Panel::new(spi, cs, dc, rst, busy);
+    panel.begin().await;
 
-    // ---- Input -----------------------------------------------------------
-    // TODO(freeink-sdk): button pin map lives in InputManager; port it as a
-    // debounced polling task that feeds EVENTS. Until then only the boot
-    // tick drives the UI.
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
-    // ---- Application -----------------------------------------------------
+    // ---- Application ------------------------------------------------------
     // Hardcoded X3, matching the probe above (this build targets the X3).
     let ctx = Ctx {
         model: DeviceModel::X3,
@@ -142,9 +160,22 @@ async fn main(spawner: Spawner) {
         },
     };
 
-    let app = App::new(ctx);
-    let mut fb = FrameBuffer::new(Rotation::Portrait);
+    let mut app = App::new(ctx);
+    let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");
 
-    ferris_core::runner::run_app(app, &EVENTS, &mut fb, &mut panel).await
+    // The async flavour of ferris_core::runner::run_app: same structure, but
+    // presenting awaits the panel so the input task keeps polling during
+    // multi-second e-ink refreshes.
+    if let Some(mode) = app.render_pending(&mut fb) {
+        panel.display(fb.packed(), mode, false).await;
+    }
+    loop {
+        let event = EVENTS.receive().await;
+        app.handle_event(event);
+        if let Some(mode) = app.render_pending(&mut fb) {
+            println!("[APP] {} -> {:?} refresh", app.current_activity(), mode);
+            panel.display(fb.packed(), mode, false).await;
+        }
+    }
 }

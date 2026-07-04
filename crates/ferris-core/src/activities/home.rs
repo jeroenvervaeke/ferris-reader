@@ -28,7 +28,7 @@ impl HomeActivity {
     fn move_selection(&mut self, delta: isize) -> (Transition, RenderRequest) {
         let len = ITEMS.len() as isize;
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
-        (Transition::None, RenderRequest::Partial)
+        (Transition::None, RenderRequest::Fast)
     }
 }
 

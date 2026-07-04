@@ -11,31 +11,33 @@ cargo build --release
 cargo run --release
 ```
 
-This build is hardcoded for the **Xteink X3**.
+This build is hardcoded for the **Xteink X3** (UC8253 792x528).
 
-Working on real hardware:
+What it does on real hardware:
 
 - **Serial logging** over USB-Serial-JTAG (esp-println) + panic backtraces
   (esp-backtrace). `cargo run --release` gives you the live monitor.
-- **X3 I2C bus** (SDA=20, SCL=0 @400kHz, pins from CrossPoint `HalGPIO.h`)
-  with the peripheral fingerprint probe ported from `HalGPIO.cpp`: BQ27220
-  fuel gauge (SoC/voltage signature), DS3231 RTC (BCD seconds), QMI8658 IMU
-  (WHO_AM_I) — logged at boot, plus a battery %/mV/mA readout.
-- **E-ink SPI bus** on the CrossPoint pin map (SCLK=8, MOSI=10, MISO=7,
-  CS=21, DC=4, RST=5, BUSY=6), 4-wire command/data transport, hardware
-  reset pulse with BUSY-pin observation logged at boot.
-- The full render pipeline: the app paints real frames; the panel logs each
-  frame's refresh mode and ink coverage over serial.
+- **E-ink display** via the UC8253 driver ported from the freeink-sdk
+  production driver (`Uc8253X3Driver.cpp` + `EpdBus.cpp`): verbatim OEM init
+  and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST
+  banks with the X3's DTM1/DTM2 plane bookkeeping, two initial full syncs
+  with the conditioning pass, two-phase BUSY waits. Grayscale banks are not
+  ported yet.
+- **Buttons** via the Xteink ADC ladder (freeink-sdk `InputManager`):
+  Back/Confirm/Left/Right on GPIO1, Up/Down on GPIO2 (11dB, band tables from
+  the SDK), power on GPIO3 active-low; 5ms debounce at a 15ms poll. The
+  input task keeps polling *during* refreshes because the panel driver
+  awaits Embassy timers instead of blocking.
+- **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz, semantics from CrossPoint
+  `HalGPIO.cpp`): BQ27220 / DS3231 / QMI8658 signatures logged at boot,
+  battery %/mV/mA readout.
 
-Blocked on the freeink-sdk sources (`EInkDisplay`, `InputManager`):
+Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
+pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
+then `[PANEL] wait complete: X3_DRF (...)` lines as the boot splash and home
+menu draw. Buttons navigate the menu; Up from the top wraps to About.
 
-1. Panel controller init sequence + waveform/refresh selection + frame
-   transmit (incl. the X3 panel mode that `HalDisplay.cpp` selects) —
-   `X3Panel::push_frame` logs instead of transmitting until then.
-2. Button pin map for the input task (debounce + long-press) feeding
-   `EVENTS`.
-
-First things to check on a device over the serial monitor: the `[HW] X3
-probe` line should read `pass1=3 ... pass2=3`, `[BAT]` should show a sane
-percentage, and `[PANEL] reset pulsed, BUSY=...` records the controller's
-busy polarity.
+Not ported yet: IMU tilt input, long-press semantics, grayscale, deep sleep
+wiring, SD card. Timing note: this firmware has compiled cleanly against the
+real SDK sources but has not yet been verified on physical hardware — treat
+the first flash as bring-up, with the serial monitor attached.

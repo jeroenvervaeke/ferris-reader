@@ -48,7 +48,7 @@ impl Emulator {
         let mut emu = Self {
             profile,
             app: App::new(ctx),
-            fb: FrameBuffer::new(Rotation::Portrait),
+            fb: FrameBuffer::new(profile.geometry(), Rotation::Portrait),
             panel: EmulatedPanel::new(profile),
         };
         // Paint the boot splash, like the shell does on power-on.

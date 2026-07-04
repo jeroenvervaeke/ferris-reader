@@ -2,7 +2,7 @@
 //! refresh mode, and accounts emulated display-busy time from the device
 //! profile's timings.
 
-use ferris_hal::{EinkPanel, RefreshMode, FRAME_BYTES};
+use ferris_hal::{EinkPanel, RefreshMode};
 
 use crate::profile::DeviceProfile;
 
@@ -42,8 +42,8 @@ impl EinkPanel for EmulatedPanel {
     fn push_frame(&mut self, frame: &[u8], mode: RefreshMode) {
         assert_eq!(
             frame.len(),
-            FRAME_BYTES,
-            "panel expects exactly one packed 800x480 1bpp frame"
+            self.profile.geometry().frame_bytes(),
+            "frame size must match the device's panel (X4 48,000B / X3 52,272B)"
         );
         self.busy_ms += self.profile.timings.for_mode(mode);
         self.frames.push(RecordedFrame {

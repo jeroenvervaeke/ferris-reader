@@ -25,6 +25,7 @@ esp-backtrace = { version = "0.19", features = ["esp32c3", "panic-handler", "pri
 embassy-executor = "0.10"
 embassy-time = "0.5"
 embassy-sync = "0.8"
+nb = "1.1"
 
 [profile.release]
 opt-level = "s"

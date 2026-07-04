@@ -63,15 +63,16 @@ cd firmware && cargo build --release
 ## Devices
 
 Both targets are ESP32-C3 (single-core RISC-V, ~380KB usable RAM, no PSRAM)
-with an 800x480 1bpp e-ink panel and a single 48KB framebuffer. Differences
-are modeled in `DeviceProfile`:
+with the same board pinout and a single 1bpp framebuffer. Differences are
+modeled in `DeviceProfile` (facts from the freeink-sdk `BoardConfig.h`):
 
 | | X4 | X3 |
 |---|---|---|
-| IMU (tilt page turn) | – | ✓ |
-| BQ27220 fuel gauge | – (ADC estimate) | ✓ |
-| External RTC | – | ✓ |
-| Panel quirks | baseline | dedicated panel mode, ~770ms full syncs |
+| Panel | SSD1677, 800x480 (48,000B frame) | UC8253, 792x528 (52,272B frame) |
+| IMU (tilt page turn) | – | ✓ QMI8658 |
+| Fuel gauge | – (ADC estimate) | ✓ BQ27220 |
+| External RTC | – | ✓ DS3231 |
+| Panel quirks | baseline | dual-plane DTM bookkeeping, ~770ms full syncs |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, the
 porting roadmap from the C++ firmware, and the emulator fidelity roadmap.

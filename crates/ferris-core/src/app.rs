@@ -92,12 +92,21 @@ impl App {
         fb: &mut FrameBuffer,
         panel: &mut P,
     ) -> Option<RefreshMode> {
+        let mode = self.render_pending(fb)?;
+        panel.push_frame(fb.packed(), mode);
+        Some(mode)
+    }
+
+    /// Render the top activity into the framebuffer if anything requested
+    /// it, returning the refresh mode the caller should present it with.
+    /// For asynchronously driven panels (the Embassy firmware awaits
+    /// multi-second busy waits between render and present).
+    pub fn render_pending(&mut self, fb: &mut FrameBuffer) -> Option<RefreshMode> {
         let mode = self.pending.take()?;
         self.stack
             .last()
             .expect("stack never empty")
             .render(&self.ctx, fb);
-        panel.push_frame(fb.packed(), mode);
         Some(mode)
     }
 }

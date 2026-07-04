@@ -11,15 +11,15 @@
 
 #![no_std]
 
-/// The supported device models. Both are ESP32-C3 with an 800x480 1bpp
-/// e-ink panel; they differ in panel timing and peripherals (see
-/// [`DeviceCapabilities`]).
+/// The supported device models. Both are ESP32-C3 boards with the same
+/// pinout; they differ in panel controller/geometry and peripherals (see
+/// [`DeviceCapabilities`] and [`PanelGeometry`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceModel {
-    /// Xteink X3: IMU (tilt page turn), BQ27220 fuel gauge, external RTC,
-    /// slower full-refresh panel behaviour.
+    /// Xteink X3: UC8253 792x528 panel, IMU (tilt page turn), BQ27220 fuel
+    /// gauge, external RTC.
     X3,
-    /// Xteink X4: the baseline device.
+    /// Xteink X4: SSD1677 800x480 panel, the baseline device.
     X4,
 }
 
@@ -29,6 +29,42 @@ impl DeviceModel {
             DeviceModel::X3 => "Xteink X3",
             DeviceModel::X4 => "Xteink X4",
         }
+    }
+
+    /// Native panel geometry. Values from the freeink-sdk board profiles
+    /// (`BoardConfig.h`: XTEINK_X3 = UC8253 792x528, XTEINK_X4 = SSD1677
+    /// 800x480).
+    pub const fn geometry(self) -> PanelGeometry {
+        match self {
+            DeviceModel::X3 => PanelGeometry {
+                width: 792,
+                height: 528,
+            },
+            DeviceModel::X4 => PanelGeometry {
+                width: 800,
+                height: 480,
+            },
+        }
+    }
+}
+
+/// Native (landscape) panel dimensions in pixels. Width is always a multiple
+/// of 8 on these panels, so rows pack evenly into bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelGeometry {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PanelGeometry {
+    /// Bytes per packed 1bpp row.
+    pub const fn stride(self) -> usize {
+        (self.width as usize) / 8
+    }
+
+    /// Total packed 1bpp frame size (X4: 48,000 bytes; X3: 52,272 bytes).
+    pub const fn frame_bytes(self) -> usize {
+        self.stride() * self.height as usize
     }
 }
 
@@ -80,34 +116,29 @@ pub enum InputEvent {
     Tilt(TiltDirection),
 }
 
-/// E-ink refresh strategies, mirroring the C++ `RefreshMode` handled by
-/// `HalDisplay` (FULL / partial / HALF fallback).
+/// E-ink refresh strategies, using the freeink-sdk waveform names
+/// (`PanelDriver.h`: Full / Half / Fast).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {
-    /// Full inversion flash: slow (hundreds of ms), clears ghosting.
+    /// Full quality flash: slow (hundreds of ms), clears ghosting.
     Full,
-    /// Differential update: fast, accumulates ghosting.
-    Partial,
-    /// Half refresh: middle ground, X3 needs special preconditioning here
-    /// (see `HalDisplay.cpp` X3 grayscale settle pass).
+    /// Scrub bank: drives every pixel to target regardless of the previous
+    /// frame; the X3's wake transition and grayscale-revert path.
     Half,
+    /// Fast differential update against the previous frame; accumulates
+    /// ghosting.
+    Fast,
 }
-
-/// Native panel geometry shared by both supported devices.
-pub const PANEL_WIDTH: u32 = 800;
-pub const PANEL_HEIGHT: u32 = 480;
-/// 800 * 480 / 8 — one bit per pixel, matching the single 48KB framebuffer
-/// budget on the real hardware.
-pub const FRAME_BYTES: usize = (PANEL_WIDTH as usize * PANEL_HEIGHT as usize) / 8;
 
 /// The e-ink panel as seen by the application core.
 ///
-/// The core owns the framebuffer (as on hardware: one 48KB buffer, single
-/// buffer mode) and hands the packed native-orientation bits to the panel to
+/// The core owns the framebuffer (as on hardware: one buffer, single-buffer
+/// mode) and hands the packed native-orientation bits to the panel to
 /// display. Implementations: SPI panel driver in firmware, frame recorder in
 /// the emulator.
 pub trait EinkPanel {
     /// Present a packed 1bpp frame (row-major, MSB-first, bit set = black
-    /// ink) of exactly [`FRAME_BYTES`] bytes, using the given refresh mode.
+    /// ink) of exactly `geometry().frame_bytes()` bytes for the panel's
+    /// device, using the given refresh mode.
     fn push_frame(&mut self, frame: &[u8], mode: RefreshMode);
 }
