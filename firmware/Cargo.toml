@@ -19,6 +19,8 @@ ferris-core = { path = "../crates/ferris-core" }
 esp-hal = { version = "=1.1.1", features = ["esp32c3", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["esp32c3", "embassy"] }
 esp-alloc = "0.10"
+esp-println = { version = "0.17", features = ["esp32c3"] }
+esp-backtrace = { version = "0.19", features = ["esp32c3", "panic-handler", "println"] }
 
 embassy-executor = "0.10"
 embassy-time = "0.5"
