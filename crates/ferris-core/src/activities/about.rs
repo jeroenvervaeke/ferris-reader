@@ -4,13 +4,10 @@
 
 use core::fmt::Write;
 
-use embedded_graphics::mono_font::ascii::{FONT_10X20, FONT_6X10};
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::BinaryColor;
-use embedded_graphics::prelude::*;
-use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::{Button, InputEvent};
 
+use crate::activities::text;
 use crate::activity::{Activity, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
@@ -32,26 +29,17 @@ impl Activity for AboutActivity {
 
     fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         fb.clear_white();
-        let (w, _h) = fb.size();
-        let title = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
-        let small = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+        let (w, h) = fb.size();
         let center_x = (w / 2) as i32;
+        let ink = BinaryColor::On;
+        let body = text::body_font();
 
-        let _ = Text::with_alignment("About", Point::new(center_x, 40), title, Alignment::Center)
-            .draw(fb);
+        text::draw_centered(&text::title_font(), "About", center_x, 50, ink, fb);
 
         let mut line = heapless::String::<64>::new();
         let _ = write!(line, "{FIRMWARE_NAME} v{FIRMWARE_VERSION}");
-        let _ = Text::with_alignment(&line, Point::new(center_x, 90), small, Alignment::Center)
-            .draw(fb);
-
-        let _ = Text::with_alignment(
-            ctx.model.name(),
-            Point::new(center_x, 110),
-            small,
-            Alignment::Center,
-        )
-        .draw(fb);
+        text::draw_centered(&body, &line, center_x, 130, ink, fb);
+        text::draw_centered(&body, ctx.model.name(), center_x, 170, ink, fb);
 
         let caps = [
             ("IMU (tilt page turn)", ctx.caps().imu),
@@ -61,21 +49,16 @@ impl Activity for AboutActivity {
         for (i, (label, present)) in caps.iter().enumerate() {
             let mut row = heapless::String::<64>::new();
             let _ = write!(row, "{label}: {}", if *present { "yes" } else { "no" });
-            let _ = Text::with_alignment(
-                &row,
-                Point::new(center_x, 150 + i as i32 * 18),
-                small,
-                Alignment::Center,
-            )
-            .draw(fb);
+            text::draw_centered(&body, &row, center_x, 240 + i as i32 * 40, ink, fb);
         }
 
-        let _ = Text::with_alignment(
+        text::draw_centered(
+            &text::small_font(),
             "[Back] to return",
-            Point::new(center_x, 240),
-            small,
-            Alignment::Center,
-        )
-        .draw(fb);
+            center_x,
+            h as i32 - 40,
+            ink,
+            fb,
+        );
     }
 }

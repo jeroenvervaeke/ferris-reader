@@ -3,12 +3,9 @@
 
 use core::fmt::Write;
 
-use embedded_graphics::mono_font::ascii::{FONT_10X20, FONT_6X10};
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::BinaryColor;
-use embedded_graphics::prelude::*;
-use embedded_graphics::text::{Alignment, Text};
 
+use crate::activities::text;
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
@@ -32,33 +29,35 @@ impl Activity for BootActivity {
         fb.clear_white();
         let (w, h) = fb.size();
         let center_x = (w / 2) as i32;
-        let title = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
-        let small = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+        let ink = BinaryColor::On;
 
-        let _ = Text::with_alignment(
+        text::draw_centered(
+            &text::title_font(),
             FIRMWARE_NAME,
-            Point::new(center_x, (h / 2) as i32 - 10),
-            title,
-            Alignment::Center,
-        )
-        .draw(fb);
+            center_x,
+            (h / 2) as i32 - 20,
+            ink,
+            fb,
+        );
 
         let mut version = heapless::String::<32>::new();
         let _ = write!(version, "v{FIRMWARE_VERSION}");
-        let _ = Text::with_alignment(
+        text::draw_centered(
+            &text::body_font(),
             &version,
-            Point::new(center_x, (h / 2) as i32 + 12),
-            small,
-            Alignment::Center,
-        )
-        .draw(fb);
+            center_x,
+            (h / 2) as i32 + 24,
+            ink,
+            fb,
+        );
 
-        let _ = Text::with_alignment(
+        text::draw_centered(
+            &text::small_font(),
             ctx.model.name(),
-            Point::new(center_x, h as i32 - 24),
-            small,
-            Alignment::Center,
-        )
-        .draw(fb);
+            center_x,
+            h as i32 - 30,
+            ink,
+            fb,
+        );
     }
 }

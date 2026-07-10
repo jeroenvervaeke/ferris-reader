@@ -10,3 +10,4 @@ repository.workspace = true
 ferris-hal = { workspace = true }
 embedded-graphics = { workspace = true }
 heapless = { workspace = true }
+u8g2-fonts = "0.8.0"

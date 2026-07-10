@@ -71,8 +71,11 @@ impl App {
     }
 
     /// Feed one event through the active activity and apply any navigation.
-    /// Every navigation repaints with a full flash to clear ghosting; a
-    /// no-op event costs nothing.
+    /// Every navigation repaints with the Half scrub waveform: it drives
+    /// every pixel to target (no ghosting from the previous screen) in a
+    /// single refresh pass — measured ~2x faster on the X3 than the Full
+    /// path, which adds a white-baseline retransmit and a settle refresh.
+    /// A no-op event costs nothing.
     pub fn handle_event(&mut self, event: Event) {
         let ctx = self.ctx;
         match self.top_mut().on_event(ctx, event) {
@@ -88,30 +91,36 @@ impl App {
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
-                    self.request(Some(RefreshMode::Full));
+                    self.request(Some(RefreshMode::Half));
                 }
             }
             Outcome::Pop => {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 if self.overlay.pop().is_some() {
-                    self.request(Some(RefreshMode::Full));
+                    self.request(Some(RefreshMode::Half));
                 }
             }
             Outcome::Replace(kind) => {
                 *self.top_mut() = ActivityState::create(kind);
-                self.request(Some(RefreshMode::Full));
+                self.request(Some(RefreshMode::Half));
             }
         }
     }
 
     fn request(&mut self, mode: Option<RefreshMode>) {
-        match (self.pending, mode) {
-            // Full always wins over an already-pending fast update.
-            (Some(RefreshMode::Full), _) => {}
-            (_, Some(mode)) => self.pending = Some(mode),
-            (_, None) => {}
+        // Stronger pending refreshes are never downgraded: Full > Half > Fast.
+        fn strength(mode: RefreshMode) -> u8 {
+            match mode {
+                RefreshMode::Fast => 0,
+                RefreshMode::Half => 1,
+                RefreshMode::Full => 2,
+            }
         }
+        self.pending = match (self.pending, mode) {
+            (Some(a), Some(b)) => Some(if strength(a) >= strength(b) { a } else { b }),
+            (a, b) => a.or(b),
+        };
     }
 
     /// True if an event since the last render requested a screen update.

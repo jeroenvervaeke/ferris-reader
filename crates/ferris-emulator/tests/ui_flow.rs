@@ -32,8 +32,8 @@ fn boot_completes_to_home() {
     assert_eq!(emu.activity(), "home");
     assert_eq!(
         emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "activity change flashes full"
+        Some(RefreshMode::Half),
+        "navigation scrubs with Half: ghost-free at half the cost of Full"
     );
     snapshot(&emu, "x4-home");
 }
@@ -62,7 +62,7 @@ fn navigating_to_about_and_back() {
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "about");
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
     snapshot(&emu, "x4-about");
 
     emu.press(Button::Back);
@@ -133,14 +133,15 @@ fn about_screen_differs_between_x3_and_x4() {
 
 #[test]
 fn display_busy_time_uses_profile_timings() {
-    // X3 full syncs cost ~770ms (HalDisplay.h in the C++ firmware).
+    // X3 full syncs cost ~770ms (HalDisplay.h in the C++ firmware); the
+    // home transition is a Half scrub (500ms in the profile).
     let mut emu = Emulator::new(DeviceProfile::x3());
     assert_eq!(emu.display_busy_ms(), 770, "boot splash = one full refresh");
     emu.finish_boot();
     assert_eq!(
         emu.display_busy_ms(),
-        770 * 2,
-        "home entry = second full refresh"
+        770 + 500,
+        "home entry = one half scrub"
     );
 }
 
@@ -155,17 +156,15 @@ fn full_flow_x3_boot_to_about_and_back_home() {
     assert_eq!(emu.activity(), "about");
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
-    // Sanity on refresh economics: 4 activity paints (boot splash, home,
-    // about, home again — all full) + 1 menu move (fast).
-    let fulls = emu
-        .frames()
-        .iter()
-        .filter(|f| f.mode == ferris_hal::RefreshMode::Full)
-        .count();
-    let partials = emu
-        .frames()
-        .iter()
-        .filter(|f| f.mode == ferris_hal::RefreshMode::Fast)
-        .count();
-    assert_eq!((fulls, partials), (4, 1));
+    // Refresh economics: boot splash = the only Full; the three navigations
+    // (home, about, home again) are Half scrubs; 1 menu move is Fast.
+    let count = |mode: RefreshMode| emu.frames().iter().filter(|f| f.mode == mode).count();
+    assert_eq!(
+        (
+            count(RefreshMode::Full),
+            count(RefreshMode::Half),
+            count(RefreshMode::Fast)
+        ),
+        (1, 3, 1)
+    );
 }

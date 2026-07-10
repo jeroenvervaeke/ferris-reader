@@ -11,6 +11,7 @@
 mod about;
 mod boot;
 mod home;
+pub(crate) mod text;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
