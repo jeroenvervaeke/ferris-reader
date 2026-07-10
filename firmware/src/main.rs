@@ -24,7 +24,7 @@ mod runner;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
-use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
+use esp_hal::analog::adc::{Adc, AdcCalBasic, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::I2c;
 use esp_hal::spi::master::Spi;
@@ -112,10 +112,18 @@ async fn main(spawner: Spawner) {
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------
     // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3
-    // active-low with pullup.
+    // active-low with pullup. AdcCalBasic is load-bearing: it programs the
+    // eFuse offset init-code into the SAR before each conversion, exactly
+    // like IDF's adc_oneshot (which Arduino's analogRead uses). Without it
+    // the SAR runs with init-code 0 and every reading sits ~+1660 counts
+    // high — the two highest ladder taps (Back/Confirm) then clip to 4095,
+    // indistinguishable from idle. Values stay raw counts, so the
+    // InputManager band tables apply unchanged.
     let mut adc_config = AdcConfig::new();
-    let group1 = adc_config.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
-    let group2 = adc_config.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
+    let group1 =
+        adc_config.enable_pin_with_cal::<_, AdcCalBasic<_>>(peripherals.GPIO1, Attenuation::_11dB);
+    let group2 =
+        adc_config.enable_pin_with_cal::<_, AdcCalBasic<_>>(peripherals.GPIO2, Attenuation::_11dB);
     let adc = Adc::new(peripherals.ADC1, adc_config);
     let power_btn = Input::new(
         peripherals.GPIO3,

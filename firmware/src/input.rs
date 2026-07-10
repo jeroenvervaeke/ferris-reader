@@ -15,10 +15,11 @@
 
 use crate::runner::EventChannel;
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal::analog::adc::{Adc, AdcChannel, AdcPin};
+use esp_hal::analog::adc::{Adc, AdcCalBasic, AdcCalScheme, AdcChannel, AdcPin};
 use esp_hal::gpio::Input;
 use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
 use esp_hal::Blocking;
+use esp_println::println;
 use ferris_hal::{Button, InputEvent};
 
 /// One resistor-divider band: readings in `(floor, upper]` decode to
@@ -94,10 +95,14 @@ impl ButtonSet {
     }
 }
 
+/// eFuse-offset calibration, required for readings to be comparable to the
+/// InputManager band tables (see main.rs where the pins are enabled).
+type Cal = AdcCalBasic<ADC1<'static>>;
+
 pub struct LadderPins {
     pub adc: Adc<'static, ADC1<'static>, Blocking>,
-    pub group1: AdcPin<GPIO1<'static>, ADC1<'static>>,
-    pub group2: AdcPin<GPIO2<'static>, ADC1<'static>>,
+    pub group1: AdcPin<GPIO1<'static>, ADC1<'static>, Cal>,
+    pub group2: AdcPin<GPIO2<'static>, ADC1<'static>, Cal>,
     pub power: Input<'static>,
 }
 
@@ -122,9 +127,9 @@ impl LadderPins {
 /// `WouldBlock` is fine at a 15ms poll cadence. A hard ADC error reads as
 /// "no button" (i32::MAX matches no band) — deliberately indistinguishable
 /// from idle rather than a crash in the input path.
-fn read_adc<P: AdcChannel>(
+fn read_adc<P: AdcChannel, CS: AdcCalScheme<ADC1<'static>>>(
     adc: &mut Adc<'static, ADC1<'static>, Blocking>,
-    pin: &mut AdcPin<P, ADC1<'static>>,
+    pin: &mut AdcPin<P, ADC1<'static>, CS>,
 ) -> i32 {
     loop {
         match adc.read_oneshot(pin) {
@@ -153,6 +158,7 @@ pub async fn input_task(mut pins: LadderPins, events: &'static EventChannel) -> 
             last_raw = raw;
         } else if raw != debounced && last_change.elapsed() >= DEBOUNCE {
             for button in raw.newly_pressed(debounced) {
+                println!("[INPUT] press: {button:?}");
                 // try_send: if the app is mid-refresh and the queue is
                 // full, dropping is better than blocking the poller.
                 let _ = events.try_send(InputEvent::Press(button).into());

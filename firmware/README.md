@@ -47,9 +47,18 @@ What it does on real hardware:
 Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
 pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
 then `[PANEL] wait complete: X3_DRF (...)` lines as the boot splash and home
-menu draw. Buttons navigate the menu; Up from the top wraps to About.
+menu draw, and `[INPUT] press: <Button>` per key press. Buttons navigate the
+menu; Up from the top wraps to About.
+
+Bring-up note (verified on two X3 units): the ADC ladder is only readable
+with `AdcCalBasic` calibration enabled. Without it the SAR runs with
+init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
+tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
+rail — they look electrically dead.
 
 Not ported yet: IMU tilt input, long-press semantics, grayscale, deep sleep
-wiring, SD card. Timing note: this firmware has compiled cleanly against the
-real SDK sources but has not yet been verified on physical hardware — treat
-the first flash as bring-up, with the serial monitor attached.
+wiring, SD card.
+
+Hardware-verified on real X3 units: boot, panel init + all refresh modes
+(clean screen, no ghosting), I2C probe 3/3, battery readout, and all seven
+buttons.
