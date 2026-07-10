@@ -11,6 +11,10 @@
 
 #![no_std]
 
+mod input;
+
+pub use input::{ButtonSet, InputTracker, DEBOUNCE_MS, LONG_PRESS_MS};
+
 /// The supported device models. Both are ESP32-C3 boards with the same
 /// pinout; they differ in panel controller/geometry and peripherals (see
 /// [`DeviceCapabilities`] and [`PanelGeometry`]).
@@ -221,6 +225,32 @@ impl<'a> PackedFrame<'a> {
         self.geometry
     }
 }
+
+/// Persistent storage for the user settings blob, as seen by the shells.
+///
+/// The *schema* (what the bytes mean, versioning, corruption detection) is
+/// `ferris-core`'s job — this trait only moves an opaque blob, so the
+/// storage backend and the settings format can evolve independently.
+/// Implementations: raw flash at a fixed offset in firmware (the C++
+/// firmware uses NVS for the same role), memory/file stores in the emulator.
+pub trait SettingsStore {
+    /// Read the stored blob into `buf`, returning how many bytes were read.
+    /// `None` means nothing usable is stored (first boot, read failure) —
+    /// the caller falls back to defaults. A blob longer than `buf` is
+    /// truncated; the schema's own validation rejects it downstream.
+    fn load(&mut self, buf: &mut [u8]) -> Option<usize>;
+
+    /// Best-effort persist. Failures are logged by the implementation, not
+    /// surfaced: no caller can do anything smarter than "keep running with
+    /// the in-memory settings", so an error return would only add dead
+    /// handling code at every save site.
+    fn save(&mut self, bytes: &[u8]);
+}
+
+/// Upper bound on the settings blob size, shared by stores (buffer sizing)
+/// and the schema (encode capacity). Generous: the blob is currently well
+/// under 16 bytes.
+pub const SETTINGS_MAX_BYTES: usize = 64;
 
 // Plain `async fn` (no Send bound on the returned future) is deliberate,
 // matching embedded-hal-async: both implementors run on single-threaded

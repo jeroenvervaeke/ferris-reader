@@ -15,6 +15,7 @@ use ferris_hal::{EinkPanel, RefreshMode};
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::settings::Settings;
 
 /// Deepest legal activity nesting (root + overlays). The C++ firmware's
 /// deepest real flow is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
@@ -25,6 +26,13 @@ const OVERLAY_DEPTH: usize = MAX_STACK_DEPTH - 1;
 
 pub struct App {
     ctx: Ctx,
+    settings: Settings,
+    /// Set when an activity committed new settings; cleared when the shell
+    /// collects them via [`App::take_dirty_settings`].
+    settings_dirty: bool,
+    /// Consecutive Fast refreshes actually presented since the last
+    /// ghost-clearing Full/Half — drives the refresh-frequency escalation.
+    fast_streak: u8,
     /// The bottom of the stack. Kept separate from `overlay` so an empty
     /// stack is unrepresentable and popping the root is structurally a
     /// no-op.
@@ -34,11 +42,16 @@ pub struct App {
 }
 
 impl App {
+    /// `settings` is whatever the shell loaded from its `SettingsStore`
+    /// (or `Settings::default()` on first boot / corrupt blob).
     #[must_use]
-    pub fn new(ctx: Ctx) -> Self {
+    pub fn new(ctx: Ctx, settings: Settings) -> Self {
         Self {
             ctx,
-            root: ActivityState::create(ActivityKind::Boot),
+            settings,
+            settings_dirty: false,
+            fast_streak: 0,
+            root: ActivityState::create(ActivityKind::Boot, &settings),
             overlay: heapless::Vec::new(),
             // The boot splash needs an initial full paint.
             pending: Some(RefreshMode::Full),
@@ -48,6 +61,26 @@ impl App {
     #[must_use]
     pub fn ctx(&self) -> Ctx {
         self.ctx
+    }
+
+    /// The live settings (already reflecting any in-session edits).
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// If settings changed since the last call, hand them over for
+    /// persistence. Shells call this after each event; writes are
+    /// change-guarded by construction because activities only emit
+    /// `UpdateSettings` on an actual value change.
+    #[must_use]
+    pub fn take_dirty_settings(&mut self) -> Option<Settings> {
+        if self.settings_dirty {
+            self.settings_dirty = false;
+            Some(self.settings)
+        } else {
+            None
+        }
     }
 
     fn top(&self) -> &ActivityState {
@@ -78,6 +111,13 @@ impl App {
     /// A no-op event costs nothing.
     pub fn handle_event(&mut self, event: Event) {
         let ctx = self.ctx;
+        // Physical→logical front-button remap, applied once here so every
+        // activity only ever sees logical roles (the C++ firmware does the
+        // same translation centrally in `MappedInputManager`).
+        let event = match event {
+            Event::Input(input) => Event::Input(self.settings.map_input(input)),
+            Event::Tick => Event::Tick,
+        };
         match self.top_mut().on_event(ctx, event) {
             Outcome::Stay(request) => self.request(request.mode()),
             Outcome::Push(kind) => {
@@ -85,7 +125,9 @@ impl App {
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
                 // turn it into a test failure so a runaway loop is caught.
-                let pushed = self.overlay.push(ActivityState::create(kind));
+                let pushed = self
+                    .overlay
+                    .push(ActivityState::create(kind, &self.settings));
                 debug_assert!(
                     pushed.is_ok(),
                     "activity stack overflow: navigation dropped"
@@ -102,8 +144,13 @@ impl App {
                 }
             }
             Outcome::Replace(kind) => {
-                *self.top_mut() = ActivityState::create(kind);
+                *self.top_mut() = ActivityState::create(kind, &self.settings);
                 self.request(Some(RefreshMode::Half));
+            }
+            Outcome::UpdateSettings(settings) => {
+                self.settings = settings;
+                self.settings_dirty = true;
+                self.request(Some(RefreshMode::Fast));
             }
         }
     }
@@ -141,9 +188,24 @@ impl App {
         // is a transport error the shell must handle (currently: log +
         // panic with backtrace during bring-up), not a state to retry from
         // here.
-        let Some(mode) = self.pending.take() else {
+        let Some(mut mode) = self.pending.take() else {
             return Ok(None);
         };
+        // Refresh-frequency policy (same idea as the C++ firmware's
+        // REFRESH_FREQUENCY setting): fast differential updates accumulate
+        // ghosting, so the Nth consecutive Fast is escalated to a Half
+        // scrub, which drives every pixel to target at half the cost of
+        // Full. Counted on presented frames, not requests, so coalesced
+        // requests don't inflate the streak.
+        if mode == RefreshMode::Fast {
+            self.fast_streak += 1;
+            if self.fast_streak >= self.settings.refresh_frequency.updates() {
+                mode = RefreshMode::Half;
+            }
+        }
+        if mode != RefreshMode::Fast {
+            self.fast_streak = 0;
+        }
         self.top().render(self.ctx, fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))

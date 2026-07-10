@@ -25,8 +25,10 @@
     __TILT_CONTROLS__
   </div>
   <div id="status"></div>
+  <div id="hint" style="font-size:12px;color:#777">shift+click / shift+key = long press</div>
 <script>
-  const send = b => fetch('/input?b=' + b, {method:'POST'}).then(refresh);
+  // Shift+click (or Shift+key) sends a long-press.
+  const send = (b, long) => fetch('/input?b=' + (long ? 'long_' + b : b), {method:'POST'}).then(refresh);
   const refresh = () => {
     document.getElementById('screen').src = '/frame.png?t=' + Date.now();
     fetch('/status').then(r => r.json()).then(s => {
@@ -35,11 +37,14 @@
     });
   };
   document.querySelectorAll('button').forEach(el =>
-    el.addEventListener('click', () => send(el.dataset.b)));
+    el.addEventListener('click', e => send(el.dataset.b, e.shiftKey && !el.dataset.b.startsWith('tilt'))));
   const keys = {ArrowLeft:'left', ArrowRight:'right', ArrowUp:'up', ArrowDown:'down',
-               Enter:'confirm', Backspace:'back', Escape:'back', p:'power',
+               Enter:'confirm', Backspace:'back', Escape:'back', p:'power', P:'power',
                t:'tilt_backward', g:'tilt_forward'};
-  window.addEventListener('keydown', e => { if (keys[e.key]) { e.preventDefault(); send(keys[e.key]); } });
+  window.addEventListener('keydown', e => {
+    const k = keys[e.key];
+    if (k) { e.preventDefault(); send(k, e.shiftKey && !k.startsWith('tilt')); }
+  });
   setInterval(refresh, 400);
 </script>
 </body></html>

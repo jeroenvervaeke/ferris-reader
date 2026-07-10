@@ -11,29 +11,35 @@
 mod about;
 mod boot;
 mod home;
+mod settings;
 pub(crate) mod text;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::settings::Settings;
 
 pub use about::AboutActivity;
 pub use boot::BootActivity;
 pub use home::HomeActivity;
+pub use settings::SettingsActivity;
 
 /// A live activity on the stack. One variant per [`ActivityKind`].
 pub enum ActivityState {
     Boot(BootActivity),
     Home(HomeActivity),
+    Settings(SettingsActivity),
     About(AboutActivity),
 }
 
 impl ActivityState {
     /// Construct an activity by kind — the single place navigation targets
-    /// are wired up.
-    pub fn create(kind: ActivityKind) -> Self {
+    /// are wired up. `settings` is the app's live copy, for activities that
+    /// display or edit it.
+    pub fn create(kind: ActivityKind, settings: &Settings) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
             ActivityKind::Home => ActivityState::Home(HomeActivity::default()),
+            ActivityKind::Settings => ActivityState::Settings(SettingsActivity::new(*settings)),
             ActivityKind::About => ActivityState::About(AboutActivity),
         }
     }
@@ -42,6 +48,7 @@ impl ActivityState {
         match self {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
+            ActivityState::Settings(a) => a,
             ActivityState::About(a) => a,
         }
     }
@@ -50,6 +57,7 @@ impl ActivityState {
         match self {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
+            ActivityState::Settings(a) => a,
             ActivityState::About(a) => a,
         }
     }

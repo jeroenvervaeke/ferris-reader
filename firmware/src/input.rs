@@ -10,8 +10,10 @@
 //! - 5ms debounce, ~15ms poll cadence (InputManager DEBOUNCE_DELAY /
 //!   beginAsync pollMs)
 //!
-//! Press edges are pushed into the core's event channel. Long-press
-//! semantics land later with the settings/sleep work.
+//! This module owns only the hardware sampling (ADC bands, power GPIO);
+//! debounce and press/long-press discrimination live in
+//! `ferris_hal::InputTracker` so the gesture logic is host-tested. Emitted
+//! events go into the core's event channel.
 
 use crate::runner::EventChannel;
 use embassy_time::{Duration, Instant, Timer};
@@ -20,7 +22,7 @@ use esp_hal::gpio::Input;
 use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
 use esp_hal::Blocking;
 use esp_println::println;
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, ButtonSet, InputTracker};
 
 /// One resistor-divider band: readings in `(floor, upper]` decode to
 /// `button`, where `floor` is the next band's `upper` (or `i32::MIN` for
@@ -63,7 +65,6 @@ const GROUP2_BANDS: [Band; 2] = [
     },
 ];
 
-const DEBOUNCE: Duration = Duration::from_millis(5);
 const POLL: Duration = Duration::from_millis(15);
 
 fn classify(value: i32, bands: &[Band]) -> Option<Button> {
@@ -74,25 +75,6 @@ fn classify(value: i32, bands: &[Band]) -> Option<Button> {
         }
     }
     None
-}
-
-/// A set of currently-held buttons. Bit positions come from the `Button`
-/// discriminants (`ferris-hal`), never from local index math.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct ButtonSet(u8);
-
-impl ButtonSet {
-    fn insert(&mut self, button: Button) {
-        self.0 |= 1 << button as u8;
-    }
-
-    /// Buttons held in `self` that were not held in `previous`.
-    fn newly_pressed(self, previous: ButtonSet) -> impl Iterator<Item = Button> {
-        let edges = self.0 & !previous.0;
-        Button::ALL
-            .into_iter()
-            .filter(move |&b| edges & (1 << b as u8) != 0)
-    }
 }
 
 /// eFuse-offset calibration, required for readings to be comparable to the
@@ -142,29 +124,18 @@ fn read_adc<P: AdcChannel, CS: AdcCalScheme<ADC1<'static>>>(
 
 #[embassy_executor::task]
 pub async fn input_task(mut pins: LadderPins, events: &'static EventChannel) -> ! {
-    // Last raw (un-debounced) sample; changes reset the debounce clock.
-    let mut last_raw = ButtonSet::default();
-    // The debounced state edges are computed against.
-    let mut debounced = ButtonSet::default();
-    let mut last_change = Instant::now();
+    // Debounce + press/long-press classification (host-tested in
+    // ferris-hal); this loop just feeds it samples and real time.
+    let mut tracker = InputTracker::new();
 
     loop {
         let raw = pins.state();
-
-        // InputManager::update() debounce: the raw state must hold for
-        // DEBOUNCE before edges are applied.
-        if raw != last_raw {
-            last_change = Instant::now();
-            last_raw = raw;
-        } else if raw != debounced && last_change.elapsed() >= DEBOUNCE {
-            for button in raw.newly_pressed(debounced) {
-                println!("[INPUT] press: {button:?}");
-                // try_send: if the app is mid-refresh and the queue is
-                // full, dropping is better than blocking the poller.
-                let _ = events.try_send(InputEvent::Press(button).into());
-            }
-            debounced = raw;
-        }
+        tracker.update(raw, Instant::now().as_millis(), |event| {
+            println!("[INPUT] {event:?}");
+            // try_send: if the app is mid-refresh and the queue is
+            // full, dropping is better than blocking the poller.
+            let _ = events.try_send(event.into());
+        });
 
         Timer::after(POLL).await;
     }

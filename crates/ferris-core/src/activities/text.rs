@@ -26,6 +26,25 @@ pub fn small_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvR10_tf>()
 }
 
+/// Draw left-aligned text with its vertical center at `y`.
+pub fn draw_left(
+    font: &FontRenderer,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: BinaryColor,
+    fb: &mut FrameBuffer,
+) {
+    let _ = font.render_aligned(
+        text,
+        Point::new(x, y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(color),
+        fb,
+    );
+}
+
 /// Draw horizontally centered text with its vertical center at `y`.
 pub fn draw_centered(
     font: &FontRenderer,

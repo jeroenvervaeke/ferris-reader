@@ -46,8 +46,9 @@ impl MenuItem {
     /// not yet ported.
     fn target(self) -> Option<ActivityKind> {
         match self {
+            MenuItem::Settings => Some(ActivityKind::Settings),
             MenuItem::About => Some(ActivityKind::About),
-            MenuItem::Library | MenuItem::RecentBooks | MenuItem::Settings => None,
+            MenuItem::Library | MenuItem::RecentBooks => None,
         }
     }
 

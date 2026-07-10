@@ -8,6 +8,7 @@
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode};
 
 use crate::framebuffer::FrameBuffer;
+use crate::settings::Settings;
 
 /// Immutable device/session facts available to every activity. Small and
 /// `Copy` — passed by value. Capabilities are derived from the model
@@ -47,6 +48,7 @@ impl From<InputEvent> for Event {
 pub enum ActivityKind {
     Boot,
     Home,
+    Settings,
     About,
 }
 
@@ -65,6 +67,10 @@ pub enum Outcome {
     Pop,
     /// Replace this activity (no way back), e.g. boot -> home.
     Replace(ActivityKind),
+    /// Stay, and commit new settings (the app stores them, flags them for
+    /// the shell to persist, and repaints fast). Emitted only on an actual
+    /// value change, so persistence is naturally change-guarded.
+    UpdateSettings(Settings),
 }
 
 /// How the screen should update after an event that stays on-screen.
