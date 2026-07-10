@@ -1,9 +1,11 @@
 # ferris-reader
 
-A Rust port of [CrossPoint Reader](https://github.com/jeroenvervaeke/crosspoint-reader) —
-open-source e-reader firmware for the ESP32-C3-based Xteink **X4** and **X3** —
-built on [Embassy](https://embassy.dev/), with a first-class emulator so the
-entire UI can be exercised in tests without hardware.
+Open-source Rust firmware for the ESP32-C3-based Xteink **X4** and **X3**
+e-readers, built on [Embassy](https://embassy.dev/), with a first-class
+emulator so the entire UI can be exercised in tests without hardware.
+Heavily inspired by [CrossPoint Reader](https://github.com/jeroenvervaeke/crosspoint-reader)
+(and built on the hardware knowledge in it and the freeink-sdk), but an
+independent implementation, not a port.
 
 ## The one architectural rule
 
@@ -80,7 +82,7 @@ modeled in `DeviceProfile` (facts from the freeink-sdk `BoardConfig.h`):
 | Panel quirks | baseline | dual-plane DTM bookkeeping, ~770ms full syncs |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, the
-porting roadmap from the C++ firmware, and the emulator fidelity roadmap.
+feature roadmap, and the emulator fidelity roadmap.
 
 ## Status
 

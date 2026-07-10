@@ -1,7 +1,10 @@
 # ferris-reader architecture
 
-Rust port of the CrossPoint C++ firmware for the Xteink X4/X3 e-readers,
-designed emulator-first so full UI flows are testable in CI.
+Rust firmware for the Xteink X4/X3 e-readers, designed emulator-first so
+full UI flows are testable in CI. Heavily inspired by the CrossPoint C++
+firmware — hardware facts, driver sequences, and refresh-policy lessons are
+sourced from it and the freeink-sdk (cited at point of use) — but this is an
+independent implementation, not a port.
 
 ## Layering
 
@@ -116,10 +119,11 @@ simulation of it.
 6. **Memory budget**: track peak emulated heap of core allocations against the
    ~380KB ceiling as a regression signal (indicative, not exact).
 
-## Porting roadmap (from the C++ codebase)
+## Feature roadmap (informed by the C++ codebase)
 
 Each phase lands with emulator tests first; hardware bring-up can lag behind
-without blocking UI work.
+without blocking UI work. The CrossPoint feature set is the reference for
+scope, not a checklist to replicate one-to-one.
 
 1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
    X3/X4 profiles, flow-test harness, firmware shell.
