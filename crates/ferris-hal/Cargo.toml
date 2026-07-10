@@ -1,0 +1,9 @@
+[package]
+name = "ferris-hal"
+description = "Hardware abstraction traits and types shared by firmware and emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

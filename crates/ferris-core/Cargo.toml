@@ -1,0 +1,13 @@
+[package]
+name = "ferris-core"
+description = "Platform-independent application core: activities, rendering, app state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ferris-hal = { workspace = true }
+embedded-graphics = { workspace = true }
+heapless = { workspace = true }
+u8g2-fonts = "0.8.0"

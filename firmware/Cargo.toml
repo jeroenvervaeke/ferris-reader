@@ -1,0 +1,33 @@
+[package]
+name = "ferris-firmware"
+description = "ESP32-C3 firmware shell: Embassy executor + esp-hal drivers around ferris-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Own workspace: this crate builds for riscv32imc-unknown-none-elf with its
+# own .cargo/config.toml, separate from the host workspace at the repo root.
+[workspace]
+
+[dependencies]
+ferris-hal = { path = "../crates/ferris-hal" }
+ferris-core = { path = "../crates/ferris-core" }
+
+# esp-hal and esp-rtos are release-paired; keep these pinned together
+# (see esp-rs release notes when bumping). esp-rtos provides the Embassy
+# executor + time driver on esp-hal >= 1.0 (it replaced esp-hal-embassy).
+esp-hal = { version = "=1.1.1", features = ["esp32c3", "unstable"] }
+esp-rtos = { version = "0.3.0", features = ["esp32c3", "embassy"] }
+esp-alloc = "0.10"
+esp-println = { version = "0.17", features = ["esp32c3"] }
+esp-backtrace = { version = "0.19", features = ["esp32c3", "panic-handler", "println"] }
+
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-sync = "0.8"
+nb = "1.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

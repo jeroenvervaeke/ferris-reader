@@ -1,0 +1,167 @@
+# ferris-reader architecture
+
+Rust firmware for the Xteink X4/X3 e-readers, designed emulator-first so
+full UI flows are testable in CI. Heavily inspired by the CrossPoint C++
+firmware — hardware facts, driver sequences, and refresh-policy lessons are
+sourced from it and the freeink-sdk (cited at point of use) — but this is an
+independent implementation, not a port.
+
+## Layering
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│  ferris-core (no_std + alloc)                                 │
+│  activities · App state machine · 1bpp framebuffer ·          │
+│  (later: EPUB engine, layout cache, settings, i18n)           │
+│  Deterministic: events in → frames out. No hardware, no time. │
+└──────────────────────────┬────────────────────────────────────┘
+                           │ ferris-hal traits (EinkPanel, …)
+        ┌──────────────────┴──────────────────┐
+        │                                     │
+┌───────▼─────────────────┐    ┌──────────────▼───────────────────┐
+│ firmware/ (ESP32-C3)    │    │ crates/ferris-emulator (host)    │
+│ Embassy via esp-rtos    │    │ EmulatedPanel records frames &   │
+│ esp-hal SPI/GPIO/I2C    │    │ refresh modes; DeviceProfile     │
+│ drivers, real time      │    │ models X3/X4; web front-end;     │
+│                         │    │ headless UI-flow tests            │
+└─────────────────────────┘    └──────────────────────────────────┘
+```
+
+Three rules keep this honest:
+
+1. **`ferris-core` owns no clocks and spawns no tasks.** Time-dependent
+   behaviour (boot splash timeout, auto page turn, debounced progress saves)
+   is expressed as events (`Event::Tick`) delivered by the shell. Tests
+   collapse time to zero; firmware uses Embassy timers.
+2. **The framebuffer is the interface to the display.** The core draws into
+   the single per-device 1bpp buffer (48,000 B on X4, 52,272 B on X3;
+   single-buffer mode, exactly like the C++ firmware) and hands a
+   geometry-carrying `PackedFrame` plus a `RefreshMode` to an `EinkPanel`
+   implementation. Refresh policy (full flash on navigation, fast within a
+   screen) lives in `App` and is asserted by tests; the panel driver may
+   additionally *escalate* the mode for hardware reasons (wake transition,
+   un-synced DTM planes) — see `firmware/src/panel.rs::display`.
+3. **Device differences are data, not #ifdefs.** Capabilities derive from
+   `DeviceModel` in ferris-hal (`caps()`, next to `geometry()`), so a
+   contradictory model/capability pairing is unrepresentable and exactly one
+   crate changes when a device is added; the emulator refuses impossible
+   input (tilt on an IMU-less X4) so tests can't drift from reality.
+
+## Async model
+
+[Embassy](https://embassy.dev/) is the firmware's execution environment, via
+[`esp-rtos`](https://crates.io/crates/esp-rtos) (which replaced
+`esp-hal-embassy` for esp-hal ≥ 1.0 and provides the executor + time driver).
+
+The split is deliberate: **async at the edges, pure state machine at the
+core.** Input tasks push `InputEvent`s into an `embassy-sync` channel and the
+firmware's shell loop (`firmware/src/runner.rs::run_app`) receives, updates
+`App`, and presents frames — awaiting the panel's multi-second busy waits so
+input keeps polling during refreshes. The channel and loop live in the
+firmware crate, not ferris-core: queue depth and loop policy are firmware
+wiring, and the core stays executor- and channel-free. Long-running work that
+comes later (EPUB section layout, Wi-Fi transfers, OPDS) becomes Embassy
+tasks that communicate with the core through the same event mechanism, never
+by reaching into it.
+
+Headless tests bypass the executor entirely and drive `App` synchronously —
+determinism is the point. The emulator's interactive front-end and the
+firmware are the two places where real time exists.
+
+## Hardware facts (from the C++ firmware)
+
+| Fact | Source |
+|---|---|
+| ESP32-C3, ~380KB usable RAM, no PSRAM, 16MB flash | `crosspoint-reader/CLAUDE.md` hardware specs |
+| X4 panel: SSD1677, 800x480 (48,000-byte frame); X3 panel: UC8253, 792x528 (52,272-byte frame); single-buffer mode | freeink-sdk `BoardConfig.h` (XTEINK_X3/X4 profiles), `-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1` |
+| Buttons: ADC resistor ladder — GPIO1 (Back/Confirm/Left/Right), GPIO2 (Up/Down), power GPIO3 active-low; shared by X3/X4 | freeink-sdk `InputManager.h/.cpp`, `BoardConfig.h` |
+| UC8253 driver: OEM init, LUT banks, DTM1/DTM2 plane discipline, two-phase BUSY | freeink-sdk `Uc8253X3Driver.cpp`, `Uc8253X3Luts.h`, `EpdBus.cpp` |
+| Portrait 480x800 logical default, 4 orientations | `lib/GfxRenderer/GfxRenderer.h:34-37` |
+| 7 physical buttons (Back/Confirm/Left/Right/Up/Down/Power) | `lib/hal/HalGPIO.h:94-100` |
+| X3 detection = probe for BQ27220 + RTC + IMU, cached in NVS | `lib/hal/HalGPIO.cpp` (`NVS_KEY_DEV_*`, probe scores) |
+| X3 panel: dedicated mode, ~770ms initial full syncs, HALF-refresh preconditioning | `lib/hal/HalDisplay.h/.cpp` |
+| Refresh modes incl. HALF fallback semantics | `lib/hal/HalDisplay.cpp` |
+
+Timing values in `DeviceProfile` other than the X3 770ms figure are
+placeholders to calibrate against hardware.
+
+## The emulator
+
+`crates/ferris-emulator` is a **harness around the real application**, not a
+simulation of it.
+
+- `EmulatedPanel` implements `EinkPanel`, records every pushed frame with its
+  refresh mode, and accounts emulated display-busy time from per-profile
+  timings — so tests can assert refresh *economics* ("menu moves must not
+  full-flash"), not just final screens.
+- `Emulator` exposes ergonomic test verbs: `press`, `long_press`, `tilt`
+  (capability-checked), `finish_boot`, `activity()`, `pixel()`,
+  `ink_coverage()`, `save_png()`.
+- Every test can snapshot the screen to `target/tmp/ui-snapshots/*.png` for
+  human review.
+- The `ferris-emulator` binary serves the device to a browser (std-only HTTP,
+  no dependencies): live screen, clickable buttons, keyboard shortcuts, tilt
+  controls on X3, and a status line (current activity, refresh count,
+  display-busy ms).
+
+### Emulator fidelity roadmap
+
+1. **Now**: geometry, refresh modes, busy-time accounting, X3/X4 capabilities.
+2. **Ghosting model**: accumulate residue on partial refreshes, clear on full —
+   lets tests assert the refresh policy keeps screens clean.
+3. **Grayscale**: the C++ firmware does chunked grayscale with temporary
+   buffers (`GfxRenderer.cpp` storeBwBuffer/restoreBwBuffer); model the same
+   constraint.
+4. **SD card**: mount a host directory (or disk image) as the storage trait,
+   enabling library/EPUB flows end-to-end in tests.
+5. **Timing/watchdog**: optional simulated clock to test debounced saves,
+   auto page turn, sleep timers.
+6. **Memory budget**: track peak emulated heap of core allocations against the
+   ~380KB ceiling as a regression signal (indicative, not exact).
+
+## Feature roadmap (informed by the C++ codebase)
+
+Each phase lands with emulator tests first; hardware bring-up can lag behind
+without blocking UI work. The CrossPoint feature set is the reference for
+scope, not a checklist to replicate one-to-one.
+
+1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
+   X3/X4 profiles, flow-test harness, firmware shell.
+2. **Input & settings** — long-press semantics, `MappedInputManager`-style
+   logical remapping, settings store (NVS on device, file/memory in
+   emulator). (ADC-ladder press input: ✅ landed with the driver.)
+3. **Storage & library** — storage trait (SD/SPI on device, host FS in
+   emulator), file browser, recent books; `.crosspoint/`-style cache layout.
+   Trigger for splitting a `Board` bring-up struct out of firmware
+   `main.rs`: the SD card shares the display's MISO (GPIO7).
+4. **Text rendering** — font engine (the C++ EpdFont format or embedded
+   fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
+   a shared list-menu widget: the second list screen (Library/Settings).
+5. **Reader engine** — TXT first (simplest, mirrors `TxtReaderActivity`),
+   then EPUB: zip + XML streaming parse, section layout cache, pagination,
+   progress persistence. This is the largest phase; the C++
+   `lib/Epub` is the reference.
+6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
+   banks, DTM plane discipline, busy-timeout errors); grayscale banks and
+   the windowed preconditioning path remain. Trigger for extracting a
+   shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
+7. **Device services** — battery (BQ27220 readout: ✅ logged at boot; UI
+   pending), sleep/wake (pair with the `deep_sleep -> SleepingPanel`
+   typestate), RTC, IMU tilt input.
+8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
+   OPDS. Scope-gate as the C++ project does: reading experience first.
+
+## Memory discipline (carried over from CrossPoint)
+
+The 380KB ceiling still rules. Rust helps (ownership, no hidden exceptions)
+but the same habits apply:
+
+- One framebuffer allocation for the app's lifetime; buffers allocated on
+  activity enter, freed on exit (RAII does the freeing).
+- `heapless` / fixed buffers in hot paths; `alloc` reserved for
+  activity-lifetime objects. No `format!` in render loops.
+- Watch generic bloat: prefer concrete types and small trait objects over
+  wide monomorphization (the C++ guide's `std::function` warning translates
+  to "don't spray `impl Fn` closures through library code").
+- Fallible allocation strategy for large buffers to be defined when the EPUB
+  engine lands (Rust's `try_reserve` replaces `makeUniqueNoThrow`).

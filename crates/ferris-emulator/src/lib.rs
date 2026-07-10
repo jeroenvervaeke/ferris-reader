@@ -1,0 +1,202 @@
+//! Xteink X3/X4 emulator.
+//!
+//! Runs the real `ferris-core` application against emulated peripherals:
+//! an [`EmulatedPanel`] that records every frame and refresh, and a device
+//! profile that models what actually differs between the X3 and the X4.
+//!
+//! Two modes:
+//! - **Headless** ([`Emulator`]): synchronous, deterministic; drives `App`
+//!   directly for UI-flow tests. No window, no clock, no flakiness.
+//! - **Interactive** (`ferris-emulator` binary): serves the screen and
+//!   buttons to a browser so a human can click through the UI.
+
+mod panel;
+mod profile;
+mod snapshot;
+
+use std::fmt;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use ferris_core::activity::{Ctx, Event};
+use ferris_core::{App, FrameBuffer, Rotation};
+use ferris_hal::{Button, EinkPanel, InputEvent, RefreshMode, TiltDirection};
+
+pub use panel::{EmulatedPanel, RecordedFrame};
+pub use profile::{DeviceProfile, RefreshTimings};
+
+/// Errors the emulator can report. The emulator is strict about device
+/// capabilities: injecting a tilt on an IMU-less X4 is a test bug, not a
+/// no-op.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmulatorError {
+    /// The device profile has no IMU (X4) so tilt input cannot exist.
+    NoImu,
+}
+
+impl fmt::Display for EmulatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EmulatorError::NoImu => write!(f, "device profile has no IMU; tilt input impossible"),
+        }
+    }
+}
+
+impl std::error::Error for EmulatorError {}
+
+/// The screen as the reader sees it: logical (rotation-applied) grayscale
+/// pixels, 0 = black ink, 255 = white paper, row-major.
+pub struct GrayFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl GrayFrame {
+    /// Encode as an 8-bit grayscale PNG (shared by snapshots and the web
+    /// front-end).
+    #[must_use]
+    pub fn to_png(&self) -> Vec<u8> {
+        snapshot::encode_png(self)
+    }
+}
+
+/// Resolve a future that must not actually await (the emulated panel).
+/// Polling once with a no-op waker keeps the harness synchronous and
+/// deterministic — no executor, no time.
+fn expect_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let waker = Waker::noop();
+    match fut.as_mut().poll(&mut Context::from_waker(waker)) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("EmulatedPanel::push_frame never awaits"),
+    }
+}
+
+/// Deterministic harness around the real application core.
+pub struct Emulator {
+    profile: DeviceProfile,
+    app: App,
+    fb: FrameBuffer,
+    panel: EmulatedPanel,
+}
+
+impl Emulator {
+    pub fn new(profile: DeviceProfile) -> Self {
+        let panel = EmulatedPanel::new(profile);
+        let mut emu = Self {
+            profile,
+            app: App::new(Ctx {
+                model: profile.model,
+            }),
+            // The buffer takes its geometry from the panel, so the pair
+            // cannot disagree about dimensions.
+            fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
+            panel,
+        };
+        // Paint the boot splash, like the shell does on power-on.
+        emu.present();
+        emu
+    }
+
+    pub fn profile(&self) -> &DeviceProfile {
+        &self.profile
+    }
+
+    /// Let boot complete (the shell's splash timeout, collapsed to zero time).
+    pub fn finish_boot(&mut self) {
+        self.dispatch(Event::Tick);
+    }
+
+    /// Press and release a button.
+    pub fn press(&mut self, button: Button) {
+        self.dispatch(InputEvent::Press(button).into());
+    }
+
+    /// Long-press a button.
+    pub fn long_press(&mut self, button: Button) {
+        self.dispatch(InputEvent::LongPress(button).into());
+    }
+
+    /// Tilt gesture — only valid on IMU-equipped models (X3).
+    pub fn tilt(&mut self, direction: TiltDirection) -> Result<(), EmulatorError> {
+        if !self.profile.model.caps().imu {
+            return Err(EmulatorError::NoImu);
+        }
+        self.dispatch(InputEvent::Tilt(direction).into());
+        Ok(())
+    }
+
+    fn dispatch(&mut self, event: Event) {
+        self.app.handle_event(event);
+        self.present();
+    }
+
+    fn present(&mut self) {
+        let result = expect_ready(self.app.render_if_needed(&mut self.fb, &mut self.panel));
+        let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
+    }
+
+    /// Name of the activity currently on screen.
+    pub fn activity(&self) -> &'static str {
+        self.app.current_activity()
+    }
+
+    /// Read a pixel of the *displayed* frame in logical (portrait)
+    /// coordinates; true = black ink.
+    pub fn pixel(&self, x: u32, y: u32) -> bool {
+        self.fb.pixel(x, y)
+    }
+
+    /// Logical screen size (width, height).
+    pub fn screen_size(&self) -> (u32, u32) {
+        self.fb.size()
+    }
+
+    /// Fraction of black pixels on screen — a cheap "is something drawn"
+    /// probe for tests. Rotation-invariant, so it counts over the packed
+    /// buffer directly.
+    pub fn ink_coverage(&self) -> f32 {
+        let black: u32 = self.fb.packed().bits().iter().map(|b| b.count_ones()).sum();
+        let (w, h) = self.fb.size();
+        black as f32 / (w * h) as f32
+    }
+
+    /// All frames pushed to the panel so far, oldest first.
+    pub fn frames(&self) -> &[RecordedFrame] {
+        self.panel.frames()
+    }
+
+    /// Refresh mode of the most recent panel update.
+    pub fn last_refresh(&self) -> Option<RefreshMode> {
+        self.panel.frames().last().map(|f| f.mode)
+    }
+
+    /// Total emulated display-busy time in milliseconds, from the profile's
+    /// per-mode refresh timings.
+    pub fn display_busy_ms(&self) -> u32 {
+        self.panel.busy_ms()
+    }
+
+    /// Save the current screen as a PNG (logical orientation, 1x scale).
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        snapshot::write_png(&self.gray_frame(), path)
+    }
+
+    /// The screen as the reader sees it — for encoders and pixel diffing.
+    pub fn gray_frame(&self) -> GrayFrame {
+        let (width, height) = self.fb.size();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(if self.fb.pixel(x, y) { 0u8 } else { 255u8 });
+            }
+        }
+        GrayFrame {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
