@@ -3,13 +3,12 @@
 //! Mirrors CrossPoint's `RecentBooksActivity`: the list is pruned (files
 //! that vanished drop out) and re-saved on entry; long-press Confirm
 //! removes the selected entry. Confirm re-records the selection as most
-//! recent — the reader engine (next phase) will open it from here. Rows
-//! show the file name without extension; the selected entry's full path
-//! runs along the footer.
+//! recent and opens it in the reader. Rows show the file name without
+//! extension; the selected entry's full path runs along the footer.
 
 use ferris_hal::{Button, InputEvent, Storage};
 
-use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 use crate::recents::RecentBooks;
 use crate::ui::widgets;
@@ -46,8 +45,7 @@ impl RecentBooksActivity {
         Outcome::Stay(RenderRequest::Fast)
     }
 
-    /// Confirm: bump the selection to most-recent (the reader will open it
-    /// from here next phase).
+    /// Confirm: bump the selection to most-recent and open it in the reader.
     fn activate(&mut self, storage: &mut dyn Storage) -> Outcome {
         let Some(path) = self.recents.paths().get(self.selected) else {
             return Outcome::Stay(RenderRequest::None);
@@ -56,7 +54,7 @@ impl RecentBooksActivity {
         self.recents.record(&path);
         let _ = self.recents.save(storage);
         self.selected = 0;
-        Outcome::Stay(RenderRequest::Fast)
+        Outcome::Push(ActivityKind::Reader { path })
     }
 
     /// Long-press Confirm: remove the selected entry (CrossPoint's

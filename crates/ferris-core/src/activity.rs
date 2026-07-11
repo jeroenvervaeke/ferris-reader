@@ -5,6 +5,8 @@
 //! and answer with an [`Outcome`]. No activity ever touches hardware or
 //! time directly.
 
+use alloc::string::String;
+
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
 use crate::framebuffer::FrameBuffer;
@@ -49,7 +51,11 @@ impl From<InputEvent> for Event {
 
 /// Which activity to construct when navigating. A closed enum (rather than a
 /// dynamic registry) keeps navigation exhaustively checkable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Not `Copy`: [`ActivityKind::Reader`] carries the book path it opens, which
+/// is how navigation passes data to a constructed activity (all other
+/// variants are dataless).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityKind {
     Boot,
     Home,
@@ -63,13 +69,20 @@ pub enum ActivityKind {
     /// `ButtonRemapActivity`).
     ButtonRemap,
     About,
+    /// The TXT reader, opened on the book at this absolute path.
+    Reader {
+        path: String,
+    },
 }
 
 /// Result of handling an event: either stay (with an optional screen
 /// update), or navigate. Navigation always repaints with a full flash to
 /// clear ghosting — that policy is structural here, not something each
 /// activity re-decides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Not `Copy` because [`Outcome::Push`] can carry an owned book path (see
+/// [`ActivityKind`]); it is moved through `App::handle_event`, never copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Stay on this activity, updating the screen as requested
     /// (`Stay(RenderRequest::None)` = event consumed, nothing to redraw).

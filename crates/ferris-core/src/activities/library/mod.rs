@@ -10,9 +10,8 @@
 //!
 //! Navigation and directory reads live in [`browser::FileBrowser`]; this
 //! module only translates input into browser calls and draws its state.
-//! Opening a book records it in the recent-books list and stays on the
-//! browser — the reader engine that consumes the selection is the next
-//! roadmap phase, and this wiring is what it will hook into.
+//! Opening a book records it in the recent-books list and pushes the TXT
+//! reader on it; Back from the reader returns here.
 
 mod browser;
 
@@ -23,7 +22,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
-use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 use crate::recents::RecentBooks;
 use crate::ui::{widgets, METRICS};
@@ -45,7 +44,7 @@ impl LibraryActivity {
         }
     }
 
-    /// Confirm: descend into a directory, or record the chosen book.
+    /// Confirm: descend into a directory, or open the chosen book.
     fn open_selected(&mut self, storage: &mut dyn Storage) -> Outcome {
         match self.browser.open_selected(storage) {
             // Fast, not Full: a directory change swaps the whole list, but
@@ -53,13 +52,12 @@ impl LibraryActivity {
             // crawl. The every-N refresh streak clears any ghosting.
             Some(Opened::Directory) => Outcome::Stay(RenderRequest::Fast),
             Some(Opened::Book(path)) => {
-                // Record the pick as most-recent. The reader engine (next
-                // phase) will take the selection from here; failures are
-                // tolerated at load, nothing for this screen to show.
+                // Record the pick as most-recent (failures tolerated — nothing
+                // for this screen to show), then open it in the reader.
                 let mut recents = RecentBooks::load(storage);
                 recents.record(&path);
                 let _ = recents.save(storage);
-                Outcome::Stay(RenderRequest::None)
+                Outcome::Push(ActivityKind::Reader { path })
             }
             None => Outcome::Stay(RenderRequest::None),
         }

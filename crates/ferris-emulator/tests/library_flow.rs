@@ -42,6 +42,25 @@ fn open_library(store: MemoryStorage) -> Emulator {
     emu
 }
 
+/// Confirm on the selected book: it opens in the reader (recording recents on
+/// the way in). Back out of the reader, returning to the list unchanged, so
+/// the caller can keep navigating. Selecting a book is now a round trip
+/// through the reader rather than an in-place record.
+fn select_book(emu: &mut Emulator) {
+    emu.press(Button::Confirm);
+    assert_eq!(
+        emu.activity(),
+        "reader",
+        "selecting a book opens the reader"
+    );
+    emu.press(Button::Back);
+    assert_eq!(
+        emu.activity(),
+        "library",
+        "Back leaves the reader for the list"
+    );
+}
+
 #[test]
 fn browser_lists_dirs_first_then_files_case_insensitively() {
     // Expected visible order: [Books] (dir first), alpha.txt, Zebra.epub
@@ -53,28 +72,29 @@ fn browser_lists_dirs_first_then_files_case_insensitively() {
     let mut emu = open_library(store.clone());
     snapshot(&emu, "x4-library-root");
 
-    // Index 0 must be the directory: Confirm descends instead of recording.
+    // Index 0 must be the directory: Confirm descends instead of opening a
+    // reader.
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "library");
     assert_eq!(recents_in(&store), Vec::<String>::new());
     snapshot(&emu, "x4-library-books-dir");
 
     // Inside /Books the only row is nested.epub; selecting it records the
-    // full path.
-    emu.press(Button::Confirm);
+    // full path and opens the reader.
+    select_book(&mut emu);
     assert_eq!(recents_in(&store), ["/Books/nested.epub"]);
 
-    // Back climbs to the root and re-selects the directory we came out of
-    // (CrossPoint behavior): one Down then lands on alpha.txt.
+    // Back out of /Books to the root, re-selecting the directory we came out
+    // of (CrossPoint behavior): one Down then lands on alpha.txt.
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "library");
     emu.press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store), ["/alpha.txt", "/Books/nested.epub"]);
 
     // One more Down: Zebra.epub sorts after alpha.txt.
     emu.press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(
         recents_in(&store),
         ["/Zebra.epub", "/alpha.txt", "/Books/nested.epub"]
@@ -127,14 +147,14 @@ fn sibling_directories_open_to_their_own_contents() {
     emu.press(Button::Down); // onto [BB]
     emu.press(Button::Up); // back onto [AA]
     emu.press(Button::Confirm); // descend into /AA
-    emu.press(Button::Confirm); // apple.txt
+    select_book(&mut emu); // apple.txt -> reader -> back to /AA
     assert_eq!(recents_in(&store), ["/AA/apple.txt"]);
 
     // Back to root, over to BB, descend into it.
-    emu.press(Button::Back);
+    emu.press(Button::Back); // /AA -> root
     emu.press(Button::Down); // onto [BB]
     emu.press(Button::Confirm); // descend
-    emu.press(Button::Confirm); // banana.txt
+    select_book(&mut emu); // banana.txt -> reader -> back to /BB
     assert_eq!(recents_in(&store), ["/BB/banana.txt", "/AA/apple.txt"]);
 }
 
@@ -147,11 +167,11 @@ fn backing_out_and_re_descending_stays_correct() {
     store.seed("/Docs/two.txt", b"2");
     let mut emu = open_library(store.clone());
     emu.press(Button::Confirm); // into /Docs (only dir at root)
-    emu.press(Button::Confirm); // one.txt (sorts before two.txt)
-    emu.press(Button::Back); // back to root
+    select_book(&mut emu); // one.txt (sorts before two.txt) -> reader -> /Docs
+    emu.press(Button::Back); // /Docs -> root
     emu.press(Button::Confirm); // into /Docs again
     emu.press(Button::Down); // two.txt
-    emu.press(Button::Confirm);
+    select_book(&mut emu); // two.txt -> reader -> /Docs
     assert_eq!(recents_in(&store), ["/Docs/two.txt", "/Docs/one.txt"]);
 }
 
@@ -187,12 +207,12 @@ fn selection_wraps_and_extension_matching_ignores_case() {
 
     // Up from the first entry wraps to the last (b.txt).
     emu.press(Button::Up);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store), ["/b.txt"]);
 
     // Down wraps forward again to A.EPUB (uppercase extension included).
     emu.press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store), ["/A.EPUB", "/b.txt"]);
 }
 
@@ -208,20 +228,20 @@ fn long_press_pages_through_a_long_list() {
 
     // Long-press Down jumps to the top of page 2.
     emu.long_press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store)[0], "/book-15.txt");
 
     // Two more forward jumps: page 3 (index 30), then wrap to index 0.
     emu.long_press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store)[0], "/book-30.txt");
     emu.long_press(Button::Down);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store)[0], "/book-00.txt");
 
     // Long-press Up from page 1 wraps to the last page's start.
     emu.long_press(Button::Up);
-    emu.press(Button::Confirm);
+    select_book(&mut emu);
     assert_eq!(recents_in(&store)[0], "/book-30.txt");
 }
 
@@ -235,15 +255,15 @@ fn back_walks_up_and_long_press_back_jumps_to_root() {
     // Descend /a then /a/b ([a] and [b] are the only dirs, sorted first).
     emu.press(Button::Confirm);
     emu.press(Button::Confirm);
-    emu.press(Button::Confirm); // deep.epub
+    select_book(&mut emu); // deep.epub -> reader -> back to /a/b
     assert_eq!(recents_in(&store), ["/a/b/deep.epub"]);
 
     // Long-press Back jumps straight to the root: selecting the first
     // entry now descends into /a again (proving we're at the root), and
-    // Back-Back-Back exits to home from the root.
+    // Back exits to home from the root.
     emu.long_press(Button::Back);
     emu.press(Button::Down); // move off [a] onto top.txt
-    emu.press(Button::Confirm);
+    select_book(&mut emu); // top.txt -> reader -> back to root
     assert_eq!(recents_in(&store)[0], "/top.txt");
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
@@ -312,11 +332,13 @@ fn dir_storage_browses_and_persists_on_the_host_filesystem() {
     emu.finish_boot();
     emu.press(Button::Confirm); // Library
     emu.press(Button::Confirm); // [Novels]
-    emu.press(Button::Confirm); // war-and-peace.epub
+    emu.press(Button::Confirm); // war-and-peace.epub -> reader
+    assert_eq!(emu.activity(), "reader");
     let recents = std::fs::read_to_string(root.join("ferris/recent.txt")).expect("recents file");
     assert_eq!(recents, "/Novels/war-and-peace.epub\n");
 
     // A settings change persists into the same mounted directory.
+    emu.press(Button::Back); // reader -> /Novels
     emu.long_press(Button::Back); // library root
     emu.press(Button::Back); // home
     emu.press(Button::Down);
@@ -344,10 +366,14 @@ fn recent_books_screen_lists_selects_and_removes() {
     assert_eq!(emu.activity(), "recent-books");
     snapshot(&emu, "x4-recent-books");
 
-    // Confirm on the second row re-records it as most recent.
+    // Confirm on the second row re-records it as most recent and opens the
+    // reader; Back returns to the (re-ordered) list.
     emu.press(Button::Down);
     emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
     assert_eq!(recents_in(&store), ["/two.txt", "/one.epub"]);
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "recent-books");
 
     // Long-press Confirm removes the (now first) selected row.
     emu.long_press(Button::Confirm);
