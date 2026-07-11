@@ -1,7 +1,7 @@
 # ferris-reader
 
-ESP32-C3 e-reader for the Xteink X3/X4, an independent implementation inspired
-by CrossPoint (never call it a "port"). Two cargo workspaces:
+ESP32-C3 e-reader for the Xteink X3/X4, inspired by CrossPoint and the default
+(freeink-sdk) firmware. Two cargo workspaces:
 
 - **root** (`crates/`): `ferris-hal` (hardware traits), `ferris-core` (the
   `#![no_std]` deterministic app state machine — no clocks, threads, or
