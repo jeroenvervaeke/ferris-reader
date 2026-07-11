@@ -90,6 +90,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferris-debug"
+version = "0.1.0"
+dependencies = [
+ "ferris-core",
+ "ferris-hal",
+ "png",
+]
+
+[[package]]
 name = "ferris-emulator"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "ferris-debug"
+description = "Host CLI for the ferris-reader serial debug channel (drive the device, capture screenshots)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ferris-hal = { workspace = true }
+ferris-core = { workspace = true }
+# Same PNG encoder the emulator uses, so a captured frame renders identically.
+png = "0.18"
