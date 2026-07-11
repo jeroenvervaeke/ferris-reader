@@ -81,6 +81,17 @@ impl Storage for MemStorage {
         Ok(n)
     }
 
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if self.broken {
+            return Err(StorageError::NotAvailable);
+        }
+        let bytes = self.files.get(path).ok_or(StorageError::NotFound)?;
+        let start = (offset as usize).min(bytes.len());
+        let n = (bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         if self.broken {
             return Err(StorageError::NotAvailable);

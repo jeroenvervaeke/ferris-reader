@@ -263,8 +263,8 @@ pub struct DirEntry<'a> {
 ///
 /// Sync on purpose, like the C++ firmware's FatFS calls: individual
 /// operations are milliseconds-scale, and the input task keeps queueing
-/// events while the app loop blocks. Streaming reads (open/seek) arrive
-/// with the reader engine, which is the first consumer that needs them.
+/// events while the app loop blocks. [`read_at`](Storage::read_at) is the
+/// streaming (seek-and-read) primitive the reader engine pages books through.
 pub trait Storage {
     /// Visit every entry of the directory at `path`, in backend order
     /// (callers sort). The callback borrows each name only for the duration
@@ -279,6 +279,13 @@ pub trait Storage {
     /// read. A file longer than `buf` is truncated to `buf.len()` — callers
     /// reading self-validating blobs size `buf` for their schema.
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError>;
+
+    /// Read up to `buf.len()` bytes from `path` starting at byte `offset`.
+    /// Returns the number of bytes read; a value `< buf.len()` means the end
+    /// of the file was reached (0 when `offset` is at or past the end). This
+    /// is the streaming read the reader engine pages a book through without
+    /// ever holding it whole in RAM.
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError>;
 
     /// Create or replace the file at `path` with exactly `bytes`.
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;

@@ -130,6 +130,33 @@ impl Storage for SdStorage<'_> {
         })
     }
 
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.with_root(|root| {
+            let (dir, name) = walk_to_parent(root, path)?;
+            let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
+            let file = dir
+                .open_file_in_dir(&short, Mode::ReadOnly)
+                .map_err(map_err)?;
+            // Clamp in u64 *before* narrowing: a stale/garbled saved position
+            // past the file end — including a >4 GiB value from a torn
+            // progress write — seeks to EOF and reads 0, which the reader
+            // self-heals. Narrowing first would instead error and strand the
+            // book (the reader can't self-heal a read error). FAT32 files are
+            // <4 GiB, so the clamped value always fits a u32.
+            let want = offset.min(u64::from(file.length())) as u32;
+            file.seek_from_start(want).map_err(map_err)?;
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).map_err(map_err)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            Ok(filled)
+        })
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
