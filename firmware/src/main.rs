@@ -21,6 +21,7 @@ mod luts;
 mod panel;
 mod probe;
 mod runner;
+mod store;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -32,8 +33,8 @@ use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
 use esp_println::println;
 use ferris_core::activity::{Ctx, Event};
-use ferris_core::{App, FrameBuffer, Rotation};
-use ferris_hal::{DeviceModel, EinkPanel};
+use ferris_core::{App, FrameBuffer, Rotation, Settings};
+use ferris_hal::{DeviceModel, EinkPanel, SettingsStore, SETTINGS_MAX_BYTES};
 
 use crate::runner::EventChannel;
 
@@ -164,13 +165,29 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
+    // ---- Settings ---------------------------------------------------------
+    // Load the persisted blob from flash; anything unusable (first boot,
+    // torn write) decodes to None and we run with defaults. Saves happen in
+    // the app loop whenever an activity commits a change.
+    let mut settings_store =
+        store::FlashSettingsStore::new(esp_storage::FlashStorage::new(peripherals.FLASH));
+    let mut settings_buf = [0u8; SETTINGS_MAX_BYTES];
+    let settings = settings_store
+        .load(&mut settings_buf)
+        .and_then(|n| Settings::decode(&settings_buf[..n]))
+        .unwrap_or_default();
+    println!("[SETTINGS] loaded: {settings:?}");
+
     // ---- Application ------------------------------------------------------
     // Hardcoded X3 (this build targets the X3; capabilities derive from the
     // model in ferris-hal, cross-checked by the probe above). The buffer
     // takes its geometry from the panel, so the pair cannot disagree.
-    let app = App::new(Ctx {
-        model: DeviceModel::X3,
-    });
+    let app = App::new(
+        Ctx {
+            model: DeviceModel::X3,
+        },
+        settings,
+    );
     let mut fb = FrameBuffer::new(panel.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");
 
@@ -179,7 +196,7 @@ async fn main(spawner: Spawner) {
     // error (SPI fault or busy timeout). Bring-up policy: panic so
     // esp-backtrace prints where it died; a production build would reset
     // and re-init the panel instead.
-    match runner::run_app(app, &EVENTS, &mut fb, &mut panel).await {
+    match runner::run_app(app, &EVENTS, &mut fb, &mut panel, &mut settings_store).await {
         Ok(never) => match never {},
         Err(e) => panic!("panel error in app loop: {e:?}"),
     }

@@ -22,6 +22,10 @@
 //!   flashes full; within a screen, activities request fast/full).
 //! - [`framebuffer`] — the single per-device 1bpp buffer, rotation-aware
 //!   logical drawing, `embedded-graphics` integration.
+//! - [`settings`] — the user settings schema, the physical→logical front
+//!   button remap, and the self-validating persistence blob (a
+//!   `ferris-hal::SettingsStore` moves the bytes; shells persist when
+//!   [`app::App::take_dirty_settings`] reports a change).
 
 #![no_std]
 
@@ -30,12 +34,15 @@ extern crate alloc;
 pub mod activity;
 pub mod app;
 pub mod framebuffer;
+pub mod settings;
 
 mod activities;
+mod ui;
 
 pub use activity::{Ctx, Event};
 pub use app::App;
 pub use framebuffer::{FrameBuffer, Rotation};
+pub use settings::Settings;
 
 /// Firmware name/version shown in the UI.
 pub const FIRMWARE_NAME: &str = "ferris-reader";

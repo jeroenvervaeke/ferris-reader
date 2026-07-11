@@ -5,9 +5,9 @@ use core::fmt::Write;
 
 use embedded_graphics::pixelcolor::BinaryColor;
 
-use crate::activities::text;
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::ui::text;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]

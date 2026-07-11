@@ -127,9 +127,15 @@ scope, not a checklist to replicate one-to-one.
 
 1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
    X3/X4 profiles, flow-test harness, firmware shell.
-2. **Input & settings** — long-press semantics, `MappedInputManager`-style
-   logical remapping, settings store (NVS on device, file/memory in
-   emulator). (ADC-ladder press input: ✅ landed with the driver.)
+2. ✅ **Input & settings** — long-press semantics (host-tested
+   `InputTracker` in ferris-hal; the driver classifies the gesture once,
+   activities consume semantic `Press`/`LongPress`),
+   `MappedInputManager`-style logical remapping (physical→logical front
+   button map applied centrally in `App`), settings store (self-validating
+   blob via the `SettingsStore` trait: raw flash at the espflash `nvs`
+   partition offset on device, file/memory in the emulator), Settings
+   screen, and a refresh-frequency policy (every Nth consecutive Fast
+   update escalates to a Half scrub).
 3. **Storage & library** — storage trait (SD/SPI on device, host FS in
    emulator), file browser, recent books; `.crosspoint/`-style cache layout.
    Trigger for splitting a `Board` bring-up struct out of firmware

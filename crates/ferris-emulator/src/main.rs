@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ferris_emulator::{DeviceProfile, Emulator};
+use ferris_emulator::{DeviceProfile, Emulator, FileSettingsStore};
 use ferris_hal::{Button, TiltDirection};
 
 const BOOT_SPLASH: Duration = Duration::from_millis(800);
@@ -24,6 +24,7 @@ const BOOT_SPLASH: Duration = Duration::from_millis(800);
 fn main() {
     let mut device = DeviceProfile::x4();
     let mut port = 3456u16;
+    let mut settings_path: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -40,15 +41,32 @@ fn main() {
                     std::process::exit(2);
                 });
             }
+            "--settings" => {
+                settings_path = Some(args.next().unwrap_or_default().into());
+            }
             other => {
                 eprintln!("unknown argument '{other}'");
-                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N]");
+                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N] [--settings FILE]");
                 std::process::exit(2);
             }
         }
     }
 
-    let emulator = Arc::new(Mutex::new(Emulator::new(device)));
+    // Settings persist across emulator runs, like flash on the device.
+    let settings_path = settings_path.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "ferris-emulator-{}.settings",
+            if device.model == ferris_hal::DeviceModel::X3 {
+                "x3"
+            } else {
+                "x4"
+            }
+        ))
+    });
+    println!("settings file: {}", settings_path.display());
+    let store = Box::new(FileSettingsStore::new(settings_path));
+
+    let emulator = Arc::new(Mutex::new(Emulator::with_store(device, store)));
 
     // The shell owns time: complete the boot splash after a real delay.
     {
@@ -159,7 +177,12 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
 }
 
 fn apply_input(emu: &mut Emulator, key: &str) -> bool {
-    let button = match key {
+    // "long_<name>" injects a long-press of the same button.
+    let (name, long) = match key.strip_prefix("long_") {
+        Some(rest) => (rest, true),
+        None => (key, false),
+    };
+    let button = match name {
         "back" => Some(Button::Back),
         "confirm" => Some(Button::Confirm),
         "left" => Some(Button::Left),
@@ -170,7 +193,11 @@ fn apply_input(emu: &mut Emulator, key: &str) -> bool {
         _ => None,
     };
     if let Some(button) = button {
-        emu.press(button);
+        if long {
+            emu.long_press(button);
+        } else {
+            emu.press(button);
+        }
         return true;
     }
     match key {

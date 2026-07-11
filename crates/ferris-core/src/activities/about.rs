@@ -7,9 +7,9 @@ use core::fmt::Write;
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, InputEvent};
 
-use crate::activities::text;
-use crate::activity::{Activity, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
+use crate::ui::text;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -29,7 +29,7 @@ impl Activity for AboutActivity {
 
     fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         fb.clear_white();
-        let (w, h) = fb.size();
+        let (w, _) = fb.size();
         let center_x = (w / 2) as i32;
         let ink = BinaryColor::On;
         let body = text::body_font();
@@ -51,14 +51,14 @@ impl Activity for AboutActivity {
             let _ = write!(row, "{label}: {}", if *present { "yes" } else { "no" });
             text::draw_centered(&body, &row, center_x, 240 + i as i32 * 40, ink, fb);
         }
+    }
 
-        text::draw_centered(
-            &text::small_font(),
-            "[Back] to return",
-            center_x,
-            h as i32 - 40,
-            ink,
-            fb,
-        );
+    fn button_labels(&self) -> ButtonLabels {
+        ButtonLabels {
+            back: Some("Back"),
+            confirm: None,
+            left: None,
+            right: None,
+        }
     }
 }

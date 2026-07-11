@@ -1,0 +1,155 @@
+//! Settings screen: the closed list of user-configurable options.
+//!
+//! CrossPoint-style compact list: one line per setting, name left, current
+//! value right, thin rounded highlight on the selected row. Up/Down (and
+//! Left/Right) move the selection; Confirm acts on the row — opening the
+//! remap wizard for "Front buttons", cycling the value in place for plain
+//! enums. Values never change from mere navigation, which is what made the
+//! first design remap buttons by accident.
+
+use core::fmt::Write;
+
+use ferris_hal::{Button, InputEvent};
+
+use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::framebuffer::FrameBuffer;
+use crate::settings::{cycle, RefreshFrequency, Settings};
+use crate::ui::widgets;
+
+/// The rows of the settings list: a closed set, like the home menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    FrontButtons,
+    RefreshFrequency,
+}
+
+impl Item {
+    const ALL: [Item; 2] = [Item::FrontButtons, Item::RefreshFrequency];
+
+    fn label(self) -> &'static str {
+        match self {
+            Item::FrontButtons => "Front buttons",
+            Item::RefreshFrequency => "Full refresh",
+        }
+    }
+}
+
+/// Short per-role labels for the front-button summary value.
+fn role_short(role: Button) -> &'static str {
+    match role {
+        Button::Back => "Back",
+        Button::Confirm => "OK",
+        Button::Left => "<",
+        Button::Right => ">",
+        Button::Up | Button::Down | Button::Power => "?",
+    }
+}
+
+/// Holds its own copy of the settings while open (the app's copy is updated
+/// on every `UpdateSettings`, so the two never actually diverge — the copy
+/// just keeps `render` a pure function of activity state). Returning from
+/// the wizard re-syncs the copy through `on_settings_changed`.
+pub struct SettingsActivity {
+    settings: Settings,
+    selected: Item,
+}
+
+impl SettingsActivity {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            selected: Item::FrontButtons,
+        }
+    }
+
+    /// Called by the app when a child activity (the wizard) committed new
+    /// settings, so the summary row shows them when this screen repaints.
+    pub fn on_settings_changed(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
+
+    fn value_text(&self, item: Item) -> heapless::String<24> {
+        let mut value = heapless::String::new();
+        match item {
+            Item::FrontButtons => {
+                // The physical row read left to right.
+                for (i, role) in self.settings.front_buttons.roles().iter().enumerate() {
+                    if i > 0 {
+                        let _ = value.push(' ');
+                    }
+                    let _ = value.push_str(role_short(*role));
+                }
+            }
+            Item::RefreshFrequency => {
+                let _ = write!(value, "{}", self.settings.refresh_frequency.label());
+            }
+        }
+        value
+    }
+
+    fn select(&mut self, item: Item) -> Outcome {
+        self.selected = item;
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
+    /// Confirm on the selected row.
+    fn activate(&mut self) -> Outcome {
+        match self.selected {
+            Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
+            Item::RefreshFrequency => {
+                self.settings.refresh_frequency = cycle(
+                    &RefreshFrequency::ALL,
+                    self.settings.refresh_frequency,
+                    true,
+                );
+                Outcome::UpdateSettings(self.settings)
+            }
+        }
+    }
+}
+
+impl Activity for SettingsActivity {
+    fn name(&self) -> &'static str {
+        "settings"
+    }
+
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+        match event {
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                self.select(cycle(&Item::ALL, self.selected, true))
+            }
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                self.select(cycle(&Item::ALL, self.selected, false))
+            }
+            Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(),
+            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            _ => Outcome::Stay(RenderRequest::None),
+        }
+    }
+
+    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
+        fb.clear_white();
+        widgets::header("Settings", fb);
+        for (i, item) in Item::ALL.iter().enumerate() {
+            widgets::row(
+                i,
+                item.label(),
+                &self.value_text(*item),
+                *item == self.selected,
+                fb,
+            );
+        }
+    }
+
+    fn button_labels(&self) -> ButtonLabels {
+        ButtonLabels {
+            back: Some("Back"),
+            confirm: Some(match self.selected {
+                Item::FrontButtons => "Remap",
+                Item::RefreshFrequency => "Change",
+            }),
+            left: Some("Up"),
+            right: Some("Down"),
+        }
+    }
+}

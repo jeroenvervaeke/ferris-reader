@@ -8,11 +8,12 @@ File map:
 | File | Owns |
 |---|---|
 | `main.rs` | bring-up + wiring: RTOS/heap, buses, pins, task spawns, app loop policy |
-| `runner.rs` | the event channel + receive/update/present loop |
+| `runner.rs` | the event channel + receive/update/present/persist loop |
 | `panel.rs` | UC8253 driver (init, LUT/CDI selection, DTM planes, busy waits) |
 | `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
-| `input.rs` | ADC-ladder buttons: band tables, debounce, press edges |
+| `input.rs` | ADC-ladder buttons: band tables + sampling (gesture logic lives in ferris-hal `InputTracker`) |
 | `probe.rs` | X3 I2C fingerprint (BQ27220/DS3231/QMI8658) + battery readout |
+| `store.rs` | settings persistence: raw flash blob at the espflash `nvs` partition offset |
 | `hw.rs` | pin/register constants (pins are documentation; I2C constants are consumed) |
 
 ```bash
@@ -39,16 +40,27 @@ What it does on real hardware:
   Back/Confirm/Left/Right on GPIO1, Up/Down on GPIO2 (11dB, band tables from
   the SDK), power on GPIO3 active-low; 5ms debounce at a 15ms poll. The
   input task keeps polling *during* refreshes because the panel driver
-  awaits Embassy timers instead of blocking.
+  awaits Embassy timers instead of blocking. Debounce + press/long-press
+  classification live in ferris-hal's host-tested `InputTracker`: a tap
+  emits `Press` on release, a 500ms hold emits `LongPress` while still held.
+- **Settings** persisted as a self-validating blob (magic/version/CRC) in
+  raw flash at 0x9000 — the `nvs` partition of espflash's default partition
+  table, which nothing else uses in this firmware. Loaded at boot (corrupt
+  or erased → defaults), written by the app loop only when a setting
+  actually changes. The Settings screen (front button layout, full-refresh
+  frequency) is reachable from the home menu.
 - **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz, semantics from CrossPoint
   `HalGPIO.cpp`): BQ27220 / DS3231 / QMI8658 signatures logged at boot,
   battery %/mV/mA readout.
 
 Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
 pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
-then `[PANEL] wait complete: X3_DRF (...)` lines as the boot splash and home
-menu draw, and `[INPUT] press: <Button>` per key press. Buttons navigate the
-menu; Up from the top wraps to About.
+then `[SETTINGS] loaded: Settings { .. }`, then `[PANEL] wait complete:
+X3_DRF (...)` lines as the boot splash and home menu draw, and
+`[INPUT] Press(<Button>)` / `[INPUT] LongPress(<Button>)` per gesture.
+Buttons navigate the menu; Up from the top wraps to About; the Settings
+screen edits are followed by a `[SETTINGS] saved 7 bytes` line and survive
+a power cycle.
 
 Bring-up note (verified on two X3 units): the ADC ladder is only readable
 with `AdcCalBasic` calibration enabled. Without it the SAR runs with
@@ -56,8 +68,7 @@ init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
 tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
 rail — they look electrically dead.
 
-Not ported yet: IMU tilt input, long-press semantics, grayscale, deep sleep
-wiring, SD card.
+Not ported yet: IMU tilt input, grayscale, deep sleep wiring, SD card.
 
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
 (clean screen, no ghosting), I2C probe 3/3, battery readout, and all seven
