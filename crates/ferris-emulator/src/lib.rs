@@ -168,11 +168,7 @@ impl Emulator {
     }
 
     fn present(&mut self) {
-        let result = expect_ready(self.app.render_if_needed(
-            &mut self.fb,
-            &mut self.panel,
-            &mut *self.storage,
-        ));
+        let result = expect_ready(self.app.render_if_needed(&mut self.fb, &mut self.panel));
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 

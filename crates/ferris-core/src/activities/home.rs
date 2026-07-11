@@ -1,17 +1,15 @@
 //! Home menu: entry point after boot. Mirrors the role of the C++
 //! `HomeActivity`.
 
-use embedded_graphics::mono_font::ascii::FONT_10X20;
-use embedded_graphics::mono_font::MonoTextStyle;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+
 use embedded_graphics::pixelcolor::BinaryColor;
-use embedded_graphics::prelude::*;
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::{Button, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
-use crate::ui::{text, METRICS};
+use crate::render::{Align, Element, Font, RenderCtx};
+use crate::ui::METRICS;
 use crate::FIRMWARE_NAME;
 
 /// The home menu's entries: a closed set, so labels, navigation targets,
@@ -125,58 +123,62 @@ impl Activity for HomeActivity {
         }
     }
 
-    // Menu rows deliberately keep the compact 10x20 mono font (the larger
-    // u8g2 sizes are for reading surfaces like About) — verified comfortable
-    // on the device.
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        let (w, h) = fb.size();
+    /// Menu rows deliberately keep the compact 10x20 mono font (the larger
+    /// u8g2 sizes are for reading surfaces like About) — verified comfortable
+    /// on the device.
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        const ROW_HEIGHT: i32 = 48;
+        const TOP: i32 = 130;
+        let w = ctx.dimensions.width;
+        let h = ctx.dimensions.height;
         let center_x = (w / 2) as i32;
-        let item_style = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
-        let inverted_style = MonoTextStyle::new(&FONT_10X20, BinaryColor::Off);
 
-        text::draw_centered(
-            &text::title_font(),
-            FIRMWARE_NAME,
-            center_x,
-            50,
-            BinaryColor::On,
-            fb,
-        );
+        let mut elements = alloc::vec![Element::Text {
+            text: Cow::Borrowed(FIRMWARE_NAME),
+            font: Font::Title,
+            align: Align::Center,
+            x: center_x,
+            y: 50,
+            color: BinaryColor::On,
+        },];
 
-        let row_height: i32 = 48;
-        let top: i32 = 130;
         for (i, item) in MenuItem::ALL.iter().enumerate() {
-            let y = top + i as i32 * row_height;
-            let style = if *item == self.selected {
-                let _ = Rectangle::new(
-                    Point::new(20, y - 30),
-                    Size::new(w - 40, row_height as u32 - 6),
-                )
-                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-                .draw(fb);
-                inverted_style
-            } else {
-                item_style
-            };
-            let _ = Text::with_alignment(
-                item.label(),
-                Point::new(center_x, y),
-                style,
-                Alignment::Center,
-            )
-            .draw(fb);
+            let y = TOP + i as i32 * ROW_HEIGHT;
+            let selected = *item == self.selected;
+            if selected {
+                // Highlight bar; the label below draws inverted over it.
+                elements.push(Element::Fill {
+                    x: 20,
+                    y: y - 30,
+                    w: w - 40,
+                    h: ROW_HEIGHT as u32 - 6,
+                });
+            }
+            elements.push(Element::Text {
+                text: Cow::Borrowed(item.label()),
+                font: Font::Mono,
+                align: Align::Center,
+                x: center_x,
+                y,
+                color: if selected {
+                    BinaryColor::Off
+                } else {
+                    BinaryColor::On
+                },
+            });
         }
 
         // Device line sits above the button-sheet strip.
-        text::draw_centered(
-            &text::small_font(),
-            ctx.model.name(),
-            center_x,
-            h as i32 - METRICS.sheet_height as i32 - 16,
-            BinaryColor::On,
-            fb,
-        );
+        elements.push(Element::Text {
+            text: Cow::Borrowed(ctx.model.name()),
+            font: Font::Small,
+            align: Align::Center,
+            x: center_x,
+            y: h as i32 - METRICS.sheet_height as i32 - 16,
+            color: BinaryColor::On,
+        });
+
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -188,5 +190,90 @@ impl Activity for HomeActivity {
             left: Some("Up"),
             right: Some("Down"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::Dimensions;
+    use ferris_hal::DeviceModel;
+
+    fn ctx() -> RenderCtx {
+        RenderCtx {
+            model: DeviceModel::X4,
+            dimensions: Dimensions {
+                width: 480,
+                height: 800,
+            },
+        }
+    }
+
+    /// Labels drawn in inverted ink — i.e. on top of a highlight bar.
+    fn inverted_labels<'a>(elements: &'a [Element<'a>]) -> Vec<&'a str> {
+        elements
+            .iter()
+            .filter_map(|c| match c {
+                Element::Text {
+                    text,
+                    color: BinaryColor::Off,
+                    ..
+                } => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fill_y(elements: &[Element]) -> Option<i32> {
+        elements.iter().find_map(|c| match c {
+            Element::Fill { y, .. } => Some(*y),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn scene_opens_with_the_title() {
+        let home = HomeActivity {
+            selected: MenuItem::Library,
+        };
+        let elements = home.scene(ctx());
+        assert!(
+            matches!(
+                elements.first(),
+                Some(Element::Text { text, font: Font::Title, .. }) if text.as_ref() == FIRMWARE_NAME
+            ),
+            "first element is the firmware-name title"
+        );
+    }
+
+    #[test]
+    fn exactly_the_selected_row_is_highlighted_and_inverted() {
+        for selected in MenuItem::ALL {
+            let home = HomeActivity { selected };
+            let elements = home.scene(ctx());
+            assert_eq!(
+                inverted_labels(&elements),
+                [selected.label()],
+                "only the selected row draws inverted"
+            );
+            let fills = elements
+                .iter()
+                .filter(|c| matches!(c, Element::Fill { .. }))
+                .count();
+            assert_eq!(fills, 1, "exactly one highlight bar");
+        }
+    }
+
+    #[test]
+    fn highlight_drops_one_row_for_the_next_item() {
+        let first = HomeActivity {
+            selected: MenuItem::Library,
+        };
+        let second = HomeActivity {
+            selected: MenuItem::Library.next(),
+        };
+        let here = fill_y(&first.scene(ctx())).expect("a highlight");
+        let next = fill_y(&second.scene(ctx())).expect("a highlight");
+        assert_eq!(next - here, 48, "next item's highlight is one row lower");
     }
 }

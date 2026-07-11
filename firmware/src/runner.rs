@@ -41,11 +41,11 @@ pub async fn run_app<P: EinkPanel, S: Storage>(
     storage: &mut S,
 ) -> Result<core::convert::Infallible, P::Error> {
     // Initial boot splash paint.
-    app.render_if_needed(fb, panel, storage).await?;
+    app.render_if_needed(fb, panel).await?;
     loop {
         let event = events.receive().await;
         app.handle_event(event, storage);
-        app.render_if_needed(fb, panel, storage).await?;
+        app.render_if_needed(fb, panel).await?;
         if let Some(settings) = app.take_dirty_settings() {
             match settings.save_to(storage) {
                 Ok(()) => println!("[SETTINGS] saved"),

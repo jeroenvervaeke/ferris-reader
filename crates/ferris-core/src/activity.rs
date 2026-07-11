@@ -6,10 +6,11 @@
 //! time directly.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
-use crate::framebuffer::FrameBuffer;
+use crate::render::{Element, RenderCtx};
 use crate::settings::Settings;
 
 /// Per-event context handed to an activity: immutable device facts plus the
@@ -159,11 +160,14 @@ pub trait Activity {
     /// screens that browse or persist there — most screens ignore it.
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
-    /// Draw the full screen into the framebuffer. Must be a pure function of
-    /// the activity's current state — read `ctx.model`, never `ctx.storage`.
-    /// The app draws the button-sheet chrome afterwards; keep the bottom
-    /// `ui::METRICS.sheet_height` pixels clear.
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer);
+    /// Build the full screen as an ordered list of layout [`Element`]s. A pure
+    /// function of the activity's current state and the render context `ctx`
+    /// (device model + logical screen size) — no framebuffer, no storage — so a
+    /// screen's layout logic is testable data ([`crate::render`]). The
+    /// framebuffer is cleared before the elements draw, so a scene never emits
+    /// a clear. The app appends the button-sheet chrome afterwards; keep the
+    /// bottom `ui::METRICS.sheet_height` pixels clear.
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>>;
 
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {

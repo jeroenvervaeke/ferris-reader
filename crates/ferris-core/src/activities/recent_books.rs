@@ -6,11 +6,14 @@
 //! recent and opens it in the reader. Rows show the file name without
 //! extension; the selected entry's full path runs along the footer.
 
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
 use crate::recents::RecentBooks;
+use crate::render::{Element, RenderCtx};
 use crate::ui::widgets;
 
 pub struct RecentBooksActivity {
@@ -94,20 +97,29 @@ impl Activity for RecentBooksActivity {
         }
     }
 
-    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        widgets::header("Recent Books", fb);
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
+        let mut elements = Vec::new();
+        widgets::header(&mut elements, "Recent Books", w);
         if self.recents.paths().is_empty() {
-            widgets::note_below_rows("No recent books", 0, fb);
-            return;
+            widgets::note_below_rows(&mut elements, "No recent books", 0, w);
+            return elements;
         }
         for (i, path) in self.recents.paths().iter().enumerate() {
-            widgets::row(i, display_name(path), "", i == self.selected, fb);
+            widgets::row(
+                &mut elements,
+                i,
+                Cow::Borrowed(display_name(path)),
+                "",
+                i == self.selected,
+                w,
+            );
         }
         // The selected entry's full path as the footer, like the browser.
         if let Some(path) = self.recents.paths().get(self.selected) {
-            widgets::path_footer(path, fb);
+            widgets::path_footer(&mut elements, path, ctx.dimensions);
         }
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {

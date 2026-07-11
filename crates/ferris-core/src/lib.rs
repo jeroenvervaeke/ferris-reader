@@ -36,6 +36,7 @@ pub mod app;
 pub mod framebuffer;
 pub mod progress;
 pub mod recents;
+pub mod render;
 pub mod settings;
 
 mod activities;
