@@ -15,6 +15,10 @@
 
 extern crate alloc;
 
+// The ESP-IDF app descriptor the 2nd-stage bootloader and espflash expect
+// right after the image header (esp-hal 1.x does not emit it itself).
+esp_bootloader_esp_idf::esp_app_desc!();
+
 mod board;
 mod hw;
 mod input;
