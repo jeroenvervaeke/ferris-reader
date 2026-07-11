@@ -1,0 +1,188 @@
+//! Structured draw commands: a screen is a *list* of "draw text here, fill a
+//! rect there" instructions ([`Cmd`]) instead of a pile of direct framebuffer
+//! writes. An activity builds the list from its state; [`execute`] is the one
+//! place that turns it into pixels.
+//!
+//! Why: render logic (which row is highlighted, where the title sits) becomes
+//! plain data a unit test can assert on — no framebuffer, no pixel scraping.
+//!
+//! Zero-copy: [`Cmd::Text`] borrows its string ([`Cow`] so a truncated/owned
+//! label still fits, but the common `&'static str` case copies nothing). The
+//! list is built and executed inside one render, so it never outlives the
+//! activity state it points at.
+//!
+//! Only the commands the converted screens need exist today: rounded-fill and
+//! the button-sheet tab outline arrive when the `ui::widgets` vocabulary is
+//! converted.
+
+use alloc::borrow::Cow;
+
+use embedded_graphics::mono_font::ascii::FONT_10X20;
+use embedded_graphics::mono_font::MonoTextStyle;
+use embedded_graphics::pixelcolor::BinaryColor;
+use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
+use embedded_graphics::text::{Alignment, Text};
+
+use crate::framebuffer::FrameBuffer;
+use crate::ui::text;
+
+/// Font role, named as data so a command can carry one without holding a
+/// `FontRenderer`. Mirrors the roles in [`crate::ui::text`]; `Mono` is the
+/// compact built-in `FONT_10X20` the home menu uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Font {
+    Title,
+    Body,
+    Medium,
+    Small,
+    Mono,
+}
+
+/// Horizontal alignment of text about its anchor `x`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// One structured draw instruction, in logical (rotation-aware) pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd<'a> {
+    /// Clear the whole screen to white paper.
+    Clear,
+    /// Filled black rectangle (highlights, rules).
+    Fill { x: i32, y: i32, w: u32, h: u32 },
+    /// Text anchored at `(x, y)`. For the u8g2 roles `y` is the vertical
+    /// *center*; for [`Font::Mono`] it is the text baseline (matching how
+    /// `embedded_graphics` and `u8g2-fonts` respectively anchor) — the same
+    /// meaning the direct draw helpers already gave each.
+    Text {
+        text: Cow<'a, str>,
+        font: Font,
+        align: Align,
+        x: i32,
+        y: i32,
+        color: BinaryColor,
+    },
+}
+
+/// Draw a command list into the framebuffer, in order. The single bridge from
+/// structured commands to pixels — everything else stays testable data.
+pub fn execute(cmds: &[Cmd<'_>], fb: &mut FrameBuffer) {
+    for cmd in cmds {
+        match cmd {
+            Cmd::Clear => fb.clear_white(),
+            Cmd::Fill { x, y, w, h } => {
+                let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
+                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                    .draw(fb);
+            }
+            Cmd::Text {
+                text,
+                font,
+                align,
+                x,
+                y,
+                color,
+            } => draw_text(fb, text, *font, *align, *x, *y, *color),
+        }
+    }
+}
+
+fn draw_text(
+    fb: &mut FrameBuffer,
+    text: &str,
+    font: Font,
+    align: Align,
+    x: i32,
+    y: i32,
+    color: BinaryColor,
+) {
+    if font == Font::Mono {
+        let style = MonoTextStyle::new(&FONT_10X20, color);
+        let _ = Text::with_alignment(text, Point::new(x, y), style, mono_align(align)).draw(fb);
+        return;
+    }
+    let renderer = match font {
+        Font::Title => text::title_font(),
+        Font::Body => text::body_font(),
+        Font::Medium => text::medium_font(),
+        Font::Small => text::small_font(),
+        Font::Mono => unreachable!("handled above"),
+    };
+    match align {
+        Align::Left => text::draw_left(&renderer, text, x, y, color, fb),
+        Align::Center => text::draw_centered(&renderer, text, x, y, color, fb),
+        Align::Right => text::draw_right(&renderer, text, x, y, color, fb),
+    }
+}
+
+fn mono_align(align: Align) -> Alignment {
+    match align {
+        Align::Left => Alignment::Left,
+        Align::Center => Alignment::Center,
+        Align::Right => Alignment::Right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_hal::DeviceModel;
+
+    use crate::framebuffer::Rotation;
+
+    fn black_pixels(fb: &FrameBuffer) -> u32 {
+        let (w, h) = fb.size();
+        let mut count = 0;
+        for y in 0..h {
+            for x in 0..w {
+                count += u32::from(fb.pixel(x, y));
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn clear_then_fill_inks_only_the_rectangle() {
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        // Pre-dirty a pixel outside the fill: Clear must wipe it.
+        fb.set_pixel(0, 0, true);
+        execute(
+            &[
+                Cmd::Clear,
+                Cmd::Fill {
+                    x: 10,
+                    y: 20,
+                    w: 4,
+                    h: 3,
+                },
+            ],
+            &mut fb,
+        );
+        assert!(!fb.pixel(0, 0), "Clear must wipe pre-existing ink");
+        assert!(fb.pixel(10, 20), "fill corner inked");
+        assert!(fb.pixel(13, 22), "fill far corner inked");
+        assert!(!fb.pixel(14, 20), "one past the fill stays white");
+        assert_eq!(black_pixels(&fb), 4 * 3, "exactly the rect is inked");
+    }
+
+    #[test]
+    fn text_command_inks_the_framebuffer() {
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &[Cmd::Text {
+                text: Cow::Borrowed("Hi"),
+                font: Font::Title,
+                align: Align::Left,
+                x: 20,
+                y: 40,
+                color: BinaryColor::On,
+            }],
+            &mut fb,
+        );
+        assert!(black_pixels(&fb) > 0, "glyphs put ink on the page");
+    }
+}
