@@ -29,6 +29,8 @@ esp-bootloader-esp-idf = { version = "0.5", features = ["esp32c3"] }
 embassy-executor = "0.10"
 embassy-time = "0.5"
 embassy-sync = "0.8"
+# select() in the app loop, to race the input channel against serial commands.
+embassy-futures = "0.1"
 nb = "1.1"
 
 # SD card stack: embedded-sdmmc drives the card over SPI and its FAT

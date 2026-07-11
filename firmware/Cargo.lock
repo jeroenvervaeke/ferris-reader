@@ -879,6 +879,7 @@ name = "ferris-firmware"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "embassy-futures",
  "embassy-sync 0.8.0",
  "embassy-time",
  "embedded-hal 1.0.0",

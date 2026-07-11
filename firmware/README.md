@@ -8,7 +8,7 @@ File map:
 | File | Owns |
 |---|---|
 | `main.rs` | bring-up + wiring: RTOS/heap, buses, pins, task spawns, app loop policy |
-| `runner.rs` | the event channel + receive/update/present/persist loop |
+| `runner.rs` | the event channel + receive/update/present/persist loop, plus the serial debug channel |
 | `panel.rs` | UC8253 driver (init, LUT/CDI selection, DTM planes, busy waits) |
 | `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
 | `input.rs` | ADC-ladder buttons: band tables + sampling (gesture logic lives in ferris-hal `InputTracker`) |
@@ -30,6 +30,34 @@ What it does on real hardware:
 
 - **Serial logging** over USB-Serial-JTAG (esp-println) + panic backtraces
   (esp-backtrace). `cargo run --release` gives you the live monitor.
+- **Serial debug channel** over the *same* USB-Serial-JTAG, so an agent or
+  developer can drive the device without touching the buttons. The app loop
+  reads newline-terminated commands and answers with `[...]`-prefixed lines
+  interleaved with the normal logs:
+
+  | Command | Effect |
+  |---|---|
+  | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
+  | `tilt fwd\|back` | inject an IMU tilt gesture |
+  | `scene` | dump the current screen as a structured `[SCENE]` element list |
+  | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
+  | `trace on\|off` | log a `[TRACE]` line on every render |
+
+  `espflash`'s monitor is receive-only, so use the `ferris-debug` host CLI (in
+  `crates/ferris-debug`) to send commands and decode a `shot` into a portrait
+  PNG. It talks to the CDC-ACM tty directly (via `stty`), so it needs no serial
+  crate — just the port (the X3's USB-Serial-JTAG is usually `/dev/ttyACM1`):
+
+  ```bash
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 press confirm
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 scene
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 --out screen.png shot
+  cargo run -p ferris-debug -- --port /dev/ttyACM1           # interactive REPL
+  ```
+
+  The command grammar and the scene/framebuffer serializers are the pure,
+  host-tested `ferris_core::debug` module; the firmware crate owns the wire I/O
+  and `ferris-debug` owns the host end.
 - **E-ink display** via the UC8253 driver ported from the freeink-sdk
   production driver (`Uc8253X3Driver.cpp` + `EpdBus.cpp`): verbatim OEM init
   and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST
