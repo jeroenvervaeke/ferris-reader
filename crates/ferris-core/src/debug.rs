@@ -1,0 +1,359 @@
+//! Serial debug protocol: the transport-agnostic half of the on-device debug
+//! channel. Parses a command line into a [`DebugCommand`] and serializes the
+//! two dumpable views of the device — the current scene and the framebuffer —
+//! as prefixed text lines.
+//!
+//! Everything here is pure and host-tested; the firmware shell owns the actual
+//! serial I/O (see firmware `runner.rs`), so it hands each writer a
+//! [`core::fmt::Write`] sink and streams straight to the wire without
+//! buffering a whole 52KB frame in RAM.
+//!
+//! Line framing: every response line carries a `[SCENE]` / `[SHOT]` / `[DBG]`
+//! prefix. The channel is muxed with `esp-println` log lines on the same
+//! USB-Serial-JTAG FIFO, so a host tool demuxes a dump by keeping only the
+//! lines with the matching prefix — a stray log line interleaved mid-dump
+//! can't corrupt it.
+
+use core::fmt::{self, Write};
+
+use ferris_hal::{Button, InputEvent, TiltDirection};
+
+use crate::render::Element;
+
+/// One command parsed from the serial line. The vocabulary mirrors the
+/// interactive emulator's button names (`back/confirm/left/right/up/down/
+/// power`) so one host tool speaks to both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugCommand {
+    /// Inject an input event, exactly as the ADC-ladder task would
+    /// (`press`/`long <button>`, `tilt fwd|back`). Delivered as a *physical*
+    /// press, so the app's front-button remap applies just like real input.
+    Inject(InputEvent),
+    /// Dump the current on-screen scene as structured text.
+    Scene,
+    /// Dump the current framebuffer as base64.
+    Shot,
+    /// Enable/disable per-render trace lines.
+    Trace(bool),
+}
+
+impl DebugCommand {
+    /// Parse one command line (already stripped of its trailing newline).
+    /// Case-insensitive; the `Err` is a human-readable reason echoed back to
+    /// the operator, not a domain error (this is a REPL boundary).
+    pub fn parse(line: &str) -> Result<Self, &'static str> {
+        let mut parts = line.split_whitespace();
+        let Some(verb) = parts.next() else {
+            return Err("empty command");
+        };
+        let arg = parts.next();
+        if parts.next().is_some() {
+            return Err("too many arguments");
+        }
+
+        if verb.eq_ignore_ascii_case("scene") {
+            return no_arg(arg, DebugCommand::Scene);
+        }
+        if verb.eq_ignore_ascii_case("shot") {
+            return no_arg(arg, DebugCommand::Shot);
+        }
+        if verb.eq_ignore_ascii_case("press") {
+            return Ok(DebugCommand::Inject(InputEvent::Press(parse_button(arg)?)));
+        }
+        if verb.eq_ignore_ascii_case("long") {
+            return Ok(DebugCommand::Inject(InputEvent::LongPress(parse_button(
+                arg,
+            )?)));
+        }
+        if verb.eq_ignore_ascii_case("tilt") {
+            return Ok(DebugCommand::Inject(InputEvent::Tilt(parse_tilt(arg)?)));
+        }
+        if verb.eq_ignore_ascii_case("trace") {
+            return Ok(DebugCommand::Trace(parse_on_off(arg)?));
+        }
+        Err("unknown command")
+    }
+}
+
+/// Write the scene as one prefixed line per element, bracketed by `begin`/`end`
+/// so a host tool can frame the dump. Elements print via their `Debug` form —
+/// this is a debug view for a human/agent, not a stable wire format.
+pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>]) -> fmt::Result {
+    writeln!(w, "[SCENE] begin count={}", elements.len())?;
+    for (i, element) in elements.iter().enumerate() {
+        writeln!(w, "[SCENE] {i} {element:?}")?;
+    }
+    writeln!(w, "[SCENE] end")
+}
+
+/// Write a packed 1bpp frame as base64, bracketed by a `begin` header (native
+/// geometry) and `end`. Bit set = black ink, MSB-first, row-major — i.e. the
+/// raster is already a valid PBM (`P4`) bitmap, which the host tool exploits to
+/// rebuild an image with no dependencies.
+pub fn write_shot<W: Write>(
+    w: &mut W,
+    bits: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> fmt::Result {
+    writeln!(
+        w,
+        "[SHOT] begin w={width} h={height} stride={stride} bytes={}",
+        bits.len()
+    )?;
+    // 57 is a multiple of 3, so every chunk but the last encodes without
+    // padding; the host concatenates the base64 across lines before decoding,
+    // and mid-stream `=` padding would break that. 57 bytes -> 76 base64 chars.
+    const CHUNK: usize = 57;
+    for chunk in bits.chunks(CHUNK) {
+        w.write_str("[SHOT] ")?;
+        write_base64(w, chunk)?;
+        w.write_str("\n")?;
+    }
+    writeln!(w, "[SHOT] end")
+}
+
+fn no_arg(arg: Option<&str>, cmd: DebugCommand) -> Result<DebugCommand, &'static str> {
+    if arg.is_some() {
+        Err("command takes no argument")
+    } else {
+        Ok(cmd)
+    }
+}
+
+fn parse_button(arg: Option<&str>) -> Result<Button, &'static str> {
+    let Some(name) = arg else {
+        return Err("missing button name");
+    };
+    Button::ALL
+        .into_iter()
+        .find(|&b| name.eq_ignore_ascii_case(button_name(b)))
+        .ok_or("unknown button")
+}
+
+fn parse_tilt(arg: Option<&str>) -> Result<TiltDirection, &'static str> {
+    match arg {
+        Some(a) if a.eq_ignore_ascii_case("fwd") || a.eq_ignore_ascii_case("forward") => {
+            Ok(TiltDirection::Forward)
+        }
+        Some(a) if a.eq_ignore_ascii_case("back") || a.eq_ignore_ascii_case("backward") => {
+            Ok(TiltDirection::Backward)
+        }
+        Some(_) => Err("tilt direction must be fwd or back"),
+        None => Err("missing tilt direction"),
+    }
+}
+
+fn parse_on_off(arg: Option<&str>) -> Result<bool, &'static str> {
+    match arg {
+        Some(a) if a.eq_ignore_ascii_case("on") => Ok(true),
+        Some(a) if a.eq_ignore_ascii_case("off") => Ok(false),
+        Some(_) => Err("trace argument must be on or off"),
+        None => Err("missing on/off"),
+    }
+}
+
+fn button_name(button: Button) -> &'static str {
+    match button {
+        Button::Back => "back",
+        Button::Confirm => "confirm",
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Up => "up",
+        Button::Down => "down",
+        Button::Power => "power",
+    }
+}
+
+fn write_base64<W: Write>(w: &mut W, bytes: &[u8]) -> fmt::Result {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let symbol = |six: u32| ALPHABET[(six & 0x3f) as usize] as char;
+
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        w.write_char(symbol(n >> 18))?;
+        w.write_char(symbol(n >> 12))?;
+        w.write_char(symbol(n >> 6))?;
+        w.write_char(symbol(n))?;
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            w.write_char(symbol(n >> 18))?;
+            w.write_char(symbol(n >> 12))?;
+            w.write_str("==")?;
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            w.write_char(symbol(n >> 18))?;
+            w.write_char(symbol(n >> 12))?;
+            w.write_char(symbol(n >> 6))?;
+            w.write_str("=")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::borrow::Cow;
+    use alloc::string::String;
+
+    use embedded_graphics::pixelcolor::BinaryColor;
+
+    use crate::render::{Align, Font};
+
+    #[test]
+    fn parses_press_for_each_button() {
+        assert_eq!(
+            DebugCommand::parse("press confirm"),
+            Ok(DebugCommand::Inject(InputEvent::Press(Button::Confirm)))
+        );
+        assert_eq!(
+            DebugCommand::parse("press power"),
+            Ok(DebugCommand::Inject(InputEvent::Press(Button::Power)))
+        );
+    }
+
+    #[test]
+    fn parses_long_press() {
+        assert_eq!(
+            DebugCommand::parse("long back"),
+            Ok(DebugCommand::Inject(InputEvent::LongPress(Button::Back)))
+        );
+    }
+
+    #[test]
+    fn parses_tilt_directions_and_aliases() {
+        for word in ["fwd", "forward", "FORWARD"] {
+            assert_eq!(
+                DebugCommand::parse(&alloc::format!("tilt {word}")),
+                Ok(DebugCommand::Inject(InputEvent::Tilt(
+                    TiltDirection::Forward
+                )))
+            );
+        }
+        assert_eq!(
+            DebugCommand::parse("tilt back"),
+            Ok(DebugCommand::Inject(InputEvent::Tilt(
+                TiltDirection::Backward
+            )))
+        );
+    }
+
+    #[test]
+    fn parses_scene_and_shot_with_no_argument() {
+        assert_eq!(DebugCommand::parse("scene"), Ok(DebugCommand::Scene));
+        assert_eq!(DebugCommand::parse("SHOT"), Ok(DebugCommand::Shot));
+    }
+
+    #[test]
+    fn parses_trace_toggle() {
+        assert_eq!(
+            DebugCommand::parse("trace on"),
+            Ok(DebugCommand::Trace(true))
+        );
+        assert_eq!(
+            DebugCommand::parse("trace off"),
+            Ok(DebugCommand::Trace(false))
+        );
+    }
+
+    #[test]
+    fn verb_matching_is_case_insensitive() {
+        assert_eq!(
+            DebugCommand::parse("PRESS Left"),
+            Ok(DebugCommand::Inject(InputEvent::Press(Button::Left)))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_verb() {
+        assert_eq!(DebugCommand::parse("frobnicate"), Err("unknown command"));
+    }
+
+    #[test]
+    fn rejects_unknown_button() {
+        assert_eq!(DebugCommand::parse("press middle"), Err("unknown button"));
+    }
+
+    #[test]
+    fn rejects_missing_button() {
+        assert_eq!(DebugCommand::parse("press"), Err("missing button name"));
+    }
+
+    #[test]
+    fn rejects_trailing_junk() {
+        assert_eq!(
+            DebugCommand::parse("scene now"),
+            Err("command takes no argument")
+        );
+        assert_eq!(
+            DebugCommand::parse("press left right"),
+            Err("too many arguments")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_line() {
+        assert_eq!(DebugCommand::parse("   "), Err("empty command"));
+    }
+
+    #[test]
+    fn write_scene_brackets_each_element() {
+        let elements = [
+            Element::Fill {
+                x: 0,
+                y: 1,
+                w: 2,
+                h: 3,
+            },
+            Element::Text {
+                text: Cow::Borrowed("Hi"),
+                font: Font::Title,
+                align: Align::Left,
+                x: 4,
+                y: 5,
+                color: BinaryColor::On,
+            },
+        ];
+        let mut out = String::new();
+        write_scene(&mut out, &elements).unwrap();
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("[SCENE] begin count=2"));
+        assert!(lines.next().unwrap().starts_with("[SCENE] 0 Fill"));
+        assert!(lines.next().unwrap().starts_with("[SCENE] 1 Text"));
+        assert_eq!(lines.next(), Some("[SCENE] end"));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn base64_matches_rfc_vectors() {
+        // The classic RFC 4648 examples, covering all three padding cases.
+        for (input, expected) in [
+            (&b"Man"[..], "TWFu"),
+            (&b"Ma"[..], "TWE="),
+            (&b"M"[..], "TQ=="),
+            (&b""[..], ""),
+        ] {
+            let mut out = String::new();
+            write_base64(&mut out, input).unwrap();
+            assert_eq!(out, expected, "base64 of {input:?}");
+        }
+    }
+
+    #[test]
+    fn write_shot_frames_the_payload() {
+        let bits = b"Man"; // -> TWFu, no padding
+        let mut out = String::new();
+        write_shot(&mut out, bits, 8, 3, 1).unwrap();
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("[SHOT] begin w=8 h=3 stride=1 bytes=3"));
+        assert_eq!(lines.next(), Some("[SHOT] TWFu"));
+        assert_eq!(lines.next(), Some("[SHOT] end"));
+    }
+}
