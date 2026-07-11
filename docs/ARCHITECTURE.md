@@ -1,10 +1,9 @@
 # ferris-reader architecture
 
 Rust firmware for the Xteink X4/X3 e-readers, designed emulator-first so
-full UI flows are testable in CI. Heavily inspired by the CrossPoint C++
-firmware — hardware facts, driver sequences, and refresh-policy lessons are
-sourced from it and the freeink-sdk (cited at point of use) — but this is an
-independent implementation, not a port.
+full UI flows are testable in CI. Inspired by the CrossPoint C++ firmware and
+the default freeink-sdk firmware — hardware facts, driver sequences, and
+refresh-policy lessons are sourced from them (cited at point of use).
 
 ## Layering
 

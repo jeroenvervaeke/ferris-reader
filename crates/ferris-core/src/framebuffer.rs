@@ -47,6 +47,20 @@ impl FrameBuffer {
         }
     }
 
+    /// Wrap already-packed native-orientation bits — e.g. a framebuffer
+    /// captured off a device over the serial debug channel — so their logical
+    /// pixels can be read back through [`Self::pixel`] under the given
+    /// rotation. Returns `None` unless `bits` is exactly
+    /// [`PanelGeometry::frame_bytes`] long.
+    #[must_use]
+    pub fn from_packed(geometry: PanelGeometry, rotation: Rotation, bits: Vec<u8>) -> Option<Self> {
+        (bits.len() == geometry.frame_bytes()).then_some(Self {
+            bits,
+            geometry,
+            rotation,
+        })
+    }
+
     pub fn geometry(&self) -> PanelGeometry {
         self.geometry
     }
@@ -199,6 +213,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn from_packed_rejects_wrong_length_and_roundtrips_logical_pixels() {
+        let geometry = DeviceModel::X3.geometry();
+        assert!(FrameBuffer::from_packed(geometry, Rotation::Portrait, vec![0; 3]).is_none());
+
+        let mut fb = FrameBuffer::new(geometry, Rotation::Portrait);
+        fb.set_pixel(5, 9, true);
+        let bits = fb.packed().bits().to_vec();
+        let restored = FrameBuffer::from_packed(geometry, Rotation::Portrait, bits)
+            .expect("exact frame_bytes length");
+        assert_eq!(restored.size(), fb.size());
+        assert!(restored.pixel(5, 9), "captured ink survives the round-trip");
+        assert!(!restored.pixel(6, 9), "neighbour stays white");
     }
 
     #[test]

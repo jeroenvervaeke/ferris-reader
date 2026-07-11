@@ -214,6 +214,22 @@ impl App {
         self.pending.is_some()
     }
 
+    /// The current on-screen scene as structured [`Element`]s — the activity's
+    /// own scene plus the button-sheet chrome, exactly what
+    /// [`render_if_needed`](Self::render_if_needed) paints. Lets the serial
+    /// debug channel dump the screen as data without scraping pixels. The list
+    /// carries no clear element; `execute` clears to white before drawing.
+    #[must_use]
+    pub fn scene(&self, dimensions: Dimensions) -> Vec<Element<'_>> {
+        let ctx = RenderCtx {
+            model: self.model,
+            dimensions,
+        };
+        let mut elements = self.top().scene(ctx);
+        self.append_button_sheet(&mut elements, dimensions);
+        elements
+    }
+
     /// Render the top activity and present it on the panel, if anything
     /// requested it. Returns the refresh mode used, if any; errors are the
     /// panel's transport errors.
@@ -253,12 +269,7 @@ impl App {
         // touches pixels.
         let (width, height) = fb.size();
         let dimensions = Dimensions { width, height };
-        let ctx = RenderCtx {
-            model: self.model,
-            dimensions,
-        };
-        let mut elements = self.top().scene(ctx);
-        self.append_button_sheet(&mut elements, dimensions);
+        let elements = self.scene(dimensions);
         execute(&elements, fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))

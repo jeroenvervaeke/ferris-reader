@@ -1,15 +1,30 @@
-//! The async shell around [`App`]: event channel + main loop.
+//! The async shell around [`App`]: event channel + main loop + serial debug.
 //!
 //! This lives in the firmware crate (not ferris-core) on purpose: the queue
 //! depth, mutex flavor, and loop policy are firmware wiring decisions, and
 //! keeping them here keeps ferris-core to its charter — no executors, no
 //! channels, no time. Producer tasks (input, tickers) feed the channel via
 //! `try_send`; [`run_app`] consumes it.
+//!
+//! The loop also serves a **serial debug channel** over the same
+//! USB-Serial-JTAG the logs go out on, so an agent or developer can drive the
+//! device without touching the buttons: inject presses, dump the current scene
+//! as structured data, capture the framebuffer, and toggle a per-render trace.
+//! The command grammar and the scene/framebuffer serializers are the pure,
+//! host-tested `ferris_core::debug` half; this module only owns the wire I/O.
 
+use core::fmt::{self, Write};
+
+use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Instant, Timer};
+use esp_hal::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
+use esp_hal::Blocking;
 use esp_println::println;
 use ferris_core::activity::Event;
+use ferris_core::debug::{self, DebugCommand};
+use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer};
 use ferris_hal::{EinkPanel, Storage};
 
@@ -21,7 +36,17 @@ pub const EVENT_QUEUE_DEPTH: usize = 16;
 /// and [`run_app`] (consumer).
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
 
-/// Main application loop: receive events, update state, repaint, persist.
+/// How often the loop drains the serial RX FIFO while waiting. Debug commands
+/// are typed by a human or a script, never latency-critical, so a lazy poll
+/// keeps the loop mostly parked on the input channel.
+const SERIAL_POLL: Duration = Duration::from_millis(20);
+
+/// Longest command line accepted. No command comes close; a longer line is
+/// truncated and simply fails to parse.
+const CMD_MAX: usize = 64;
+
+/// Main application loop: receive events (buttons *or* serial commands),
+/// update state, repaint, persist.
 ///
 /// Runs until the panel reports a transport error — the shell decides what
 /// recovery means (currently: log + panic with backtrace during bring-up).
@@ -33,24 +58,186 @@ pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPT
 /// Saved after the repaint so the screen responds before the ~ms-scale SD
 /// write; writes only happen on an actual value change, and a failed save
 /// (no card) is logged — the in-memory settings keep working.
-pub async fn run_app<P: EinkPanel, S: Storage>(
+pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     mut app: App,
     events: &'static EventChannel,
     fb: &mut FrameBuffer,
     panel: &mut P,
     storage: &mut S,
+    mut rx: UsbSerialJtagRx<'d, Blocking>,
+    tx: UsbSerialJtagTx<'d, Blocking>,
 ) -> Result<core::convert::Infallible, P::Error> {
+    let mut tx = DebugTx { tx, give_up: false };
+    let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
+    let mut trace = false;
+
     // Initial boot splash paint.
     app.render_if_needed(fb, panel).await?;
+    tx.begin();
+    let _ = writeln!(
+        tx,
+        "[DBG] serial debug ready: press|long <btn>, tilt fwd|back, scene, shot, trace on|off"
+    );
+    tx.flush();
     loop {
-        let event = events.receive().await;
-        app.handle_event(event, storage);
-        app.render_if_needed(fb, panel).await?;
+        // Race the button channel against a typed serial command. During a
+        // multi-second panel refresh below we are not in this select, so
+        // commands buffer in the JTAG FIFO and are drained next time around —
+        // fine at debug cadence.
+        match select(events.receive(), next_command(&mut rx, &mut line)).await {
+            Either::First(event) => app.handle_event(event, storage),
+            Either::Second(command) => {
+                tx.begin();
+                handle_command(command, &mut app, fb, &mut tx, storage, &mut trace);
+                tx.flush();
+            }
+        }
+        let rendered = app.render_if_needed(fb, panel).await?;
+        if trace {
+            if let Some(mode) = rendered {
+                tx.begin();
+                let _ = writeln!(
+                    tx,
+                    "[TRACE] rendered mode={mode:?} activity={}",
+                    app.current_activity()
+                );
+                tx.flush();
+            }
+        }
         if let Some(settings) = app.take_dirty_settings() {
             match settings.save_to(storage) {
                 Ok(()) => println!("[SETTINGS] saved"),
                 Err(e) => println!("[SETTINGS] save failed: {e:?}"),
             }
+        }
+    }
+}
+
+/// Longest we block on a full TX FIFO before concluding no host is draining it.
+/// The FIFO auto-flushes every 64 bytes and a connected host clears it within
+/// a USB frame (~1ms), so a present host never trips this; an absent one trips
+/// it once and the rest of the response is dropped cheaply (see `give_up`).
+const TX_STALL_LIMIT: Duration = Duration::from_millis(50);
+
+/// A blocking `fmt::Write` sink over the USB-Serial-JTAG TX half, for the debug
+/// channel's responses. Streaming (no buffering of the whole 52KB frame): each
+/// byte waits for FIFO space, so a `shot` (~78KB) flows out over ~1s while a
+/// host drains it. If the FIFO stalls past [`TX_STALL_LIMIT`] the host has gone
+/// away mid-response, so `give_up` short-circuits the remaining writes instead
+/// of freezing the app loop per byte. [`begin`](Self::begin) re-arms it before
+/// each response. esp-println shares this TX FIFO (it pokes the registers
+/// directly); the two interleave at line granularity and the `[...]` prefixes
+/// let a host tool demux.
+struct DebugTx<'d> {
+    tx: UsbSerialJtagTx<'d, Blocking>,
+    give_up: bool,
+}
+
+impl DebugTx<'_> {
+    /// Re-arm before a response so a previous host-gone-away doesn't suppress
+    /// this one.
+    fn begin(&mut self) {
+        self.give_up = false;
+    }
+
+    /// Push the FIFO's trailing partial packet (autoflush only fires at 64-byte
+    /// boundaries); non-blocking, so a departed host can't wedge here either.
+    fn flush(&mut self) {
+        let _ = self.tx.flush_tx_nb();
+    }
+}
+
+impl fmt::Write for DebugTx<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.give_up {
+            return Ok(());
+        }
+        for &byte in s.as_bytes() {
+            let start = Instant::now();
+            while self.tx.write_byte_nb(byte).is_err() {
+                if start.elapsed() > TX_STALL_LIMIT {
+                    self.give_up = true;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Await the next complete command line from the serial RX. Drains whatever is
+/// in the FIFO on each poll, appending to `line` until a newline completes it.
+/// `line` is owned by the caller so a half-typed command survives this future
+/// being dropped when an input event wins the [`select`].
+async fn next_command(
+    rx: &mut UsbSerialJtagRx<'_, Blocking>,
+    line: &mut heapless::Vec<u8, CMD_MAX>,
+) -> Result<DebugCommand, &'static str> {
+    loop {
+        loop {
+            match rx.read_byte() {
+                Ok(b'\n') => {
+                    let result = core::str::from_utf8(&line[..])
+                        .map_err(|_| "invalid utf-8")
+                        .and_then(DebugCommand::parse);
+                    line.clear();
+                    return result;
+                }
+                Ok(b'\r') => {}
+                // A byte past CMD_MAX is dropped; the over-long line then fails
+                // to parse, which is the right answer for junk input.
+                Ok(byte) => {
+                    let _ = line.push(byte);
+                }
+                // Empty FIFO or a transport hiccup: stop draining and park.
+                Err(_) => break,
+            }
+        }
+        Timer::after(SERIAL_POLL).await;
+    }
+}
+
+fn handle_command<S: Storage>(
+    command: Result<DebugCommand, &'static str>,
+    app: &mut App,
+    fb: &FrameBuffer,
+    tx: &mut DebugTx<'_>,
+    storage: &mut S,
+    trace: &mut bool,
+) {
+    let command = match command {
+        Ok(command) => command,
+        Err(reason) => {
+            let _ = writeln!(tx, "[DBG] error: {reason}");
+            return;
+        }
+    };
+    match command {
+        // Injected as a physical press, so the app's front-button remap runs
+        // exactly as it would for the real ADC-ladder input.
+        DebugCommand::Inject(input) => {
+            app.handle_event(Event::Input(input), storage);
+            let _ = writeln!(tx, "[DBG] injected {input:?}");
+        }
+        DebugCommand::Scene => {
+            let (width, height) = fb.size();
+            let elements = app.scene(Dimensions { width, height });
+            let _ = debug::write_scene(tx, &elements);
+        }
+        DebugCommand::Shot => {
+            let frame = fb.packed();
+            let geometry = frame.geometry();
+            let _ = debug::write_shot(
+                tx,
+                frame.bits(),
+                geometry.width,
+                geometry.height,
+                geometry.stride(),
+            );
+        }
+        DebugCommand::Trace(on) => {
+            *trace = on;
+            let _ = writeln!(tx, "[DBG] trace {}", if on { "on" } else { "off" });
         }
     }
 }

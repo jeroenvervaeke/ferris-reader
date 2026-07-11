@@ -198,6 +198,13 @@ async fn main(spawner: Spawner) {
         settings,
     );
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
+
+    // Serial debug channel: read commands from the same USB-Serial-JTAG the
+    // logs go out on. esp-println keeps writing over the shared TX FIFO (it
+    // pokes the registers directly, it does not own this handle), so owning the
+    // driver here only claims the RX side and adds our own framed responses.
+    let (debug_rx, debug_tx) =
+        esp_hal::usb_serial_jtag::UsbSerialJtag::new(peripherals.USB_DEVICE).split();
     println!("[BOOT] entering app loop");
 
     // run_app awaits the panel's busy waits, so the input task keeps
@@ -205,7 +212,17 @@ async fn main(spawner: Spawner) {
     // error (SPI fault or busy timeout). Bring-up policy: panic so
     // esp-backtrace prints where it died; a production build would reset
     // and re-init the panel instead.
-    match runner::run_app(app, &EVENTS, &mut fb, &mut board.panel, &mut board.storage).await {
+    match runner::run_app(
+        app,
+        &EVENTS,
+        &mut fb,
+        &mut board.panel,
+        &mut board.storage,
+        debug_rx,
+        debug_tx,
+    )
+    .await
+    {
         Ok(never) => match never {},
         Err(e) => panic!("panel error in app loop: {e:?}"),
     }
