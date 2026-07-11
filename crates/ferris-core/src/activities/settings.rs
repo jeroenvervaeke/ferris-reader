@@ -9,10 +9,13 @@
 
 use core::fmt::Write;
 
-use ferris_hal::{Button, InputEvent};
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+
+use ferris_hal::{Button, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
+use crate::render::Cmd;
 use crate::settings::{cycle, RefreshFrequency, Settings};
 use crate::ui::widgets;
 
@@ -127,18 +130,21 @@ impl Activity for SettingsActivity {
         }
     }
 
-    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        widgets::header("Settings", fb);
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        let (w, _) = size;
+        let mut cmds = alloc::vec![Cmd::Clear];
+        widgets::header(&mut cmds, "Settings", w);
         for (i, item) in Item::ALL.iter().enumerate() {
             widgets::row(
+                &mut cmds,
                 i,
-                item.label(),
+                Cow::Borrowed(item.label()),
                 &self.value_text(*item),
                 *item == self.selected,
-                fb,
+                w,
             );
         }
+        cmds
     }
 
     fn button_labels(&self) -> ButtonLabels {

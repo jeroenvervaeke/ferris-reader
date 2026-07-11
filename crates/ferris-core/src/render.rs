@@ -10,10 +10,6 @@
 //! label still fits, but the common `&'static str` case copies nothing). The
 //! list is built and executed inside one render, so it never outlives the
 //! activity state it points at.
-//!
-//! Only the commands the converted screens need exist today: rounded-fill and
-//! the button-sheet tab outline arrive when the `ui::widgets` vocabulary is
-//! converted.
 
 use alloc::borrow::Cow;
 
@@ -21,7 +17,9 @@ use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
+use embedded_graphics::primitives::{
+    CornerRadiiBuilder, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle,
+};
 use embedded_graphics::text::{Alignment, Text};
 
 use crate::framebuffer::FrameBuffer;
@@ -52,8 +50,26 @@ pub enum Align {
 pub enum Cmd<'a> {
     /// Clear the whole screen to white paper.
     Clear,
-    /// Filled black rectangle (highlights, rules).
+    /// Filled black rectangle (rules, scrollbars, the home highlight).
     Fill { x: i32, y: i32, w: u32, h: u32 },
+    /// Filled black rounded rectangle — the list-row selection highlight.
+    FillRounded {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u32,
+    },
+    /// White-filled, black-outlined rectangle with only the *top* corners
+    /// rounded: a button-sheet tab rising out of the bottom edge. Drawn one
+    /// pixel taller than its strip so the square bottom lands off-panel.
+    TabOutline {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u32,
+    },
     /// Text anchored at `(x, y)`. For the u8g2 roles `y` is the vertical
     /// *center*; for [`Font::Mono`] it is the text baseline (matching how
     /// `embedded_graphics` and `u8g2-fonts` respectively anchor) — the same
@@ -78,6 +94,30 @@ pub fn execute(cmds: &[Cmd<'_>], fb: &mut FrameBuffer) {
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
                     .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
                     .draw(fb);
+            }
+            Cmd::FillRounded { x, y, w, h, radius } => {
+                let r = Size::new(*radius, *radius);
+                let _ = RoundedRectangle::new(
+                    Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
+                    CornerRadiiBuilder::new().all(r).build(),
+                )
+                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                .draw(fb);
+            }
+            Cmd::TabOutline { x, y, w, h, radius } => {
+                let r = Size::new(*radius, *radius);
+                let corners = CornerRadiiBuilder::new().top_left(r).top_right(r).build();
+                let style = PrimitiveStyleBuilder::new()
+                    .fill_color(BinaryColor::Off)
+                    .stroke_color(BinaryColor::On)
+                    .stroke_width(1)
+                    .build();
+                let _ = RoundedRectangle::new(
+                    Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
+                    corners,
+                )
+                .into_styled(style)
+                .draw(fb);
             }
             Cmd::Text {
                 text,

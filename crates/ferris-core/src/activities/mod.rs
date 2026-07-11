@@ -18,11 +18,12 @@ mod remap;
 mod settings;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use ferris_hal::{DeviceModel, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
-use crate::framebuffer::FrameBuffer;
+use crate::render::Cmd;
 use crate::settings::Settings;
 
 pub use about::AboutActivity;
@@ -114,8 +115,8 @@ impl ActivityState {
         self.as_dyn_mut().on_event(ctx, event)
     }
 
-    pub fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
-        self.as_dyn().render(ctx, fb);
+    pub fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        self.as_dyn().scene(model, size)
     }
 
     pub fn button_labels(&self) -> ButtonLabels {

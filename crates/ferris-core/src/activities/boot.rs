@@ -1,13 +1,14 @@
 //! Boot splash. Shown while the shell initializes storage etc.; advances to
 //! Home on the first tick (the shell decides how long that takes).
 
-use core::fmt::Write;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
+use ferris_hal::DeviceModel;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
-use crate::framebuffer::FrameBuffer;
-use crate::ui::text;
+use crate::render::{Align, Cmd, Font};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -25,39 +26,35 @@ impl Activity for BootActivity {
         }
     }
 
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        let (w, h) = fb.size();
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        let (w, h) = size;
         let center_x = (w / 2) as i32;
-        let ink = BinaryColor::On;
-
-        text::draw_centered(
-            &text::title_font(),
-            FIRMWARE_NAME,
-            center_x,
-            (h / 2) as i32 - 20,
-            ink,
-            fb,
-        );
-
-        let mut version = heapless::String::<32>::new();
-        let _ = write!(version, "v{FIRMWARE_VERSION}");
-        text::draw_centered(
-            &text::body_font(),
-            &version,
-            center_x,
-            (h / 2) as i32 + 24,
-            ink,
-            fb,
-        );
-
-        text::draw_centered(
-            &text::small_font(),
-            ctx.model.name(),
-            center_x,
-            h as i32 - 30,
-            ink,
-            fb,
-        );
+        alloc::vec![
+            Cmd::Clear,
+            Cmd::Text {
+                text: Cow::Borrowed(FIRMWARE_NAME),
+                font: Font::Title,
+                align: Align::Center,
+                x: center_x,
+                y: (h / 2) as i32 - 20,
+                color: BinaryColor::On,
+            },
+            Cmd::Text {
+                text: Cow::Owned(alloc::format!("v{FIRMWARE_VERSION}")),
+                font: Font::Body,
+                align: Align::Center,
+                x: center_x,
+                y: (h / 2) as i32 + 24,
+                color: BinaryColor::On,
+            },
+            Cmd::Text {
+                text: Cow::Borrowed(model.name()),
+                font: Font::Small,
+                align: Align::Center,
+                x: center_x,
+                y: h as i32 - 30,
+                color: BinaryColor::On,
+            },
+        ]
     }
 }

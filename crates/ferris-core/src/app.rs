@@ -10,11 +10,14 @@
 //! navigation never touches the heap (see the `activities` module docs for
 //! why that matters on this hardware).
 
+use alloc::vec::Vec;
+
 use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::render::{execute, Cmd};
 use crate::settings::Settings;
 
 /// Deepest legal activity nesting (root + overlays). The C++ firmware's
@@ -218,7 +221,6 @@ impl App {
         &mut self,
         fb: &mut FrameBuffer,
         panel: &mut P,
-        storage: &mut dyn Storage,
     ) -> Result<Option<RefreshMode>, P::Error> {
         // Note: `pending` is consumed before the panel push; a failed push
         // is a transport error the shell must handle (currently: log +
@@ -246,21 +248,22 @@ impl App {
         if mode != RefreshMode::Fast {
             self.fast_streak = 0;
         }
-        let ctx = Ctx {
-            model: self.model,
-            storage,
-        };
-        self.top().render(ctx, fb);
-        self.draw_button_sheet(fb);
+        // The whole frame is one command list: the activity's own scene, then
+        // the button-sheet chrome on top. `execute` is the only place it
+        // touches pixels.
+        let size = fb.size();
+        let mut cmds = self.top().scene(self.model, size);
+        self.append_button_sheet(&mut cmds, size);
+        execute(&cmds, fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))
     }
 
     /// Button-sheet chrome: the activity declares logical labels, the app
     /// places each on the physical button currently holding that role (or
-    /// literally, for physical-input screens). All-`None` (boot splash)
-    /// draws nothing.
-    fn draw_button_sheet(&self, fb: &mut FrameBuffer) {
+    /// literally, for physical-input screens) and appends the tab commands.
+    /// All-`None` (boot splash) appends nothing.
+    fn append_button_sheet<'a>(&'a self, cmds: &mut Vec<Cmd<'a>>, size: (u32, u32)) {
         let labels = self.top().button_labels();
         if labels == crate::activity::ButtonLabels::NONE {
             return;
@@ -287,6 +290,6 @@ impl App {
                 physical[i] = Some(label);
             }
         }
-        crate::ui::widgets::sheet(self.model, physical, fb);
+        crate::ui::widgets::sheet(cmds, self.model, physical, size);
     }
 }

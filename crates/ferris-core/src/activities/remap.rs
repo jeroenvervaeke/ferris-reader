@@ -9,12 +9,13 @@
 //! Raw capture (`uses_physical_buttons`) is the load-bearing part: the
 //! wizard must never be steered by the mapping it is editing.
 
-use core::fmt::Write;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
 
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
+use crate::render::Cmd;
 use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
 use crate::ui::widgets;
 
@@ -123,9 +124,10 @@ impl Activity for ButtonRemapActivity {
         }
     }
 
-    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        widgets::header("Remap Front Buttons", fb);
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        let (w, _) = size;
+        let mut cmds = alloc::vec![Cmd::Clear];
+        widgets::header(&mut cmds, "Remap Front Buttons", w);
 
         // Role table; the row being assigned gets the highlight.
         for (i, role) in ROLES.iter().enumerate() {
@@ -140,21 +142,28 @@ impl Activity for ButtonRemapActivity {
                 },
                 None => "unassigned",
             };
-            widgets::row(i, role_name(*role), value, i == self.step, fb);
+            widgets::row(
+                &mut cmds,
+                i,
+                Cow::Borrowed(role_name(*role)),
+                value,
+                i == self.step,
+                w,
+            );
         }
 
         // Prompt (or the duplicate-press error, in its place) centered
         // under the table.
-        let mut line = heapless::String::<48>::new();
-        if self.error {
-            let _ = write!(line, "Already assigned - pick another button");
+        let prompt = if self.error {
+            "Already assigned - pick another button"
         } else {
-            let _ = write!(line, "Press a front button for each role");
-        }
-        widgets::note_below_rows(&line, ROLES.len(), fb);
+            "Press a front button for each role"
+        };
+        widgets::note_below_rows(&mut cmds, prompt, ROLES.len(), w);
 
         // Side-button help above the sheet.
-        widgets::footer_hint("[Side Up] reset   [Side Down] cancel", fb);
+        widgets::footer_hint(&mut cmds, "[Side Up] reset   [Side Down] cancel", size);
+        cmds
     }
 
     /// Live preview: in physical mode these fields are read as physical

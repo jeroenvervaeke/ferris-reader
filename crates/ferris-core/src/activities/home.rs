@@ -8,8 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, DeviceModel, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
-use crate::render::{execute, Align, Cmd, Font};
+use crate::render::{Align, Cmd, Font};
 use crate::ui::METRICS;
 use crate::FIRMWARE_NAME;
 
@@ -95,15 +94,39 @@ impl HomeActivity {
     fn confirm(&self) -> Outcome {
         Outcome::Push(self.selected.target())
     }
+}
 
-    /// Build the screen as a list of draw commands from current state. Pure
-    /// (no framebuffer, no storage), so a unit test asserts the highlight
-    /// tracks the selection without scraping pixels.
-    ///
+impl Activity for HomeActivity {
+    fn name(&self) -> &'static str {
+        "home"
+    }
+
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+        match event {
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                self.select(self.selected.next())
+            }
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                self.select(self.selected.prev())
+            }
+            // Tilt is only producible on IMU-equipped devices: the emulator
+            // rejects it on an X4 profile and the firmware only spawns an
+            // IMU task when the model has one, so no per-event guard here.
+            Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
+                self.select(self.selected.next())
+            }
+            Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => {
+                self.select(self.selected.prev())
+            }
+            Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),
+            _ => Outcome::Stay(RenderRequest::None),
+        }
+    }
+
     /// Menu rows deliberately keep the compact 10x20 mono font (the larger
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'static>> {
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
         const ROW_HEIGHT: i32 = 48;
         const TOP: i32 = 130;
         let (w, h) = size;
@@ -159,38 +182,6 @@ impl HomeActivity {
 
         cmds
     }
-}
-
-impl Activity for HomeActivity {
-    fn name(&self) -> &'static str {
-        "home"
-    }
-
-    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
-        match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
-                self.select(self.selected.next())
-            }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
-                self.select(self.selected.prev())
-            }
-            // Tilt is only producible on IMU-equipped devices: the emulator
-            // rejects it on an X4 profile and the firmware only spawns an
-            // IMU task when the model has one, so no per-event guard here.
-            Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
-                self.select(self.selected.next())
-            }
-            Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => {
-                self.select(self.selected.prev())
-            }
-            Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),
-            _ => Outcome::Stay(RenderRequest::None),
-        }
-    }
-
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
-        execute(&self.scene(ctx.model, fb.size()), fb);
-    }
 
     fn button_labels(&self) -> ButtonLabels {
         // CrossPoint home: Back position stays a stub, the rest guide
@@ -209,10 +200,6 @@ mod tests {
     use super::*;
 
     const SIZE: (u32, u32) = (480, 800);
-
-    fn scene_for(selected: MenuItem) -> Vec<Cmd<'static>> {
-        HomeActivity { selected }.scene(DeviceModel::X4, SIZE)
-    }
 
     /// Labels drawn in inverted ink — i.e. on top of a highlight bar.
     fn inverted_labels<'a>(cmds: &'a [Cmd<'a>]) -> Vec<&'a str> {
@@ -237,7 +224,10 @@ mod tests {
 
     #[test]
     fn scene_starts_by_clearing_then_titling() {
-        let cmds = scene_for(MenuItem::Library);
+        let home = HomeActivity {
+            selected: MenuItem::Library,
+        };
+        let cmds = home.scene(DeviceModel::X4, SIZE);
         assert_eq!(cmds.first(), Some(&Cmd::Clear));
         assert!(cmds.iter().any(|c| matches!(
             c,
@@ -248,7 +238,8 @@ mod tests {
     #[test]
     fn exactly_the_selected_row_is_highlighted_and_inverted() {
         for selected in MenuItem::ALL {
-            let cmds = scene_for(selected);
+            let home = HomeActivity { selected };
+            let cmds = home.scene(DeviceModel::X4, SIZE);
             assert_eq!(
                 inverted_labels(&cmds),
                 [selected.label()],
@@ -264,8 +255,14 @@ mod tests {
 
     #[test]
     fn highlight_drops_one_row_for_the_next_item() {
-        let here = fill_y(&scene_for(MenuItem::Library)).expect("a highlight");
-        let next = fill_y(&scene_for(MenuItem::Library.next())).expect("a highlight");
+        let first = HomeActivity {
+            selected: MenuItem::Library,
+        };
+        let second = HomeActivity {
+            selected: MenuItem::Library.next(),
+        };
+        let here = fill_y(&first.scene(DeviceModel::X4, SIZE)).expect("a highlight");
+        let next = fill_y(&second.scene(DeviceModel::X4, SIZE)).expect("a highlight");
         assert_eq!(next - here, 48, "next item's highlight is one row lower");
     }
 }

@@ -6,10 +6,11 @@
 //! time directly.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
-use crate::framebuffer::FrameBuffer;
+use crate::render::Cmd;
 use crate::settings::Settings;
 
 /// Per-event context handed to an activity: immutable device facts plus the
@@ -159,11 +160,13 @@ pub trait Activity {
     /// screens that browse or persist there — most screens ignore it.
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
-    /// Draw the full screen into the framebuffer. Must be a pure function of
-    /// the activity's current state — read `ctx.model`, never `ctx.storage`.
-    /// The app draws the button-sheet chrome afterwards; keep the bottom
+    /// Build the full screen as an ordered list of draw commands. A pure
+    /// function of the activity's current state and the given device `model`
+    /// and logical `size` — no framebuffer, no storage — so a screen's render
+    /// logic is testable data ([`crate::render`]). The app appends the
+    /// button-sheet chrome afterwards; keep the bottom
     /// `ui::METRICS.sheet_height` pixels clear.
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer);
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>>;
 
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {

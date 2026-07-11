@@ -2,14 +2,14 @@
 //! device-specific capabilities flow through to the UI (and are testable in
 //! the emulator).
 
-use core::fmt::Write;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
-use crate::ui::text;
+use crate::render::{Align, Cmd, Font};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -27,30 +27,50 @@ impl Activity for AboutActivity {
         }
     }
 
-    fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        let (w, _) = fb.size();
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        let (w, _) = size;
         let center_x = (w / 2) as i32;
-        let ink = BinaryColor::On;
-        let body = text::body_font();
+        let caps = model.caps();
 
-        text::draw_centered(&text::title_font(), "About", center_x, 50, ink, fb);
+        let centered = |text, y| Cmd::Text {
+            text,
+            font: Font::Body,
+            align: Align::Center,
+            x: center_x,
+            y,
+            color: BinaryColor::On,
+        };
 
-        let mut line = heapless::String::<64>::new();
-        let _ = write!(line, "{FIRMWARE_NAME} v{FIRMWARE_VERSION}");
-        text::draw_centered(&body, &line, center_x, 130, ink, fb);
-        text::draw_centered(&body, ctx.model.name(), center_x, 170, ink, fb);
-
-        let caps = [
-            ("IMU (tilt page turn)", ctx.caps().imu),
-            ("BQ27220 fuel gauge", ctx.caps().fuel_gauge),
-            ("External RTC", ctx.caps().rtc),
+        let mut cmds = alloc::vec![
+            Cmd::Clear,
+            Cmd::Text {
+                text: Cow::Borrowed("About"),
+                font: Font::Title,
+                align: Align::Center,
+                x: center_x,
+                y: 50,
+                color: BinaryColor::On,
+            },
+            centered(
+                Cow::Owned(alloc::format!("{FIRMWARE_NAME} v{FIRMWARE_VERSION}")),
+                130
+            ),
+            centered(Cow::Borrowed(model.name()), 170),
         ];
-        for (i, (label, present)) in caps.iter().enumerate() {
-            let mut row = heapless::String::<64>::new();
-            let _ = write!(row, "{label}: {}", if *present { "yes" } else { "no" });
-            text::draw_centered(&body, &row, center_x, 240 + i as i32 * 40, ink, fb);
+
+        let features = [
+            ("IMU (tilt page turn)", caps.imu),
+            ("BQ27220 fuel gauge", caps.fuel_gauge),
+            ("External RTC", caps.rtc),
+        ];
+        for (i, (label, present)) in features.iter().enumerate() {
+            let yes_no = if *present { "yes" } else { "no" };
+            cmds.push(centered(
+                Cow::Owned(alloc::format!("{label}: {yes_no}")),
+                240 + i as i32 * 40,
+            ));
         }
+        cmds
     }
 
     fn button_labels(&self) -> ButtonLabels {

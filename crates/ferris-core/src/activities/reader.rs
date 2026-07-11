@@ -20,6 +20,7 @@
 //! Layout ([`wrap_page`]) is a pure function of text + width + row count, so
 //! it is unit-tested without any storage or panel.
 
+use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -29,9 +30,9 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError, TiltDirection};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::framebuffer::FrameBuffer;
 use crate::progress::Progress;
-use crate::ui::{text, METRICS};
+use crate::render::{Align, Cmd, Font};
+use crate::ui::{text, widgets, METRICS};
 
 /// Bytes read per page layout. Far larger than any one page of text (~2 KB of
 /// Latin, a few KB of denser scripts), so a full window means "more follows"
@@ -266,54 +267,57 @@ impl Activity for ReaderActivity {
         }
     }
 
-    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
-        fb.clear_white();
-        let (w, _) = fb.size();
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+        let (w, _) = size;
 
         // Title strip: the book name, centered, small print.
-        text::draw_centered(
-            &text::small_font(),
-            &self.title,
-            (w / 2) as i32,
-            24,
-            BinaryColor::On,
-            fb,
-        );
+        let mut cmds = alloc::vec![
+            Cmd::Clear,
+            Cmd::Text {
+                text: Cow::Borrowed(self.title.as_str()),
+                font: Font::Small,
+                align: Align::Center,
+                x: (w / 2) as i32,
+                y: 24,
+                color: BinaryColor::On,
+            },
+        ];
 
         if let Some(message) = self.notice {
-            crate::ui::widgets::note_below_rows(message, 0, fb);
-            return;
+            widgets::note_below_rows(&mut cmds, message, 0, w);
+            return cmds;
         }
 
         if self.error.is_some() {
-            crate::ui::widgets::note_below_rows("Can't read book", 0, fb);
-            return;
+            widgets::note_below_rows(&mut cmds, "Can't read book", 0, w);
+            return cmds;
         }
 
         for (i, line) in self.lines.iter().enumerate() {
             let y = TEXT_TOP + i as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            text::draw_left(
-                &text::body_font(),
-                line,
-                METRICS.margin,
+            cmds.push(Cmd::Text {
+                text: Cow::Borrowed(line.as_str()),
+                font: Font::Body,
+                align: Align::Left,
+                x: METRICS.margin,
                 y,
-                BinaryColor::On,
-                fb,
-            );
+                color: BinaryColor::On,
+            });
         }
 
         // A quiet end-of-book marker under the last line.
         if self.at_end {
             let y = TEXT_TOP + self.lines.len() as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            text::draw_centered(
-                &text::small_font(),
-                "· End ·",
-                (w / 2) as i32,
+            cmds.push(Cmd::Text {
+                text: Cow::Borrowed("· End ·"),
+                font: Font::Small,
+                align: Align::Center,
+                x: (w / 2) as i32,
                 y,
-                BinaryColor::On,
-                fb,
-            );
+                color: BinaryColor::On,
+            });
         }
+        cmds
     }
 
     fn button_labels(&self) -> ButtonLabels {
