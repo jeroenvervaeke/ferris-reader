@@ -112,8 +112,9 @@ simulation of it.
 3. **Grayscale**: the C++ firmware does chunked grayscale with temporary
    buffers (`GfxRenderer.cpp` storeBwBuffer/restoreBwBuffer); model the same
    constraint.
-4. **SD card**: mount a host directory (or disk image) as the storage trait,
-   enabling library/EPUB flows end-to-end in tests.
+4. ✅ **SD card**: `DirStorage` mounts a host directory as the `Storage`
+   trait (`--sd DIR`), and `MemoryStorage` backs deterministic tests —
+   library flows already run end-to-end; EPUB follows with the reader.
 5. **Timing/watchdog**: optional simulated clock to test debounced saves,
    auto page turn, sleep timers.
 6. **Memory budget**: track peak emulated heap of core allocations against the
@@ -136,10 +137,13 @@ scope, not a checklist to replicate one-to-one.
    partition offset on device, file/memory in the emulator), Settings
    screen, and a refresh-frequency policy (every Nth consecutive Fast
    update escalates to a Half scrub).
-3. **Storage & library** — storage trait (SD/SPI on device, host FS in
-   emulator), file browser, recent books; `.crosspoint/`-style cache layout.
-   Trigger for splitting a `Board` bring-up struct out of firmware
-   `main.rs`: the SD card shares the display's MISO (GPIO7).
+3. ✅ **Storage & library** — `Storage` trait (SD/SPI on device via
+   embedded-sdmmc on the shared bus, host FS + in-memory in the emulator),
+   file browser (with one-level-ahead directory prefetch so descending is
+   instant), recent books; state under `/ferris/` (settings + recents).
+   `Board` bring-up struct split out of firmware `main.rs` (the SD card
+   shares the display's SPI bus — SCLK/MOSI/MISO, distinct CS). Book caches
+   (`epub_<hash>/` etc.) land with the reader engine.
 4. **Text rendering** — font engine (the C++ EpdFont format or embedded
    fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
    a shared list-menu widget: the second list screen (Library/Settings).

@@ -1,0 +1,190 @@
+//! Recently opened books: a bounded most-recent-first list of book paths,
+//! persisted on storage.
+//!
+//! Mirrors CrossPoint's `RecentBooksStore` (max 10, move-to-front, prune
+//! entries whose file vanished) but carries only paths: title/author/cover
+//! metadata arrives with the reader engine that can extract it, and the
+//! display name until then is the file name. Persisted as plain text —
+//! one path per line — because paths are the whole payload and a torn
+//! write at worst loses list entries, never real data.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use ferris_hal::{Storage, StorageError};
+
+use crate::settings::FERRIS_DIR;
+
+/// Where the recent-books list lives on storage (see
+/// [`FERRIS_DIR`](crate::settings::FERRIS_DIR) for why not dot-prefixed).
+pub const RECENT_PATH: &str = "/ferris/recent.txt";
+
+/// List bound, same as CrossPoint's `MAX_RECENT_BOOKS`.
+pub const MAX_RECENT_BOOKS: usize = 10;
+
+/// Read cap for the recents file: 10 paths comfortably fit; anything
+/// longer is foreign garbage and the tail is dropped.
+const RECENT_FILE_MAX_BYTES: usize = 4096;
+
+/// The recent-books list, most recent first. Never longer than
+/// [`MAX_RECENT_BOOKS`] by construction.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecentBooks {
+    paths: Vec<String>,
+}
+
+impl RecentBooks {
+    /// Load from storage and drop entries whose file no longer exists
+    /// (card swapped, book deleted on a computer). Missing/unreadable file
+    /// = empty list.
+    #[must_use]
+    pub fn load(storage: &mut dyn Storage) -> Self {
+        // On the heap, not the stack: this runs synchronously on the
+        // firmware's main-task stack (inside `App::handle_event`), which
+        // also carries the SD block cache and LFN buffers during the same
+        // call — a 4KB stack frame here would eat into that headroom.
+        let mut buf = alloc::vec![0u8; RECENT_FILE_MAX_BYTES];
+        let n = storage.read_file(RECENT_PATH, &mut buf).unwrap_or(0);
+        let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        let mut paths: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(MAX_RECENT_BOOKS)
+            .map(ToString::to_string)
+            .collect();
+        paths.retain(|path| storage.exists(path));
+        Self { paths }
+    }
+
+    /// The paths, most recent first.
+    #[must_use]
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Record a book as just opened: move-to-front, trim to the bound.
+    pub fn record(&mut self, path: &str) {
+        self.paths.retain(|p| p != path);
+        self.paths.insert(0, path.to_string());
+        self.paths.truncate(MAX_RECENT_BOOKS);
+    }
+
+    /// Remove one entry (the Recent Books screen's long-press action).
+    /// Out-of-range indices are ignored.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.paths.len() {
+            self.paths.remove(index);
+        }
+    }
+
+    /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
+    /// failures; the in-memory list stays usable either way.
+    pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        let mut text = String::new();
+        for path in &self.paths {
+            text.push_str(path);
+            text.push('\n');
+        }
+        storage.create_dir(FERRIS_DIR)?;
+        storage.write_file(RECENT_PATH, text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use crate::test_support::MemStorage;
+
+    use super::*;
+
+    fn storage_with_books(books: &[&str]) -> MemStorage {
+        let mut storage = MemStorage::default();
+        for book in books {
+            storage.seed(book, b"book bytes");
+        }
+        storage
+    }
+
+    #[test]
+    fn record_then_save_then_load_roundtrips() {
+        let mut storage = storage_with_books(&["/a.epub", "/b.txt"]);
+        let mut recents = RecentBooks::default();
+        recents.record("/a.epub");
+        recents.record("/b.txt");
+        recents.save(&mut storage).expect("save");
+        let loaded = RecentBooks::load(&mut storage);
+        assert_eq!(loaded.paths(), ["/b.txt", "/a.epub"]);
+    }
+
+    #[test]
+    fn record_moves_existing_entry_to_front() {
+        let mut recents = RecentBooks::default();
+        recents.record("/a.epub");
+        recents.record("/b.epub");
+        recents.record("/a.epub");
+        assert_eq!(recents.paths(), ["/a.epub", "/b.epub"]);
+    }
+
+    #[test]
+    fn record_trims_to_the_bound() {
+        let mut recents = RecentBooks::default();
+        for i in 0..15 {
+            recents.record(&std::format!("/book-{i}.epub"));
+        }
+        assert_eq!(recents.paths().len(), MAX_RECENT_BOOKS);
+        assert_eq!(recents.paths()[0], "/book-14.epub");
+        assert_eq!(recents.paths()[9], "/book-5.epub");
+    }
+
+    #[test]
+    fn load_prunes_missing_files() {
+        let mut storage = storage_with_books(&["/kept.epub"]);
+        storage.seed(RECENT_PATH, b"/kept.epub\n/deleted.epub\n");
+        let recents = RecentBooks::load(&mut storage);
+        assert_eq!(recents.paths(), ["/kept.epub"]);
+    }
+
+    #[test]
+    fn load_missing_file_is_empty() {
+        assert_eq!(
+            RecentBooks::load(&mut MemStorage::default()).paths(),
+            &[] as &[String]
+        );
+    }
+
+    #[test]
+    fn load_tolerates_garbage_and_blank_lines() {
+        let mut storage = storage_with_books(&["/ok.txt"]);
+        storage.seed(RECENT_PATH, b"\n\n/ok.txt\n\xFF\xFE binary junk\n");
+        let recents = RecentBooks::load(&mut storage);
+        // Invalid UTF-8 empties the whole parse rather than guessing.
+        assert_eq!(recents.paths(), &[] as &[String]);
+
+        storage.seed(RECENT_PATH, b"\n  \n/ok.txt\n");
+        assert_eq!(RecentBooks::load(&mut storage).paths(), ["/ok.txt"]);
+    }
+
+    #[test]
+    fn remove_drops_one_entry_and_ignores_out_of_range() {
+        let mut recents = RecentBooks::default();
+        recents.record("/a.epub");
+        recents.record("/b.epub");
+        recents.remove(1);
+        assert_eq!(recents.paths(), ["/b.epub"]);
+        recents.remove(5);
+        assert_eq!(recents.paths(), ["/b.epub"]);
+    }
+
+    #[test]
+    fn save_on_broken_storage_reports_the_error() {
+        let mut storage = MemStorage {
+            broken: true,
+            ..MemStorage::default()
+        };
+        let mut recents = RecentBooks::default();
+        recents.record("/a.epub");
+        assert_eq!(recents.save(&mut storage), Err(StorageError::NotAvailable));
+    }
+}

@@ -34,10 +34,14 @@ extern crate alloc;
 pub mod activity;
 pub mod app;
 pub mod framebuffer;
+pub mod recents;
 pub mod settings;
 
 mod activities;
 mod ui;
+
+#[cfg(test)]
+mod test_support;
 
 pub use activity::{Ctx, Event};
 pub use app::App;

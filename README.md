@@ -42,11 +42,14 @@ screen exactly as a reader would see it.
 crates/
   ferris-hal        no_std   the core<->platform contract: device models +
                              derived capabilities/geometry, buttons, tilt,
-                             refresh modes, PackedFrame, the EinkPanel trait
-  ferris-core       no_std   framebuffer (1bpp, orientation-aware), activities,
+                             refresh modes, PackedFrame, the EinkPanel and
+                             Storage traits
+  ferris-core       no_std   framebuffer (1bpp, orientation-aware), activities
+                             (home, library browser, recent books, settings),
                              App state machine (no executors, channels, or time)
-  ferris-emulator   std      X3/X4 device profiles, recording panel, UI-flow test
-                             harness, PNG snapshots, interactive web front-end
+  ferris-emulator   std      X3/X4 device profiles, recording panel, host-FS +
+                             in-memory Storage, UI-flow test harness, PNG
+                             snapshots, interactive web front-end
 firmware/           no_std   ESP32-C3 shell: esp-hal + esp-rtos (Embassy executor),
                              UC8253 driver, input task, event loop; separate cargo
                              workspace (riscv32imc target) — see firmware/README.md
@@ -61,6 +64,8 @@ cargo test --workspace
 # drive the emulated device interactively in your browser
 cargo run -p ferris-emulator -- --device x3   # or x4
 # then open http://127.0.0.1:3456/  (arrows/Enter/Backspace; T/G = tilt on X3)
+# mount a host directory as the SD card (books + persisted state live in it):
+cargo run -p ferris-emulator -- --device x3 --sd ./my-library
 
 # build the ESP32-C3 firmware (needs: rustup target add riscv32imc-unknown-none-elf)
 cd firmware && cargo build --release

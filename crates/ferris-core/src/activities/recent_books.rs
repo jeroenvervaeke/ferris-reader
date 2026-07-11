@@ -1,0 +1,129 @@
+//! Recent Books screen: the persisted most-recent-first list as rows.
+//!
+//! Mirrors CrossPoint's `RecentBooksActivity`: the list is pruned (files
+//! that vanished drop out) and re-saved on entry; long-press Confirm
+//! removes the selected entry. Confirm re-records the selection as most
+//! recent — the reader engine (next phase) will open it from here. Rows
+//! show the file name without extension; the selected entry's full path
+//! runs along the footer.
+
+use ferris_hal::{Button, InputEvent, Storage};
+
+use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::framebuffer::FrameBuffer;
+use crate::recents::RecentBooks;
+use crate::ui::widgets;
+
+pub struct RecentBooksActivity {
+    recents: RecentBooks,
+    selected: usize,
+}
+
+impl RecentBooksActivity {
+    /// Load the persisted list, prune-and-save (CrossPoint prunes on
+    /// entry so stale rows never render).
+    pub fn new(storage: &mut dyn Storage) -> Self {
+        let recents = RecentBooks::load(storage);
+        // Pruning may have shrunk the list; persisting here keeps the file
+        // honest without waiting for the next record().
+        let _ = recents.save(storage);
+        Self {
+            recents,
+            selected: 0,
+        }
+    }
+
+    fn step(&mut self, forward: bool) -> Outcome {
+        let len = self.recents.paths().len();
+        if len == 0 {
+            return Outcome::Stay(RenderRequest::None);
+        }
+        self.selected = match (forward, self.selected) {
+            (true, i) => (i + 1) % len,
+            (false, 0) => len - 1,
+            (false, i) => i - 1,
+        };
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
+    /// Confirm: bump the selection to most-recent (the reader will open it
+    /// from here next phase).
+    fn activate(&mut self, storage: &mut dyn Storage) -> Outcome {
+        let Some(path) = self.recents.paths().get(self.selected) else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        let path = path.clone();
+        self.recents.record(&path);
+        let _ = self.recents.save(storage);
+        self.selected = 0;
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
+    /// Long-press Confirm: remove the selected entry (CrossPoint's
+    /// remove-from-list action).
+    fn remove_selected(&mut self, storage: &mut dyn Storage) -> Outcome {
+        if self.recents.paths().is_empty() {
+            return Outcome::Stay(RenderRequest::None);
+        }
+        self.recents.remove(self.selected);
+        let _ = self.recents.save(storage);
+        if self.selected >= self.recents.paths().len() {
+            self.selected = self.recents.paths().len().saturating_sub(1);
+        }
+        // Fast like every other in-list change; the streak escalation
+        // handles ghosting cleanup.
+        Outcome::Stay(RenderRequest::Fast)
+    }
+}
+
+impl Activity for RecentBooksActivity {
+    fn name(&self) -> &'static str {
+        "recent-books"
+    }
+
+    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
+        let storage = ctx.storage;
+        match event {
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
+            Event::Input(InputEvent::Tilt(direction)) => {
+                self.step(direction == ferris_hal::TiltDirection::Forward)
+            }
+            Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(storage),
+            Event::Input(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
+            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            _ => Outcome::Stay(RenderRequest::None),
+        }
+    }
+
+    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
+        fb.clear_white();
+        widgets::header("Recent Books", fb);
+        if self.recents.paths().is_empty() {
+            widgets::note_below_rows("No recent books", 0, fb);
+            return;
+        }
+        for (i, path) in self.recents.paths().iter().enumerate() {
+            widgets::row(i, display_name(path), "", i == self.selected, fb);
+        }
+        // The selected entry's full path as the footer, like the browser.
+        if let Some(path) = self.recents.paths().get(self.selected) {
+            widgets::path_footer(path, fb);
+        }
+    }
+
+    fn button_labels(&self) -> ButtonLabels {
+        ButtonLabels {
+            back: Some("Back"),
+            confirm: Some("Select"),
+            left: Some("Up"),
+            right: Some("Down"),
+        }
+    }
+}
+
+/// Row label for a book path: file name without directory or extension.
+fn display_name(path: &str) -> &str {
+    let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}

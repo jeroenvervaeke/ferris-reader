@@ -8,7 +8,19 @@
 //! `ferris-hal`'s `SettingsStore` moves the bytes, this module owns what
 //! they mean.
 
-use ferris_hal::{Button, InputEvent, SETTINGS_MAX_BYTES};
+use ferris_hal::{Button, InputEvent, Storage, StorageError, SETTINGS_MAX_BYTES};
+
+/// Directory on the storage medium holding every ferris state file
+/// (settings, recent books, later caches) — the role of CrossPoint's
+/// `.crosspoint/`. Living on the card means user state survives reflashing
+/// and travels with the card. Not dot-prefixed like CrossPoint's: a leading
+/// dot is an invalid FAT 8.3 short name and the device FAT layer
+/// (embedded-sdmmc) cannot create long-file-name entries, so the name must
+/// be 8.3-clean. The library browser hides it by name instead.
+pub const FERRIS_DIR: &str = "/ferris";
+
+/// Where the settings blob lives on storage.
+pub const SETTINGS_PATH: &str = "/ferris/settings.bin";
 
 /// The four physical front-button positions, in hardware order. Used to
 /// index [`FrontButtonMap`] and to place button-sheet tabs.
@@ -296,6 +308,24 @@ impl Settings {
         Some(settings)
     }
 
+    /// Load the settings blob from storage ([`SETTINGS_PATH`]). `None` =
+    /// nothing usable there (first boot, no card, corrupt file) — the
+    /// caller falls back to [`Settings::default`].
+    #[must_use]
+    pub fn load_from(storage: &mut dyn Storage) -> Option<Settings> {
+        let mut buf = [0u8; SETTINGS_MAX_BYTES];
+        let n = storage.read_file(SETTINGS_PATH, &mut buf).ok()?;
+        Settings::decode(&buf[..n])
+    }
+
+    /// Persist the blob to storage, creating [`FERRIS_DIR`] if needed.
+    /// Callers log failures; there is nothing smarter to do than keep
+    /// running with the in-memory settings.
+    pub fn save_to(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        storage.create_dir(FERRIS_DIR)?;
+        storage.write_file(SETTINGS_PATH, &self.encode())
+    }
+
     /// Apply the front-button remap to an input event: physical button in,
     /// logical role out. Tilt and non-front buttons pass through.
     #[must_use]
@@ -313,6 +343,8 @@ mod tests {
     extern crate std;
 
     use std::vec::Vec;
+
+    use crate::test_support::MemStorage;
 
     use super::*;
 
@@ -448,6 +480,36 @@ mod tests {
             }
         }
         assert_eq!(swapped().position_of(Button::Up), Button::Up);
+    }
+
+    fn non_default_settings() -> Settings {
+        Settings {
+            front_buttons: swapped(),
+            refresh_frequency: RefreshFrequency::Every5,
+        }
+    }
+
+    #[test]
+    fn save_to_then_load_from_roundtrips_via_storage() {
+        let mut storage = MemStorage::default();
+        let settings = non_default_settings();
+        settings.save_to(&mut storage).expect("save");
+        assert!(storage.dirs.contains(FERRIS_DIR), "creates .ferris dir");
+        assert_eq!(Settings::load_from(&mut storage), Some(settings));
+    }
+
+    #[test]
+    fn load_from_empty_storage_is_none() {
+        assert_eq!(Settings::load_from(&mut MemStorage::default()), None);
+    }
+
+    #[test]
+    fn load_from_corrupt_file_is_none() {
+        let mut storage = MemStorage::default();
+        storage
+            .write_file(SETTINGS_PATH, &[0xDE, 0xAD, 0xBE, 0xEF])
+            .expect("write");
+        assert_eq!(Settings::load_from(&mut storage), None);
     }
 
     #[test]

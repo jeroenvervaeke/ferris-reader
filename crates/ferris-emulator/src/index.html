@@ -4,7 +4,10 @@
   body { font-family: system-ui, sans-serif; background:#2b2b2b; color:#ddd;
          display:flex; flex-direction:column; align-items:center; gap:12px; padding:24px; }
   .device { background:#111; padding:26px 20px; border-radius:18px; box-shadow:0 8px 30px #0008; }
-  img { width:300px; image-rendering:pixelated; background:#fff; display:block; border-radius:2px; }
+  /* Render at the panel's native pixel size (X3 528x792, X4 480x800) so
+     text is crisp; scale down only when the window is narrower. */
+  img { image-rendering:pixelated; background:#fff; display:block; border-radius:2px;
+        max-width:95vw; height:auto; }
   .row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
   button { background:#444; color:#eee; border:1px solid #666; border-radius:8px;
             padding:8px 14px; cursor:pointer; font-size:14px; }

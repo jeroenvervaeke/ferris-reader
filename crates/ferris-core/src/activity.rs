@@ -5,23 +5,28 @@
 //! and answer with an [`Outcome`]. No activity ever touches hardware or
 //! time directly.
 
-use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode};
+use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
 use crate::framebuffer::FrameBuffer;
 use crate::settings::Settings;
 
-/// Immutable device/session facts available to every activity. Small and
-/// `Copy` — passed by value. Capabilities are derived from the model
-/// ([`DeviceModel::caps`]), never stored, so a contradictory pairing cannot
-/// exist.
-#[derive(Debug, Clone, Copy)]
-pub struct Ctx {
+/// Per-event context handed to an activity: immutable device facts plus the
+/// user-visible file store. It carries a `&mut dyn Storage`, so it is
+/// neither `Copy` nor `'static` — the app builds a fresh `Ctx` for each
+/// event and render rather than holding one. Capabilities are derived from
+/// the model ([`DeviceModel::caps`]), never stored, so a contradictory
+/// pairing cannot exist.
+pub struct Ctx<'a> {
     pub model: DeviceModel,
+    /// The SD card / emulated host directory. Event handlers browse and
+    /// persist through this; `render` must not touch it (renders stay a
+    /// pure function of activity state).
+    pub storage: &'a mut dyn Storage,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     #[must_use]
-    pub const fn caps(self) -> DeviceCapabilities {
+    pub fn caps(&self) -> DeviceCapabilities {
         self.model.caps()
     }
 }
@@ -48,6 +53,11 @@ impl From<InputEvent> for Event {
 pub enum ActivityKind {
     Boot,
     Home,
+    /// The file browser over the storage medium (the C++
+    /// `FileBrowserActivity`).
+    Library,
+    /// The recently-opened-books list.
+    RecentBooks,
     Settings,
     /// Front-button remap wizard (raw physical input, like the C++
     /// `ButtonRemapActivity`).
@@ -132,12 +142,14 @@ pub trait Activity {
     /// Stable name, used by tests and debug overlays.
     fn name(&self) -> &'static str;
 
-    /// Handle one event.
+    /// Handle one event. `ctx` carries the file store (`ctx.storage`) for
+    /// screens that browse or persist there — most screens ignore it.
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
     /// Draw the full screen into the framebuffer. Must be a pure function of
-    /// the activity's current state. The app draws the button-sheet chrome
-    /// afterwards; keep the bottom `ui::METRICS.sheet_height` pixels clear.
+    /// the activity's current state — read `ctx.model`, never `ctx.storage`.
+    /// The app draws the button-sheet chrome afterwards; keep the bottom
+    /// `ui::METRICS.sheet_height` pixels clear.
     fn render(&self, ctx: Ctx, fb: &mut FrameBuffer);
 
     /// Button-sheet labels for this screen, by logical role.

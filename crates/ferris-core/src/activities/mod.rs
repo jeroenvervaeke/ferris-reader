@@ -11,8 +11,12 @@
 mod about;
 mod boot;
 mod home;
+mod library;
+mod recent_books;
 mod remap;
 mod settings;
+
+use ferris_hal::Storage;
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
@@ -21,6 +25,8 @@ use crate::settings::Settings;
 pub use about::AboutActivity;
 pub use boot::BootActivity;
 pub use home::HomeActivity;
+pub use library::LibraryActivity;
+pub use recent_books::RecentBooksActivity;
 pub use remap::ButtonRemapActivity;
 pub use settings::SettingsActivity;
 
@@ -28,6 +34,8 @@ pub use settings::SettingsActivity;
 pub enum ActivityState {
     Boot(BootActivity),
     Home(HomeActivity),
+    Library(LibraryActivity),
+    RecentBooks(RecentBooksActivity),
     Settings(SettingsActivity),
     ButtonRemap(ButtonRemapActivity),
     About(AboutActivity),
@@ -36,11 +44,16 @@ pub enum ActivityState {
 impl ActivityState {
     /// Construct an activity by kind — the single place navigation targets
     /// are wired up. `settings` is the app's live copy, for activities that
-    /// display or edit it.
-    pub fn create(kind: ActivityKind, settings: &Settings) -> Self {
+    /// display or edit it; `storage` lets browse/recents screens list their
+    /// content on entry.
+    pub fn create(kind: ActivityKind, settings: &Settings, storage: &mut dyn Storage) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
             ActivityKind::Home => ActivityState::Home(HomeActivity::default()),
+            ActivityKind::Library => ActivityState::Library(LibraryActivity::new(storage)),
+            ActivityKind::RecentBooks => {
+                ActivityState::RecentBooks(RecentBooksActivity::new(storage))
+            }
             ActivityKind::Settings => ActivityState::Settings(SettingsActivity::new(*settings)),
             ActivityKind::ButtonRemap => {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
@@ -53,6 +66,8 @@ impl ActivityState {
         match self {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
+            ActivityState::Library(a) => a,
+            ActivityState::RecentBooks(a) => a,
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
@@ -63,6 +78,8 @@ impl ActivityState {
         match self {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
+            ActivityState::Library(a) => a,
+            ActivityState::RecentBooks(a) => a,
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,

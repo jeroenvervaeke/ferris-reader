@@ -32,8 +32,8 @@ fn boot_completes_to_home() {
     assert_eq!(emu.activity(), "home");
     assert_eq!(
         emu.last_refresh(),
-        Some(RefreshMode::Half),
-        "navigation scrubs with Half: ghost-free at half the cost of Full"
+        Some(RefreshMode::Fast),
+        "navigation is a Fast differential, not a slow full-screen scrub"
     );
     snapshot(&emu, "x4-home");
 }
@@ -62,7 +62,7 @@ fn navigating_to_about_and_back() {
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "about");
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
     snapshot(&emu, "x4-about");
 
     emu.press(Button::Back);
@@ -80,17 +80,24 @@ fn menu_selection_wraps_around() {
 }
 
 #[test]
-fn unported_menu_items_do_not_navigate_or_refresh() {
-    let mut emu = Emulator::new(DeviceProfile::x4());
-    emu.finish_boot();
-    let frames = emu.frames().len();
-    emu.press(Button::Confirm); // "Library" — not ported yet
-    assert_eq!(emu.activity(), "home");
-    assert_eq!(
-        emu.frames().len(),
-        frames,
-        "no-op input must not burn an e-ink refresh"
-    );
+fn every_home_menu_entry_navigates() {
+    // Home order: Library, Recent Books, Settings, About.
+    for (downs, target) in [
+        (0, "library"),
+        (1, "recent-books"),
+        (2, "settings"),
+        (3, "about"),
+    ] {
+        let mut emu = Emulator::new(DeviceProfile::x4());
+        emu.finish_boot();
+        for _ in 0..downs {
+            emu.press(Button::Down);
+        }
+        emu.press(Button::Confirm);
+        assert_eq!(emu.activity(), target);
+        emu.press(Button::Back);
+        assert_eq!(emu.activity(), "home");
+    }
 }
 
 #[test]
@@ -134,14 +141,14 @@ fn about_screen_differs_between_x3_and_x4() {
 #[test]
 fn display_busy_time_uses_profile_timings() {
     // X3 full syncs cost ~770ms (HalDisplay.h in the C++ firmware); the
-    // home transition is a Half scrub (500ms in the profile).
+    // home transition is now a Fast differential (250ms in the profile).
     let mut emu = Emulator::new(DeviceProfile::x3());
     assert_eq!(emu.display_busy_ms(), 770, "boot splash = one full refresh");
     emu.finish_boot();
     assert_eq!(
         emu.display_busy_ms(),
-        770 + 500,
-        "home entry = one half scrub"
+        770 + 250,
+        "home entry = one fast differential"
     );
 }
 
@@ -156,8 +163,10 @@ fn full_flow_x3_boot_to_about_and_back_home() {
     assert_eq!(emu.activity(), "about");
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
-    // Refresh economics: boot splash = the only Full; the three navigations
-    // (home, about, home again) are Half scrubs; 1 menu move is Fast.
+    // Refresh economics: boot splash = the only Full; everything else — the
+    // three navigations (home, about, home again) and the one menu move —
+    // is a Fast differential now (the streak is far from the every-15
+    // escalation, so none is forced to Full).
     let count = |mode: RefreshMode| emu.frames().iter().filter(|f| f.mode == mode).count();
     assert_eq!(
         (
@@ -165,6 +174,6 @@ fn full_flow_x3_boot_to_about_and_back_home() {
             count(RefreshMode::Half),
             count(RefreshMode::Fast)
         ),
-        (1, 3, 1)
+        (1, 0, 4)
     );
 }

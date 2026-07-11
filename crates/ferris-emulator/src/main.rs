@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ferris_emulator::{DeviceProfile, Emulator, FileSettingsStore};
+use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
 use ferris_hal::{Button, TiltDirection};
 
 const BOOT_SPLASH: Duration = Duration::from_millis(800);
@@ -24,7 +24,7 @@ const BOOT_SPLASH: Duration = Duration::from_millis(800);
 fn main() {
     let mut device = DeviceProfile::x4();
     let mut port = 3456u16;
-    let mut settings_path: Option<std::path::PathBuf> = None;
+    let mut sd_root: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -41,21 +41,23 @@ fn main() {
                     std::process::exit(2);
                 });
             }
-            "--settings" => {
-                settings_path = Some(args.next().unwrap_or_default().into());
+            "--sd" => {
+                sd_root = Some(args.next().unwrap_or_default().into());
             }
             other => {
                 eprintln!("unknown argument '{other}'");
-                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N] [--settings FILE]");
+                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N] [--sd DIR]");
                 std::process::exit(2);
             }
         }
     }
 
-    // Settings persist across emulator runs, like flash on the device.
-    let settings_path = settings_path.unwrap_or_else(|| {
+    // The mounted host directory is the SD card: drop books in it to
+    // browse them, and settings/state persist inside it across runs, like
+    // the card on the device.
+    let sd_root = sd_root.unwrap_or_else(|| {
         std::env::temp_dir().join(format!(
-            "ferris-emulator-{}.settings",
+            "ferris-emulator-sd-{}",
             if device.model == ferris_hal::DeviceModel::X3 {
                 "x3"
             } else {
@@ -63,10 +65,14 @@ fn main() {
             }
         ))
     });
-    println!("settings file: {}", settings_path.display());
-    let store = Box::new(FileSettingsStore::new(settings_path));
+    if let Err(e) = std::fs::create_dir_all(&sd_root) {
+        eprintln!("cannot create SD root {}: {e}", sd_root.display());
+        std::process::exit(2);
+    }
+    println!("SD card root: {}", sd_root.display());
+    let storage = Box::new(DirStorage::new(sd_root));
 
-    let emulator = Arc::new(Mutex::new(Emulator::with_store(device, store)));
+    let emulator = Arc::new(Mutex::new(Emulator::with_storage(device, storage)));
 
     // The shell owns time: complete the boot splash after a real delay.
     {

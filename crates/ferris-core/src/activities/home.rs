@@ -1,6 +1,5 @@
 //! Home menu: entry point after boot. Mirrors the role of the C++
-//! `HomeActivity`; menu entries beyond About are placeholders until their
-//! activities are ported.
+//! `HomeActivity`.
 
 use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -42,13 +41,13 @@ impl MenuItem {
         }
     }
 
-    /// Where Confirm navigates; `None` while the target activity is
-    /// not yet ported.
-    fn target(self) -> Option<ActivityKind> {
+    /// Where Confirm navigates.
+    fn target(self) -> ActivityKind {
         match self {
-            MenuItem::Settings => Some(ActivityKind::Settings),
-            MenuItem::About => Some(ActivityKind::About),
-            MenuItem::Library | MenuItem::RecentBooks => None,
+            MenuItem::Library => ActivityKind::Library,
+            MenuItem::RecentBooks => ActivityKind::RecentBooks,
+            MenuItem::Settings => ActivityKind::Settings,
+            MenuItem::About => ActivityKind::About,
         }
     }
 
@@ -95,10 +94,7 @@ impl HomeActivity {
     }
 
     fn confirm(&self) -> Outcome {
-        match self.selected.target() {
-            Some(kind) => Outcome::Push(kind),
-            None => Outcome::Stay(RenderRequest::None), // not yet ported
-        }
+        Outcome::Push(self.selected.target())
     }
 }
 
