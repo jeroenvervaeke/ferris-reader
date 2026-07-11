@@ -12,10 +12,10 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use ferris_hal::{Button, DeviceModel, InputEvent};
+use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::Element;
+use crate::render::{Element, RenderCtx};
 use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
 use crate::ui::widgets;
 
@@ -124,10 +124,10 @@ impl Activity for ButtonRemapActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, _) = size;
-        let mut cmds: Vec<Element> = Vec::new();
-        widgets::header(&mut cmds, "Remap Front Buttons", w);
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
+        let mut elements = Vec::new();
+        widgets::header(&mut elements, "Remap Front Buttons", w);
 
         // Role table; the row being assigned gets the highlight.
         for (i, role) in ROLES.iter().enumerate() {
@@ -143,7 +143,7 @@ impl Activity for ButtonRemapActivity {
                 None => "unassigned",
             };
             widgets::row(
-                &mut cmds,
+                &mut elements,
                 i,
                 Cow::Borrowed(role_name(*role)),
                 value,
@@ -159,11 +159,15 @@ impl Activity for ButtonRemapActivity {
         } else {
             "Press a front button for each role"
         };
-        widgets::note_below_rows(&mut cmds, prompt, ROLES.len(), w);
+        widgets::note_below_rows(&mut elements, prompt, ROLES.len(), w);
 
         // Side-button help above the sheet.
-        widgets::footer_hint(&mut cmds, "[Side Up] reset   [Side Down] cancel", size);
-        cmds
+        widgets::footer_hint(
+            &mut elements,
+            "[Side Up] reset   [Side Down] cancel",
+            ctx.dimensions,
+        );
+        elements
     }
 
     /// Live preview: in physical mode these fields are read as physical

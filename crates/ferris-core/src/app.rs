@@ -17,7 +17,7 @@ use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
-use crate::render::{execute, Element};
+use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
 
 /// Deepest legal activity nesting (root + overlays). The C++ firmware's
@@ -251,10 +251,15 @@ impl App {
         // The whole frame is one element list: the activity's own scene, then
         // the button-sheet chrome on top. `execute` is the only place it
         // touches pixels.
-        let size = fb.size();
-        let mut cmds = self.top().scene(self.model, size);
-        self.append_button_sheet(&mut cmds, size);
-        execute(&cmds, fb);
+        let (width, height) = fb.size();
+        let dimensions = Dimensions { width, height };
+        let ctx = RenderCtx {
+            model: self.model,
+            dimensions,
+        };
+        let mut elements = self.top().scene(ctx);
+        self.append_button_sheet(&mut elements, dimensions);
+        execute(&elements, fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))
     }
@@ -263,7 +268,7 @@ impl App {
     /// places each on the physical button currently holding that role (or
     /// literally, for physical-input screens) and appends the tab commands.
     /// All-`None` (boot splash) appends nothing.
-    fn append_button_sheet<'a>(&'a self, cmds: &mut Vec<Element<'a>>, size: (u32, u32)) {
+    fn append_button_sheet<'a>(&'a self, elements: &mut Vec<Element<'a>>, dimensions: Dimensions) {
         let labels = self.top().button_labels();
         if labels == crate::activity::ButtonLabels::NONE {
             return;
@@ -290,6 +295,6 @@ impl App {
                 physical[i] = Some(label);
             }
         }
-        crate::ui::widgets::sheet(cmds, self.model, physical, size);
+        crate::ui::widgets::sheet(elements, self.model, physical, dimensions);
     }
 }

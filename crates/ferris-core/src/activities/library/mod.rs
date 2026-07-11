@@ -23,7 +23,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::recents::RecentBooks;
-use crate::render::Element;
+use crate::render::{Element, RenderCtx};
 use crate::ui::{widgets, METRICS};
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
@@ -108,9 +108,9 @@ impl Activity for LibraryActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, _) = size;
-        let mut cmds: Vec<Element> = Vec::new();
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
+        let mut elements = Vec::new();
         let path = self.browser.path();
 
         // Header: the current folder name; the storage medium at the root.
@@ -119,23 +119,23 @@ impl Activity for LibraryActivity {
             Some(cut) => &path[cut + 1..],
             None => path,
         };
-        widgets::header(&mut cmds, title, w);
+        widgets::header(&mut elements, title, w);
 
         let entries = self.browser.entries();
         if entries.is_empty() {
-            widgets::note_below_rows(&mut cmds, self.empty_message(), 0, w);
+            widgets::note_below_rows(&mut elements, self.empty_message(), 0, w);
         }
 
-        let page = rows_per_page(model);
+        let page = rows_per_page(ctx.model);
         let selected = self.browser.selected();
         let page_start = (selected / page) * page;
         for (row, entry) in entries.iter().skip(page_start).take(page).enumerate() {
             let index = page_start + row;
             let (label, value) = row_content(entry);
-            widgets::row(&mut cmds, row, label, value, index == selected, w);
+            widgets::row(&mut elements, row, label, value, index == selected, w);
         }
 
-        draw_scrollbar(&mut cmds, entries.len(), page, page_start, w);
+        draw_scrollbar(&mut elements, entries.len(), page, page_start, w);
 
         // Full path along the bottom; a trailing `+` marks a capped
         // listing. Left-truncation happens in the widget, and the marker
@@ -143,11 +143,11 @@ impl Activity for LibraryActivity {
         if self.browser.truncated() {
             let mut path_line = String::from(path);
             path_line.push_str(" +");
-            widgets::path_footer(&mut cmds, &path_line, size);
+            widgets::path_footer(&mut elements, &path_line, ctx.dimensions);
         } else {
-            widgets::path_footer(&mut cmds, path, size);
+            widgets::path_footer(&mut elements, path, ctx.dimensions);
         }
-        cmds
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -206,7 +206,7 @@ fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
 /// Right-edge scrollbar, only when the list spans multiple pages: a thin
 /// track over the list area with a thumb marking the current page.
 fn draw_scrollbar(
-    cmds: &mut Vec<Element<'_>>,
+    elements: &mut Vec<Element<'_>>,
     total: usize,
     page: usize,
     page_start: usize,
@@ -220,7 +220,7 @@ fn draw_scrollbar(
     let track_top = METRICS.list_top;
     let track_height = (page * METRICS.row_height as usize) as u32;
     let x = screen_w as i32 - 8;
-    cmds.push(Element::Fill {
+    elements.push(Element::Fill {
         x,
         y: track_top,
         w: 2,
@@ -228,7 +228,7 @@ fn draw_scrollbar(
     });
     let thumb_height = (track_height / pages as u32).max(8);
     let thumb_top = track_top + (current as u32 * track_height / pages as u32) as i32;
-    cmds.push(Element::Fill {
+    elements.push(Element::Fill {
         x: x - 2,
         y: thumb_top,
         w: 6,

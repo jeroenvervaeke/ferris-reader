@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
-use crate::render::Element;
+use crate::render::{Element, RenderCtx};
 use crate::settings::Settings;
 
 /// Per-event context handed to an activity: immutable device facts plus the
@@ -161,13 +161,13 @@ pub trait Activity {
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
     /// Build the full screen as an ordered list of layout [`Element`]s. A pure
-    /// function of the activity's current state and the given device `model`
-    /// and logical `size` — no framebuffer, no storage — so a screen's layout
-    /// logic is testable data ([`crate::render`]). The framebuffer is cleared
-    /// before the elements draw, so a scene never emits a clear. The app
-    /// appends the button-sheet chrome afterwards; keep the bottom
-    /// `ui::METRICS.sheet_height` pixels clear.
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>>;
+    /// function of the activity's current state and the render context `ctx`
+    /// (device model + logical screen size) — no framebuffer, no storage — so a
+    /// screen's layout logic is testable data ([`crate::render`]). The
+    /// framebuffer is cleared before the elements draw, so a scene never emits
+    /// a clear. The app appends the button-sheet chrome afterwards; keep the
+    /// bottom `ui::METRICS.sheet_height` pixels clear.
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>>;
 
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {

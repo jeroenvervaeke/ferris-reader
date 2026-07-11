@@ -9,11 +9,11 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
+use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::recents::RecentBooks;
-use crate::render::Element;
+use crate::render::{Element, RenderCtx};
 use crate::ui::widgets;
 
 pub struct RecentBooksActivity {
@@ -97,17 +97,17 @@ impl Activity for RecentBooksActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, _) = size;
-        let mut cmds: Vec<Element> = Vec::new();
-        widgets::header(&mut cmds, "Recent Books", w);
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
+        let mut elements = Vec::new();
+        widgets::header(&mut elements, "Recent Books", w);
         if self.recents.paths().is_empty() {
-            widgets::note_below_rows(&mut cmds, "No recent books", 0, w);
-            return cmds;
+            widgets::note_below_rows(&mut elements, "No recent books", 0, w);
+            return elements;
         }
         for (i, path) in self.recents.paths().iter().enumerate() {
             widgets::row(
-                &mut cmds,
+                &mut elements,
                 i,
                 Cow::Borrowed(display_name(path)),
                 "",
@@ -117,9 +117,9 @@ impl Activity for RecentBooksActivity {
         }
         // The selected entry's full path as the footer, like the browser.
         if let Some(path) = self.recents.paths().get(self.selected) {
-            widgets::path_footer(&mut cmds, path, size);
+            widgets::path_footer(&mut elements, path, ctx.dimensions);
         }
-        cmds
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {

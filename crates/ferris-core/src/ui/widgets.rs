@@ -15,12 +15,12 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
-use crate::render::{Align, Element, Font};
+use crate::render::{Align, Dimensions, Element, Font};
 use crate::ui::{text, METRICS};
 
 /// Screen header: bold title with a bold rule under it.
-pub fn header<'a>(cmds: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
-    cmds.push(Element::Text {
+pub fn header<'a>(elements: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
+    elements.push(Element::Text {
         text: Cow::Borrowed(title),
         font: Font::Title,
         align: Align::Left,
@@ -28,7 +28,7 @@ pub fn header<'a>(cmds: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
         y: METRICS.header_title_y,
         color: BinaryColor::On,
     });
-    cmds.push(Element::Fill {
+    elements.push(Element::Fill {
         x: METRICS.margin,
         y: METRICS.header_rule_y,
         w: screen_w - 2 * METRICS.margin as u32,
@@ -41,7 +41,7 @@ pub fn header<'a>(cmds: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
 /// when selected. A label too long for the space left by `value` is
 /// truncated with `...` so the two never collide.
 pub fn row<'a>(
-    cmds: &mut Vec<Element<'a>>,
+    elements: &mut Vec<Element<'a>>,
     index: usize,
     label: Cow<'a, str>,
     value: &str,
@@ -51,7 +51,7 @@ pub fn row<'a>(
     let height = METRICS.row_height;
     let y = METRICS.list_top + index as i32 * height + height / 2;
     let ink = if selected {
-        cmds.push(Element::FillRounded {
+        elements.push(Element::FillRounded {
             x: METRICS.margin - 8,
             y: y - height / 2 + 3,
             w: screen_w - 2 * (METRICS.margin as u32 - 8),
@@ -62,7 +62,7 @@ pub fn row<'a>(
     } else {
         BinaryColor::On
     };
-    cmds.push(Element::Text {
+    elements.push(Element::Text {
         text: fit_label(label, value, screen_w),
         font: Font::Body,
         align: Align::Left,
@@ -72,7 +72,7 @@ pub fn row<'a>(
     });
     // An empty value draws nothing; skip it (and its allocation).
     if !value.is_empty() {
-        cmds.push(Element::Text {
+        elements.push(Element::Text {
             text: Cow::Owned(String::from(value)),
             font: Font::Small,
             align: Align::Right,
@@ -85,13 +85,13 @@ pub fn row<'a>(
 
 /// A centered helper sentence (medium font) under `count` list rows.
 pub fn note_below_rows<'a>(
-    cmds: &mut Vec<Element<'a>>,
+    elements: &mut Vec<Element<'a>>,
     message: &str,
     count: usize,
     screen_w: u32,
 ) {
     let y = METRICS.list_top + count as i32 * METRICS.row_height + 32;
-    cmds.push(Element::Text {
+    elements.push(Element::Text {
         text: Cow::Owned(String::from(message)),
         font: Font::Medium,
         align: Align::Center,
@@ -104,8 +104,11 @@ pub fn note_below_rows<'a>(
 /// A file path as small print just above the button-sheet strip,
 /// left-truncated with `...` so the deepest path segment stays visible
 /// (CrossPoint's ellipsized path line in the file browser).
-pub fn path_footer<'a>(cmds: &mut Vec<Element<'a>>, path: &str, size: (u32, u32)) {
-    let (w, h) = size;
+pub fn path_footer<'a>(elements: &mut Vec<Element<'a>>, path: &str, dims: Dimensions) {
+    let Dimensions {
+        width: w,
+        height: h,
+    } = dims;
     let font = text::small_font();
     let available = w as i32 - 2 * METRICS.margin;
     let mut line = String::from(path);
@@ -120,7 +123,7 @@ pub fn path_footer<'a>(cmds: &mut Vec<Element<'a>>, path: &str, size: (u32, u32)
             }
         }
     }
-    cmds.push(Element::Text {
+    elements.push(Element::Text {
         text: Cow::Owned(line),
         font: Font::Small,
         align: Align::Center,
@@ -131,9 +134,12 @@ pub fn path_footer<'a>(cmds: &mut Vec<Element<'a>>, path: &str, size: (u32, u32)
 }
 
 /// Centered small print just above the button-sheet strip.
-pub fn footer_hint<'a>(cmds: &mut Vec<Element<'a>>, message: &str, size: (u32, u32)) {
-    let (w, h) = size;
-    cmds.push(Element::Text {
+pub fn footer_hint<'a>(elements: &mut Vec<Element<'a>>, message: &str, dims: Dimensions) {
+    let Dimensions {
+        width: w,
+        height: h,
+    } = dims;
+    elements.push(Element::Text {
         text: Cow::Owned(String::from(message)),
         font: Font::Small,
         align: Align::Center,
@@ -152,12 +158,12 @@ pub fn footer_hint<'a>(cmds: &mut Vec<Element<'a>>, message: &str, size: (u32, u
 /// only declare logical labels (`Activity::button_labels`) and never place
 /// tabs themselves, which is what keeps the sheet truthful under any remap.
 pub fn sheet<'a>(
-    cmds: &mut Vec<Element<'a>>,
+    elements: &mut Vec<Element<'a>>,
     model: DeviceModel,
     labels: [Option<&'a str>; 4],
-    size: (u32, u32),
+    dims: Dimensions,
 ) {
-    let (_, h) = size;
+    let h = dims.height;
     for (x, label) in sheet_tab_positions(model).into_iter().zip(labels) {
         let height = if label.is_some() {
             METRICS.sheet_height
@@ -168,7 +174,7 @@ pub fn sheet<'a>(
         // Top corners rounded, bottom square: the tab visually rises out of
         // the screen edge. Drawn one pixel taller than the strip so its
         // bottom edge lands off-panel — no bottom line.
-        cmds.push(Element::TabOutline {
+        elements.push(Element::TabOutline {
             x,
             y: top,
             w: METRICS.sheet_tab_width,
@@ -176,7 +182,7 @@ pub fn sheet<'a>(
             radius: METRICS.corner_radius,
         });
         if let Some(label) = label {
-            cmds.push(Element::Text {
+            elements.push(Element::Text {
                 text: Cow::Borrowed(label),
                 font: Font::Small,
                 align: Align::Center,
@@ -229,8 +235,9 @@ mod tests {
     const W: u32 = 480;
 
     /// (text, ink) of every `Element::Text`, in order.
-    fn texts<'a>(cmds: &'a [Element<'a>]) -> Vec<(&'a str, BinaryColor)> {
-        cmds.iter()
+    fn texts<'a>(elements: &'a [Element<'a>]) -> Vec<(&'a str, BinaryColor)> {
+        elements
+            .iter()
             .filter_map(|c| match c {
                 Element::Text { text, color, .. } => Some((text.as_ref(), *color)),
                 _ => None,
@@ -240,15 +247,16 @@ mod tests {
 
     #[test]
     fn selected_row_draws_a_highlight_and_inverts_its_label() {
-        let mut cmds = Vec::new();
-        row(&mut cmds, 0, Cow::Borrowed("Item"), "", true, W);
+        let mut elements = Vec::new();
+        row(&mut elements, 0, Cow::Borrowed("Item"), "", true, W);
         assert!(
-            cmds.iter()
+            elements
+                .iter()
                 .any(|c| matches!(c, Element::FillRounded { .. })),
             "selected row draws a highlight bar"
         );
         assert_eq!(
-            texts(&cmds),
+            texts(&elements),
             [("Item", BinaryColor::Off)],
             "label draws inverted over the bar"
         );
@@ -256,13 +264,13 @@ mod tests {
 
     #[test]
     fn unselected_row_has_no_highlight_and_normal_ink() {
-        let mut cmds = Vec::new();
-        row(&mut cmds, 0, Cow::Borrowed("Item"), "v", false, W);
-        assert!(!cmds
+        let mut elements = Vec::new();
+        row(&mut elements, 0, Cow::Borrowed("Item"), "v", false, W);
+        assert!(!elements
             .iter()
             .any(|c| matches!(c, Element::FillRounded { .. })));
         assert_eq!(
-            texts(&cmds),
+            texts(&elements),
             [("Item", BinaryColor::On), ("v", BinaryColor::On)],
             "label and value both in normal ink"
         );
@@ -271,9 +279,9 @@ mod tests {
     #[test]
     fn overlong_row_label_is_truncated_with_an_ellipsis() {
         let long = "a very very very very very very very very long book title here";
-        let mut cmds = Vec::new();
-        row(&mut cmds, 0, Cow::Borrowed(long), "txt", false, W);
-        let (label, _) = texts(&cmds)[0];
+        let mut elements = Vec::new();
+        row(&mut elements, 0, Cow::Borrowed(long), "txt", false, W);
+        let (label, _) = texts(&elements)[0];
         assert!(
             label.ends_with("..."),
             "expected an ellipsis, got {label:?}"
@@ -283,14 +291,17 @@ mod tests {
 
     #[test]
     fn sheet_places_a_full_tab_per_label_and_a_stub_where_none() {
-        let mut cmds = Vec::new();
+        let mut elements = Vec::new();
         sheet(
-            &mut cmds,
+            &mut elements,
             DeviceModel::X4,
             [Some("Back"), None, Some("Up"), Some("Down")],
-            (W, 800),
+            Dimensions {
+                width: W,
+                height: 800,
+            },
         );
-        let tab_heights: Vec<u32> = cmds
+        let tab_heights: Vec<u32> = elements
             .iter()
             .filter_map(|c| match c {
                 Element::TabOutline { h, .. } => Some(*h),
@@ -303,7 +314,10 @@ mod tests {
         assert_eq!(tab_heights, [full, stub, full, full]);
         // A label per non-empty position, in hardware order.
         assert_eq!(
-            texts(&cmds).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            texts(&elements)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<_>>(),
             ["Back", "Up", "Down"]
         );
     }

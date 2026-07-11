@@ -5,10 +5,10 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::{Button, DeviceModel, InputEvent, TiltDirection};
+use ferris_hal::{Button, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Element, Font};
+use crate::render::{Align, Element, Font, RenderCtx};
 use crate::ui::METRICS;
 use crate::FIRMWARE_NAME;
 
@@ -126,13 +126,14 @@ impl Activity for HomeActivity {
     /// Menu rows deliberately keep the compact 10x20 mono font (the larger
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
         const ROW_HEIGHT: i32 = 48;
         const TOP: i32 = 130;
-        let (w, h) = size;
+        let w = ctx.dimensions.width;
+        let h = ctx.dimensions.height;
         let center_x = (w / 2) as i32;
 
-        let mut cmds = alloc::vec![Element::Text {
+        let mut elements = alloc::vec![Element::Text {
             text: Cow::Borrowed(FIRMWARE_NAME),
             font: Font::Title,
             align: Align::Center,
@@ -146,14 +147,14 @@ impl Activity for HomeActivity {
             let selected = *item == self.selected;
             if selected {
                 // Highlight bar; the label below draws inverted over it.
-                cmds.push(Element::Fill {
+                elements.push(Element::Fill {
                     x: 20,
                     y: y - 30,
                     w: w - 40,
                     h: ROW_HEIGHT as u32 - 6,
                 });
             }
-            cmds.push(Element::Text {
+            elements.push(Element::Text {
                 text: Cow::Borrowed(item.label()),
                 font: Font::Mono,
                 align: Align::Center,
@@ -168,8 +169,8 @@ impl Activity for HomeActivity {
         }
 
         // Device line sits above the button-sheet strip.
-        cmds.push(Element::Text {
-            text: Cow::Borrowed(model.name()),
+        elements.push(Element::Text {
+            text: Cow::Borrowed(ctx.model.name()),
             font: Font::Small,
             align: Align::Center,
             x: center_x,
@@ -177,7 +178,7 @@ impl Activity for HomeActivity {
             color: BinaryColor::On,
         });
 
-        cmds
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -195,12 +196,23 @@ impl Activity for HomeActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::Dimensions;
+    use ferris_hal::DeviceModel;
 
-    const SIZE: (u32, u32) = (480, 800);
+    fn ctx() -> RenderCtx {
+        RenderCtx {
+            model: DeviceModel::X4,
+            dimensions: Dimensions {
+                width: 480,
+                height: 800,
+            },
+        }
+    }
 
     /// Labels drawn in inverted ink — i.e. on top of a highlight bar.
-    fn inverted_labels<'a>(cmds: &'a [Element<'a>]) -> Vec<&'a str> {
-        cmds.iter()
+    fn inverted_labels<'a>(elements: &'a [Element<'a>]) -> Vec<&'a str> {
+        elements
+            .iter()
             .filter_map(|c| match c {
                 Element::Text {
                     text,
@@ -212,8 +224,8 @@ mod tests {
             .collect()
     }
 
-    fn fill_y(cmds: &[Element]) -> Option<i32> {
-        cmds.iter().find_map(|c| match c {
+    fn fill_y(elements: &[Element]) -> Option<i32> {
+        elements.iter().find_map(|c| match c {
             Element::Fill { y, .. } => Some(*y),
             _ => None,
         })
@@ -224,10 +236,10 @@ mod tests {
         let home = HomeActivity {
             selected: MenuItem::Library,
         };
-        let cmds = home.scene(DeviceModel::X4, SIZE);
+        let elements = home.scene(ctx());
         assert!(
             matches!(
-                cmds.first(),
+                elements.first(),
                 Some(Element::Text { text, font: Font::Title, .. }) if text.as_ref() == FIRMWARE_NAME
             ),
             "first element is the firmware-name title"
@@ -238,13 +250,13 @@ mod tests {
     fn exactly_the_selected_row_is_highlighted_and_inverted() {
         for selected in MenuItem::ALL {
             let home = HomeActivity { selected };
-            let cmds = home.scene(DeviceModel::X4, SIZE);
+            let elements = home.scene(ctx());
             assert_eq!(
-                inverted_labels(&cmds),
+                inverted_labels(&elements),
                 [selected.label()],
                 "only the selected row draws inverted"
             );
-            let fills = cmds
+            let fills = elements
                 .iter()
                 .filter(|c| matches!(c, Element::Fill { .. }))
                 .count();
@@ -260,8 +272,8 @@ mod tests {
         let second = HomeActivity {
             selected: MenuItem::Library.next(),
         };
-        let here = fill_y(&first.scene(DeviceModel::X4, SIZE)).expect("a highlight");
-        let next = fill_y(&second.scene(DeviceModel::X4, SIZE)).expect("a highlight");
+        let here = fill_y(&first.scene(ctx())).expect("a highlight");
+        let next = fill_y(&second.scene(ctx())).expect("a highlight");
         assert_eq!(next - here, 48, "next item's highlight is one row lower");
     }
 }

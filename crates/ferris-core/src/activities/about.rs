@@ -6,10 +6,10 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::{Button, DeviceModel, InputEvent};
+use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Element, Font};
+use crate::render::{Align, Element, Font, RenderCtx};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -27,10 +27,9 @@ impl Activity for AboutActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, _) = size;
-        let center_x = (w / 2) as i32;
-        let caps = model.caps();
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let center_x = (ctx.dimensions.width / 2) as i32;
+        let caps = ctx.model.caps();
 
         let centered = |text, y| Element::Text {
             text,
@@ -41,7 +40,7 @@ impl Activity for AboutActivity {
             color: BinaryColor::On,
         };
 
-        let mut cmds = alloc::vec![
+        let mut elements = alloc::vec![
             Element::Text {
                 text: Cow::Borrowed("About"),
                 font: Font::Title,
@@ -54,7 +53,7 @@ impl Activity for AboutActivity {
                 Cow::Owned(alloc::format!("{FIRMWARE_NAME} v{FIRMWARE_VERSION}")),
                 130
             ),
-            centered(Cow::Borrowed(model.name()), 170),
+            centered(Cow::Borrowed(ctx.model.name()), 170),
         ];
 
         let features = [
@@ -64,12 +63,12 @@ impl Activity for AboutActivity {
         ];
         for (i, (label, present)) in features.iter().enumerate() {
             let yes_no = if *present { "yes" } else { "no" };
-            cmds.push(centered(
+            elements.push(centered(
                 Cow::Owned(alloc::format!("{label}: {yes_no}")),
                 240 + i as i32 * 40,
             ));
         }
-        cmds
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {

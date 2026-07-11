@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use ferris_hal::{DeviceModel, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
-use crate::render::Element;
+use crate::render::{Element, RenderCtx};
 use crate::settings::Settings;
 
 pub use about::AboutActivity;
@@ -115,8 +115,8 @@ impl ActivityState {
         self.as_dyn_mut().on_event(ctx, event)
     }
 
-    pub fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        self.as_dyn().scene(model, size)
+    pub fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        self.as_dyn().scene(ctx)
     }
 
     pub fn button_labels(&self) -> ButtonLabels {

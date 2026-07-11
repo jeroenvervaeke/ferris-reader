@@ -22,9 +22,28 @@ use embedded_graphics::primitives::{
     CornerRadiiBuilder, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle,
 };
 use embedded_graphics::text::{Alignment, Text};
+use ferris_hal::DeviceModel;
 
 use crate::framebuffer::FrameBuffer;
 use crate::ui::text;
+
+/// Logical screen size in pixels. A named pair so width and height can't be
+/// silently swapped the way a bare `(u32, u32)` invites at a call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a screen needs to lay itself out: the device model and the logical
+/// screen size. Storage is deliberately absent — a scene is a pure function of
+/// activity state plus this, never of the file store — so the type enforces
+/// what a doc comment used to only ask for.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderCtx {
+    pub model: DeviceModel,
+    pub dimensions: Dimensions,
+}
 
 /// Font role, named as data so an element can carry one without holding a
 /// `FontRenderer`. Mirrors the roles in [`crate::ui::text`]; `Mono` is the

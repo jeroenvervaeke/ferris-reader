@@ -31,7 +31,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError, TiltDir
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::progress::Progress;
-use crate::render::{Align, Element, Font};
+use crate::render::{Align, Element, Font, RenderCtx};
 use crate::ui::{text, widgets, METRICS};
 
 /// Bytes read per page layout. Far larger than any one page of text (~2 KB of
@@ -267,11 +267,11 @@ impl Activity for ReaderActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, _) = size;
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
 
         // Title strip: the book name, centered, small print.
-        let mut cmds = alloc::vec![Element::Text {
+        let mut elements = alloc::vec![Element::Text {
             text: Cow::Borrowed(self.title.as_str()),
             font: Font::Small,
             align: Align::Center,
@@ -281,18 +281,18 @@ impl Activity for ReaderActivity {
         },];
 
         if let Some(message) = self.notice {
-            widgets::note_below_rows(&mut cmds, message, 0, w);
-            return cmds;
+            widgets::note_below_rows(&mut elements, message, 0, w);
+            return elements;
         }
 
         if self.error.is_some() {
-            widgets::note_below_rows(&mut cmds, "Can't read book", 0, w);
-            return cmds;
+            widgets::note_below_rows(&mut elements, "Can't read book", 0, w);
+            return elements;
         }
 
         for (i, line) in self.lines.iter().enumerate() {
             let y = TEXT_TOP + i as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            cmds.push(Element::Text {
+            elements.push(Element::Text {
                 text: Cow::Borrowed(line.as_str()),
                 font: Font::Body,
                 align: Align::Left,
@@ -305,7 +305,7 @@ impl Activity for ReaderActivity {
         // A quiet end-of-book marker under the last line.
         if self.at_end {
             let y = TEXT_TOP + self.lines.len() as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            cmds.push(Element::Text {
+            elements.push(Element::Text {
                 text: Cow::Borrowed("· End ·"),
                 font: Font::Small,
                 align: Align::Center,
@@ -314,7 +314,7 @@ impl Activity for ReaderActivity {
                 color: BinaryColor::On,
             });
         }
-        cmds
+        elements
     }
 
     fn button_labels(&self) -> ButtonLabels {

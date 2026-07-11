@@ -5,10 +5,9 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::DeviceModel;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
-use crate::render::{Align, Element, Font};
+use crate::render::{Align, Element, Font, RenderCtx};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -26,8 +25,9 @@ impl Activity for BootActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
-        let (w, h) = size;
+    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+        let w = ctx.dimensions.width;
+        let h = ctx.dimensions.height;
         let center_x = (w / 2) as i32;
         alloc::vec![
             Element::Text {
@@ -47,7 +47,7 @@ impl Activity for BootActivity {
                 color: BinaryColor::On,
             },
             Element::Text {
-                text: Cow::Borrowed(model.name()),
+                text: Cow::Borrowed(ctx.model.name()),
                 font: Font::Small,
                 align: Align::Center,
                 x: center_x,
