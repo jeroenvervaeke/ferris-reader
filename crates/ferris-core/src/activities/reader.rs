@@ -5,10 +5,12 @@
 //! page is a byte *offset* into the file, and rendering one reads an 8 KiB
 //! window at that offset, word-wraps a screenful, and records where the next
 //! page begins (`offset + bytes consumed`). Paging forward walks offsets;
-//! paging back pops a stack of the offsets already visited. So any size of
-//! book fits the 380 KB budget — the cost is that after reopening at a saved
-//! place you can only page *back* through pages seen this session (paging
-//! before the resume point would need reverse layout).
+//! paging back pops a stack of page starts. On open that stack is rebuilt by
+//! replaying page boundaries from the book's beginning up to the saved place
+//! (word-wrap is path-dependent from byte 0, so the earlier page starts can
+//! only be found by replaying), so paging back works after a resume too —
+//! not just within a session. So any size of book fits the 380 KB budget; the
+//! only cost is the one-time replay when resuming deep into a book.
 //!
 //! The reading position persists via [`Progress`]: restored on open, saved
 //! on exit. Autosave on sleep/power-loss arrives with the device-services
@@ -106,8 +108,8 @@ impl ReaderActivity {
         let mut reader = Self {
             path,
             title,
-            offset: saved,
-            next_offset: saved,
+            offset: 0,
+            next_offset: 0,
             back: VecDeque::new(),
             lines: Vec::new(),
             at_end: notice.is_some(),
@@ -120,6 +122,11 @@ impl ReaderActivity {
         if reader.notice.is_some() {
             return reader;
         }
+        // Rebuild the back-navigation chain from the book's start up to the
+        // saved place, so paging back works after a resume — not just within
+        // one session. Word-wrap is path-dependent from byte 0, so the true
+        // earlier page starts can only be found by replaying from there.
+        reader.rebuild_to(storage, saved);
         reader.layout(storage);
         // A saved place past a shrunk/edited book lays out empty; fall back to
         // the start rather than stranding the reader on a blank end page.
@@ -129,6 +136,49 @@ impl ReaderActivity {
             reader.layout(storage);
         }
         reader
+    }
+
+    /// Rebuild [`back`](Self::back) to the page starts from the book's
+    /// beginning up to `target`, leaving [`offset`](Self::offset) on the page
+    /// that contains `target` (its own start). Streams one page-measure read
+    /// per page from 0 to `target`; a persisted page index would make this
+    /// O(1) if deep-resume opens ever drag.
+    fn rebuild_to(&mut self, storage: &mut dyn Storage, target: u64) {
+        self.back.clear();
+        let mut start = 0u64;
+        while start < target {
+            let Some(next) = self.page_end(storage, start) else {
+                break; // end of file before `target` (book shrank): stop here
+            };
+            if next > target {
+                break; // the page at `start` contains `target`
+            }
+            push_bounded(&mut self.back, start, MAX_BACK);
+            start = next;
+        }
+        self.offset = start;
+        self.next_offset = start;
+    }
+
+    /// Byte offset where the page starting at `start` ends (the next page's
+    /// start), or `None` at end of file. Measures without building the display
+    /// lines, so rebuilding the chain doesn't churn the heap.
+    fn page_end(&mut self, storage: &mut dyn Storage, start: u64) -> Option<u64> {
+        let n = storage.read_at(&self.path, start, &mut self.window).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let consumed = page_bytes(
+            valid_prefix(&self.window[..n]),
+            self.content_width,
+            self.lines_per_page,
+        );
+        // Mirror `layout`: an invalid first byte advances one so nothing stalls.
+        Some(if consumed == 0 {
+            start + 1
+        } else {
+            start + consumed as u64
+        })
     }
 
     /// Read the window at `offset` and wrap the current page from it.
@@ -146,9 +196,7 @@ impl ReaderActivity {
         // A window can end mid-UTF-8 (or a corrupt byte can appear); wrap only
         // the valid prefix. A page consumes far less than the window, so
         // trimming the tail never changes the page's byte count.
-        let valid = &self.window[..n];
-        let text = core::str::from_utf8(valid)
-            .unwrap_or_else(|e| core::str::from_utf8(&valid[..e.valid_up_to()]).unwrap_or(""));
+        let text = valid_prefix(&self.window[..n]);
         let (lines, consumed) = wrap_page(text, self.content_width, self.lines_per_page);
         self.lines = lines;
         if consumed == 0 && n > 0 {
@@ -322,6 +370,14 @@ fn unsupported_notice(path: &str) -> Option<&'static str> {
     }
 }
 
+/// The valid UTF-8 prefix of `bytes` (everything up to the first invalid
+/// byte, e.g. a window that ends mid-character), or `""` if the very first
+/// byte is invalid.
+fn valid_prefix(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes)
+        .unwrap_or_else(|e| core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""))
+}
+
 /// Wrap `text` into at most `lines_per_page` display lines that each fit
 /// `max_width` pixels, returning the lines and how many bytes of `text` they
 /// consumed (where the next page begins). Pure: same inputs, same output,
@@ -337,6 +393,22 @@ fn wrap_page(text: &str, max_width: u32, lines_per_page: usize) -> (Vec<String>,
         pos += consumed;
     }
     (lines, pos)
+}
+
+/// How many bytes of `text` a page consumes — [`wrap_page`] without building
+/// the display lines. Used to walk page boundaries when rebuilding the
+/// back-navigation chain, where holding every page's lines would churn the
+/// heap. Each line's `String` is built and dropped immediately, so at most
+/// one is alive at a time.
+fn page_bytes(text: &str, max_width: u32, lines_per_page: usize) -> usize {
+    let mut rows = 0;
+    let mut pos = 0;
+    while rows < lines_per_page && pos < text.len() {
+        let (_, consumed) = next_line(&text[pos..], max_width);
+        pos += consumed;
+        rows += 1;
+    }
+    pos
 }
 
 /// Take one display line off the front of `s`: characters up to `max_width`

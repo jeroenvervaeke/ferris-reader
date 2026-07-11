@@ -154,6 +154,43 @@ fn resumes_at_the_saved_position_after_reopening() {
 }
 
 #[test]
+fn back_navigation_works_after_reopening() {
+    // Regression: reopen on a later page, then page back through the earlier
+    // pages you never turned this session. The back-stack is rebuilt from the
+    // book's start on open, so Prev retraces pages 3 -> 2 -> 1 -> 0.
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+
+    // First session: read forward to page 3, remembering every page.
+    let pages: Vec<Vec<u8>> = {
+        let mut emu = open_book(store.clone());
+        let mut seen = vec![frame(&emu)]; // page 0
+        for _ in 0..3 {
+            emu.press(Button::Down);
+            seen.push(frame(&emu)); // pages 1, 2, 3
+        }
+        emu.press(Button::Back); // exit, saving page 3
+        seen
+    };
+
+    // Reopen: resumes on page 3, then Prev walks back to page 0.
+    let mut emu = open_book(store);
+    assert_eq!(frame(&emu), pages[3], "reopens on the saved page");
+    for expected in (0..3).rev() {
+        emu.press(Button::Up);
+        assert_eq!(
+            frame(&emu),
+            pages[expected],
+            "Prev must reach page {expected} after a resume"
+        );
+    }
+    // At the first page, Prev is inert (nothing before it).
+    let first = frame(&emu);
+    emu.press(Button::Up);
+    assert_eq!(frame(&emu), first, "Prev on the first page stays put");
+}
+
+#[test]
 fn resumes_across_a_reboot() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());
