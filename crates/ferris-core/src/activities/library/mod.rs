@@ -26,7 +26,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
 use crate::recents::RecentBooks;
-use crate::ui::{text, widgets, METRICS};
+use crate::ui::{widgets, METRICS};
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
 
@@ -113,7 +113,6 @@ impl Activity for LibraryActivity {
 
     fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         fb.clear_white();
-        let (w, _) = fb.size();
         let path = self.browser.path();
 
         // Header: the current folder name; the storage medium at the root.
@@ -135,7 +134,6 @@ impl Activity for LibraryActivity {
         for (row, entry) in entries.iter().skip(page_start).take(page).enumerate() {
             let index = page_start + row;
             let (label, value) = row_content(entry);
-            let label = truncated_label(&label, value, w);
             widgets::row(row, &label, value, index == selected, fb);
         }
 
@@ -203,27 +201,6 @@ fn row_content(entry: &Entry) -> (String, &'static str) {
             .unwrap_or("");
         (String::from(stem), value)
     }
-}
-
-/// Right-truncate a row label with `...` so it never collides with the
-/// row's value text.
-fn truncated_label(label: &str, value: &str, screen_w: u32) -> String {
-    let font = text::body_font();
-    let value_w = text::width(&text::small_font(), value);
-    let available = screen_w as i32 - 2 * METRICS.margin - 8 - value_w as i32 - 16;
-    if text::width(&font, label) as i32 <= available {
-        return String::from(label);
-    }
-    let mut out = String::new();
-    for c in label.chars() {
-        out.push(c);
-        if text::width(&font, &out) as i32 + text::width(&font, "...") as i32 > available {
-            out.pop();
-            break;
-        }
-    }
-    out.push_str("...");
-    out
 }
 
 /// Right-edge scrollbar, only when the list spans multiple pages: a thin

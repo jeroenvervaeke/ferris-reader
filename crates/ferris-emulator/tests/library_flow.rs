@@ -250,6 +250,41 @@ fn back_walks_up_and_long_press_back_jumps_to_root() {
 }
 
 #[test]
+fn recent_books_truncates_a_long_title() {
+    // The shared `widgets::row` truncation must apply to Recent Books too
+    // (it used to pass raw names, overflowing the row). Long name in, no
+    // ink past the right margin.
+    let long = "/An Extremely Long Book Title That Runs Well Past The Right Edge.epub";
+    let store = MemoryStorage::new();
+    store.seed(long, b"x");
+    let mut recents = String::from(long);
+    recents.push('\n');
+    store.seed(RECENT_PATH, recents.as_bytes());
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+    // The label row sits at METRICS.list_top (110) .. +row_height; assert no
+    // black pixels in the rightmost margin band of that row (truncation
+    // keeps the `...` clear of the edge).
+    let (w, _) = emu.screen_size();
+    let mut right_margin_ink = 0;
+    for y in 112..150 {
+        for x in (w - 12)..w {
+            if emu.pixel(x, y) {
+                right_margin_ink += 1;
+            }
+        }
+    }
+    assert_eq!(
+        right_margin_ink, 0,
+        "truncated label must not paint into the right margin"
+    );
+    snapshot(&emu, "x4-recent-books-long-title");
+}
+
+#[test]
 fn missing_sd_root_shows_the_error_screen_and_stays_navigable() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist");
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root)));

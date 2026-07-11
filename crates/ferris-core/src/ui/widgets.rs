@@ -3,6 +3,9 @@
 //! geometry follow the CrossPoint Lyra theme (`LyraTheme` in the reference
 //! firmware).
 
+use alloc::borrow::Cow;
+use alloc::string::String;
+
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
@@ -34,7 +37,8 @@ pub fn header(title: &str, fb: &mut FrameBuffer) {
 
 /// One list row at `index` (0-based from `METRICS.list_top`): label left in
 /// the body font, value right in the small font, rounded dark highlight
-/// when selected.
+/// when selected. A label too long for the space left by `value` is
+/// truncated with `...` so the two never collide.
 pub fn row(index: usize, label: &str, value: &str, selected: bool, fb: &mut FrameBuffer) {
     let (w, _) = fb.size();
     let height = METRICS.row_height;
@@ -54,7 +58,8 @@ pub fn row(index: usize, label: &str, value: &str, selected: bool, fb: &mut Fram
     } else {
         BinaryColor::On
     };
-    text::draw_left(&text::body_font(), label, METRICS.margin + 4, y, ink, fb);
+    let label = fit_label(label, value, w);
+    text::draw_left(&text::body_font(), &label, METRICS.margin + 4, y, ink, fb);
     text::draw_right(
         &text::small_font(),
         value,
@@ -63,6 +68,31 @@ pub fn row(index: usize, label: &str, value: &str, selected: bool, fb: &mut Fram
         ink,
         fb,
     );
+}
+
+/// Truncate `label` with a trailing `...` so it never collides with the
+/// right-aligned `value` on a `screen_w`-wide row. Borrows the label
+/// unchanged when it already fits (the common case), so short labels
+/// don't allocate.
+fn fit_label<'a>(label: &'a str, value: &str, screen_w: u32) -> Cow<'a, str> {
+    let font = text::body_font();
+    let value_w = text::width(&text::small_font(), value) as i32;
+    // Label runs from `margin + 4` to where the value begins, less a gap.
+    let available = screen_w as i32 - 2 * METRICS.margin - 8 - value_w - 16;
+    if text::width(&font, label) as i32 <= available {
+        return Cow::Borrowed(label);
+    }
+    let ellipsis_w = text::width(&font, "...") as i32;
+    let mut out = String::new();
+    for c in label.chars() {
+        out.push(c);
+        if text::width(&font, &out) as i32 + ellipsis_w > available {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("...");
+    Cow::Owned(out)
 }
 
 /// A centered helper sentence (medium font) under `count` list rows.
