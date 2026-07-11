@@ -12,11 +12,14 @@ mod about;
 mod boot;
 mod home;
 mod library;
+mod reader;
 mod recent_books;
 mod remap;
 mod settings;
 
-use ferris_hal::Storage;
+use alloc::boxed::Box;
+
+use ferris_hal::{DeviceModel, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
@@ -26,11 +29,16 @@ pub use about::AboutActivity;
 pub use boot::BootActivity;
 pub use home::HomeActivity;
 pub use library::LibraryActivity;
+pub use reader::ReaderActivity;
 pub use recent_books::RecentBooksActivity;
 pub use remap::ButtonRemapActivity;
 pub use settings::SettingsActivity;
 
-/// A live activity on the stack. One variant per [`ActivityKind`].
+/// A live activity on the stack. One variant per [`ActivityKind`]. The
+/// reader is boxed: it carries a page-window buffer and offset bookkeeping,
+/// so keeping it behind a `Box` stops that bulk from widening every other
+/// (small) variant — exactly the "box the large variant" note this module's
+/// header calls for.
 pub enum ActivityState {
     Boot(BootActivity),
     Home(HomeActivity),
@@ -39,14 +47,21 @@ pub enum ActivityState {
     Settings(SettingsActivity),
     ButtonRemap(ButtonRemapActivity),
     About(AboutActivity),
+    Reader(Box<ReaderActivity>),
 }
 
 impl ActivityState {
     /// Construct an activity by kind — the single place navigation targets
-    /// are wired up. `settings` is the app's live copy, for activities that
-    /// display or edit it; `storage` lets browse/recents screens list their
-    /// content on entry.
-    pub fn create(kind: ActivityKind, settings: &Settings, storage: &mut dyn Storage) -> Self {
+    /// are wired up. `model` fixes device geometry for screens that lay out
+    /// against it at construction (the reader); `settings` is the app's live
+    /// copy, for activities that display or edit it; `storage` lets
+    /// browse/recents/reader screens read their content on entry.
+    pub fn create(
+        kind: ActivityKind,
+        model: DeviceModel,
+        settings: &Settings,
+        storage: &mut dyn Storage,
+    ) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
             ActivityKind::Home => ActivityState::Home(HomeActivity::default()),
@@ -59,6 +74,9 @@ impl ActivityState {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }
             ActivityKind::About => ActivityState::About(AboutActivity),
+            ActivityKind::Reader { path } => {
+                ActivityState::Reader(Box::new(ReaderActivity::open(path, model, storage)))
+            }
         }
     }
 
@@ -71,6 +89,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::Reader(a) => a.as_ref(),
         }
     }
 
@@ -83,6 +102,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::Reader(a) => a.as_mut(),
         }
     }
 

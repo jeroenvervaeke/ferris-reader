@@ -1,0 +1,216 @@
+//! Per-book reading positions: which byte offset each book was last left at,
+//! persisted on storage so a book resumes where you stopped.
+//!
+//! Kept apart from [`RecentBooks`](crate::recents) on purpose: recents answers
+//! "which books", this answers "where in each", and the two files have
+//! different lifetimes (a book can drop out of recents while its saved place
+//! is still worth keeping if it comes back). Same shape as recents though —
+//! a bounded most-recent-first list persisted as plain text, one entry per
+//! line as `<offset> <path>` (offset first so a path may contain spaces).
+//! A torn write at worst forgets a place, never corrupts a book.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use ferris_hal::{Storage, StorageError};
+
+use crate::settings::FERRIS_DIR;
+
+/// Where reading positions live on storage.
+pub const PROGRESS_PATH: &str = "/ferris/progress.txt";
+
+/// How many books keep a saved place. Generous next to the 10-entry recents
+/// list — a place is two dozen bytes, and remembering more costs almost
+/// nothing.
+pub const MAX_ENTRIES: usize = 64;
+
+/// Read cap for the file: [`MAX_ENTRIES`] entries with long paths fit inside
+/// this; anything past it is foreign garbage and the tail is dropped.
+const FILE_MAX_BYTES: usize = 8192;
+
+/// Reading positions, most-recently-touched first. Never longer than
+/// [`MAX_ENTRIES`] by construction.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Progress {
+    entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    path: String,
+    offset: u64,
+}
+
+impl Progress {
+    /// Load from storage. A missing/unreadable file = no saved places; a file
+    /// truncated at the size cap or corrupt past some point keeps the places
+    /// it can still parse (every unparsed book just opens at the start).
+    #[must_use]
+    pub fn load(storage: &mut dyn Storage) -> Self {
+        // Heap, not stack: this runs on the firmware main-task stack alongside
+        // the SD block cache during the same call (see the same note in
+        // `RecentBooks::load`).
+        let mut buf = alloc::vec![0u8; FILE_MAX_BYTES];
+        let n = storage.read_file(PROGRESS_PATH, &mut buf).unwrap_or(0);
+        // Salvage the valid UTF-8 prefix: at the FILE_MAX_BYTES cap the read
+        // can stop mid-character, and dropping only that incomplete tail (which
+        // `parse_line` then rejects) keeps the earlier places instead of
+        // throwing every one away.
+        let text = core::str::from_utf8(&buf[..n])
+            .unwrap_or_else(|e| core::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or(""));
+        let entries = text
+            .lines()
+            .filter_map(parse_line)
+            .take(MAX_ENTRIES)
+            .collect();
+        Self { entries }
+    }
+
+    /// The saved byte offset for `path`, if any.
+    #[must_use]
+    pub fn position_for(&self, path: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.offset)
+    }
+
+    /// Record `path`'s place, moving it to the front and trimming to the
+    /// bound. Replacing any earlier place for the same book.
+    pub fn set(&mut self, path: &str, offset: u64) {
+        self.entries.retain(|e| e.path != path);
+        self.entries.insert(
+            0,
+            Entry {
+                path: path.to_string(),
+                offset,
+            },
+        );
+        self.entries.truncate(MAX_ENTRIES);
+    }
+
+    /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
+    /// failures; the in-memory list stays usable either way.
+    pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        let mut text = String::new();
+        for entry in &self.entries {
+            // `<offset> <path>`; offset is decimal digits so the first space
+            // always ends it, leaving the (possibly space-bearing) path whole.
+            text.push_str(&entry.offset.to_string());
+            text.push(' ');
+            text.push_str(&entry.path);
+            text.push('\n');
+        }
+        storage.create_dir(FERRIS_DIR)?;
+        storage.write_file(PROGRESS_PATH, text.as_bytes())
+    }
+}
+
+/// Parse one `<offset> <path>` line; `None` for a blank or malformed line
+/// (unparseable offset, no path) so foreign content is skipped, not guessed.
+fn parse_line(line: &str) -> Option<Entry> {
+    let (offset, path) = line.trim().split_once(' ')?;
+    let offset: u64 = offset.parse().ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(Entry {
+        path: path.to_string(),
+        offset,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use crate::test_support::MemStorage;
+
+    use super::*;
+
+    #[test]
+    fn set_then_save_then_load_roundtrips() {
+        let mut storage = MemStorage::default();
+        let mut progress = Progress::default();
+        progress.set("/a.txt", 100);
+        progress.set("/b.txt", 2048);
+        progress.save(&mut storage).expect("save");
+        let loaded = Progress::load(&mut storage);
+        assert_eq!(loaded.position_for("/b.txt"), Some(2048));
+        assert_eq!(loaded.position_for("/a.txt"), Some(100));
+        assert_eq!(loaded.position_for("/missing.txt"), None);
+    }
+
+    #[test]
+    fn set_moves_to_front_and_replaces_offset() {
+        let mut progress = Progress::default();
+        progress.set("/a.txt", 10);
+        progress.set("/b.txt", 20);
+        progress.set("/a.txt", 999);
+        assert_eq!(progress.position_for("/a.txt"), Some(999));
+        assert_eq!(
+            progress.entries.first().map(|e| e.path.as_str()),
+            Some("/a.txt")
+        );
+        assert_eq!(progress.entries.len(), 2);
+    }
+
+    #[test]
+    fn set_trims_to_the_bound() {
+        let mut progress = Progress::default();
+        for i in 0..(MAX_ENTRIES + 5) {
+            progress.set(&std::format!("/book-{i}.txt"), i as u64);
+        }
+        assert_eq!(progress.entries.len(), MAX_ENTRIES);
+        // The oldest were dropped; the most recent survive.
+        assert_eq!(progress.position_for("/book-0.txt"), None);
+        assert!(progress
+            .position_for(&std::format!("/book-{}.txt", MAX_ENTRIES + 4))
+            .is_some());
+    }
+
+    #[test]
+    fn paths_with_spaces_survive_a_roundtrip() {
+        let mut storage = MemStorage::default();
+        let mut progress = Progress::default();
+        progress.set("/My Books/War and Peace.txt", 123456);
+        progress.save(&mut storage).expect("save");
+        let loaded = Progress::load(&mut storage);
+        assert_eq!(
+            loaded.position_for("/My Books/War and Peace.txt"),
+            Some(123456)
+        );
+    }
+
+    #[test]
+    fn load_skips_blank_and_malformed_lines() {
+        let mut storage = MemStorage::default();
+        // Blank line, a no-offset line, and an unparseable-offset line are all
+        // skipped; the two well-formed entries survive.
+        storage.seed(
+            PROGRESS_PATH,
+            b"\n42 /ok.txt\ngarbage line\n\n999\n7 /two.txt\n",
+        );
+        let progress = Progress::load(&mut storage);
+        assert_eq!(progress.position_for("/ok.txt"), Some(42));
+        assert_eq!(progress.position_for("/two.txt"), Some(7));
+        assert_eq!(progress.entries.len(), 2);
+    }
+
+    #[test]
+    fn invalid_utf8_tail_keeps_the_valid_prefix() {
+        // A read that stops mid-character (or hits corruption) still yields the
+        // places parsed from the valid prefix — it does not forget them all.
+        let mut storage = MemStorage::default();
+        storage.seed(PROGRESS_PATH, b"42 /ok.txt\n\xFF\xFE binary\n");
+        let progress = Progress::load(&mut storage);
+        assert_eq!(progress.position_for("/ok.txt"), Some(42));
+        assert_eq!(progress.entries.len(), 1);
+    }
+
+    #[test]
+    fn load_missing_file_is_empty() {
+        let progress = Progress::load(&mut MemStorage::default());
+        assert_eq!(progress, Progress::default());
+    }
+}

@@ -21,6 +21,10 @@ esp-rtos = { version = "0.3.0", features = ["esp32c3", "embassy"] }
 esp-alloc = "0.10"
 esp-println = { version = "0.17", features = ["esp32c3"] }
 esp-backtrace = { version = "0.19", features = ["esp32c3", "panic-handler", "println"] }
+# Emits the ESP-IDF application descriptor (esp_app_desc!) the 2nd-stage
+# bootloader and espflash expect after the image header. esp-hal 1.x does not
+# emit it on its own.
+esp-bootloader-esp-idf = { version = "0.5", features = ["esp32c3"] }
 
 embassy-executor = "0.10"
 embassy-time = "0.5"

@@ -58,7 +58,7 @@ impl App {
             settings,
             settings_dirty: false,
             fast_streak: 0,
-            root: ActivityState::create(ActivityKind::Boot, &settings, storage),
+            root: ActivityState::create(ActivityKind::Boot, model, &settings, storage),
             overlay: heapless::Vec::new(),
             // The boot splash needs an initial full paint.
             pending: Some(RefreshMode::Full),
@@ -147,9 +147,12 @@ impl App {
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
                 // turn it into a test failure so a runaway loop is caught.
-                let pushed =
-                    self.overlay
-                        .push(ActivityState::create(kind, &self.settings, storage));
+                let pushed = self.overlay.push(ActivityState::create(
+                    kind,
+                    self.model,
+                    &self.settings,
+                    storage,
+                ));
                 debug_assert!(
                     pushed.is_ok(),
                     "activity stack overflow: navigation dropped"
@@ -166,7 +169,7 @@ impl App {
                 }
             }
             Outcome::Replace(kind) => {
-                *self.top_mut() = ActivityState::create(kind, &self.settings, storage);
+                *self.top_mut() = ActivityState::create(kind, self.model, &self.settings, storage);
                 self.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {

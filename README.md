@@ -91,13 +91,13 @@ feature roadmap, and the emulator fidelity roadmap.
 
 ## Status
 
-Working vertical slice: boot → home menu → about, navigable on device
-profiles for both X3 and X4, with 16 passing tests. The firmware carries a
-real UC8253 e-ink driver and ADC-ladder button input ported from the
-freeink-sdk production sources ([firmware/README.md](firmware/README.md)
-has the file map and expected serial output) — compiled and reviewed, not
-yet verified on a physical device. The EPUB engine, storage, grayscale, and
-IMU tilt input are next — see the roadmap.
+Working vertical slice: boot → home menu → library/recent → **read a TXT
+book** (streamed page-by-page, position saved per book), plus settings and
+about, navigable on both X3 and X4 profiles. The firmware carries a real
+UC8253 e-ink driver, ADC-ladder button input, and SD-card storage ported
+from the freeink-sdk production sources ([firmware/README.md](firmware/README.md)
+has the file map and expected serial output). The EPUB engine, grayscale,
+and IMU tilt input are next — see the roadmap.
 
 ## License
 

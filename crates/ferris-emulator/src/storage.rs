@@ -7,7 +7,7 @@
 //! books in it and browse them).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -110,6 +110,15 @@ impl Storage for MemoryStorage {
         Ok(n)
     }
 
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let tree = self.inner.lock().unwrap();
+        let bytes = tree.files.get(path).ok_or(StorageError::NotFound)?;
+        let start = (offset as usize).min(bytes.len());
+        let n = (bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let mut tree = self.inner.lock().unwrap();
         tree.files.insert(path.to_string(), bytes.to_vec());
@@ -192,6 +201,23 @@ impl Storage for DirStorage {
         let file = self.resolve(path)?;
         let mut file = std::fs::File::open(file).map_err(map_io)?;
         // Read only what fits — books can be megabytes, `buf` is bounded.
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = file.read(&mut buf[filled..]).map_err(map_io)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(filled)
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let file = self.resolve(path)?;
+        let mut file = std::fs::File::open(file).map_err(map_io)?;
+        // Seeking past EOF is legal and leaves reads returning 0 — the reader
+        // treats a short/empty read as end-of-book.
+        file.seek(SeekFrom::Start(offset)).map_err(map_io)?;
         let mut filled = 0;
         while filled < buf.len() {
             let n = file.read(&mut buf[filled..]).map_err(map_io)?;

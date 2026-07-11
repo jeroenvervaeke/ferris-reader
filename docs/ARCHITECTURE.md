@@ -147,10 +147,15 @@ scope, not a checklist to replicate one-to-one.
 4. **Text rendering** — font engine (the C++ EpdFont format or embedded
    fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
    a shared list-menu widget: the second list screen (Library/Settings).
-5. **Reader engine** — TXT first (simplest, mirrors `TxtReaderActivity`),
-   then EPUB: zip + XML streaming parse, section layout cache, pagination,
-   progress persistence. This is the largest phase; the C++
-   `lib/Epub` is the reference.
+5. ✅(TXT) **Reader engine** — the TXT reader landed: streams a plain-text
+   book through `Storage::read_at` (never whole in RAM), word-wraps a page
+   per screen, pages by byte offset with a visited-offset back stack, and
+   persists the reading position per book (`/ferris/progress.txt`, restored
+   on open, saved on exit). Opened from both the Library and Recent Books;
+   `.epub` and `.md` are browsable but show a "coming soon" notice for now
+   (only `.txt` renders). Remaining: EPUB (zip + XML streaming parse, section
+   layout cache) and markdown styling — with the C++ `lib/Epub` as the EPUB
+   reference.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a

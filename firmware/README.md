@@ -52,6 +52,11 @@ What it does on real hardware:
 - **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz, semantics from CrossPoint
   `HalGPIO.cpp`): BQ27220 / DS3231 / QMI8658 signatures logged at boot,
   battery %/mV/mA readout.
+- **SD card + TXT reader** via embedded-sdmmc over the shared SPI bus. The
+  file browser lists books; opening a `.txt` streams it page-by-page through
+  `Storage::read_at` (seek + read, never the whole file in RAM) and saves the
+  reading position per book under `/ferris/`. `.epub` and `.md` are browsable
+  but show a "coming soon" notice until their rendering stages land.
 
 Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
 pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
@@ -68,7 +73,7 @@ init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
 tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
 rail — they look electrically dead.
 
-Not ported yet: IMU tilt input, grayscale, deep sleep wiring, SD card.
+Not ported yet: IMU tilt input, grayscale, deep sleep wiring.
 
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
 (clean screen, no ghosting), I2C probe 3/3, battery readout, and all seven

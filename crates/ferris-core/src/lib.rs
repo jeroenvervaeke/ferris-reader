@@ -34,6 +34,7 @@ extern crate alloc;
 pub mod activity;
 pub mod app;
 pub mod framebuffer;
+pub mod progress;
 pub mod recents;
 pub mod settings;
 
