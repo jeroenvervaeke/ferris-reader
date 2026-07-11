@@ -8,7 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
-use crate::render::{Align, Cmd, Font};
+use crate::render::{Align, Element, Font};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -26,12 +26,11 @@ impl Activity for BootActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, h) = size;
         let center_x = (w / 2) as i32;
         alloc::vec![
-            Cmd::Clear,
-            Cmd::Text {
+            Element::Text {
                 text: Cow::Borrowed(FIRMWARE_NAME),
                 font: Font::Title,
                 align: Align::Center,
@@ -39,7 +38,7 @@ impl Activity for BootActivity {
                 y: (h / 2) as i32 - 20,
                 color: BinaryColor::On,
             },
-            Cmd::Text {
+            Element::Text {
                 text: Cow::Owned(alloc::format!("v{FIRMWARE_VERSION}")),
                 font: Font::Body,
                 align: Align::Center,
@@ -47,7 +46,7 @@ impl Activity for BootActivity {
                 y: (h / 2) as i32 + 24,
                 color: BinaryColor::On,
             },
-            Cmd::Text {
+            Element::Text {
                 text: Cow::Borrowed(model.name()),
                 font: Font::Small,
                 align: Align::Center,

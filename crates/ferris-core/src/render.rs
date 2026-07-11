@@ -1,14 +1,15 @@
-//! Structured draw commands: a screen is a *list* of "draw text here, fill a
-//! rect there" instructions ([`Cmd`]) instead of a pile of direct framebuffer
-//! writes. An activity builds the list from its state; [`execute`] is the one
-//! place that turns it into pixels.
+//! Structured screen layout: a screen is a *list of elements* ([`Element`]) —
+//! "a title here, a highlighted row there" — describing what is on screen,
+//! not a pile of direct framebuffer writes. An activity builds the list from
+//! its state; [`execute`] paints it onto the framebuffer (clearing to white
+//! paper first, so a screen never has to say so).
 //!
-//! Why: render logic (which row is highlighted, where the title sits) becomes
-//! plain data a unit test can assert on — no framebuffer, no pixel scraping.
+//! Why: layout logic (which row is highlighted, where the title sits) becomes
+//! plain data a unit test asserts on — no framebuffer, no pixel scraping.
 //!
-//! Zero-copy: [`Cmd::Text`] borrows its string ([`Cow`] so a truncated/owned
-//! label still fits, but the common `&'static str` case copies nothing). The
-//! list is built and executed inside one render, so it never outlives the
+//! Zero-copy: [`Element::Text`] borrows its string ([`Cow`] so a truncated or
+//! owned label still fits, but the common `&'static str` case copies nothing).
+//! The list is built and painted inside one render, so it never outlives the
 //! activity state it points at.
 
 use alloc::borrow::Cow;
@@ -25,7 +26,7 @@ use embedded_graphics::text::{Alignment, Text};
 use crate::framebuffer::FrameBuffer;
 use crate::ui::text;
 
-/// Font role, named as data so a command can carry one without holding a
+/// Font role, named as data so an element can carry one without holding a
 /// `FontRenderer`. Mirrors the roles in [`crate::ui::text`]; `Mono` is the
 /// compact built-in `FONT_10X20` the home menu uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +46,11 @@ pub enum Align {
     Right,
 }
 
-/// One structured draw instruction, in logical (rotation-aware) pixels.
+/// One element of a screen layout, positioned in logical (rotation-aware)
+/// pixels. The screen is cleared to white paper before any element draws, so
+/// there is no explicit clear element.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Cmd<'a> {
-    /// Clear the whole screen to white paper.
-    Clear,
+pub enum Element<'a> {
     /// Filled black rectangle (rules, scrollbars, the home highlight).
     Fill { x: i32, y: i32, w: u32, h: u32 },
     /// Filled black rounded rectangle — the list-row selection highlight.
@@ -84,18 +85,19 @@ pub enum Cmd<'a> {
     },
 }
 
-/// Draw a command list into the framebuffer, in order. The single bridge from
-/// structured commands to pixels — everything else stays testable data.
-pub fn execute(cmds: &[Cmd<'_>], fb: &mut FrameBuffer) {
-    for cmd in cmds {
-        match cmd {
-            Cmd::Clear => fb.clear_white(),
-            Cmd::Fill { x, y, w, h } => {
+/// Paint a screen layout onto the framebuffer: clear to white paper, then draw
+/// each element in order. The single bridge from layout to pixels — everything
+/// upstream stays testable data.
+pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
+    fb.clear_white();
+    for element in elements {
+        match element {
+            Element::Fill { x, y, w, h } => {
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
                     .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
                     .draw(fb);
             }
-            Cmd::FillRounded { x, y, w, h, radius } => {
+            Element::FillRounded { x, y, w, h, radius } => {
                 let r = Size::new(*radius, *radius);
                 let _ = RoundedRectangle::new(
                     Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
@@ -104,7 +106,7 @@ pub fn execute(cmds: &[Cmd<'_>], fb: &mut FrameBuffer) {
                 .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
                 .draw(fb);
             }
-            Cmd::TabOutline { x, y, w, h, radius } => {
+            Element::TabOutline { x, y, w, h, radius } => {
                 let r = Size::new(*radius, *radius);
                 let corners = CornerRadiiBuilder::new().top_left(r).top_right(r).build();
                 let style = PrimitiveStyleBuilder::new()
@@ -119,7 +121,7 @@ pub fn execute(cmds: &[Cmd<'_>], fb: &mut FrameBuffer) {
                 .into_styled(style)
                 .draw(fb);
             }
-            Cmd::Text {
+            Element::Text {
                 text,
                 font,
                 align,
@@ -186,23 +188,20 @@ mod tests {
     }
 
     #[test]
-    fn clear_then_fill_inks_only_the_rectangle() {
+    fn execute_clears_then_inks_only_the_rectangle() {
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        // Pre-dirty a pixel outside the fill: Clear must wipe it.
+        // Pre-dirty a pixel outside the fill: execute's implicit clear wipes it.
         fb.set_pixel(0, 0, true);
         execute(
-            &[
-                Cmd::Clear,
-                Cmd::Fill {
-                    x: 10,
-                    y: 20,
-                    w: 4,
-                    h: 3,
-                },
-            ],
+            &[Element::Fill {
+                x: 10,
+                y: 20,
+                w: 4,
+                h: 3,
+            }],
             &mut fb,
         );
-        assert!(!fb.pixel(0, 0), "Clear must wipe pre-existing ink");
+        assert!(!fb.pixel(0, 0), "execute clears to white before drawing");
         assert!(fb.pixel(10, 20), "fill corner inked");
         assert!(fb.pixel(13, 22), "fill far corner inked");
         assert!(!fb.pixel(14, 20), "one past the fill stays white");
@@ -213,7 +212,7 @@ mod tests {
     fn text_command_inks_the_framebuffer() {
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
         execute(
-            &[Cmd::Text {
+            &[Element::Text {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
                 align: Align::Left,

@@ -3,7 +3,7 @@
 //! geometry follow the CrossPoint Lyra theme (`LyraTheme` in the reference
 //! firmware).
 //!
-//! Widgets don't draw — they *append* [`Cmd`]s to a screen's command list, so
+//! Widgets don't draw — they *append* [`Element`]s to a screen's layout, so
 //! a screen is testable data ([`crate::render`]). Multi-row list labels are
 //! borrowed (`Cow`) to stay zero-copy; single short lines (notes, footers)
 //! are copied, which costs nothing worth a lifetime for.
@@ -15,12 +15,12 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
-use crate::render::{Align, Cmd, Font};
+use crate::render::{Align, Element, Font};
 use crate::ui::{text, METRICS};
 
 /// Screen header: bold title with a bold rule under it.
-pub fn header<'a>(cmds: &mut Vec<Cmd<'a>>, title: &'a str, screen_w: u32) {
-    cmds.push(Cmd::Text {
+pub fn header<'a>(cmds: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
+    cmds.push(Element::Text {
         text: Cow::Borrowed(title),
         font: Font::Title,
         align: Align::Left,
@@ -28,7 +28,7 @@ pub fn header<'a>(cmds: &mut Vec<Cmd<'a>>, title: &'a str, screen_w: u32) {
         y: METRICS.header_title_y,
         color: BinaryColor::On,
     });
-    cmds.push(Cmd::Fill {
+    cmds.push(Element::Fill {
         x: METRICS.margin,
         y: METRICS.header_rule_y,
         w: screen_w - 2 * METRICS.margin as u32,
@@ -41,7 +41,7 @@ pub fn header<'a>(cmds: &mut Vec<Cmd<'a>>, title: &'a str, screen_w: u32) {
 /// when selected. A label too long for the space left by `value` is
 /// truncated with `...` so the two never collide.
 pub fn row<'a>(
-    cmds: &mut Vec<Cmd<'a>>,
+    cmds: &mut Vec<Element<'a>>,
     index: usize,
     label: Cow<'a, str>,
     value: &str,
@@ -51,7 +51,7 @@ pub fn row<'a>(
     let height = METRICS.row_height;
     let y = METRICS.list_top + index as i32 * height + height / 2;
     let ink = if selected {
-        cmds.push(Cmd::FillRounded {
+        cmds.push(Element::FillRounded {
             x: METRICS.margin - 8,
             y: y - height / 2 + 3,
             w: screen_w - 2 * (METRICS.margin as u32 - 8),
@@ -62,7 +62,7 @@ pub fn row<'a>(
     } else {
         BinaryColor::On
     };
-    cmds.push(Cmd::Text {
+    cmds.push(Element::Text {
         text: fit_label(label, value, screen_w),
         font: Font::Body,
         align: Align::Left,
@@ -72,7 +72,7 @@ pub fn row<'a>(
     });
     // An empty value draws nothing; skip it (and its allocation).
     if !value.is_empty() {
-        cmds.push(Cmd::Text {
+        cmds.push(Element::Text {
             text: Cow::Owned(String::from(value)),
             font: Font::Small,
             align: Align::Right,
@@ -84,9 +84,14 @@ pub fn row<'a>(
 }
 
 /// A centered helper sentence (medium font) under `count` list rows.
-pub fn note_below_rows<'a>(cmds: &mut Vec<Cmd<'a>>, message: &str, count: usize, screen_w: u32) {
+pub fn note_below_rows<'a>(
+    cmds: &mut Vec<Element<'a>>,
+    message: &str,
+    count: usize,
+    screen_w: u32,
+) {
     let y = METRICS.list_top + count as i32 * METRICS.row_height + 32;
-    cmds.push(Cmd::Text {
+    cmds.push(Element::Text {
         text: Cow::Owned(String::from(message)),
         font: Font::Medium,
         align: Align::Center,
@@ -99,7 +104,7 @@ pub fn note_below_rows<'a>(cmds: &mut Vec<Cmd<'a>>, message: &str, count: usize,
 /// A file path as small print just above the button-sheet strip,
 /// left-truncated with `...` so the deepest path segment stays visible
 /// (CrossPoint's ellipsized path line in the file browser).
-pub fn path_footer<'a>(cmds: &mut Vec<Cmd<'a>>, path: &str, size: (u32, u32)) {
+pub fn path_footer<'a>(cmds: &mut Vec<Element<'a>>, path: &str, size: (u32, u32)) {
     let (w, h) = size;
     let font = text::small_font();
     let available = w as i32 - 2 * METRICS.margin;
@@ -115,7 +120,7 @@ pub fn path_footer<'a>(cmds: &mut Vec<Cmd<'a>>, path: &str, size: (u32, u32)) {
             }
         }
     }
-    cmds.push(Cmd::Text {
+    cmds.push(Element::Text {
         text: Cow::Owned(line),
         font: Font::Small,
         align: Align::Center,
@@ -126,9 +131,9 @@ pub fn path_footer<'a>(cmds: &mut Vec<Cmd<'a>>, path: &str, size: (u32, u32)) {
 }
 
 /// Centered small print just above the button-sheet strip.
-pub fn footer_hint<'a>(cmds: &mut Vec<Cmd<'a>>, message: &str, size: (u32, u32)) {
+pub fn footer_hint<'a>(cmds: &mut Vec<Element<'a>>, message: &str, size: (u32, u32)) {
     let (w, h) = size;
-    cmds.push(Cmd::Text {
+    cmds.push(Element::Text {
         text: Cow::Owned(String::from(message)),
         font: Font::Small,
         align: Align::Center,
@@ -143,11 +148,11 @@ pub fn footer_hint<'a>(cmds: &mut Vec<Cmd<'a>>, message: &str, size: (u32, u32))
 /// position* in hardware order; `None` = short stub tab, so the row of
 /// four always shows which physical buttons exist.
 ///
-/// Appended by `App` as chrome after the activity's own commands — activities
+/// Appended by `App` as chrome after the activity's own elements — activities
 /// only declare logical labels (`Activity::button_labels`) and never place
 /// tabs themselves, which is what keeps the sheet truthful under any remap.
 pub fn sheet<'a>(
-    cmds: &mut Vec<Cmd<'a>>,
+    cmds: &mut Vec<Element<'a>>,
     model: DeviceModel,
     labels: [Option<&'a str>; 4],
     size: (u32, u32),
@@ -163,7 +168,7 @@ pub fn sheet<'a>(
         // Top corners rounded, bottom square: the tab visually rises out of
         // the screen edge. Drawn one pixel taller than the strip so its
         // bottom edge lands off-panel — no bottom line.
-        cmds.push(Cmd::TabOutline {
+        cmds.push(Element::TabOutline {
             x,
             y: top,
             w: METRICS.sheet_tab_width,
@@ -171,7 +176,7 @@ pub fn sheet<'a>(
             radius: METRICS.corner_radius,
         });
         if let Some(label) = label {
-            cmds.push(Cmd::Text {
+            cmds.push(Element::Text {
                 text: Cow::Borrowed(label),
                 font: Font::Small,
                 align: Align::Center,
@@ -223,11 +228,11 @@ mod tests {
 
     const W: u32 = 480;
 
-    /// (text, ink) of every `Cmd::Text`, in order.
-    fn texts<'a>(cmds: &'a [Cmd<'a>]) -> Vec<(&'a str, BinaryColor)> {
+    /// (text, ink) of every `Element::Text`, in order.
+    fn texts<'a>(cmds: &'a [Element<'a>]) -> Vec<(&'a str, BinaryColor)> {
         cmds.iter()
             .filter_map(|c| match c {
-                Cmd::Text { text, color, .. } => Some((text.as_ref(), *color)),
+                Element::Text { text, color, .. } => Some((text.as_ref(), *color)),
                 _ => None,
             })
             .collect()
@@ -238,7 +243,8 @@ mod tests {
         let mut cmds = Vec::new();
         row(&mut cmds, 0, Cow::Borrowed("Item"), "", true, W);
         assert!(
-            cmds.iter().any(|c| matches!(c, Cmd::FillRounded { .. })),
+            cmds.iter()
+                .any(|c| matches!(c, Element::FillRounded { .. })),
             "selected row draws a highlight bar"
         );
         assert_eq!(
@@ -252,7 +258,9 @@ mod tests {
     fn unselected_row_has_no_highlight_and_normal_ink() {
         let mut cmds = Vec::new();
         row(&mut cmds, 0, Cow::Borrowed("Item"), "v", false, W);
-        assert!(!cmds.iter().any(|c| matches!(c, Cmd::FillRounded { .. })));
+        assert!(!cmds
+            .iter()
+            .any(|c| matches!(c, Element::FillRounded { .. })));
         assert_eq!(
             texts(&cmds),
             [("Item", BinaryColor::On), ("v", BinaryColor::On)],
@@ -285,7 +293,7 @@ mod tests {
         let tab_heights: Vec<u32> = cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::TabOutline { h, .. } => Some(*h),
+                Element::TabOutline { h, .. } => Some(*h),
                 _ => None,
             })
             .collect();

@@ -9,7 +9,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Cmd, Font};
+use crate::render::{Align, Element, Font};
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -27,12 +27,12 @@ impl Activity for AboutActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, _) = size;
         let center_x = (w / 2) as i32;
         let caps = model.caps();
 
-        let centered = |text, y| Cmd::Text {
+        let centered = |text, y| Element::Text {
             text,
             font: Font::Body,
             align: Align::Center,
@@ -42,8 +42,7 @@ impl Activity for AboutActivity {
         };
 
         let mut cmds = alloc::vec![
-            Cmd::Clear,
-            Cmd::Text {
+            Element::Text {
                 text: Cow::Borrowed("About"),
                 font: Font::Title,
                 align: Align::Center,

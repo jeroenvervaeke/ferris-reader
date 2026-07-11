@@ -8,7 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, DeviceModel, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Cmd, Font};
+use crate::render::{Align, Element, Font};
 use crate::ui::METRICS;
 use crate::FIRMWARE_NAME;
 
@@ -126,37 +126,34 @@ impl Activity for HomeActivity {
     /// Menu rows deliberately keep the compact 10x20 mono font (the larger
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         const ROW_HEIGHT: i32 = 48;
         const TOP: i32 = 130;
         let (w, h) = size;
         let center_x = (w / 2) as i32;
 
-        let mut cmds = alloc::vec![
-            Cmd::Clear,
-            Cmd::Text {
-                text: Cow::Borrowed(FIRMWARE_NAME),
-                font: Font::Title,
-                align: Align::Center,
-                x: center_x,
-                y: 50,
-                color: BinaryColor::On,
-            },
-        ];
+        let mut cmds = alloc::vec![Element::Text {
+            text: Cow::Borrowed(FIRMWARE_NAME),
+            font: Font::Title,
+            align: Align::Center,
+            x: center_x,
+            y: 50,
+            color: BinaryColor::On,
+        },];
 
         for (i, item) in MenuItem::ALL.iter().enumerate() {
             let y = TOP + i as i32 * ROW_HEIGHT;
             let selected = *item == self.selected;
             if selected {
                 // Highlight bar; the label below draws inverted over it.
-                cmds.push(Cmd::Fill {
+                cmds.push(Element::Fill {
                     x: 20,
                     y: y - 30,
                     w: w - 40,
                     h: ROW_HEIGHT as u32 - 6,
                 });
             }
-            cmds.push(Cmd::Text {
+            cmds.push(Element::Text {
                 text: Cow::Borrowed(item.label()),
                 font: Font::Mono,
                 align: Align::Center,
@@ -171,7 +168,7 @@ impl Activity for HomeActivity {
         }
 
         // Device line sits above the button-sheet strip.
-        cmds.push(Cmd::Text {
+        cmds.push(Element::Text {
             text: Cow::Borrowed(model.name()),
             font: Font::Small,
             align: Align::Center,
@@ -202,10 +199,10 @@ mod tests {
     const SIZE: (u32, u32) = (480, 800);
 
     /// Labels drawn in inverted ink — i.e. on top of a highlight bar.
-    fn inverted_labels<'a>(cmds: &'a [Cmd<'a>]) -> Vec<&'a str> {
+    fn inverted_labels<'a>(cmds: &'a [Element<'a>]) -> Vec<&'a str> {
         cmds.iter()
             .filter_map(|c| match c {
-                Cmd::Text {
+                Element::Text {
                     text,
                     color: BinaryColor::Off,
                     ..
@@ -215,24 +212,26 @@ mod tests {
             .collect()
     }
 
-    fn fill_y(cmds: &[Cmd]) -> Option<i32> {
+    fn fill_y(cmds: &[Element]) -> Option<i32> {
         cmds.iter().find_map(|c| match c {
-            Cmd::Fill { y, .. } => Some(*y),
+            Element::Fill { y, .. } => Some(*y),
             _ => None,
         })
     }
 
     #[test]
-    fn scene_starts_by_clearing_then_titling() {
+    fn scene_opens_with_the_title() {
         let home = HomeActivity {
             selected: MenuItem::Library,
         };
         let cmds = home.scene(DeviceModel::X4, SIZE);
-        assert_eq!(cmds.first(), Some(&Cmd::Clear));
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            Cmd::Text { text, font: Font::Title, .. } if text.as_ref() == FIRMWARE_NAME
-        )));
+        assert!(
+            matches!(
+                cmds.first(),
+                Some(Element::Text { text, font: Font::Title, .. }) if text.as_ref() == FIRMWARE_NAME
+            ),
+            "first element is the firmware-name title"
+        );
     }
 
     #[test]
@@ -247,7 +246,7 @@ mod tests {
             );
             let fills = cmds
                 .iter()
-                .filter(|c| matches!(c, Cmd::Fill { .. }))
+                .filter(|c| matches!(c, Element::Fill { .. }))
                 .count();
             assert_eq!(fills, 1, "exactly one highlight bar");
         }

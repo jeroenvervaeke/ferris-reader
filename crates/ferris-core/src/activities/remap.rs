@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::Cmd;
+use crate::render::Element;
 use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
 use crate::ui::widgets;
 
@@ -124,9 +124,9 @@ impl Activity for ButtonRemapActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, _) = size;
-        let mut cmds = alloc::vec![Cmd::Clear];
+        let mut cmds: Vec<Element> = Vec::new();
         widgets::header(&mut cmds, "Remap Front Buttons", w);
 
         // Role table; the row being assigned gets the highlight.

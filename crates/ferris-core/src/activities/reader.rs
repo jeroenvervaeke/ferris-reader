@@ -31,7 +31,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError, TiltDir
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::progress::Progress;
-use crate::render::{Align, Cmd, Font};
+use crate::render::{Align, Element, Font};
 use crate::ui::{text, widgets, METRICS};
 
 /// Bytes read per page layout. Far larger than any one page of text (~2 KB of
@@ -267,21 +267,18 @@ impl Activity for ReaderActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, _) = size;
 
         // Title strip: the book name, centered, small print.
-        let mut cmds = alloc::vec![
-            Cmd::Clear,
-            Cmd::Text {
-                text: Cow::Borrowed(self.title.as_str()),
-                font: Font::Small,
-                align: Align::Center,
-                x: (w / 2) as i32,
-                y: 24,
-                color: BinaryColor::On,
-            },
-        ];
+        let mut cmds = alloc::vec![Element::Text {
+            text: Cow::Borrowed(self.title.as_str()),
+            font: Font::Small,
+            align: Align::Center,
+            x: (w / 2) as i32,
+            y: 24,
+            color: BinaryColor::On,
+        },];
 
         if let Some(message) = self.notice {
             widgets::note_below_rows(&mut cmds, message, 0, w);
@@ -295,7 +292,7 @@ impl Activity for ReaderActivity {
 
         for (i, line) in self.lines.iter().enumerate() {
             let y = TEXT_TOP + i as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            cmds.push(Cmd::Text {
+            cmds.push(Element::Text {
                 text: Cow::Borrowed(line.as_str()),
                 font: Font::Body,
                 align: Align::Left,
@@ -308,7 +305,7 @@ impl Activity for ReaderActivity {
         // A quiet end-of-book marker under the last line.
         if self.at_end {
             let y = TEXT_TOP + self.lines.len() as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            cmds.push(Cmd::Text {
+            cmds.push(Element::Text {
                 text: Cow::Borrowed("· End ·"),
                 font: Font::Small,
                 align: Align::Center,

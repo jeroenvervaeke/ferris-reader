@@ -13,7 +13,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::recents::RecentBooks;
-use crate::render::Cmd;
+use crate::render::Element;
 use crate::ui::widgets;
 
 pub struct RecentBooksActivity {
@@ -97,9 +97,9 @@ impl Activity for RecentBooksActivity {
         }
     }
 
-    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, _model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, _) = size;
-        let mut cmds = alloc::vec![Cmd::Clear];
+        let mut cmds: Vec<Element> = Vec::new();
         widgets::header(&mut cmds, "Recent Books", w);
         if self.recents.paths().is_empty() {
             widgets::note_below_rows(&mut cmds, "No recent books", 0, w);

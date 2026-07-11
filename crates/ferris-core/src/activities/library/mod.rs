@@ -23,7 +23,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::recents::RecentBooks;
-use crate::render::Cmd;
+use crate::render::Element;
 use crate::ui::{widgets, METRICS};
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
@@ -108,9 +108,9 @@ impl Activity for LibraryActivity {
         }
     }
 
-    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Cmd<'_>> {
+    fn scene(&self, model: DeviceModel, size: (u32, u32)) -> Vec<Element<'_>> {
         let (w, _) = size;
-        let mut cmds = alloc::vec![Cmd::Clear];
+        let mut cmds: Vec<Element> = Vec::new();
         let path = self.browser.path();
 
         // Header: the current folder name; the storage medium at the root.
@@ -206,7 +206,7 @@ fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
 /// Right-edge scrollbar, only when the list spans multiple pages: a thin
 /// track over the list area with a thumb marking the current page.
 fn draw_scrollbar(
-    cmds: &mut Vec<Cmd<'_>>,
+    cmds: &mut Vec<Element<'_>>,
     total: usize,
     page: usize,
     page_start: usize,
@@ -220,7 +220,7 @@ fn draw_scrollbar(
     let track_top = METRICS.list_top;
     let track_height = (page * METRICS.row_height as usize) as u32;
     let x = screen_w as i32 - 8;
-    cmds.push(Cmd::Fill {
+    cmds.push(Element::Fill {
         x,
         y: track_top,
         w: 2,
@@ -228,7 +228,7 @@ fn draw_scrollbar(
     });
     let thumb_height = (track_height / pages as u32).max(8);
     let thumb_top = track_top + (current as u32 * track_height / pages as u32) as i32;
-    cmds.push(Cmd::Fill {
+    cmds.push(Element::Fill {
         x: x - 2,
         y: thumb_top,
         w: 6,
