@@ -221,6 +221,28 @@ fn epub_shows_the_unsupported_notice_and_saves_no_position() {
 }
 
 #[test]
+fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
+    let store = MemoryStorage::new();
+    // Even valid text content is not rendered: .md waits for real markdown
+    // styling, so it gets the notice like .epub rather than raw source.
+    store.seed("/notes.md", b"# A Heading\n\nSome **bold** body text.\n");
+    let mut emu = open_book(store.clone());
+    assert!(emu.ink_coverage() > 0.0, "the notice must render");
+    snapshot(&emu, "x4-reader-md-unsupported");
+
+    let frames = emu.frames().len();
+    emu.press(Button::Down); // inert — nothing to page
+    assert_eq!(emu.frames().len(), frames);
+
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library");
+    assert!(
+        store.file(PROGRESS_PATH).is_none(),
+        "markdown must not write a saved position"
+    );
+}
+
+#[test]
 fn x3_tilt_pages_the_reader() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());

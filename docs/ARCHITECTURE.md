@@ -152,9 +152,10 @@ scope, not a checklist to replicate one-to-one.
    per screen, pages by byte offset with a visited-offset back stack, and
    persists the reading position per book (`/ferris/progress.txt`, restored
    on open, saved on exit). Opened from both the Library and Recent Books;
-   `.epub` shows a "coming soon" notice for now. Remaining: EPUB (zip + XML
-   streaming parse, section layout cache) — the largest sub-phase, with the
-   C++ `lib/Epub` as the reference.
+   `.epub` and `.md` are browsable but show a "coming soon" notice for now
+   (only `.txt` renders). Remaining: EPUB (zip + XML streaming parse, section
+   layout cache) and markdown styling — with the C++ `lib/Epub` as the EPUB
+   reference.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a

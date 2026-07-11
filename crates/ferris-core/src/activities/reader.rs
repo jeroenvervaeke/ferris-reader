@@ -80,10 +80,11 @@ pub struct ReaderActivity {
     content_width: u32,
     /// Text lines that fit between the title and the button sheet.
     lines_per_page: usize,
-    /// The book is a format this (TXT) reader can't render yet — an EPUB. It
-    /// shows a notice instead of rendering the zip as garbage text; EPUB is
-    /// the next roadmap stage.
-    unsupported: bool,
+    /// `Some(message)` when the book is a recognised but not-yet-renderable
+    /// format (EPUB, Markdown): the reader shows that notice instead of
+    /// rendering, and pages/persists nothing. `None` for a plain-text book.
+    /// Real rendering for these formats is a later roadmap stage.
+    notice: Option<&'static str>,
     /// Reusable [`WINDOW_BYTES`] read buffer, allocated for the reader's life.
     window: Vec<u8>,
 }
@@ -93,10 +94,10 @@ impl ReaderActivity {
     /// the first page. `model` fixes the wrap geometry for the session.
     pub fn open(path: String, model: DeviceModel, storage: &mut dyn Storage) -> Self {
         let title = display_name(&path).to_string();
-        let unsupported = !is_text(&path);
-        // An EPUB is read at the start next time too; don't disturb its saved
-        // place, and don't waste a read we won't render.
-        let saved = if unsupported {
+        let notice = unsupported_notice(&path);
+        // A not-yet-renderable book opens at the start next time too; don't
+        // disturb any saved place, and don't waste a read we won't render.
+        let saved = if notice.is_some() {
             0
         } else {
             Progress::load(storage).position_for(&path).unwrap_or(0)
@@ -109,14 +110,14 @@ impl ReaderActivity {
             next_offset: saved,
             back: VecDeque::new(),
             lines: Vec::new(),
-            at_end: unsupported,
+            at_end: notice.is_some(),
             error: None,
             content_width,
             lines_per_page,
-            unsupported,
+            notice,
             window: vec![0u8; WINDOW_BYTES],
         };
-        if unsupported {
+        if reader.notice.is_some() {
             return reader;
         }
         reader.layout(storage);
@@ -183,10 +184,10 @@ impl ReaderActivity {
         Outcome::Stay(RenderRequest::Fast)
     }
 
-    /// Commit the current place and leave the book. An unsupported book has
-    /// no place worth saving.
+    /// Commit the current place and leave the book. A not-yet-renderable book
+    /// has no place worth saving.
     fn exit(&mut self, storage: &mut dyn Storage) -> Outcome {
-        if !self.unsupported {
+        if self.notice.is_none() {
             let mut progress = Progress::load(storage);
             progress.set(&self.path, self.offset);
             let _ = progress.save(storage);
@@ -231,8 +232,8 @@ impl Activity for ReaderActivity {
             fb,
         );
 
-        if self.unsupported {
-            crate::ui::widgets::note_below_rows("EPUB support coming soon", 0, fb);
+        if let Some(message) = self.notice {
+            crate::ui::widgets::note_below_rows(message, 0, fb);
             return;
         }
 
@@ -305,14 +306,19 @@ fn push_bounded(stack: &mut VecDeque<u64>, value: u64, cap: usize) {
     stack.push_back(value);
 }
 
-/// Whether this reader can render `path` as plain text. `.txt`/`.md` yes; an
-/// `.epub` is a zip this TXT reader would show as garbage, so it is handled
-/// as an unsupported format until the EPUB stage lands. An unknown extension
-/// is given the benefit of the doubt and read as text.
-fn is_text(path: &str) -> bool {
-    match path.rsplit_once('.').map(|(_, ext)| ext) {
-        Some(ext) => !ext.eq_ignore_ascii_case("epub"),
-        None => true,
+/// The "coming soon" notice for a recognised-but-not-yet-renderable format,
+/// or `None` when `path` should be read as plain text. `.epub` is a zip and
+/// `.md` wants real markdown styling — both are listed by the browser but get
+/// a notice here until their rendering stages land. `.txt` and unknown
+/// extensions are read as text.
+fn unsupported_notice(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.').map(|(_, ext)| ext)?;
+    if ext.eq_ignore_ascii_case("epub") {
+        Some("EPUB support coming soon")
+    } else if ext.eq_ignore_ascii_case("md") {
+        Some("Markdown support coming soon")
+    } else {
+        None
     }
 }
 
@@ -483,11 +489,24 @@ mod tests {
     }
 
     #[test]
-    fn only_epub_is_treated_as_unsupported() {
-        assert!(is_text("/a.txt"));
-        assert!(is_text("/a.md"));
-        assert!(is_text("/README")); // no extension: read as text
-        assert!(!is_text("/book.epub"));
-        assert!(!is_text("/book.EPUB")); // case-insensitive
+    fn epub_and_markdown_get_a_coming_soon_notice_others_read_as_text() {
+        assert_eq!(unsupported_notice("/a.txt"), None);
+        assert_eq!(unsupported_notice("/README"), None); // no extension: text
+        assert_eq!(
+            unsupported_notice("/book.epub"),
+            Some("EPUB support coming soon")
+        );
+        assert_eq!(
+            unsupported_notice("/book.EPUB"), // case-insensitive
+            Some("EPUB support coming soon")
+        );
+        assert_eq!(
+            unsupported_notice("/notes.md"),
+            Some("Markdown support coming soon")
+        );
+        assert_eq!(
+            unsupported_notice("/notes.MD"),
+            Some("Markdown support coming soon")
+        );
     }
 }
