@@ -102,9 +102,9 @@ impl Emulator {
             app: App::new(
                 Ctx {
                     model: profile.model,
+                    storage: &mut *storage,
                 },
                 settings,
-                &mut *storage,
             ),
             // The buffer takes its geometry from the panel, so the pair
             // cannot disagree about dimensions.
@@ -168,7 +168,11 @@ impl Emulator {
     }
 
     fn present(&mut self) {
-        let result = expect_ready(self.app.render_if_needed(&mut self.fb, &mut self.panel));
+        let result = expect_ready(self.app.render_if_needed(
+            &mut self.fb,
+            &mut self.panel,
+            &mut *self.storage,
+        ));
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 

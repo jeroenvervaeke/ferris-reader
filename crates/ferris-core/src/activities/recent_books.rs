@@ -81,7 +81,8 @@ impl Activity for RecentBooksActivity {
         "recent-books"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event, storage: &mut dyn Storage) -> Outcome {
+    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
+        let storage = ctx.storage;
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),

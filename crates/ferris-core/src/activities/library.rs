@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use ferris_hal::{Button, DirEntry, InputEvent, Storage, StorageError};
+use ferris_hal::{Button, DeviceModel, DirEntry, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
@@ -130,12 +130,12 @@ impl LibraryActivity {
 
     /// Long-press page jump: to the first entry of the next/previous page,
     /// wrapping (CrossPoint's held-button continuous page scroll).
-    fn page_jump(&mut self, ctx: Ctx, forward: bool) -> Outcome {
+    fn page_jump(&mut self, model: DeviceModel, forward: bool) -> Outcome {
         let len = self.entries.len();
         if len == 0 {
             return Outcome::Stay(RenderRequest::None);
         }
-        let page = rows_per_page(ctx);
+        let page = rows_per_page(model);
         let current_start = (self.selected / page) * page;
         let next = if forward {
             let start = current_start + page;
@@ -239,15 +239,16 @@ impl Activity for LibraryActivity {
         "library"
     }
 
-    fn on_event(&mut self, ctx: Ctx, event: Event, storage: &mut dyn Storage) -> Outcome {
+    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
+        let Ctx { model, storage } = ctx;
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
             Event::Input(InputEvent::LongPress(Button::Down | Button::Right)) => {
-                self.page_jump(ctx, true)
+                self.page_jump(model, true)
             }
             Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
-                self.page_jump(ctx, false)
+                self.page_jump(model, false)
             }
             Event::Input(InputEvent::Tilt(direction)) => {
                 self.step(direction == ferris_hal::TiltDirection::Forward)
@@ -275,7 +276,7 @@ impl Activity for LibraryActivity {
             widgets::note_below_rows(self.empty_message(), 0, fb);
         }
 
-        let page = rows_per_page(ctx);
+        let page = rows_per_page(ctx.model);
         let page_start = (self.selected / page) * page;
         for (row, entry) in self.entries.iter().skip(page_start).take(page).enumerate() {
             let index = page_start + row;
@@ -313,8 +314,8 @@ impl Activity for LibraryActivity {
 
 /// List rows that fit between the header and the path footer. The app is
 /// portrait-only, so the logical height is the panel's native width.
-fn rows_per_page(ctx: Ctx) -> usize {
-    let h = ctx.model.geometry().width as i32;
+fn rows_per_page(model: DeviceModel) -> usize {
+    let h = model.geometry().width as i32;
     let list_space = h - METRICS.list_top - METRICS.sheet_height as i32 - PATH_FOOTER_RESERVED;
     ((list_space / METRICS.row_height) as usize).max(1)
 }

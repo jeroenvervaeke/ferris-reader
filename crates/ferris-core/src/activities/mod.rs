@@ -90,8 +90,8 @@ impl ActivityState {
         self.as_dyn().name()
     }
 
-    pub fn on_event(&mut self, ctx: Ctx, event: Event, storage: &mut dyn Storage) -> Outcome {
-        self.as_dyn_mut().on_event(ctx, event, storage)
+    pub fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
+        self.as_dyn_mut().on_event(ctx, event)
     }
 
     pub fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {

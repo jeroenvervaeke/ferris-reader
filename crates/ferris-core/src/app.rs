@@ -10,7 +10,7 @@
 //! navigation never touches the heap (see the `activities` module docs for
 //! why that matters on this hardware).
 
-use ferris_hal::{EinkPanel, RefreshMode, Storage};
+use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
@@ -25,7 +25,10 @@ pub const MAX_STACK_DEPTH: usize = 8;
 const OVERLAY_DEPTH: usize = MAX_STACK_DEPTH - 1;
 
 pub struct App {
-    ctx: Ctx,
+    /// The device model. `Ctx` (which also carries a borrowed `Storage`) is
+    /// rebuilt from this per event/render rather than stored — a mutable
+    /// borrow can't live in the app across calls.
+    model: DeviceModel,
     settings: Settings,
     /// Set when an activity committed new settings; cleared when the shell
     /// collects them via [`App::take_dirty_settings`].
@@ -42,14 +45,16 @@ pub struct App {
 }
 
 impl App {
-    /// `settings` is whatever the shell loaded from storage (or
-    /// `Settings::default()` on first boot / corrupt blob). `storage` is
-    /// only borrowed to construct the root activity — the app never owns
-    /// it (shells pass it back in per event, like the panel per render).
+    /// `ctx` supplies the device model and the storage medium; `settings`
+    /// is whatever the shell loaded from storage (or `Settings::default()`
+    /// on first boot / corrupt blob). Storage is only borrowed to construct
+    /// the root activity — the app never owns it (shells pass a fresh `Ctx`
+    /// in per event and render).
     #[must_use]
-    pub fn new(ctx: Ctx, settings: Settings, storage: &mut dyn Storage) -> Self {
+    pub fn new(ctx: Ctx, settings: Settings) -> Self {
+        let Ctx { model, storage } = ctx;
         Self {
-            ctx,
+            model,
             settings,
             settings_dirty: false,
             fast_streak: 0,
@@ -60,9 +65,10 @@ impl App {
         }
     }
 
+    /// The device model this app was built for.
     #[must_use]
-    pub fn ctx(&self) -> Ctx {
-        self.ctx
+    pub fn model(&self) -> DeviceModel {
+        self.model
     }
 
     /// The live settings (already reflecting any in-session edits).
@@ -117,7 +123,6 @@ impl App {
     /// the user-visible file store, passed through to activities that
     /// browse or persist there.
     pub fn handle_event(&mut self, event: Event, storage: &mut dyn Storage) {
-        let ctx = self.ctx;
         // Physical→logical front-button remap, applied once here so every
         // activity only ever sees logical roles (the C++ firmware does the
         // same translation centrally in `MappedInputManager`) — except for
@@ -129,7 +134,13 @@ impl App {
             }
             other => other,
         };
-        match self.top_mut().on_event(ctx, event, storage) {
+        // The reborrow lives only for on_event; `storage` is free again for
+        // the create/persist paths in the arms below.
+        let ctx = Ctx {
+            model: self.model,
+            storage: &mut *storage,
+        };
+        match self.top_mut().on_event(ctx, event) {
             Outcome::Stay(request) => self.request(request.mode()),
             Outcome::Push(kind) => {
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
@@ -204,6 +215,7 @@ impl App {
         &mut self,
         fb: &mut FrameBuffer,
         panel: &mut P,
+        storage: &mut dyn Storage,
     ) -> Result<Option<RefreshMode>, P::Error> {
         // Note: `pending` is consumed before the panel push; a failed push
         // is a transport error the shell must handle (currently: log +
@@ -231,7 +243,11 @@ impl App {
         if mode != RefreshMode::Fast {
             self.fast_streak = 0;
         }
-        self.top().render(self.ctx, fb);
+        let ctx = Ctx {
+            model: self.model,
+            storage,
+        };
+        self.top().render(ctx, fb);
         self.draw_button_sheet(fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))
@@ -268,6 +284,6 @@ impl App {
                 physical[i] = Some(label);
             }
         }
-        crate::ui::widgets::sheet(self.ctx.model, physical, fb);
+        crate::ui::widgets::sheet(self.model, physical, fb);
     }
 }

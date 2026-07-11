@@ -189,9 +189,9 @@ async fn main(spawner: Spawner) {
     let app = App::new(
         Ctx {
             model: DeviceModel::X3,
+            storage: &mut board.storage,
         },
         settings,
-        &mut board.storage,
     );
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");

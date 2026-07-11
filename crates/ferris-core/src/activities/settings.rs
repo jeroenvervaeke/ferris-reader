@@ -9,7 +9,7 @@
 
 use core::fmt::Write;
 
-use ferris_hal::{Button, InputEvent, Storage};
+use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
@@ -113,7 +113,7 @@ impl Activity for SettingsActivity {
         "settings"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event, _storage: &mut dyn Storage) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
                 self.select(cycle(&Item::ALL, self.selected, true))

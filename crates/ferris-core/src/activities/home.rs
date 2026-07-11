@@ -7,7 +7,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Text};
-use ferris_hal::{Button, InputEvent, Storage, TiltDirection};
+use ferris_hal::{Button, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
@@ -103,7 +103,7 @@ impl Activity for HomeActivity {
         "home"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event, _storage: &mut dyn Storage) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
                 self.select(self.selected.next())
