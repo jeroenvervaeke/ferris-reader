@@ -6,22 +6,25 @@
 //!
 //! Hardware wired up: USB-Serial-JTAG logging + panic backtraces, the X3
 //! I2C peripheral probe (fuel gauge / RTC / IMU) and battery readout, the
-//! UC8253 e-ink driver (ported from the freeink-sdk production driver), and
-//! the ADC-ladder button input task. IMU tilt input and grayscale are the
-//! next phases.
+//! UC8253 e-ink driver (ported from the freeink-sdk production driver),
+//! the SD card on the shared SPI bus (see `board.rs`), and the ADC-ladder
+//! button input task. IMU tilt input and grayscale are the next phases.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod board;
 mod hw;
 mod input;
 mod luts;
 mod panel;
 mod probe;
 mod runner;
-mod store;
+mod sd;
+
+use core::cell::RefCell;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
@@ -34,7 +37,7 @@ use esp_hal::time::Rate;
 use esp_println::println;
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
-use ferris_hal::{DeviceModel, EinkPanel, SettingsStore, SETTINGS_MAX_BYTES};
+use ferris_hal::{DeviceModel, EinkPanel};
 
 use crate::runner::EventChannel;
 
@@ -138,9 +141,11 @@ async fn main(spawner: Spawner) {
     };
     spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
 
-    // ---- E-ink: UC8253 over SPI ------------------------------------------
+    // ---- Shared SPI bus: UC8253 display + SD card --------------------------
     // Pins from the shared Xteink pin map (HalGPIO.h / BoardConfig.h);
-    // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz).
+    // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz). The two
+    // devices share SCLK/MOSI/MISO and differ only by CS; board::init owns
+    // that story.
     let spi_config = esp_hal::spi::master::Config::default()
         .with_frequency(Rate::from_mhz(16))
         .with_mode(Mode::_0);
@@ -149,7 +154,12 @@ async fn main(spawner: Spawner) {
         .with_sck(peripherals.GPIO8)
         .with_mosi(peripherals.GPIO10)
         .with_miso(peripherals.GPIO7);
-    let cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
+    // 'static home for the shared bus: Spi<'static> is invariant in its
+    // lifetime, so a &RefCell around it can only be &'static.
+    static SPI_BUS: static_cell::StaticCell<RefCell<Spi<'static, esp_hal::Blocking>>> =
+        static_cell::StaticCell::new();
+    let spi_bus = SPI_BUS.init(RefCell::new(spi));
+    let display_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
     // X3TwoPhase busy handling reads the pin raw: no pull (EpdBus::begin).
@@ -157,25 +167,19 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO6,
         InputConfig::default().with_pull(Pull::None),
     );
+    let sd_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
 
-    let mut panel = match panel::Uc8253X3Panel::new(spi, cs, dc, rst, busy).await {
-        Ok(panel) => panel,
+    let mut board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
+        Ok(board) => board,
         Err(e) => panic!("UC8253 init failed: {e:?}"),
     };
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
-    // ---- Settings ---------------------------------------------------------
-    // Load the persisted blob from flash; anything unusable (first boot,
-    // torn write) decodes to None and we run with defaults. Saves happen in
-    // the app loop whenever an activity commits a change.
-    let mut settings_store =
-        store::FlashSettingsStore::new(esp_storage::FlashStorage::new(peripherals.FLASH));
-    let mut settings_buf = [0u8; SETTINGS_MAX_BYTES];
-    let settings = settings_store
-        .load(&mut settings_buf)
-        .and_then(|n| Settings::decode(&settings_buf[..n]))
-        .unwrap_or_default();
+    // ---- Settings ----------------------------------------------------------
+    // Settings live on the SD card (like CrossPoint's settings.json).
+    // Absent or corrupt (first boot, no card) -> defaults.
+    let settings = Settings::load_from(&mut board.storage).unwrap_or_default();
     println!("[SETTINGS] loaded: {settings:?}");
 
     // ---- Application ------------------------------------------------------
@@ -187,8 +191,9 @@ async fn main(spawner: Spawner) {
             model: DeviceModel::X3,
         },
         settings,
+        &mut board.storage,
     );
-    let mut fb = FrameBuffer::new(panel.geometry(), Rotation::Portrait);
+    let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
     println!("[BOOT] entering app loop");
 
     // run_app awaits the panel's busy waits, so the input task keeps
@@ -196,7 +201,7 @@ async fn main(spawner: Spawner) {
     // error (SPI fault or busy timeout). Bring-up policy: panic so
     // esp-backtrace prints where it died; a production build would reset
     // and re-init the panel instead.
-    match runner::run_app(app, &EVENTS, &mut fb, &mut panel, &mut settings_store).await {
+    match runner::run_app(app, &EVENTS, &mut fb, &mut board.panel, &mut board.storage).await {
         Ok(never) => match never {},
         Err(e) => panic!("panel error in app loop: {e:?}"),
     }

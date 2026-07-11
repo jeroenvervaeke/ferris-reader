@@ -5,7 +5,7 @@
 use core::fmt::Write;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
@@ -20,7 +20,7 @@ impl Activity for AboutActivity {
         "about"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event, _storage: &mut dyn Storage) -> Outcome {
         match event {
             Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),

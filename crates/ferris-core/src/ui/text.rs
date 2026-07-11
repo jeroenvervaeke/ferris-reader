@@ -32,6 +32,15 @@ pub fn small_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvR10_tf>()
 }
 
+/// Horizontal advance of `text` in pixels — for fit checks before drawing
+/// (row labels and the browser's path footer truncate to the space they
+/// have instead of colliding with neighbors).
+pub fn width(font: &FontRenderer, text: &str) -> u32 {
+    font.get_rendered_dimensions(text, Point::zero(), VerticalPosition::Center)
+        .map(|d| d.advance.x.max(0) as u32)
+        .unwrap_or(0)
+}
+
 /// Draw left-aligned text with its vertical center at `y`.
 pub fn draw_left(
     font: &FontRenderer,

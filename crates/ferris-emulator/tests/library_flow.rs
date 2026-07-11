@@ -1,0 +1,372 @@
+//! Library browser and Recent Books flows: listing/filtering/sorting,
+//! directory navigation, page jumps, book selection recording recents,
+//! the no-card screen, and host-directory (DirStorage) end-to-end — all
+//! through the real application core.
+//!
+//! The browser has no state accessor on purpose; tests observe it the way
+//! a reader does — through navigation side effects and the recents file
+//! it writes (selecting an entry proves which row was selected).
+
+use std::path::PathBuf;
+
+use ferris_core::recents::RECENT_PATH;
+use ferris_core::settings::SETTINGS_PATH;
+use ferris_emulator::{DeviceProfile, DirStorage, Emulator, MemoryStorage};
+use ferris_hal::{Button, RefreshMode};
+
+fn snapshot(emu: &Emulator, name: &str) {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("ui-snapshots")
+        .join(format!("{name}.png"));
+    emu.save_png(&path).expect("write snapshot png");
+}
+
+/// Recents file content as paths, or empty if absent.
+fn recents_in(store: &MemoryStorage) -> Vec<String> {
+    let Some(bytes) = store.file(RECENT_PATH) else {
+        return Vec::new();
+    };
+    String::from_utf8(bytes)
+        .expect("recents file is utf-8")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Boot an X4 on the given storage and open the Library (first home entry).
+fn open_library(store: MemoryStorage) -> Emulator {
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    emu
+}
+
+#[test]
+fn browser_lists_dirs_first_then_files_case_insensitively() {
+    // Expected visible order: [Books] (dir first), alpha.txt, Zebra.epub
+    // (case-insensitive name sort).
+    let store = MemoryStorage::new();
+    store.seed("/Zebra.epub", b"z");
+    store.seed("/alpha.txt", b"a");
+    store.seed("/Books/nested.epub", b"n");
+    let mut emu = open_library(store.clone());
+    snapshot(&emu, "x4-library-root");
+
+    // Index 0 must be the directory: Confirm descends instead of recording.
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    assert_eq!(recents_in(&store), Vec::<String>::new());
+    snapshot(&emu, "x4-library-books-dir");
+
+    // Inside /Books the only row is nested.epub; selecting it records the
+    // full path.
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/Books/nested.epub"]);
+
+    // Back climbs to the root and re-selects the directory we came out of
+    // (CrossPoint behavior): one Down then lands on alpha.txt.
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library");
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/alpha.txt", "/Books/nested.epub"]);
+
+    // One more Down: Zebra.epub sorts after alpha.txt.
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(
+        recents_in(&store),
+        ["/Zebra.epub", "/alpha.txt", "/Books/nested.epub"]
+    );
+}
+
+#[test]
+fn directory_changes_use_a_fast_refresh() {
+    // Regression: descending, ascending, and root-jumping inside the browser
+    // used to force a ~2.7s full flash — the whole reason browsing "felt
+    // slow af". They must be Fast (the every-N streak clears ghosting).
+    let store = MemoryStorage::new();
+    store.seed("/Folder/Sub/book.txt", b"x");
+    store.seed("/Folder/near.txt", b"x");
+    let mut emu = open_library(store); // finish_boot + push Library (fresh streak)
+    emu.press(Button::Confirm); // descend into [Folder]
+    assert_eq!(emu.activity(), "library");
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Fast),
+        "descend must be Fast"
+    );
+    emu.press(Button::Confirm); // descend into [Sub]
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
+    emu.long_press(Button::Back); // jump to root
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Fast),
+        "root-jump must be Fast"
+    );
+    emu.press(Button::Confirm); // back into [Folder]
+    emu.press(Button::Back); // ascend to root
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Fast),
+        "ascend must be Fast"
+    );
+}
+
+#[test]
+fn sibling_directories_open_to_their_own_contents() {
+    // Two sibling dirs with distinct contents: moving between them then
+    // descending must open the right one — a path-building slip would show
+    // the other's file.
+    let store = MemoryStorage::new();
+    store.seed("/AA/apple.txt", b"a");
+    store.seed("/BB/banana.txt", b"b");
+    let mut emu = open_library(store.clone());
+    // Root lists [AA], [BB]. Move between them, land back on AA.
+    emu.press(Button::Down); // onto [BB]
+    emu.press(Button::Up); // back onto [AA]
+    emu.press(Button::Confirm); // descend into /AA
+    emu.press(Button::Confirm); // apple.txt
+    assert_eq!(recents_in(&store), ["/AA/apple.txt"]);
+
+    // Back to root, over to BB, descend into it.
+    emu.press(Button::Back);
+    emu.press(Button::Down); // onto [BB]
+    emu.press(Button::Confirm); // descend
+    emu.press(Button::Confirm); // banana.txt
+    assert_eq!(recents_in(&store), ["/BB/banana.txt", "/AA/apple.txt"]);
+}
+
+#[test]
+fn backing_out_and_re_descending_stays_correct() {
+    // Descend, back out to the parent, descend again — the re-read listing
+    // must stay correct.
+    let store = MemoryStorage::new();
+    store.seed("/Docs/one.txt", b"1");
+    store.seed("/Docs/two.txt", b"2");
+    let mut emu = open_library(store.clone());
+    emu.press(Button::Confirm); // into /Docs (only dir at root)
+    emu.press(Button::Confirm); // one.txt (sorts before two.txt)
+    emu.press(Button::Back); // back to root
+    emu.press(Button::Confirm); // into /Docs again
+    emu.press(Button::Down); // two.txt
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/Docs/two.txt", "/Docs/one.txt"]);
+}
+
+#[test]
+fn browser_hides_dotfiles_state_dir_and_foreign_extensions() {
+    let store = MemoryStorage::new();
+    store.seed("/notes.pdf", b"x");
+    store.seed("/.hidden.epub", b"x");
+    store.seed("/ferris/settings.bin", b"x");
+    store.seed("/System Volume Information/x.epub", b"x");
+    store.seed_dir("/.git");
+    let mut emu = open_library(store.clone());
+    snapshot(&emu, "x4-library-empty");
+
+    // Everything is filtered: the list is empty, so Confirm neither
+    // navigates, records, nor burns a refresh.
+    let frames = emu.frames().len();
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    assert_eq!(recents_in(&store), Vec::<String>::new());
+    assert_eq!(emu.frames().len(), frames, "empty-list input must be free");
+
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn selection_wraps_and_extension_matching_ignores_case() {
+    let store = MemoryStorage::new();
+    store.seed("/b.txt", b"x");
+    store.seed("/A.EPUB", b"x");
+    let mut emu = open_library(store.clone());
+
+    // Up from the first entry wraps to the last (b.txt).
+    emu.press(Button::Up);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/b.txt"]);
+
+    // Down wraps forward again to A.EPUB (uppercase extension included).
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/A.EPUB", "/b.txt"]);
+}
+
+#[test]
+fn long_press_pages_through_a_long_list() {
+    // 40 books: book-00 .. book-39; both devices fit 15 rows per page.
+    let store = MemoryStorage::new();
+    for i in 0..40 {
+        store.seed(&format!("/book-{i:02}.txt"), b"x");
+    }
+    let mut emu = open_library(store.clone());
+    snapshot(&emu, "x4-library-paged");
+
+    // Long-press Down jumps to the top of page 2.
+    emu.long_press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store)[0], "/book-15.txt");
+
+    // Two more forward jumps: page 3 (index 30), then wrap to index 0.
+    emu.long_press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store)[0], "/book-30.txt");
+    emu.long_press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store)[0], "/book-00.txt");
+
+    // Long-press Up from page 1 wraps to the last page's start.
+    emu.long_press(Button::Up);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store)[0], "/book-30.txt");
+}
+
+#[test]
+fn back_walks_up_and_long_press_back_jumps_to_root() {
+    let store = MemoryStorage::new();
+    store.seed("/a/b/deep.epub", b"x");
+    store.seed("/top.txt", b"x");
+    let mut emu = open_library(store.clone());
+
+    // Descend /a then /a/b ([a] and [b] are the only dirs, sorted first).
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm); // deep.epub
+    assert_eq!(recents_in(&store), ["/a/b/deep.epub"]);
+
+    // Long-press Back jumps straight to the root: selecting the first
+    // entry now descends into /a again (proving we're at the root), and
+    // Back-Back-Back exits to home from the root.
+    emu.long_press(Button::Back);
+    emu.press(Button::Down); // move off [a] onto top.txt
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store)[0], "/top.txt");
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn missing_sd_root_shows_the_error_screen_and_stays_navigable() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist");
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root)));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    assert!(
+        emu.ink_coverage() > 0.0,
+        "error screen must render something"
+    );
+    snapshot(&emu, "x4-library-no-card");
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn dir_storage_browses_and_persists_on_the_host_filesystem() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-e2e");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Novels")).expect("seed dirs");
+    std::fs::write(root.join("Novels/war-and-peace.epub"), b"content").expect("seed book");
+
+    let mut emu =
+        Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root.clone())));
+    emu.finish_boot();
+    emu.press(Button::Confirm); // Library
+    emu.press(Button::Confirm); // [Novels]
+    emu.press(Button::Confirm); // war-and-peace.epub
+    let recents = std::fs::read_to_string(root.join("ferris/recent.txt")).expect("recents file");
+    assert_eq!(recents, "/Novels/war-and-peace.epub\n");
+
+    // A settings change persists into the same mounted directory.
+    emu.long_press(Button::Back); // library root
+    emu.press(Button::Back); // home
+    emu.press(Button::Down);
+    emu.press(Button::Down);
+    emu.press(Button::Confirm); // Settings
+    emu.press(Button::Down);
+    emu.press(Button::Confirm); // cycle refresh frequency
+    let settings_file = root.join(SETTINGS_PATH.trim_start_matches('/'));
+    assert!(
+        settings_file.is_file(),
+        "settings must persist on the mounted SD dir"
+    );
+}
+
+#[test]
+fn recent_books_screen_lists_selects_and_removes() {
+    let store = MemoryStorage::new();
+    store.seed("/one.epub", b"1");
+    store.seed("/two.txt", b"2");
+    store.seed(RECENT_PATH, b"/one.epub\n/two.txt\n");
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
+    emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+    snapshot(&emu, "x4-recent-books");
+
+    // Confirm on the second row re-records it as most recent.
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/two.txt", "/one.epub"]);
+
+    // Long-press Confirm removes the (now first) selected row.
+    emu.long_press(Button::Confirm);
+    assert_eq!(recents_in(&store), ["/one.epub"]);
+
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn recent_books_screen_prunes_vanished_books_on_entry() {
+    let store = MemoryStorage::new();
+    store.seed("/kept.epub", b"k");
+    store.seed(RECENT_PATH, b"/kept.epub\n/vanished.epub\n");
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
+    emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+    assert_eq!(recents_in(&store), ["/kept.epub"]);
+}
+
+#[test]
+fn empty_recent_books_screen_is_inert_but_renders() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+    assert!(emu.ink_coverage() > 0.0);
+    snapshot(&emu, "x4-recent-books-empty");
+    let frames = emu.frames().len();
+    emu.press(Button::Confirm);
+    emu.long_press(Button::Confirm);
+    emu.press(Button::Down);
+    assert_eq!(emu.frames().len(), frames, "empty-list input must be free");
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn browser_survives_a_reboot_with_recents_intact() {
+    let store = MemoryStorage::new();
+    store.seed("/persisted.epub", b"x");
+    {
+        let mut first = open_library(store.clone());
+        first.press(Button::Confirm);
+        assert_eq!(recents_in(&store), ["/persisted.epub"]);
+    }
+    // "Reboot": recents list is still there for the new session.
+    let mut second = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
+    second.finish_boot();
+    second.press(Button::Down);
+    second.press(Button::Confirm);
+    assert_eq!(second.activity(), "recent-books");
+    assert_eq!(recents_in(&store), ["/persisted.epub"]);
+}

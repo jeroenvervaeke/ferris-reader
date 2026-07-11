@@ -5,9 +5,9 @@
 
 use std::path::PathBuf;
 
-use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS};
+use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS, SETTINGS_PATH};
 use ferris_core::Settings;
-use ferris_emulator::{DeviceProfile, Emulator, MemorySettingsStore};
+use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 
 fn snapshot(emu: &Emulator, name: &str) {
@@ -33,14 +33,16 @@ fn open_wizard(emu: &mut Emulator) {
     assert_eq!(emu.activity(), "remap");
 }
 
-/// An X4 emulator booted on the given (cloneable) memory store.
-fn boot_on(store: MemorySettingsStore) -> Emulator {
-    Emulator::with_store(DeviceProfile::x4(), Box::new(store))
+/// An X4 emulator booted on the given (cloneable) memory storage.
+fn boot_on(storage: MemoryStorage) -> Emulator {
+    Emulator::with_storage(DeviceProfile::x4(), Box::new(storage))
 }
 
-/// An X4 emulator booted with specific stored settings.
+/// An X4 emulator booted with specific settings already on storage.
 fn boot_with(settings: Settings) -> Emulator {
-    boot_on(MemorySettingsStore::with_blob(&settings.encode()))
+    let storage = MemoryStorage::new();
+    storage.seed(SETTINGS_PATH, &settings.encode());
+    boot_on(storage)
 }
 
 /// The reverse layout: physical row Back,Confirm,Left,Right holds roles
@@ -54,7 +56,7 @@ fn reversed() -> FrontButtonMap {
 fn settings_screen_opens_from_home_and_returns() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
     snapshot(&emu, "x4-settings");
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
@@ -207,7 +209,7 @@ fn remap_applies_to_home_navigation_end_to_end() {
 
 #[test]
 fn settings_survive_a_reboot_through_the_store() {
-    let store = MemorySettingsStore::new();
+    let store = MemoryStorage::new();
 
     let mut first = boot_on(store.clone());
     open_settings(&mut first);
@@ -234,7 +236,8 @@ fn settings_survive_a_reboot_through_the_store() {
 
 #[test]
 fn corrupt_stored_blob_falls_back_to_defaults() {
-    let store = MemorySettingsStore::with_blob(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+    let store = MemoryStorage::new();
+    store.seed(SETTINGS_PATH, &[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
     let emu = boot_on(store);
     assert_eq!(emu.settings(), Settings::default());
 }
@@ -287,17 +290,33 @@ fn sheet_labels_follow_the_remap() {
     snapshot(&remapped, "x4-home-sheet-remapped");
 }
 
+/// Drive the home menu until the refresh-frequency escalation fires, so the
+/// consecutive-Fast streak is a known 0 for the assertions that follow.
+/// (`finish_boot` is itself a Fast navigation now, so the streak isn't 0
+/// out of the gate.)
+fn drain_to_full(emu: &mut Emulator) {
+    for _ in 0..8 {
+        if emu.last_refresh() == Some(RefreshMode::Full) {
+            return;
+        }
+        emu.press(Button::Down);
+    }
+    panic!("never hit the every-N full refresh");
+}
+
 #[test]
 fn nth_consecutive_fast_update_escalates_to_full() {
-    // Refresh frequency 5: menu moves 1-4 are Fast, the 5th is escalated to
-    // a FULL flash, then the streak restarts. Full and not the Half scrub:
-    // on the X3 the scrub does not clear the residue FAST updates build up
-    // (hardware-observed), and the setting is literally "Full refresh".
+    // Refresh frequency 5: every 5th consecutive Fast refresh (in-screen
+    // moves and navigations alike) escalates to a FULL flash, then the
+    // streak restarts. Full and not a Half scrub: on the X3 the scrub does
+    // not clear the residue FAST updates build up (hardware-observed), and
+    // the setting is literally "Full refresh".
     let mut emu = boot_with(Settings {
         refresh_frequency: RefreshFrequency::Every5,
         ..Settings::default()
     });
     emu.finish_boot();
+    drain_to_full(&mut emu);
 
     for round in 0..2 {
         for i in 0..4 {
@@ -318,31 +337,33 @@ fn nth_consecutive_fast_update_escalates_to_full() {
 }
 
 #[test]
-fn navigation_scrub_resets_the_fast_streak() {
+fn navigation_counts_toward_the_fast_streak() {
+    // Navigation is a Fast differential now (not a Half scrub), so it
+    // accrues to the same consecutive-Fast streak as in-screen moves — the
+    // every-N full refresh then also clears ghosting across screen changes.
     let mut emu = boot_with(Settings {
         refresh_frequency: RefreshFrequency::Every5,
         ..Settings::default()
     });
     emu.finish_boot();
+    drain_to_full(&mut emu);
 
-    // 3 fast moves (streak 3 of 5), then navigate to About and back — the
-    // navigation Half scrubs must reset the streak, so 4 more moves all
-    // stay Fast instead of the 2nd escalating.
-    for _ in 0..3 {
-        emu.press(Button::Down);
-    }
-    emu.press(Button::Confirm); // selection is on About after 3 downs
-    assert_eq!(emu.activity(), "about");
-    emu.press(Button::Back);
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
-    for i in 0..4 {
-        emu.press(Button::Down);
-        assert_eq!(
-            emu.last_refresh(),
-            Some(RefreshMode::Fast),
-            "move {i} after a scrub must stay fast"
-        );
-    }
+    // 3 in-screen moves, then a push + a pop: the pop is the 5th consecutive
+    // Fast and escalates to Full — proving the two navigations counted.
+    emu.press(Button::Down); // 1
+    emu.press(Button::Down); // 2
+    emu.press(Button::Down); // 3
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
+    emu.press(Button::Confirm); // 4: push a child activity
+    assert_ne!(emu.activity(), "home", "Confirm must have navigated");
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
+    emu.press(Button::Back); // 5: pop back to home
+    assert_eq!(emu.activity(), "home");
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Full),
+        "the pop is the 5th consecutive Fast and must full-flash"
+    );
 }
 
 #[test]

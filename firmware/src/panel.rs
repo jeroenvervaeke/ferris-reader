@@ -18,6 +18,8 @@
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
 
+use core::cell::RefCell;
+
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::gpio::{Input, Level, Output};
 use esp_hal::spi::master::Spi;
@@ -87,7 +89,11 @@ pub enum PowerAfter {
 }
 
 pub struct Uc8253X3Panel<'d> {
-    spi: Spi<'d, Blocking>,
+    /// The SPI bus, shared with the SD card (same SCLK/MOSI/MISO, distinct
+    /// CS — see `board.rs`). This driver asserts its own CS and only
+    /// borrows the bus inside synchronous bursts, never across an `await`,
+    /// so the borrow can't collide with the SD card's accesses.
+    bus: &'d RefCell<Spi<'d, Blocking>>,
     cs: Output<'d>,
     dc: Output<'d>,
     rst: Output<'d>,
@@ -112,18 +118,17 @@ impl<'d> Uc8253X3Panel<'d> {
     const HEIGHT: usize = Self::GEOMETRY.height as usize;
     const STRIDE: usize = Self::GEOMETRY.stride();
 
-    /// Take ownership of the bus pins and bring the controller up (reset +
-    /// verbatim OEM init). The un-initialized driver state is never
-    /// observable.
+    /// Take the control pins and bring the controller up (reset + verbatim
+    /// OEM init). The un-initialized driver state is never observable.
     pub async fn new(
-        spi: Spi<'d, Blocking>,
+        bus: &'d RefCell<Spi<'d, Blocking>>,
         cs: Output<'d>,
         dc: Output<'d>,
         rst: Output<'d>,
         busy: Input<'d>,
     ) -> Result<Uc8253X3Panel<'d>, PanelError> {
         let mut panel = Self {
-            spi,
+            bus,
             cs,
             dc,
             rst,
@@ -147,7 +152,7 @@ impl<'d> Uc8253X3Panel<'d> {
     fn cmd(&mut self, c: u8) -> PanelResult {
         self.dc.set_low();
         self.cs.set_low();
-        let result = self.spi.write(&[c]);
+        let result = self.bus.borrow_mut().write(&[c]);
         self.cs.set_high(); // release CS even on error
         result.map_err(PanelError::Spi)
     }
@@ -155,7 +160,7 @@ impl<'d> Uc8253X3Panel<'d> {
     fn data(&mut self, d: u8) -> PanelResult {
         self.dc.set_high();
         self.cs.set_low();
-        let result = self.spi.write(&[d]);
+        let result = self.bus.borrow_mut().write(&[d]);
         self.cs.set_high();
         result.map_err(PanelError::Spi)
     }
@@ -163,11 +168,13 @@ impl<'d> Uc8253X3Panel<'d> {
     fn cmd_data(&mut self, c: u8, d: &[u8]) -> PanelResult {
         self.cs.set_low();
         self.dc.set_low();
-        let mut result = self.spi.write(&[c]);
+        let mut spi = self.bus.borrow_mut();
+        let mut result = spi.write(&[c]);
         if result.is_ok() && !d.is_empty() {
             self.dc.set_high();
-            result = self.spi.write(d);
+            result = spi.write(d);
         }
+        drop(spi);
         self.cs.set_high();
         result.map_err(PanelError::Spi)
     }
@@ -178,17 +185,19 @@ impl<'d> Uc8253X3Panel<'d> {
         self.cmd(ram_cmd)?;
         self.cs.set_low();
         self.dc.set_high();
+        let mut spi = self.bus.borrow_mut();
         let mut row_buf = [0u8; Self::STRIDE];
         let mut result = Ok(());
         for row in frame.chunks_exact(Self::STRIDE).rev() {
             for (dst, src) in row_buf.iter_mut().zip(row) {
                 *dst = !*src; // core bit=1 black -> UC8253 bit=1 white
             }
-            result = self.spi.write(&row_buf);
+            result = spi.write(&row_buf);
             if result.is_err() {
                 break;
             }
         }
+        drop(spi);
         self.cs.set_high();
         result.map_err(PanelError::Spi)
     }
@@ -199,13 +208,15 @@ impl<'d> Uc8253X3Panel<'d> {
         self.cmd(ram_cmd)?;
         self.cs.set_low();
         self.dc.set_high();
+        let mut spi = self.bus.borrow_mut();
         let mut result = Ok(());
         for _ in 0..Self::HEIGHT {
-            result = self.spi.write(&row);
+            result = spi.write(&row);
             if result.is_err() {
                 break;
             }
         }
+        drop(spi);
         self.cs.set_high();
         result.map_err(PanelError::Spi)
     }

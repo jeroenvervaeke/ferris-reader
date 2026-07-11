@@ -7,7 +7,8 @@
 //! which is what makes headless UI-flow testing possible.
 //!
 //! Mirrors the C++ CrossPoint HAL layering (`lib/hal/HalGPIO.h`,
-//! `lib/hal/HalDisplay.h`) but as traits instead of singletons.
+//! `lib/hal/HalDisplay.h`, `lib/hal/HalStorage.h`) but as traits instead of
+//! singletons.
 
 #![no_std]
 
@@ -226,28 +227,73 @@ impl<'a> PackedFrame<'a> {
     }
 }
 
-/// Persistent storage for the user settings blob, as seen by the shells.
-///
-/// The *schema* (what the bytes mean, versioning, corruption detection) is
-/// `ferris-core`'s job — this trait only moves an opaque blob, so the
-/// storage backend and the settings format can evolve independently.
-/// Implementations: raw flash at a fixed offset in firmware (the C++
-/// firmware uses NVS for the same role), memory/file stores in the emulator.
-pub trait SettingsStore {
-    /// Read the stored blob into `buf`, returning how many bytes were read.
-    /// `None` means nothing usable is stored (first boot, read failure) —
-    /// the caller falls back to defaults. A blob longer than `buf` is
-    /// truncated; the schema's own validation rejects it downstream.
-    fn load(&mut self, buf: &mut [u8]) -> Option<usize>;
-
-    /// Best-effort persist. Failures are logged by the implementation, not
-    /// surfaced: no caller can do anything smarter than "keep running with
-    /// the in-memory settings", so an error return would only add dead
-    /// handling code at every save site.
-    fn save(&mut self, bytes: &[u8]);
+/// Errors reported by a [`Storage`] backend. Coarse on purpose: the UI can
+/// only tell the user "no card" or "that failed", so finer distinctions
+/// would be dead weight (backends log their own details).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    /// The medium is not there: no SD card inserted / mount failed / the
+    /// emulator's root directory is missing.
+    NotAvailable,
+    /// The path does not exist.
+    NotFound,
+    /// Any other backend failure (transport error, filesystem corruption,
+    /// out of space).
+    Io,
 }
 
-/// Upper bound on the settings blob size, shared by stores (buffer sizing)
+/// One entry yielded by [`Storage::read_dir`]. The name borrows from the
+/// backend's iteration state, so listing a directory allocates nothing in
+/// the trait — the caller decides what to keep.
+#[derive(Debug, Clone, Copy)]
+pub struct DirEntry<'a> {
+    /// Base name (no path, no trailing slash).
+    pub name: &'a str,
+    pub is_dir: bool,
+}
+
+/// The user-visible file store: the SD card on device, a host directory in
+/// the emulator.
+///
+/// Paths are absolute, `/`-separated, rooted at the medium ("/" is the SD
+/// root); no trailing slashes. This is where books live and where all
+/// ferris state files (settings, recent books — the `.ferris/` layout,
+/// mirroring CrossPoint's `.crosspoint/`) are kept, so user data survives
+/// reflashing the firmware and travels with the card.
+///
+/// Sync on purpose, like the C++ firmware's FatFS calls: individual
+/// operations are milliseconds-scale, and the input task keeps queueing
+/// events while the app loop blocks. Streaming reads (open/seek) arrive
+/// with the reader engine, which is the first consumer that needs them.
+pub trait Storage {
+    /// Visit every entry of the directory at `path`, in backend order
+    /// (callers sort). The callback borrows each name only for the duration
+    /// of the call.
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError>;
+
+    /// Read the file at `path` into `buf`, returning how many bytes were
+    /// read. A file longer than `buf` is truncated to `buf.len()` — callers
+    /// reading self-validating blobs size `buf` for their schema.
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError>;
+
+    /// Create or replace the file at `path` with exactly `bytes`.
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+
+    /// Create the directory at `path`; succeeds if it already exists.
+    /// (Parents must exist — nothing currently needs recursive creation.)
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError>;
+
+    /// True if a file or directory exists at `path`. Backends that cannot
+    /// tell (no card) report false — callers treating "unknown" as "gone"
+    /// is the right default for its one use, pruning recent-book entries.
+    fn exists(&mut self, path: &str) -> bool;
+}
+
+/// Upper bound on the settings blob size, shared by shells (buffer sizing)
 /// and the schema (encode capacity). Generous: the blob is currently well
 /// under 16 bytes.
 pub const SETTINGS_MAX_BYTES: usize = 64;

@@ -5,6 +5,8 @@ use core::fmt::Write;
 
 use embedded_graphics::pixelcolor::BinaryColor;
 
+use ferris_hal::Storage;
+
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
 use crate::ui::text;
@@ -18,7 +20,7 @@ impl Activity for BootActivity {
         "boot"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event, _storage: &mut dyn Storage) -> Outcome {
         match event {
             // First tick or any key skips straight to Home.
             Event::Tick | Event::Input(_) => Outcome::Replace(ActivityKind::Home),

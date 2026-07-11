@@ -79,6 +79,35 @@ pub fn note_below_rows(message: &str, count: usize, fb: &mut FrameBuffer) {
     );
 }
 
+/// A file path as small print just above the button-sheet strip,
+/// left-truncated with `...` so the deepest path segment stays visible
+/// (CrossPoint's ellipsized path line in the file browser).
+pub fn path_footer(path: &str, fb: &mut FrameBuffer) {
+    let (w, h) = fb.size();
+    let font = text::small_font();
+    let available = w as i32 - 2 * METRICS.margin;
+    let mut line = alloc::string::String::from(path);
+    if text::width(&font, path) as i32 > available {
+        line = alloc::string::String::from("...");
+        for (i, _) in path.char_indices().skip(1) {
+            let mut out = alloc::string::String::from("...");
+            out.push_str(&path[i..]);
+            if text::width(&font, &out) as i32 <= available {
+                line = out;
+                break;
+            }
+        }
+    }
+    text::draw_centered(
+        &font,
+        &line,
+        (w / 2) as i32,
+        h as i32 - METRICS.sheet_height as i32 - METRICS.footer_gap,
+        BinaryColor::On,
+        fb,
+    );
+}
+
 /// Centered small print just above the button-sheet strip.
 pub fn footer_hint(message: &str, fb: &mut FrameBuffer) {
     let (w, h) = fb.size();

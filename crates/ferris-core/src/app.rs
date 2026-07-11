@@ -10,7 +10,7 @@
 //! navigation never touches the heap (see the `activities` module docs for
 //! why that matters on this hardware).
 
-use ferris_hal::{EinkPanel, RefreshMode};
+use ferris_hal::{EinkPanel, RefreshMode, Storage};
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
@@ -42,16 +42,18 @@ pub struct App {
 }
 
 impl App {
-    /// `settings` is whatever the shell loaded from its `SettingsStore`
-    /// (or `Settings::default()` on first boot / corrupt blob).
+    /// `settings` is whatever the shell loaded from storage (or
+    /// `Settings::default()` on first boot / corrupt blob). `storage` is
+    /// only borrowed to construct the root activity — the app never owns
+    /// it (shells pass it back in per event, like the panel per render).
     #[must_use]
-    pub fn new(ctx: Ctx, settings: Settings) -> Self {
+    pub fn new(ctx: Ctx, settings: Settings, storage: &mut dyn Storage) -> Self {
         Self {
             ctx,
             settings,
             settings_dirty: false,
             fast_streak: 0,
-            root: ActivityState::create(ActivityKind::Boot, &settings),
+            root: ActivityState::create(ActivityKind::Boot, &settings, storage),
             overlay: heapless::Vec::new(),
             // The boot splash needs an initial full paint.
             pending: Some(RefreshMode::Full),
@@ -104,12 +106,17 @@ impl App {
     }
 
     /// Feed one event through the active activity and apply any navigation.
-    /// Every navigation repaints with the Half scrub waveform: it drives
-    /// every pixel to target (no ghosting from the previous screen) in a
-    /// single refresh pass — measured ~2x faster on the X3 than the Full
-    /// path, which adds a white-baseline retransmit and a settle refresh.
-    /// A no-op event costs nothing.
-    pub fn handle_event(&mut self, event: Event) {
+    /// Every navigation repaints with a Fast differential, same as an
+    /// in-screen update: on the X3 the Half "scrub" waveform is a
+    /// full-screen repaint that measures ~2-3s (as slow as a Full flash),
+    /// so paying it on every screen change makes the whole UI crawl. Fast
+    /// can carry faint ghosting from the outgoing screen, but the
+    /// refresh-frequency policy (every Nth consecutive Fast escalates to a
+    /// Full flash — navigations now count toward that streak too) clears it
+    /// within a few operations. A no-op event costs nothing. `storage` is
+    /// the user-visible file store, passed through to activities that
+    /// browse or persist there.
+    pub fn handle_event(&mut self, event: Event, storage: &mut dyn Storage) {
         let ctx = self.ctx;
         // Physical→logical front-button remap, applied once here so every
         // activity only ever sees logical roles (the C++ firmware does the
@@ -122,34 +129,34 @@ impl App {
             }
             other => other,
         };
-        match self.top_mut().on_event(ctx, event) {
+        match self.top_mut().on_event(ctx, event, storage) {
             Outcome::Stay(request) => self.request(request.mode()),
             Outcome::Push(kind) => {
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
                 // turn it into a test failure so a runaway loop is caught.
-                let pushed = self
-                    .overlay
-                    .push(ActivityState::create(kind, &self.settings));
+                let pushed =
+                    self.overlay
+                        .push(ActivityState::create(kind, &self.settings, storage));
                 debug_assert!(
                     pushed.is_ok(),
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
-                    self.request(Some(RefreshMode::Half));
+                    self.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Pop => {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 if self.overlay.pop().is_some() {
-                    self.request(Some(RefreshMode::Half));
+                    self.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Replace(kind) => {
-                *self.top_mut() = ActivityState::create(kind, &self.settings);
-                self.request(Some(RefreshMode::Half));
+                *self.top_mut() = ActivityState::create(kind, &self.settings, storage);
+                self.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {
                 self.settings = settings;
@@ -163,10 +170,8 @@ impl App {
                     // The revealed parent may display the settings (the
                     // Settings screen under the wizard) — re-sync its copy.
                     self.top_mut().on_settings_changed(settings);
-                    self.request(Some(RefreshMode::Half));
-                } else {
-                    self.request(Some(RefreshMode::Fast));
                 }
+                self.request(Some(RefreshMode::Fast));
             }
         }
     }

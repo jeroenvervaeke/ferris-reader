@@ -1,6 +1,5 @@
 //! Home menu: entry point after boot. Mirrors the role of the C++
-//! `HomeActivity`; menu entries beyond About are placeholders until their
-//! activities are ported.
+//! `HomeActivity`.
 
 use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -8,7 +7,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Text};
-use ferris_hal::{Button, InputEvent, TiltDirection};
+use ferris_hal::{Button, InputEvent, Storage, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
@@ -42,13 +41,13 @@ impl MenuItem {
         }
     }
 
-    /// Where Confirm navigates; `None` while the target activity is
-    /// not yet ported.
-    fn target(self) -> Option<ActivityKind> {
+    /// Where Confirm navigates.
+    fn target(self) -> ActivityKind {
         match self {
-            MenuItem::Settings => Some(ActivityKind::Settings),
-            MenuItem::About => Some(ActivityKind::About),
-            MenuItem::Library | MenuItem::RecentBooks => None,
+            MenuItem::Library => ActivityKind::Library,
+            MenuItem::RecentBooks => ActivityKind::RecentBooks,
+            MenuItem::Settings => ActivityKind::Settings,
+            MenuItem::About => ActivityKind::About,
         }
     }
 
@@ -95,10 +94,7 @@ impl HomeActivity {
     }
 
     fn confirm(&self) -> Outcome {
-        match self.selected.target() {
-            Some(kind) => Outcome::Push(kind),
-            None => Outcome::Stay(RenderRequest::None), // not yet ported
-        }
+        Outcome::Push(self.selected.target())
     }
 }
 
@@ -107,7 +103,7 @@ impl Activity for HomeActivity {
         "home"
     }
 
-    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+    fn on_event(&mut self, _ctx: Ctx, event: Event, _storage: &mut dyn Storage) -> Outcome {
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
                 self.select(self.selected.next())

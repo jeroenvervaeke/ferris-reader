@@ -13,7 +13,7 @@
 mod panel;
 mod profile;
 mod snapshot;
-mod store;
+mod storage;
 
 use std::fmt;
 use std::future::Future;
@@ -22,13 +22,11 @@ use std::task::{Context, Poll, Waker};
 
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
-use ferris_hal::{
-    Button, EinkPanel, InputEvent, RefreshMode, SettingsStore, TiltDirection, SETTINGS_MAX_BYTES,
-};
+use ferris_hal::{Button, EinkPanel, InputEvent, RefreshMode, Storage, TiltDirection};
 
 pub use panel::{EmulatedPanel, RecordedFrame};
 pub use profile::{DeviceProfile, RefreshTimings};
-pub use store::{FileSettingsStore, MemorySettingsStore};
+pub use storage::{DirStorage, MemoryStorage};
 
 /// Errors the emulator can report. The emulator is strict about device
 /// capabilities: injecting a tilt on an IMU-less X4 is a test bug, not a
@@ -84,23 +82,20 @@ pub struct Emulator {
     app: App,
     fb: FrameBuffer,
     panel: EmulatedPanel,
-    store: Box<dyn SettingsStore + Send>,
+    storage: Box<dyn Storage + Send>,
 }
 
 impl Emulator {
     pub fn new(profile: DeviceProfile) -> Self {
-        Self::with_store(profile, Box::new(MemorySettingsStore::new()))
+        Self::with_storage(profile, Box::new(MemoryStorage::new()))
     }
 
-    /// Boot against a specific settings store — what the firmware shell
-    /// does with its flash store. Settings load here (corrupt or absent →
-    /// defaults) and every change an activity commits is persisted back.
-    pub fn with_store(profile: DeviceProfile, mut store: Box<dyn SettingsStore + Send>) -> Self {
-        let mut buf = [0u8; SETTINGS_MAX_BYTES];
-        let settings = store
-            .load(&mut buf)
-            .and_then(|n| Settings::decode(&buf[..n]))
-            .unwrap_or_default();
+    /// Boot against a specific storage medium — what the firmware shell
+    /// does with the SD card. Settings load from it here (corrupt or
+    /// absent → defaults) and every change an activity commits is
+    /// persisted back to it.
+    pub fn with_storage(profile: DeviceProfile, mut storage: Box<dyn Storage + Send>) -> Self {
+        let settings = Settings::load_from(&mut *storage).unwrap_or_default();
         let panel = EmulatedPanel::new(profile);
         let mut emu = Self {
             profile,
@@ -109,16 +104,22 @@ impl Emulator {
                     model: profile.model,
                 },
                 settings,
+                &mut *storage,
             ),
             // The buffer takes its geometry from the panel, so the pair
             // cannot disagree about dimensions.
             fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
             panel,
-            store,
+            storage,
         };
         // Paint the boot splash, like the shell does on power-on.
         emu.present();
         emu
+    }
+
+    /// The storage medium, for seeding and asserting file state in tests.
+    pub fn storage(&mut self) -> &mut dyn Storage {
+        &mut *self.storage
     }
 
     /// The app's live settings — for asserting persistence and remap state.
@@ -155,11 +156,13 @@ impl Emulator {
     }
 
     fn dispatch(&mut self, event: Event) {
-        self.app.handle_event(event);
+        self.app.handle_event(event, &mut *self.storage);
         // Persist committed settings changes, exactly like the firmware
         // shell does after each event.
         if let Some(settings) = self.app.take_dirty_settings() {
-            self.store.save(&settings.encode());
+            if let Err(e) = settings.save_to(&mut *self.storage) {
+                eprintln!("settings save failed: {e:?}");
+            }
         }
         self.present();
     }

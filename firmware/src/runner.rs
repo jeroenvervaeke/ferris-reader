@@ -8,9 +8,10 @@
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use esp_println::println;
 use ferris_core::activity::Event;
 use ferris_core::{App, FrameBuffer};
-use ferris_hal::{EinkPanel, SettingsStore};
+use ferris_hal::{EinkPanel, Storage};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
 /// for a human mashing buttons while a refresh is in flight.
@@ -29,23 +30,27 @@ pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPT
 ///
 /// Settings persistence happens here because it is shell wiring: the core
 /// flags a change (`take_dirty_settings`), the shell owns the storage.
-/// Saved after the repaint so the screen responds before the ~ms-scale
-/// flash sector write; writes only happen on an actual value change.
-pub async fn run_app<P: EinkPanel, S: SettingsStore>(
+/// Saved after the repaint so the screen responds before the ~ms-scale SD
+/// write; writes only happen on an actual value change, and a failed save
+/// (no card) is logged — the in-memory settings keep working.
+pub async fn run_app<P: EinkPanel, S: Storage>(
     mut app: App,
     events: &'static EventChannel,
     fb: &mut FrameBuffer,
     panel: &mut P,
-    store: &mut S,
+    storage: &mut S,
 ) -> Result<core::convert::Infallible, P::Error> {
     // Initial boot splash paint.
     app.render_if_needed(fb, panel).await?;
     loop {
         let event = events.receive().await;
-        app.handle_event(event);
+        app.handle_event(event, storage);
         app.render_if_needed(fb, panel).await?;
         if let Some(settings) = app.take_dirty_settings() {
-            store.save(&settings.encode());
+            match settings.save_to(storage) {
+                Ok(()) => println!("[SETTINGS] saved"),
+                Err(e) => println!("[SETTINGS] save failed: {e:?}"),
+            }
         }
     }
 }

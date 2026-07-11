@@ -5,7 +5,7 @@
 //! and answer with an [`Outcome`]. No activity ever touches hardware or
 //! time directly.
 
-use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode};
+use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
 use crate::framebuffer::FrameBuffer;
 use crate::settings::Settings;
@@ -48,6 +48,11 @@ impl From<InputEvent> for Event {
 pub enum ActivityKind {
     Boot,
     Home,
+    /// The file browser over the storage medium (the C++
+    /// `FileBrowserActivity`).
+    Library,
+    /// The recently-opened-books list.
+    RecentBooks,
     Settings,
     /// Front-button remap wizard (raw physical input, like the C++
     /// `ButtonRemapActivity`).
@@ -132,8 +137,11 @@ pub trait Activity {
     /// Stable name, used by tests and debug overlays.
     fn name(&self) -> &'static str;
 
-    /// Handle one event.
-    fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
+    /// Handle one event. `storage` is the user-visible file store (the SD
+    /// card / emulated host dir) for screens that browse or persist state
+    /// there — most screens ignore it. Passed per event like the panel is
+    /// passed per render, so the core owns no hardware.
+    fn on_event(&mut self, ctx: Ctx, event: Event, storage: &mut dyn Storage) -> Outcome;
 
     /// Draw the full screen into the framebuffer. Must be a pure function of
     /// the activity's current state. The app draws the button-sheet chrome
