@@ -1,0 +1,175 @@
+//! Front-button remap wizard, the C++ `ButtonRemapActivity` flow:
+//!
+//! Every role starts unassigned; the highlighted row is the role being
+//! assigned; pressing any *raw physical* front button assigns it (a button
+//! already holding another role is rejected with a banner); after the
+//! fourth assignment the mapping saves and the wizard exits. Side Up
+//! resets to the default mapping and exits; side Down cancels.
+//!
+//! Raw capture (`uses_physical_buttons`) is the load-bearing part: the
+//! wizard must never be steered by the mapping it is editing.
+
+use core::fmt::Write;
+
+use ferris_hal::{Button, InputEvent};
+
+use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::framebuffer::FrameBuffer;
+use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
+use crate::ui::widgets;
+
+/// The logical roles being assigned, in wizard step order (same order as
+/// the C++ wizard).
+const ROLES: [Button; 4] = [Button::Back, Button::Confirm, Button::Left, Button::Right];
+
+fn role_name(role: Button) -> &'static str {
+    match role {
+        Button::Back => "Back",
+        Button::Confirm => "Confirm",
+        Button::Left => "Left",
+        Button::Right => "Right",
+        // Unreachable for front roles; keep total.
+        Button::Up | Button::Down | Button::Power => "?",
+    }
+}
+
+/// Index of a physical front button in hardware order.
+fn position_index(physical: Button) -> Option<usize> {
+    FRONT_POSITIONS.iter().position(|&p| p == physical)
+}
+
+pub struct ButtonRemapActivity {
+    settings: Settings,
+    /// Physical button assigned to each role, in `ROLES` order.
+    assigned: [Option<Button>; 4],
+    /// Next role to assign (index into `ROLES`); 4 = done (never observable,
+    /// the wizard exits on completion).
+    step: usize,
+    /// Sticky "already assigned" banner; cleared by the next press
+    /// (the C++ one uses a 1.5s timer — the core has no clock, and
+    /// clearing on the next interaction reads the same on glass).
+    error: bool,
+}
+
+impl ButtonRemapActivity {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            assigned: [None; 4],
+            step: 0,
+            error: false,
+        }
+    }
+
+    /// The role a physical button is (tentatively) assigned to.
+    fn role_of(&self, physical: Button) -> Option<Button> {
+        self.assigned
+            .iter()
+            .zip(ROLES)
+            .find_map(|(&held, role)| (held == Some(physical)).then_some(role))
+    }
+
+    fn capture(&mut self, physical: Button) -> Outcome {
+        let already_taken = self.role_of(physical).is_some();
+        self.error = already_taken;
+        if already_taken {
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+        if let Some(slot) = self.assigned.get_mut(self.step) {
+            *slot = Some(physical);
+        }
+        self.step += 1;
+        if self.step < ROLES.len() {
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+        // All four assigned: build roles-in-physical-order and commit.
+        let mut roles = FRONT_POSITIONS;
+        for (role, physical) in ROLES.iter().zip(self.assigned) {
+            // Slots are all Some once step reaches ROLES.len(); the
+            // unwrap_or keeps this total without a panic path.
+            let physical = physical.unwrap_or(*role);
+            if let Some(i) = position_index(physical) {
+                roles[i] = *role;
+            }
+        }
+        let mut settings = self.settings;
+        // Four distinct physical buttons carrying four distinct roles is a
+        // permutation by construction; fall back to default defensively.
+        settings.front_buttons = FrontButtonMap::new(roles).unwrap_or_default();
+        Outcome::UpdateSettingsAndPop(settings)
+    }
+}
+
+impl Activity for ButtonRemapActivity {
+    fn name(&self) -> &'static str {
+        "remap"
+    }
+
+    fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
+        match event {
+            Event::Input(InputEvent::Press(
+                physical @ (Button::Back | Button::Confirm | Button::Left | Button::Right),
+            )) => self.capture(physical),
+            // Side Up: reset mapping to defaults and exit (quick recovery,
+            // as in the C++ wizard).
+            Event::Input(InputEvent::Press(Button::Up)) => {
+                let mut settings = self.settings;
+                settings.front_buttons = FrontButtonMap::default();
+                Outcome::UpdateSettingsAndPop(settings)
+            }
+            // Side Down: cancel without changing anything.
+            Event::Input(InputEvent::Press(Button::Down)) => Outcome::Pop,
+            _ => Outcome::Stay(RenderRequest::None),
+        }
+    }
+
+    fn render(&self, _ctx: Ctx, fb: &mut FrameBuffer) {
+        fb.clear_white();
+        widgets::header("Remap Front Buttons", fb);
+
+        // Role table; the row being assigned gets the highlight.
+        for (i, role) in ROLES.iter().enumerate() {
+            let value = match self.assigned.get(i).copied().flatten() {
+                // Show which physical position took the role, by its
+                // position in the row of four.
+                Some(physical) => match position_index(physical) {
+                    Some(0) => "button 1",
+                    Some(1) => "button 2",
+                    Some(2) => "button 3",
+                    _ => "button 4",
+                },
+                None => "unassigned",
+            };
+            widgets::row(i, role_name(*role), value, i == self.step, fb);
+        }
+
+        // Prompt (or the duplicate-press error, in its place) centered
+        // under the table.
+        let mut line = heapless::String::<48>::new();
+        if self.error {
+            let _ = write!(line, "Already assigned - pick another button");
+        } else {
+            let _ = write!(line, "Press a front button for each role");
+        }
+        widgets::note_below_rows(&line, ROLES.len(), fb);
+
+        // Side-button help above the sheet.
+        widgets::footer_hint("[Side Up] reset   [Side Down] cancel", fb);
+    }
+
+    /// Live preview: in physical mode these fields are read as physical
+    /// positions, so each tab shows the role its button now holds.
+    fn button_labels(&self) -> ButtonLabels {
+        let label = |physical| self.role_of(physical).map(role_name);
+        ButtonLabels {
+            back: label(Button::Back),
+            confirm: label(Button::Confirm),
+            left: label(Button::Left),
+            right: label(Button::Right),
+        }
+    }
+
+    fn uses_physical_buttons(&self) -> bool {
+        true
+    }
+}

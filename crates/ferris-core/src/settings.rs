@@ -10,68 +10,82 @@
 
 use ferris_hal::{Button, InputEvent, SETTINGS_MAX_BYTES};
 
-/// What the four physical front buttons do, listed in physical order
-/// (the hardware's Back, Confirm, Left, Right positions). The same four
-/// presets as the C++ firmware's `FRONT_BUTTON_LAYOUT`
-/// (`CrossPointSettings.h`), with identical position→role semantics
-/// (verified against the legacy-layout migration in
-/// `CrossPointSettings.cpp`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum FrontButtonLayout {
-    #[default]
-    BackConfirmLeftRight = 0,
-    LeftRightBackConfirm = 1,
-    LeftBackConfirmRight = 2,
-    BackConfirmRightLeft = 3,
+/// The four physical front-button positions, in hardware order. Used to
+/// index [`FrontButtonMap`] and to place button-sheet tabs.
+pub const FRONT_POSITIONS: [Button; 4] =
+    [Button::Back, Button::Confirm, Button::Left, Button::Right];
+
+/// The logical role of each physical front button, in physical order (the
+/// hardware's Back, Confirm, Left, Right positions).
+///
+/// Always a permutation of the four front roles — [`FrontButtonMap::new`]
+/// rejects anything else, so a mapping that loses a role (two buttons both
+/// "Confirm", no "Back" anywhere) is unrepresentable. Same data as the C++
+/// firmware's `frontButtonBack/Confirm/Left/Right` quad, stored inverted
+/// (physical→logical) because our event flow translates in that direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrontButtonMap([Button; 4]);
+
+impl Default for FrontButtonMap {
+    /// Identity: each position does what its label says.
+    fn default() -> Self {
+        Self(FRONT_POSITIONS)
+    }
 }
 
-impl FrontButtonLayout {
-    pub const ALL: [FrontButtonLayout; 4] = [
-        FrontButtonLayout::BackConfirmLeftRight,
-        FrontButtonLayout::LeftRightBackConfirm,
-        FrontButtonLayout::LeftBackConfirmRight,
-        FrontButtonLayout::BackConfirmRightLeft,
-    ];
-
-    /// The logical role of each physical front-button position, in physical
-    /// order (Back, Confirm, Left, Right positions). Single source of truth:
-    /// the remap, the UI label, and the cycling order all derive from
-    /// [`FrontButtonLayout::ALL`] and this table.
-    const fn roles(self) -> [Button; 4] {
-        use Button::{Back, Confirm, Left, Right};
-        match self {
-            FrontButtonLayout::BackConfirmLeftRight => [Back, Confirm, Left, Right],
-            FrontButtonLayout::LeftRightBackConfirm => [Left, Right, Back, Confirm],
-            FrontButtonLayout::LeftBackConfirmRight => [Left, Back, Confirm, Right],
-            FrontButtonLayout::BackConfirmRightLeft => [Back, Confirm, Right, Left],
+impl FrontButtonMap {
+    /// Build from roles-in-physical-order; `None` unless `roles` is a
+    /// permutation of Back/Confirm/Left/Right.
+    #[must_use]
+    pub fn new(roles: [Button; 4]) -> Option<Self> {
+        let mut seen = [false; 4];
+        for role in roles {
+            let index = match role {
+                Button::Back => 0,
+                Button::Confirm => 1,
+                Button::Left => 2,
+                Button::Right => 3,
+                Button::Up | Button::Down | Button::Power => return None,
+            };
+            if seen[index] {
+                return None;
+            }
+            seen[index] = true;
         }
+        Some(Self(roles))
     }
 
-    /// Map a *physical* button to its *logical* role under this layout.
-    /// Side buttons and Power are never remapped (same rule as the C++
-    /// `MappedInputManager`: only the four front buttons are configurable).
+    /// The roles in physical order (for the settings row and the wizard).
+    #[must_use]
+    pub fn roles(self) -> [Button; 4] {
+        self.0
+    }
+
+    /// Map a *physical* button to its *logical* role. Side buttons and
+    /// Power are never remapped (same rule as the C++ `MappedInputManager`:
+    /// only the four front buttons are configurable).
     #[must_use]
     pub fn map(self, physical: Button) -> Button {
-        let roles = self.roles();
         match physical {
-            Button::Back => roles[0],
-            Button::Confirm => roles[1],
-            Button::Left => roles[2],
-            Button::Right => roles[3],
+            Button::Back => self.0[0],
+            Button::Confirm => self.0[1],
+            Button::Left => self.0[2],
+            Button::Right => self.0[3],
             Button::Up | Button::Down | Button::Power => physical,
         }
     }
 
-    /// UI label: the physical row read left to right.
+    /// The physical position currently holding a logical role — where a
+    /// button-sheet label for that role must be drawn.
     #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            FrontButtonLayout::BackConfirmLeftRight => "Back OK < >",
-            FrontButtonLayout::LeftRightBackConfirm => "< > Back OK",
-            FrontButtonLayout::LeftBackConfirmRight => "< Back OK >",
-            FrontButtonLayout::BackConfirmRightLeft => "Back OK > <",
+    pub fn position_of(self, role: Button) -> Button {
+        for (position, held) in FRONT_POSITIONS.iter().zip(self.0) {
+            if held == role {
+                return *position;
+            }
         }
+        // Non-front roles (Up/Down/Power) are their own position.
+        role
     }
 }
 
@@ -141,7 +155,7 @@ pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -
 /// `Outcome::UpdateSettings` — no shared mutable state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
-    pub front_button_layout: FrontButtonLayout,
+    pub front_buttons: FrontButtonMap,
     pub refresh_frequency: RefreshFrequency,
 }
 
@@ -149,9 +163,13 @@ pub struct Settings {
 pub type SettingsBytes = heapless::Vec<u8, SETTINGS_MAX_BYTES>;
 
 const MAGIC: [u8; 2] = *b"FR";
-const VERSION: u8 = 1;
+/// v1 stored the front layout as one of four preset indices; v2 stores the
+/// full four-role permutation. v1 blobs are migrated on decode.
+const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
+/// Current payload: 4 role bytes + refresh frequency.
+const PAYLOAD_LEN: usize = 5;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -170,6 +188,25 @@ fn crc8(bytes: &[u8]) -> u8 {
     crc
 }
 
+/// Decode one role byte (a `Button` discriminant) — front roles only.
+fn role_from_byte(byte: u8) -> Option<Button> {
+    FRONT_POSITIONS.get(byte as usize).copied()
+}
+
+/// The four preset layouts v1 could store, as roles-in-physical-order
+/// (semantics from the C++ legacy-layout migration in
+/// `CrossPointSettings.cpp`). Kept only to migrate v1 blobs.
+fn v1_preset_roles(preset: u8) -> Option<[Button; 4]> {
+    use Button::{Back, Confirm, Left, Right};
+    match preset {
+        0 => Some([Back, Confirm, Left, Right]),
+        1 => Some([Left, Right, Back, Confirm]),
+        2 => Some([Left, Back, Confirm, Right]),
+        3 => Some([Back, Confirm, Right, Left]),
+        _ => None,
+    }
+}
+
 impl Settings {
     /// Serialize for a `SettingsStore`:
     /// `magic(2) | version(1) | payload_len(1) | payload | crc8(1)`,
@@ -178,7 +215,14 @@ impl Settings {
     #[must_use]
     pub fn encode(&self) -> SettingsBytes {
         let mut bytes = SettingsBytes::new();
-        let payload = [self.front_button_layout as u8, self.refresh_frequency as u8];
+        let roles = self.front_buttons.roles();
+        let payload = [
+            roles[0] as u8,
+            roles[1] as u8,
+            roles[2] as u8,
+            roles[3] as u8,
+            self.refresh_frequency as u8,
+        ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
         const _: () = assert!(HEADER_LEN + PAYLOAD_LEN < SETTINGS_MAX_BYTES);
@@ -191,15 +235,20 @@ impl Settings {
     }
 
     /// Decode a stored blob. `None` = unusable (missing, corrupt, or from an
-    /// incompatible future version) — boot with defaults. Within a valid
-    /// blob the decode is tolerant: a payload shorter than the current
-    /// schema leaves the missing trailing fields at their defaults (how a
-    /// firmware upgrade picks up an old blob), and an out-of-range enum
-    /// byte falls back to that field's default (how a downgrade survives a
-    /// value it never knew).
+    /// incompatible future version) — boot with defaults. v1 blobs (preset
+    /// layouts) are migrated. Within a valid blob the decode is tolerant: a
+    /// payload shorter than the current schema leaves the missing trailing
+    /// fields at their defaults (how a firmware upgrade picks up an old
+    /// blob), and an invalid field (out-of-range byte, non-permutation
+    /// role set) falls back to that field's default (how a downgrade
+    /// survives a value it never knew).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Settings> {
-        if bytes.len() < HEADER_LEN + 1 || bytes[..2] != MAGIC || bytes[2] != VERSION {
+        if bytes.len() < HEADER_LEN + 1 || bytes[..2] != MAGIC {
+            return None;
+        }
+        let version = bytes[2];
+        if version == 0 || version > VERSION {
             return None;
         }
         let payload_len = bytes[3] as usize;
@@ -213,12 +262,33 @@ impl Settings {
         let payload = &bytes[HEADER_LEN..total - 1];
 
         let mut settings = Settings::default();
-        if let Some(&raw) = payload.first() {
-            if let Some(&layout) = FrontButtonLayout::ALL.get(raw as usize) {
-                settings.front_button_layout = layout;
+        let refresh_byte = match version {
+            1 => {
+                // v1 payload: [preset, refresh].
+                if let Some(roles) = payload.first().copied().and_then(v1_preset_roles) {
+                    // v1 presets are permutations by construction.
+                    settings.front_buttons = FrontButtonMap::new(roles).unwrap_or_default();
+                }
+                payload.get(1)
             }
-        }
-        if let Some(&raw) = payload.get(1) {
+            _ => {
+                // v2 payload: [role0..role3, refresh].
+                if payload.len() >= 4 {
+                    let roles = [
+                        role_from_byte(payload[0]),
+                        role_from_byte(payload[1]),
+                        role_from_byte(payload[2]),
+                        role_from_byte(payload[3]),
+                    ];
+                    if let [Some(a), Some(b), Some(c), Some(d)] = roles {
+                        settings.front_buttons =
+                            FrontButtonMap::new([a, b, c, d]).unwrap_or_default();
+                    }
+                }
+                payload.get(4)
+            }
+        };
+        if let Some(&raw) = refresh_byte {
             if let Some(&freq) = RefreshFrequency::ALL.get(raw as usize) {
                 settings.refresh_frequency = freq;
             }
@@ -231,28 +301,32 @@ impl Settings {
     #[must_use]
     pub fn map_input(&self, event: InputEvent) -> InputEvent {
         match event {
-            InputEvent::Press(b) => InputEvent::Press(self.front_button_layout.map(b)),
-            InputEvent::LongPress(b) => InputEvent::LongPress(self.front_button_layout.map(b)),
+            InputEvent::Press(b) => InputEvent::Press(self.front_buttons.map(b)),
+            InputEvent::LongPress(b) => InputEvent::LongPress(self.front_buttons.map(b)),
             InputEvent::Tilt(_) => event,
         }
     }
 }
 
-/// Current payload size; the encode-capacity assert above uses it.
-const PAYLOAD_LEN: usize = 2;
-
 #[cfg(test)]
 mod tests {
     extern crate std;
 
+    use std::vec::Vec;
+
     use super::*;
 
+    fn swapped() -> FrontButtonMap {
+        use Button::{Back, Confirm, Left, Right};
+        FrontButtonMap::new([Left, Right, Back, Confirm]).expect("permutation")
+    }
+
     #[test]
-    fn encode_decode_roundtrips_every_combination() {
-        for &layout in &FrontButtonLayout::ALL {
+    fn encode_decode_roundtrips() {
+        for map in [FrontButtonMap::default(), swapped()] {
             for &freq in &RefreshFrequency::ALL {
                 let settings = Settings {
-                    front_button_layout: layout,
+                    front_buttons: map,
                     refresh_frequency: freq,
                 };
                 assert_eq!(Settings::decode(&settings.encode()), Some(settings));
@@ -264,7 +338,9 @@ mod tests {
     fn corrupt_blobs_are_rejected() {
         let good = Settings::default().encode();
         // Flip each byte in turn: every single-byte corruption must fail
-        // decode (magic/version/crc), never mis-decode.
+        // decode (magic/version/crc) or decode to valid settings — never
+        // panic. Corruptions that keep magic+crc consistent can't exist
+        // with a one-byte flip, so decode must return None.
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] ^= 0xA5;
@@ -276,88 +352,109 @@ mod tests {
     }
 
     #[test]
-    fn shorter_old_payload_defaults_missing_fields() {
-        // A version-1 blob written before refresh_frequency existed:
-        // one payload byte only.
-        let mut blob = std::vec![
-            b'F',
-            b'R',
-            VERSION,
-            1,
-            FrontButtonLayout::LeftRightBackConfirm as u8
-        ];
+    fn v1_blob_migrates_preset_to_permutation() {
+        // A v1 blob storing preset 1 (LeftRightBackConfirm) + Every5.
+        let mut blob = std::vec![b'F', b'R', 1, 2, 1, RefreshFrequency::Every5 as u8];
         blob.push(crc8(&blob));
-        let settings = Settings::decode(&blob).expect("valid short blob");
-        assert_eq!(
-            settings.front_button_layout,
-            FrontButtonLayout::LeftRightBackConfirm
-        );
-        assert_eq!(settings.refresh_frequency, RefreshFrequency::default());
+        let settings = Settings::decode(&blob).expect("valid v1 blob");
+        assert_eq!(settings.front_buttons, swapped());
+        assert_eq!(settings.refresh_frequency, RefreshFrequency::Every5);
     }
 
     #[test]
-    fn out_of_range_field_bytes_fall_back_to_defaults() {
-        let mut blob = std::vec![b'F', b'R', VERSION, 2, 200, 201];
+    fn v1_out_of_range_preset_defaults() {
+        let mut blob = std::vec![b'F', b'R', 1, 2, 200, 201];
         blob.push(crc8(&blob));
         assert_eq!(Settings::decode(&blob), Some(Settings::default()));
     }
 
     #[test]
-    fn future_longer_payload_still_decodes_known_fields() {
-        // A newer firmware appended a third field; ours must read the two
-        // it knows and validate the crc over the whole payload.
+    fn non_permutation_roles_fall_back_to_default_map() {
+        use Button::{Back, Confirm};
+        // Two Confirms, no Left: valid bytes, invalid mapping.
         let mut blob = std::vec![
             b'F',
             b'R',
             VERSION,
-            3,
-            FrontButtonLayout::LeftBackConfirmRight as u8,
-            RefreshFrequency::Every5 as u8,
-            7
+            5,
+            Back as u8,
+            Confirm as u8,
+            Confirm as u8,
+            Button::Right as u8,
+            RefreshFrequency::Every5 as u8
         ];
         blob.push(crc8(&blob));
-        let settings = Settings::decode(&blob).expect("valid longer blob");
-        assert_eq!(
-            settings.front_button_layout,
-            FrontButtonLayout::LeftBackConfirmRight
-        );
+        let settings = Settings::decode(&blob).expect("crc-valid blob");
+        assert_eq!(settings.front_buttons, FrontButtonMap::default());
         assert_eq!(settings.refresh_frequency, RefreshFrequency::Every5);
     }
 
     #[test]
-    fn front_layout_map_matches_cpp_migration_table() {
+    fn shorter_payload_defaults_missing_fields() {
+        // A v2 blob written before refresh_frequency existed: roles only.
+        let roles = swapped().roles();
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 4];
+        blob.extend(roles.iter().map(|&r| r as u8));
+        blob.push(crc8(&blob));
+        let settings = Settings::decode(&blob).expect("valid short blob");
+        assert_eq!(settings.front_buttons, swapped());
+        assert_eq!(settings.refresh_frequency, RefreshFrequency::default());
+    }
+
+    #[test]
+    fn future_longer_payload_still_decodes_known_fields() {
+        let roles = FrontButtonMap::default().roles();
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 6];
+        blob.extend(roles.iter().map(|&r| r as u8));
+        blob.push(RefreshFrequency::Every30 as u8);
+        blob.push(7); // a field this firmware doesn't know
+        blob.push(crc8(&blob));
+        let settings = Settings::decode(&blob).expect("valid longer blob");
+        assert_eq!(settings.refresh_frequency, RefreshFrequency::Every30);
+    }
+
+    #[test]
+    fn map_new_rejects_non_permutations() {
+        use Button::{Back, Confirm, Left, Right, Up};
+        assert!(FrontButtonMap::new([Back, Confirm, Left, Right]).is_some());
+        assert!(FrontButtonMap::new([Back, Back, Left, Right]).is_none());
+        assert!(FrontButtonMap::new([Up, Confirm, Left, Right]).is_none());
+    }
+
+    #[test]
+    fn map_matches_cpp_migration_table() {
         use Button::{Back, Confirm, Left, Right, Up};
         // CrossPointSettings.cpp LEFT_RIGHT_BACK_CONFIRM migration:
         // logical Left <- physical BACK, logical Right <- physical CONFIRM,
         // logical Back <- physical LEFT, logical Confirm <- physical RIGHT.
-        let layout = FrontButtonLayout::LeftRightBackConfirm;
-        assert_eq!(layout.map(Back), Left);
-        assert_eq!(layout.map(Confirm), Right);
-        assert_eq!(layout.map(Left), Back);
-        assert_eq!(layout.map(Right), Confirm);
+        let map = swapped();
+        assert_eq!(map.map(Back), Left);
+        assert_eq!(map.map(Confirm), Right);
+        assert_eq!(map.map(Left), Back);
+        assert_eq!(map.map(Right), Confirm);
         // Side buttons never remap.
-        assert_eq!(layout.map(Up), Up);
-        // The default layout is the identity.
+        assert_eq!(map.map(Up), Up);
+        // The default map is the identity.
         for b in Button::ALL {
-            assert_eq!(FrontButtonLayout::BackConfirmLeftRight.map(b), b);
+            assert_eq!(FrontButtonMap::default().map(b), b);
         }
     }
 
     #[test]
-    fn every_layout_is_a_permutation_of_the_front_roles() {
-        use Button::{Back, Confirm, Left, Right};
-        for layout in FrontButtonLayout::ALL {
-            let mut roles = layout.roles();
-            roles.sort_unstable_by_key(|b| *b as u8);
-            assert_eq!(roles, [Back, Confirm, Left, Right], "{layout:?}");
+    fn position_of_inverts_the_map() {
+        for map in [FrontButtonMap::default(), swapped()] {
+            for role in FRONT_POSITIONS {
+                assert_eq!(map.map(map.position_of(role)), role);
+            }
         }
+        assert_eq!(swapped().position_of(Button::Up), Button::Up);
     }
 
     #[test]
     fn cycle_wraps_both_directions() {
-        let all = FrontButtonLayout::ALL;
-        assert_eq!(cycle(&all, all[3], true), all[0]);
-        assert_eq!(cycle(&all, all[0], false), all[3]);
+        let all = RefreshFrequency::ALL;
+        assert_eq!(cycle(&all, all[4], true), all[0]);
+        assert_eq!(cycle(&all, all[0], false), all[4]);
         assert_eq!(cycle(&all, all[1], true), all[2]);
     }
 }

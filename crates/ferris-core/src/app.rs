@@ -113,10 +113,14 @@ impl App {
         let ctx = self.ctx;
         // Physical→logical front-button remap, applied once here so every
         // activity only ever sees logical roles (the C++ firmware does the
-        // same translation centrally in `MappedInputManager`).
+        // same translation centrally in `MappedInputManager`) — except for
+        // screens that opt into raw physical input (the remap wizard must
+        // never be steered by the mapping it is editing).
         let event = match event {
-            Event::Input(input) => Event::Input(self.settings.map_input(input)),
-            Event::Tick => Event::Tick,
+            Event::Input(input) if !self.top().uses_physical_buttons() => {
+                Event::Input(self.settings.map_input(input))
+            }
+            other => other,
         };
         match self.top_mut().on_event(ctx, event) {
             Outcome::Stay(request) => self.request(request.mode()),
@@ -151,6 +155,18 @@ impl App {
                 self.settings = settings;
                 self.settings_dirty = true;
                 self.request(Some(RefreshMode::Fast));
+            }
+            Outcome::UpdateSettingsAndPop(settings) => {
+                self.settings = settings;
+                self.settings_dirty = true;
+                if self.overlay.pop().is_some() {
+                    // The revealed parent may display the settings (the
+                    // Settings screen under the wizard) — re-sync its copy.
+                    self.top_mut().on_settings_changed(settings);
+                    self.request(Some(RefreshMode::Half));
+                } else {
+                    self.request(Some(RefreshMode::Fast));
+                }
             }
         }
     }
@@ -191,23 +207,62 @@ impl App {
         let Some(mut mode) = self.pending.take() else {
             return Ok(None);
         };
-        // Refresh-frequency policy (same idea as the C++ firmware's
-        // REFRESH_FREQUENCY setting): fast differential updates accumulate
-        // ghosting, so the Nth consecutive Fast is escalated to a Half
-        // scrub, which drives every pixel to target at half the cost of
-        // Full. Counted on presented frames, not requests, so coalesced
-        // requests don't inflate the streak.
+        // Refresh-frequency policy (the C++ firmware's REFRESH_FREQUENCY
+        // setting): fast differential updates accumulate ghosting, so the
+        // Nth consecutive Fast is escalated to a FULL flash. Full, not the
+        // Half scrub, on hardware evidence: the scrub drives pixels to
+        // target but does not neutralize the charge the FAST turbo waveform
+        // builds up, and the residue stays visible (observed on the X3 at
+        // "every 5"). Only Full's white-baseline pass + settle refresh
+        // actually clears it — which is also exactly what the C++ firmware
+        // uses this setting for. Counted on presented frames, not requests,
+        // so coalesced requests don't inflate the streak.
         if mode == RefreshMode::Fast {
             self.fast_streak += 1;
             if self.fast_streak >= self.settings.refresh_frequency.updates() {
-                mode = RefreshMode::Half;
+                mode = RefreshMode::Full;
             }
         }
         if mode != RefreshMode::Fast {
             self.fast_streak = 0;
         }
         self.top().render(self.ctx, fb);
+        self.draw_button_sheet(fb);
         panel.push_frame(fb.packed(), mode).await?;
         Ok(Some(mode))
+    }
+
+    /// Button-sheet chrome: the activity declares logical labels, the app
+    /// places each on the physical button currently holding that role (or
+    /// literally, for physical-input screens). All-`None` (boot splash)
+    /// draws nothing.
+    fn draw_button_sheet(&self, fb: &mut FrameBuffer) {
+        let labels = self.top().button_labels();
+        if labels == crate::activity::ButtonLabels::NONE {
+            return;
+        }
+        let mut physical: [Option<&str>; 4] = [None; 4];
+        let roles = [
+            (ferris_hal::Button::Back, labels.back),
+            (ferris_hal::Button::Confirm, labels.confirm),
+            (ferris_hal::Button::Left, labels.left),
+            (ferris_hal::Button::Right, labels.right),
+        ];
+        let physical_mode = self.top().uses_physical_buttons();
+        for (role, label) in roles {
+            let Some(label) = label else { continue };
+            let position = if physical_mode {
+                role
+            } else {
+                self.settings.front_buttons.position_of(role)
+            };
+            if let Some(i) = crate::settings::FRONT_POSITIONS
+                .iter()
+                .position(|&p| p == position)
+            {
+                physical[i] = Some(label);
+            }
+        }
+        crate::ui::widgets::sheet(self.ctx.model, physical, fb);
     }
 }

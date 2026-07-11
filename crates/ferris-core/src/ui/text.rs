@@ -1,8 +1,8 @@
-//! Shared text rendering for the built-in screens: real font sizes for a
-//! ~190 DPI e-ink panel (the embedded-graphics built-in fonts top out at
-//! 10x20 px ≈ 2.7 mm — unreadable on glass). Fonts come from `u8g2-fonts`
-//! (no_std bitmap fonts); sizes here are the smallest that read comfortably
-//! on the device.
+//! Font roles and aligned text drawing: real font sizes for a ~190 DPI
+//! e-ink panel (the embedded-graphics built-in fonts top out at 10x20 px
+//! ≈ 2.7 mm — unreadable on glass). Fonts come from `u8g2-fonts` (no_std
+//! bitmap fonts); sizes here are the smallest that read comfortably on the
+//! device. Pick by *role*, never by size at the call site.
 
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
@@ -11,17 +11,23 @@ use u8g2_fonts::{fonts, FontRenderer};
 
 use crate::framebuffer::FrameBuffer;
 
-/// Title / menu rows: ~25 px cap height.
+/// Titles / headers: ~25 px cap height.
 pub fn title_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_inr24_mf>()
 }
 
-/// Body text: ~16 px cap height.
+/// List row labels and reading surfaces: ~16 px cap height.
 pub fn body_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_inr16_mf>()
 }
 
-/// Small print (footer/device line): ~11 px.
+/// Prompts and helper sentences: ~14 px proportional — readable at arm's
+/// length without competing with row labels.
+pub fn medium_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_helvR14_tf>()
+}
+
+/// Small print (footers, row values, sheet tabs): ~11 px.
 pub fn small_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvR10_tf>()
 }
@@ -40,6 +46,25 @@ pub fn draw_left(
         Point::new(x, y),
         VerticalPosition::Center,
         HorizontalAlignment::Left,
+        FontColor::Transparent(color),
+        fb,
+    );
+}
+
+/// Draw right-aligned text (ending at `x`) with its vertical center at `y`.
+pub fn draw_right(
+    font: &FontRenderer,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: BinaryColor,
+    fb: &mut FrameBuffer,
+) {
+    let _ = font.render_aligned(
+        text,
+        Point::new(x, y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Right,
         FontColor::Transparent(color),
         fb,
     );

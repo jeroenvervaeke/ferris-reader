@@ -37,6 +37,7 @@ pub mod framebuffer;
 pub mod settings;
 
 mod activities;
+mod ui;
 
 pub use activity::{Ctx, Event};
 pub use app::App;

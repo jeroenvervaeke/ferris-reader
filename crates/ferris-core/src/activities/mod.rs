@@ -11,16 +11,17 @@
 mod about;
 mod boot;
 mod home;
+mod remap;
 mod settings;
-pub(crate) mod text;
 
-use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
+use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
 use crate::settings::Settings;
 
 pub use about::AboutActivity;
 pub use boot::BootActivity;
 pub use home::HomeActivity;
+pub use remap::ButtonRemapActivity;
 pub use settings::SettingsActivity;
 
 /// A live activity on the stack. One variant per [`ActivityKind`].
@@ -28,6 +29,7 @@ pub enum ActivityState {
     Boot(BootActivity),
     Home(HomeActivity),
     Settings(SettingsActivity),
+    ButtonRemap(ButtonRemapActivity),
     About(AboutActivity),
 }
 
@@ -40,6 +42,9 @@ impl ActivityState {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
             ActivityKind::Home => ActivityState::Home(HomeActivity::default()),
             ActivityKind::Settings => ActivityState::Settings(SettingsActivity::new(*settings)),
+            ActivityKind::ButtonRemap => {
+                ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
+            }
             ActivityKind::About => ActivityState::About(AboutActivity),
         }
     }
@@ -49,6 +54,7 @@ impl ActivityState {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
             ActivityState::Settings(a) => a,
+            ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
         }
     }
@@ -58,6 +64,7 @@ impl ActivityState {
             ActivityState::Boot(a) => a,
             ActivityState::Home(a) => a,
             ActivityState::Settings(a) => a,
+            ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
         }
     }
@@ -72,5 +79,21 @@ impl ActivityState {
 
     pub fn render(&self, ctx: Ctx, fb: &mut FrameBuffer) {
         self.as_dyn().render(ctx, fb);
+    }
+
+    pub fn button_labels(&self) -> ButtonLabels {
+        self.as_dyn().button_labels()
+    }
+
+    pub fn uses_physical_buttons(&self) -> bool {
+        self.as_dyn().uses_physical_buttons()
+    }
+
+    /// Propagate a settings change committed by a child activity, so this
+    /// screen's copy is current when it repaints after the child pops.
+    pub fn on_settings_changed(&mut self, settings: Settings) {
+        if let ActivityState::Settings(a) = self {
+            a.on_settings_changed(settings);
+        }
     }
 }

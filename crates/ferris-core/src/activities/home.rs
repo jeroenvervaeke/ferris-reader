@@ -10,9 +10,9 @@ use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::{Button, InputEvent, TiltDirection};
 
-use crate::activities::text;
-use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::FrameBuffer;
+use crate::ui::{text, METRICS};
 use crate::FIRMWARE_NAME;
 
 /// The home menu's entries: a closed set, so labels, navigation targets,
@@ -172,13 +172,25 @@ impl Activity for HomeActivity {
             .draw(fb);
         }
 
+        // Device line sits above the button-sheet strip.
         text::draw_centered(
             &text::small_font(),
             ctx.model.name(),
             center_x,
-            h as i32 - 24,
+            h as i32 - METRICS.sheet_height as i32 - 16,
             BinaryColor::On,
             fb,
         );
+    }
+
+    fn button_labels(&self) -> ButtonLabels {
+        // CrossPoint home: Back position stays a stub, the rest guide
+        // navigation.
+        ButtonLabels {
+            back: None,
+            confirm: Some("Select"),
+            left: Some("Up"),
+            right: Some("Down"),
+        }
     }
 }

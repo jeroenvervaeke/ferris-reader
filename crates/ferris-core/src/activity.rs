@@ -49,6 +49,9 @@ pub enum ActivityKind {
     Boot,
     Home,
     Settings,
+    /// Front-button remap wizard (raw physical input, like the C++
+    /// `ButtonRemapActivity`).
+    ButtonRemap,
     About,
 }
 
@@ -71,6 +74,9 @@ pub enum Outcome {
     /// the shell to persist, and repaints fast). Emitted only on an actual
     /// value change, so persistence is naturally change-guarded.
     UpdateSettings(Settings),
+    /// Commit new settings and pop back to the parent in one step — how the
+    /// remap wizard finishes (the C++ one saves and `finish()`es together).
+    UpdateSettingsAndPop(Settings),
 }
 
 /// How the screen should update after an event that stays on-screen.
@@ -99,6 +105,28 @@ impl RenderRequest {
     }
 }
 
+/// Labels for the bottom button-sheet, per *logical role* (the C++
+/// `MappedInputManager::mapLabels` idea). The app places each label on the
+/// physical button currently holding that role, so the sheet always tells
+/// the truth under any remap. `None` renders as a short unlabeled stub tab;
+/// all-`None` (the boot splash) draws no sheet at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ButtonLabels {
+    pub back: Option<&'static str>,
+    pub confirm: Option<&'static str>,
+    pub left: Option<&'static str>,
+    pub right: Option<&'static str>,
+}
+
+impl ButtonLabels {
+    pub const NONE: ButtonLabels = ButtonLabels {
+        back: None,
+        confirm: None,
+        left: None,
+        right: None,
+    };
+}
+
 /// One screen of UI.
 pub trait Activity {
     /// Stable name, used by tests and debug overlays.
@@ -108,6 +136,19 @@ pub trait Activity {
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
     /// Draw the full screen into the framebuffer. Must be a pure function of
-    /// the activity's current state.
+    /// the activity's current state. The app draws the button-sheet chrome
+    /// afterwards; keep the bottom `ui::METRICS.sheet_height` pixels clear.
     fn render(&self, ctx: Ctx, fb: &mut FrameBuffer);
+
+    /// Button-sheet labels for this screen, by logical role.
+    fn button_labels(&self) -> ButtonLabels {
+        ButtonLabels::NONE
+    }
+
+    /// True for screens that must see *raw physical* buttons (the remap
+    /// wizard). The app then skips the front-button remap for input, and
+    /// treats [`Activity::button_labels`] as physical positions directly.
+    fn uses_physical_buttons(&self) -> bool {
+        false
+    }
 }
