@@ -80,3 +80,8 @@ every cached book to regenerate on next open; skipping it leaves readers paging
 stale caches built by the old format. It is a manual, format-level version — it
 is **not** tied to the firmware version, so ordinary releases don't needlessly
 re-cache every book.
+
+For *local iteration* on the decoder there is a **Settings → "Disable cache"**
+toggle that re-decodes every open without touching `CACHE_FORMAT` or the card —
+use it while developing, and still bump `CACHE_FORMAT` in the commit that ships
+the format change.
