@@ -399,6 +399,121 @@ fn resumes_background_decode_across_a_reboot() {
 }
 
 #[test]
+fn resumes_deep_in_a_multi_section_epub() {
+    let store = MemoryStorage::new();
+    // Six distinct, page-filling sections, so paging crosses section boundaries.
+    let chapters: Vec<(String, String)> = (0..6)
+        .map(|i| {
+            let body = format!(
+                "<h1>Chapter {i}</h1><p>Chapter {i}. {}</p>",
+                "A filler sentence for this chapter. ".repeat(40)
+            );
+            (format!("Ch{i}"), body)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = chapters
+        .iter()
+        .map(|(t, b)| (t.as_str(), b.as_str()))
+        .collect();
+    store.seed("/book.epub", &epub_bytes(&refs));
+
+    let mut emu = open_book(store.clone());
+    emu.run_background_to_idle(); // fully decode all sections
+
+    // Page several screens in, crossing at least one section boundary.
+    for _ in 0..6 {
+        emu.press(Button::Down);
+    }
+    let deep = frame(&emu);
+
+    emu.press(Button::Back); // saves the reading place
+    assert_eq!(emu.activity(), "library");
+    emu.press(Button::Confirm); // reopen (fully cached now)
+    assert_eq!(emu.activity(), "reader");
+    assert_eq!(
+        frame(&emu),
+        deep,
+        "must resume on the same deep page, across section boundaries"
+    );
+}
+
+#[test]
+fn resumes_while_still_decoding_in_the_background() {
+    let store = MemoryStorage::new();
+    let chapters: Vec<(String, String)> = (0..8)
+        .map(|i| {
+            let body = format!(
+                "<h1>Chapter {i}</h1><p>Chapter {i}. {}</p>",
+                "A filler sentence for this chapter. ".repeat(40)
+            );
+            (format!("Ch{i}"), body)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = chapters
+        .iter()
+        .map(|(t, b)| (t.as_str(), b.as_str()))
+        .collect();
+    store.seed("/book.epub", &epub_bytes(&refs));
+
+    // Read forward while the book is still decoding (interleave paging with a
+    // few decode slices), then close mid-decode.
+    let mut emu = open_book(store.clone());
+    for _ in 0..10 {
+        emu.press(Button::Down);
+        emu.step_background();
+        emu.step_background();
+    }
+    let here = frame(&emu);
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library");
+
+    // Reopen and let it finish: must land on the same page it was closed on.
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        here,
+        "resume mid-decode must land on the same page"
+    );
+}
+
+#[test]
+fn resumes_at_the_decoded_edge_when_paging_outran_decode() {
+    let store = MemoryStorage::new();
+    let chapters: Vec<(String, String)> = (0..8)
+        .map(|i| {
+            let body = format!(
+                "<h1>Chapter {i}</h1><p>Chapter {i}. {}</p>",
+                "A filler sentence for this chapter. ".repeat(40)
+            );
+            (format!("Ch{i}"), body)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = chapters
+        .iter()
+        .map(|(t, b)| (t.as_str(), b.as_str()))
+        .collect();
+    store.seed("/book.epub", &epub_bytes(&refs));
+
+    // Page hard with NO background decode: paging runs off the end of the only
+    // decoded section and parks at the decoded edge.
+    let mut emu = open_book(store.clone());
+    for _ in 0..20 {
+        emu.press(Button::Down);
+    }
+    let edge = frame(&emu);
+
+    emu.press(Button::Back);
+    emu.press(Button::Confirm); // reopen; still only section 0 cached
+    assert_eq!(
+        frame(&emu),
+        edge,
+        "must resume at the same decoded-edge page"
+    );
+}
+
+#[test]
 fn resumes_an_epub_at_the_saved_position() {
     let store = MemoryStorage::new();
     let long = "Paragraph text that comfortably fills the reader. ".repeat(80);
