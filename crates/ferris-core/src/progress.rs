@@ -1,4 +1,4 @@
-//! Per-book reading positions: which byte offset each book was last left at,
+//! Per-book reading positions: which [`Position`] each book was last left at,
 //! persisted on storage so a book resumes where you stopped.
 //!
 //! Kept apart from [`RecentBooks`](crate::recents) on purpose: recents answers
@@ -6,14 +6,15 @@
 //! different lifetimes (a book can drop out of recents while its saved place
 //! is still worth keeping if it comes back). Same shape as recents though —
 //! a bounded most-recent-first list persisted as plain text, one entry per
-//! line as `<offset> <path>` (offset first so a path may contain spaces).
-//! A torn write at worst forgets a place, never corrupts a book.
+//! line as `<block>.<within> <path>` (the position first so a path may contain
+//! spaces). A torn write at worst forgets a place, never corrupts a book.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
+use crate::doc::Position;
 use crate::settings::FERRIS_DIR;
 
 /// Where reading positions live on storage.
@@ -38,7 +39,7 @@ pub struct Progress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     path: String,
-    offset: u64,
+    pos: Position,
 }
 
 impl Progress {
@@ -66,24 +67,21 @@ impl Progress {
         Self { entries }
     }
 
-    /// The saved byte offset for `path`, if any.
+    /// The saved [`Position`] for `path`, if any.
     #[must_use]
-    pub fn position_for(&self, path: &str) -> Option<u64> {
-        self.entries
-            .iter()
-            .find(|e| e.path == path)
-            .map(|e| e.offset)
+    pub fn position_for(&self, path: &str) -> Option<Position> {
+        self.entries.iter().find(|e| e.path == path).map(|e| e.pos)
     }
 
     /// Record `path`'s place, moving it to the front and trimming to the
     /// bound. Replacing any earlier place for the same book.
-    pub fn set(&mut self, path: &str, offset: u64) {
+    pub fn set(&mut self, path: &str, pos: Position) {
         self.entries.retain(|e| e.path != path);
         self.entries.insert(
             0,
             Entry {
                 path: path.to_string(),
-                offset,
+                pos,
             },
         );
         self.entries.truncate(MAX_ENTRIES);
@@ -94,9 +92,12 @@ impl Progress {
     pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
         let mut text = String::new();
         for entry in &self.entries {
-            // `<offset> <path>`; offset is decimal digits so the first space
-            // always ends it, leaving the (possibly space-bearing) path whole.
-            text.push_str(&entry.offset.to_string());
+            // `<block>.<within> <path>`; the position is digits and a dot, so
+            // the first space always ends it, leaving the (possibly
+            // space-bearing) path whole.
+            text.push_str(&entry.pos.block.to_string());
+            text.push('.');
+            text.push_str(&entry.pos.within.to_string());
             text.push(' ');
             text.push_str(&entry.path);
             text.push('\n');
@@ -106,17 +107,28 @@ impl Progress {
     }
 }
 
-/// Parse one `<offset> <path>` line; `None` for a blank or malformed line
-/// (unparseable offset, no path) so foreign content is skipped, not guessed.
+/// Parse one `<block>.<within> <path>` line; `None` for a blank or malformed
+/// line (unparseable position, no path) so foreign content is skipped, not
+/// guessed. A bare `<offset>` (no dot) from an older file reads as block
+/// `offset`, within 0 — which still resumes on the right page.
 fn parse_line(line: &str) -> Option<Entry> {
-    let (offset, path) = line.trim().split_once(' ')?;
-    let offset: u64 = offset.parse().ok()?;
+    let (pos, path) = line.trim().split_once(' ')?;
     if path.is_empty() {
         return None;
     }
+    let pos = match pos.split_once('.') {
+        Some((block, within)) => Position {
+            block: block.parse().ok()?,
+            within: within.parse().ok()?,
+        },
+        None => Position {
+            block: pos.parse().ok()?,
+            within: 0,
+        },
+    };
     Some(Entry {
         path: path.to_string(),
-        offset,
+        pos,
     })
 }
 
@@ -128,26 +140,44 @@ mod tests {
 
     use super::*;
 
+    /// A position at a block boundary (`within` 0), the common case.
+    fn at(block: u64) -> Position {
+        Position { block, within: 0 }
+    }
+
     #[test]
     fn set_then_save_then_load_roundtrips() {
         let mut storage = MemStorage::default();
         let mut progress = Progress::default();
-        progress.set("/a.txt", 100);
-        progress.set("/b.txt", 2048);
+        progress.set("/a.txt", at(100));
+        // A mid-block position round-trips too (block + within).
+        progress.set(
+            "/b.txt",
+            Position {
+                block: 2048,
+                within: 37,
+            },
+        );
         progress.save(&mut storage).expect("save");
         let loaded = Progress::load(&mut storage);
-        assert_eq!(loaded.position_for("/b.txt"), Some(2048));
-        assert_eq!(loaded.position_for("/a.txt"), Some(100));
+        assert_eq!(
+            loaded.position_for("/b.txt"),
+            Some(Position {
+                block: 2048,
+                within: 37
+            })
+        );
+        assert_eq!(loaded.position_for("/a.txt"), Some(at(100)));
         assert_eq!(loaded.position_for("/missing.txt"), None);
     }
 
     #[test]
-    fn set_moves_to_front_and_replaces_offset() {
+    fn set_moves_to_front_and_replaces_position() {
         let mut progress = Progress::default();
-        progress.set("/a.txt", 10);
-        progress.set("/b.txt", 20);
-        progress.set("/a.txt", 999);
-        assert_eq!(progress.position_for("/a.txt"), Some(999));
+        progress.set("/a.txt", at(10));
+        progress.set("/b.txt", at(20));
+        progress.set("/a.txt", at(999));
+        assert_eq!(progress.position_for("/a.txt"), Some(at(999)));
         assert_eq!(
             progress.entries.first().map(|e| e.path.as_str()),
             Some("/a.txt")
@@ -159,7 +189,7 @@ mod tests {
     fn set_trims_to_the_bound() {
         let mut progress = Progress::default();
         for i in 0..(MAX_ENTRIES + 5) {
-            progress.set(&std::format!("/book-{i}.txt"), i as u64);
+            progress.set(&std::format!("/book-{i}.txt"), at(i as u64));
         }
         assert_eq!(progress.entries.len(), MAX_ENTRIES);
         // The oldest were dropped; the most recent survive.
@@ -173,27 +203,33 @@ mod tests {
     fn paths_with_spaces_survive_a_roundtrip() {
         let mut storage = MemStorage::default();
         let mut progress = Progress::default();
-        progress.set("/My Books/War and Peace.txt", 123456);
+        progress.set("/My Books/War and Peace.txt", at(123456));
         progress.save(&mut storage).expect("save");
         let loaded = Progress::load(&mut storage);
         assert_eq!(
             loaded.position_for("/My Books/War and Peace.txt"),
-            Some(123456)
+            Some(at(123456))
         );
     }
 
     #[test]
-    fn load_skips_blank_and_malformed_lines() {
+    fn load_skips_blank_and_malformed_lines_and_reads_old_bare_offsets() {
         let mut storage = MemStorage::default();
-        // Blank line, a no-offset line, and an unparseable-offset line are all
-        // skipped; the two well-formed entries survive.
+        // Blank line, a no-position line, and an unparseable one are skipped; a
+        // new `block.within` entry and an old bare-`offset` entry both parse.
         storage.seed(
             PROGRESS_PATH,
-            b"\n42 /ok.txt\ngarbage line\n\n999\n7 /two.txt\n",
+            b"\n42.5 /ok.txt\ngarbage line\n\n999\n7 /old.txt\n",
         );
         let progress = Progress::load(&mut storage);
-        assert_eq!(progress.position_for("/ok.txt"), Some(42));
-        assert_eq!(progress.position_for("/two.txt"), Some(7));
+        assert_eq!(
+            progress.position_for("/ok.txt"),
+            Some(Position {
+                block: 42,
+                within: 5
+            })
+        );
+        assert_eq!(progress.position_for("/old.txt"), Some(at(7))); // bare offset -> within 0
         assert_eq!(progress.entries.len(), 2);
     }
 
@@ -202,9 +238,9 @@ mod tests {
         // A read that stops mid-character (or hits corruption) still yields the
         // places parsed from the valid prefix — it does not forget them all.
         let mut storage = MemStorage::default();
-        storage.seed(PROGRESS_PATH, b"42 /ok.txt\n\xFF\xFE binary\n");
+        storage.seed(PROGRESS_PATH, b"42.0 /ok.txt\n\xFF\xFE binary\n");
         let progress = Progress::load(&mut storage);
-        assert_eq!(progress.position_for("/ok.txt"), Some(42));
+        assert_eq!(progress.position_for("/ok.txt"), Some(at(42)));
         assert_eq!(progress.entries.len(), 1);
     }
 

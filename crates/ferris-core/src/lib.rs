@@ -41,7 +41,12 @@ pub mod render;
 pub mod settings;
 
 mod activities;
+mod book;
 mod ui;
+
+/// The document model the reader pages over — the content IR, the [`doc::Document`]
+/// streaming trait, and the [`doc::paginate::Pager`] layout engine.
+pub mod doc;
 
 #[cfg(test)]
 mod test_support;

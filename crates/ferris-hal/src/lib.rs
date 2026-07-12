@@ -287,8 +287,19 @@ pub trait Storage {
     /// ever holding it whole in RAM.
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError>;
 
+    /// The size of the file at `path`, in bytes. The EPUB engine needs this to
+    /// locate a zip's end-of-central-directory record (anchored at the file's
+    /// tail), which `read_at`'s clamp-to-EOF semantics hide — a streaming read
+    /// alone can't find the size without walking the whole file.
+    fn len(&mut self, path: &str) -> Result<u64, StorageError>;
+
     /// Create or replace the file at `path` with exactly `bytes`.
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+
+    /// Append `bytes` to the end of the file at `path`, creating it if absent.
+    /// Lets the EPUB engine build its plain-text cache in bounded chunks so a
+    /// whole decoded book never has to sit in RAM at once.
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
 
     /// Create the directory at `path`; succeeds if it already exists.
     /// (Parents must exist — nothing currently needs recursive creation.)

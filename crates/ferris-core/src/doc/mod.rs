@@ -1,0 +1,209 @@
+//! The document model the reader pages over — the content IR.
+//!
+//! A book is a *stream of blocks* (paragraphs, headings, images…) of styled
+//! inline *runs*, read one block at a time from storage so a large book never
+//! sits in RAM. Parsing is per-format ([`Document`] implementors —
+//! [`text::TextDocument`] today, an EPUB adapter later); the paginator and the
+//! reader activity only ever see this IR, never a file format.
+//!
+//! Memory discipline drives the shape: the IR **borrows** — a [`Run`]'s text is
+//! a `&str` into the caller's read buffer, never an owned `String` — and the
+//! per-block collections are fixed-capacity [`heapless::Vec`], so streaming and
+//! wrapping a page allocate nothing. See [`paginate`].
+
+pub mod paginate;
+pub mod text;
+
+use ferris_hal::{Storage, StorageError};
+
+/// Most inline runs one block can hold; a block with more is split. A body
+/// paragraph is usually one run — several only when styling changes mid-line.
+pub const MAX_RUNS: usize = 32;
+
+/// A stream of positioned blocks. Formats implement this; everything above it
+/// (paginator, reader) is format-agnostic.
+pub trait Document {
+    /// Read the block starting at byte offset `at` into `buf`, returning it
+    /// (borrowing `buf`) plus streaming metadata. `None` at end of document.
+    /// `at` is 0 or a boundary a previous call returned.
+    fn block_at<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+    ) -> Result<Option<Read<'b>>, DocError>;
+}
+
+/// One block read from a [`Document`]: the block plus where reading continues.
+pub struct Read<'a> {
+    pub block: Block<'a>,
+    /// Byte offset where the next block starts.
+    pub next: u64,
+    /// Whether this block ends its paragraph (a blank line separates it from the
+    /// next block). `false` means the next block continues the same paragraph —
+    /// a long paragraph split at a read boundary — so no blank line between
+    /// them. Computed forward, so streaming never has to read backwards.
+    pub ends_paragraph: bool,
+}
+
+/// A resumable reading cursor: which block, and how far into it a page begins.
+/// `within` is a byte offset into the block's text at a line boundary (0 at the
+/// block's start); it is only non-zero when a page starts inside a block that
+/// spilled over from the previous page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Position {
+    pub block: u64,
+    pub within: u32,
+}
+
+/// Why reading a block failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocError {
+    Storage(StorageError),
+}
+
+impl From<StorageError> for DocError {
+    fn from(e: StorageError) -> Self {
+        DocError::Storage(e)
+    }
+}
+
+/// One structural unit of a book, borrowed from a read buffer.
+///
+/// Text-bearing variants share [`Text`]; use [`Block::text`] to reach the runs
+/// without matching every variant. `Image`/`Rule` carry no text.
+pub enum Block<'a> {
+    Paragraph(Text<'a>),
+    Heading {
+        level: u8,
+        text: Text<'a>,
+    },
+    ListItem {
+        marker: ListMarker,
+        depth: u8,
+        text: Text<'a>,
+    },
+    Quote {
+        depth: u8,
+        text: Text<'a>,
+    },
+    Image(ImageRef),
+    Rule,
+    // Reserved for later stages: Pre (preformatted, wraps differently),
+    // Caption, Table, Math.
+}
+
+impl<'a> Block<'a> {
+    /// The flowing text of this block, if it has any.
+    #[must_use]
+    pub fn text(&self) -> Option<&Text<'a>> {
+        match self {
+            Block::Paragraph(t)
+            | Block::Heading { text: t, .. }
+            | Block::ListItem { text: t, .. }
+            | Block::Quote { text: t, .. } => Some(t),
+            Block::Image(_) | Block::Rule => None,
+        }
+    }
+}
+
+/// Shared flowing text: a sequence of styled runs. (Paragraph continuation is
+/// carried by [`Read::ends_paragraph`], not here, so it can be computed while
+/// streaming forward.)
+pub struct Text<'a> {
+    pub runs: heapless::Vec<Run<'a>, MAX_RUNS>,
+}
+
+impl<'a> Text<'a> {
+    /// A single unstyled run — the common case (plain body text).
+    #[must_use]
+    pub fn plain(text: &'a str) -> Self {
+        let mut runs = heapless::Vec::new();
+        // Capacity is MAX_RUNS >= 1, so pushing one run cannot fail.
+        let _ = runs.push(Run {
+            style: InlineStyle::PLAIN,
+            text,
+        });
+        Self { runs }
+    }
+}
+
+/// A styled span of text. A block's text is a sequence of these.
+pub struct Run<'a> {
+    pub style: InlineStyle,
+    pub text: &'a str,
+}
+
+/// Inline styling as flags, so bold+italic combine; the renderer degrades a
+/// combination it can't show to the nearest font it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineStyle(u8);
+
+impl InlineStyle {
+    pub const PLAIN: Self = Self(0);
+    pub const BOLD: Self = Self(1 << 0);
+    pub const ITALIC: Self = Self(1 << 1);
+    pub const CODE: Self = Self(1 << 2);
+
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn has(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+}
+
+/// A list item's leading marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    Bullet,
+    Ordinal(u32),
+}
+
+/// A reference to a pre-rendered 1-bit image in the book cache; the pixels live
+/// in a separate file, the IR carries only the reference and its layout size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRef {
+    pub id: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_text_reaches_runs_of_text_blocks_only() {
+        let para = Block::Paragraph(Text::plain("hi"));
+        assert_eq!(para.text().map(|t| t.runs[0].text), Some("hi"));
+
+        let heading = Block::Heading {
+            level: 2,
+            text: Text::plain("Title"),
+        };
+        assert_eq!(heading.text().map(|t| t.runs[0].text), Some("Title"));
+
+        // Structural, text-free variants have no runs.
+        assert!(Block::Rule.text().is_none());
+        assert!(Block::Image(ImageRef {
+            id: 1,
+            width: 10,
+            height: 10,
+        })
+        .text()
+        .is_none());
+    }
+
+    #[test]
+    fn inline_style_flags_combine_and_test() {
+        let bi = InlineStyle::BOLD.with(InlineStyle::ITALIC);
+        assert!(bi.has(InlineStyle::BOLD));
+        assert!(bi.has(InlineStyle::ITALIC));
+        assert!(!bi.has(InlineStyle::CODE));
+        assert!(!InlineStyle::PLAIN.has(InlineStyle::BOLD));
+    }
+}
