@@ -359,6 +359,38 @@ fn opens_an_epub_and_pages_its_decoded_text() {
 }
 
 #[test]
+fn pages_into_a_section_that_is_still_decoding() {
+    // The realistic shape: a tiny cover section, then a large body section. The
+    // cover shows at once; paging past it must reach the body's decoded prefix
+    // without waiting for the whole body section to finish.
+    let store = MemoryStorage::new();
+    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("cover", "<p>Cover.</p>"), ("body", &big)]),
+    );
+
+    let mut emu = open_book(store);
+    let cover = frame(&emu);
+    // Decode a little of the body — enough to flush a page, not the whole thing.
+    for _ in 0..3 {
+        emu.step_background();
+    }
+    assert!(
+        emu.has_background_work(),
+        "the body section is not fully decoded"
+    );
+
+    // Next pages into the still-decoding body section.
+    emu.press(Button::Down);
+    assert_ne!(
+        frame(&emu),
+        cover,
+        "must page into the still-decoding section, not wait for it to finish"
+    );
+}
+
+#[test]
 fn resumes_background_decode_across_a_reboot() {
     let store = MemoryStorage::new();
     // Several sections, so decoding is meaningfully incremental.

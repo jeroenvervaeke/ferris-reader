@@ -133,11 +133,17 @@ pub struct SectionedDocument {
     dir: String,
     /// The completion marker recording how many sections are decoded.
     marker: String,
-    /// Sections known available so far.
+    /// Fully-decoded sections known so far.
     complete: usize,
     /// `starts[s]` is the global offset where section `s` begins; length is
-    /// `complete + 1`, so `starts[complete]` is the end of readable content.
+    /// `complete + 1`, so `starts[complete]` is where the *in-flight* section
+    /// (the one currently decoding) begins.
     starts: Vec<u64>,
+    /// Current byte length of the in-flight section `complete`'s file — the
+    /// background build appends to it, so its content is pageable *as it grows*,
+    /// not only once the section finishes. `0` when there is no in-flight section
+    /// (all decoded) or it has not been written yet.
+    frontier_len: u64,
 }
 
 impl SectionedDocument {
@@ -148,19 +154,22 @@ impl SectionedDocument {
             marker,
             complete: 0,
             starts: alloc::vec![0u64],
+            frontier_len: 0,
         };
         doc.extend(storage);
         doc
     }
 
-    /// Global offset just past the last readable byte.
+    /// Global offset just past the last readable byte — the end of the completed
+    /// sections plus however much of the in-flight section has been written.
     fn readable_end(&self) -> u64 {
-        self.starts.last().copied().unwrap_or(0)
+        self.starts[self.complete] + self.frontier_len
     }
 
-    /// Re-read the marker and, for each newly-completed section, append its file
-    /// length to `starts`. Bounded by the marker's count; a growth allocation
-    /// failure just stops early (the extra sections stay hidden until next call).
+    /// Re-read the marker: append each newly-completed section's final length to
+    /// `starts`, then refresh the in-flight section's current length. A growth
+    /// allocation failure just stops early (extra sections stay hidden until the
+    /// next call).
     fn extend(&mut self, storage: &mut dyn Storage) {
         let target = crate::book::cached_section_count(&self.marker, storage);
         while self.complete < target {
@@ -169,12 +178,18 @@ impl SectionedDocument {
             }
             let path = crate::book::section_file(&self.dir, self.complete);
             let len = storage.len(&path).unwrap_or(0);
-            self.starts.push(self.readable_end() + len);
+            self.starts.push(self.starts[self.complete] + len);
             self.complete += 1;
         }
+        // The section after the last completed one is the decode frontier; its
+        // file grows as the build appends. `len` fails (→ 0) if it does not exist
+        // yet, or if the whole book is decoded (there is no next section).
+        let frontier = crate::book::section_file(&self.dir, self.complete);
+        self.frontier_len = storage.len(&frontier).unwrap_or(0);
     }
 
-    /// The section index owning global offset `at` (`at < readable_end`).
+    /// The completed-section index owning global offset `at`
+    /// (`at < starts[complete]`).
     fn section_of(&self, at: u64) -> usize {
         // Number of section starts at or before `at`, minus one. An empty
         // section (`starts[s] == starts[s+1]`) is skipped to the next non-empty
@@ -191,13 +206,18 @@ impl Document for SectionedDocument {
         buf: &'b mut [u8],
     ) -> Result<Option<Read<'b>>, DocError> {
         if at >= self.readable_end() {
-            // At the decoded edge: a background build may have added sections.
+            // At the decoded edge: the background build may have written more.
             self.extend(storage);
             if at >= self.readable_end() {
                 return Ok(None); // truly the end of decoded content
             }
         }
-        let section = self.section_of(at);
+        // A completed section, or the in-flight frontier section (`complete`).
+        let section = if at < self.starts[self.complete] {
+            self.section_of(at)
+        } else {
+            self.complete
+        };
         let local = at - self.starts[section];
         let path = crate::book::section_file(&self.dir, section);
         let n = storage.read_at(&path, local, buf)?;

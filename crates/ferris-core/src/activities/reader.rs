@@ -251,11 +251,11 @@ impl Activity for ReaderActivity {
                 return Background::default();
             }
         };
-        // Only the last page (the decoded edge) can change when a section lands;
-        // interior pages are already within immutable, decoded content.
+        // Only the last page (the decoded edge) can change as the frontier
+        // grows; interior pages are already within immutable, decoded content.
         let at_edge = self.pager.as_ref().is_some_and(Pager::at_end);
         let mut repaint = false;
-        if step.section_finished && at_edge {
+        if step.revealed && at_edge {
             if let Some(pager) = &mut self.pager {
                 repaint = pager.refresh_tail(storage);
             }

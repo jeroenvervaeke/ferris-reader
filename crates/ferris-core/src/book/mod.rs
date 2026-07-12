@@ -92,11 +92,13 @@ pub fn open_epub(
     }
 
     let mut builder = Builder::new(epub, dir.clone(), marker.clone(), total, resume_from)?;
-    // A fresh open decodes the first section eagerly, so the reader has a page
-    // immediately. A resume leaves sections `0..resume_from` already cached (the
-    // saved reading place is within them), so no eager decode is needed.
+    // A fresh open decodes just enough for the first page (the first flush), so
+    // the reader shows content at once even when the first section is one big
+    // chapter — the rest, including the rest of that section, streams in the
+    // background as a pageable frontier. A resume leaves sections
+    // `0..resume_from` already cached (the saved place is within them).
     if resume_from == 0 {
-        builder.decode_one_section(storage)?;
+        builder.decode_first_page(storage)?;
     }
     let build = (!builder.is_finished()).then_some(builder);
     Ok(Prepared {
@@ -109,8 +111,11 @@ pub fn open_epub(
 /// One bounded outcome of [`Builder::step`].
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
-    /// A whole spine section finished this step (a new section is now cached).
-    pub section_finished: bool,
+    /// This step made more content readable — it flushed records to the current
+    /// section's file, or completed a section. The reader re-lays the page at the
+    /// decoded edge when this is set, so the in-flight section is pageable as it
+    /// grows (not only once it finishes).
+    pub revealed: bool,
     /// The whole book is now decoded (no more work).
     pub finished: bool,
 }
@@ -168,7 +173,7 @@ impl Builder {
     pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
         if self.next >= self.total {
             return Ok(Step {
-                section_finished: false,
+                revealed: false,
                 finished: true,
             });
         }
@@ -178,12 +183,13 @@ impl Builder {
         }
         let section = self.section.as_mut().expect("section just set");
         let more = section.pump(storage, &mut self.records)?;
+        let mut revealed = false;
         if self.records.len() >= FLUSH_BYTES {
-            self.flush_records(storage)?;
+            revealed |= self.flush_records(storage)?;
         }
         if more {
             return Ok(Step {
-                section_finished: false,
+                revealed,
                 finished: false,
             });
         }
@@ -198,17 +204,19 @@ impl Builder {
         self.next += 1;
         write_marker(&self.marker, self.next, self.total, storage)?;
         Ok(Step {
-            section_finished: true,
+            revealed: true,
             finished: self.next >= self.total,
         })
     }
 
-    /// Drive [`step`](Builder::step) until the current section finishes (or the
-    /// book does). Used to decode the first section eagerly on open.
-    fn decode_one_section(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
+    /// Drive [`step`](Builder::step) until the first content is readable — the
+    /// first flush of the first section (several pages' worth), or the whole book
+    /// if it is tiny. Used on open so the reader shows a page at once regardless
+    /// of how the book is split into sections.
+    fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
         loop {
             let step = self.step(storage)?;
-            if step.section_finished || step.finished {
+            if step.revealed || step.finished {
                 return Ok(());
             }
         }
@@ -216,10 +224,11 @@ impl Builder {
 
     /// Write the buffered records to the current section's file: the first write
     /// truncates (replacing any leftover partial from an interrupted build), the
-    /// rest append.
-    fn flush_records(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
+    /// rest append. Returns whether anything was written (so the caller knows the
+    /// section file — the reader's decoded frontier — grew).
+    fn flush_records(&mut self, storage: &mut dyn Storage) -> Result<bool, EpubError> {
         if self.records.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let path = section_file(&self.dir, self.next);
         if self.section_written {
@@ -229,7 +238,7 @@ impl Builder {
             self.section_written = true;
         }
         self.records.clear();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -524,6 +533,43 @@ mod tests {
         assert!(
             restamped.starts_with(b"2 "),
             "marker re-stamped at v2: {restamped:?}"
+        );
+    }
+
+    #[test]
+    fn the_in_flight_section_is_pageable_before_it_finishes() {
+        // A tiny cover section, then a large body section that needs several
+        // flushes to decode — so the reader can page into it while it is still
+        // decoding (the "second page after the cover" case).
+        let mut storage = MemStorage::default();
+        let big = std::format!("<p>{}</p>", "Frontier sentence. ".repeat(2000));
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[("cover", "<p>Cover page.</p>"), ("body", &big)]),
+        );
+
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let builder = prepared
+            .build
+            .as_mut()
+            .expect("body section still to decode");
+        // Flush the first part of the in-flight body section.
+        loop {
+            let step = builder.step(&mut storage).expect("step");
+            if step.revealed {
+                break;
+            }
+        }
+        // The big body section is nowhere near finished after one flush.
+        assert!(!prepared.build.as_ref().unwrap().is_finished());
+
+        // The partially-written body section is already pageable — its decoded
+        // prefix shows without waiting for the whole section.
+        let text = decoded(&mut storage, &prepared);
+        assert!(text.contains("Cover page."), "{text:.40?}");
+        assert!(
+            text.contains("Frontier sentence"),
+            "the in-flight section's decoded prefix must page: {text:.60?}"
         );
     }
 
