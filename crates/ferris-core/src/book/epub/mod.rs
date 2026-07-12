@@ -1,4 +1,4 @@
-//! EPUB parsing: from a `.epub` file to the ordered plain text of its spine.
+//! EPUB parsing: from a `.epub` file to the ordered block records of its spine.
 //!
 //! An EPUB is a ZIP ([`zip`]) of XHTML documents ([`xhtml`]) plus two manifests
 //! that say which documents to read and in what order:
@@ -7,8 +7,9 @@
 //! chain and exposes the spine as a sequence of [`SectionText`] streams.
 //!
 //! Everything here is parsing, kept apart from rendering: it turns bytes on
-//! storage into plain text and nothing more. The reader never sees XHTML or a
-//! ZIP — it reads the text cache these streams build (see [`super`]).
+//! storage into the structured block records of [`crate::doc::structured`] and
+//! nothing more. The reader never sees XHTML or a ZIP — it reads the block cache
+//! these streams build (see [`super`]).
 //!
 //! Memory shapes the design. A picture book's OPF can be tens of KB (hundreds
 //! of manifest entries), so the OPF is *streamed* through [`OpfParser`] keeping
@@ -23,7 +24,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
-use self::xhtml::Stripper;
+use self::xhtml::BlockEmitter;
 use self::zip::{Archive, EntryReader, ZipError};
 
 /// A parsed EPUB: its ZIP archive and the resolved reading order as indices
@@ -124,7 +125,7 @@ impl Epub {
         order
     }
 
-    /// Begin streaming section `idx` as plain text.
+    /// Begin streaming section `idx` as block records.
     pub fn section_text(
         &self,
         idx: usize,
@@ -134,29 +135,35 @@ impl Epub {
         let reader = self.archive.open_entry_at(entry_index, storage)?;
         Ok(SectionText {
             reader,
-            stripper: Stripper::new(),
+            emitter: BlockEmitter::new(),
             utf8: Utf8Reassembler::new(),
             finished: false,
         })
     }
 }
 
-/// A section being decoded to plain text, one bounded step per [`pump`]. Reads
-/// only from storage (never writes), so a caller may write the produced text to
-/// the *same* storage between pumps — exactly what the cache builder does.
+/// A section being decoded to block records, one bounded step per [`pump`].
+/// Reads only from storage (never writes), so a caller may write the produced
+/// records to the *same* storage between pumps — exactly what the cache builder
+/// does.
 ///
 /// [`pump`]: SectionText::pump
 pub struct SectionText {
     reader: EntryReader,
-    stripper: Stripper,
+    emitter: BlockEmitter,
     utf8: Utf8Reassembler,
     finished: bool,
 }
 
 impl SectionText {
-    /// Decode one step, appending plain text to `out`. Returns `Ok(true)` while
-    /// more of the section remains, `Ok(false)` at its end.
-    pub fn pump(&mut self, storage: &mut dyn Storage, out: &mut String) -> Result<bool, EpubError> {
+    /// Decode one step, appending completed block records to `out`. Returns
+    /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
+    /// `Err(OutOfMemory)` if a record could not be allocated.
+    pub fn pump(
+        &mut self,
+        storage: &mut dyn Storage,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, EpubError> {
         if self.finished {
             return Ok(false);
         }
@@ -164,18 +171,21 @@ impl SectionText {
         // `reader` is borrowed by `pump`.
         let Self {
             reader,
-            stripper,
+            emitter,
             utf8,
             finished,
         } = self;
         let more = reader.pump(storage, &mut |bytes| {
-            utf8.feed(bytes, &mut |text| stripper.push(text, out));
+            utf8.feed(bytes, &mut |text| emitter.push(text, out));
             true
         })?;
         if !more {
-            utf8.finish(&mut |text| stripper.push(text, out));
-            stripper.finish(out);
+            utf8.finish(&mut |text| emitter.push(text, out));
+            emitter.finish(out);
             *finished = true;
+        }
+        if emitter.out_of_memory() {
+            return Err(EpubError::OutOfMemory);
         }
         Ok(more)
     }
@@ -440,10 +450,12 @@ fn attr<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 pub(crate) mod tests {
     extern crate std;
 
-    use std::string::String;
+    use std::string::{String, ToString};
     use std::vec::Vec;
 
     use super::*;
+    use crate::doc::structured::StructuredDocument;
+    use crate::doc::Document;
     use crate::test_support::MemStorage;
 
     /// Build a minimal but real EPUB (STORE + DEFLATE entries, valid central
@@ -484,12 +496,33 @@ pub(crate) mod tests {
         super::zip::tests::build_zip(&refs)
     }
 
+    /// Decode the whole book to one string of block texts (in reading order):
+    /// pump every section to block records, then read them back through the real
+    /// [`StructuredDocument`], joining each block's text with a newline.
     fn full_text(epub: &Epub, storage: &mut MemStorage) -> String {
-        let mut out = String::new();
+        let mut records = Vec::new();
         for idx in 0..epub.section_count() {
             let mut section = epub.section_text(idx, storage).expect("section");
-            while section.pump(storage, &mut out).expect("pump") {}
-            out.push_str("\n\n");
+            while section.pump(storage, &mut records).expect("pump") {}
+        }
+
+        let mut decode_storage = MemStorage::default();
+        decode_storage.seed("/decode.fbk", &records);
+        let mut doc = StructuredDocument::new("/decode.fbk".to_string());
+        let mut out = String::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc
+            .block_at(at, &mut decode_storage, &mut buf)
+            .expect("decode")
+        {
+            if let Some(text) = read.block.text() {
+                for run in &text.runs {
+                    out.push_str(run.text);
+                }
+            }
+            out.push('\n');
+            at = read.next;
         }
         out
     }

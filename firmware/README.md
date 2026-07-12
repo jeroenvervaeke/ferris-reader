@@ -85,9 +85,10 @@ What it does on real hardware:
   file browser lists books; opening a `.txt` streams it page-by-page through
   `Storage::read_at` (seek + read, never the whole file in RAM) and saves the
   reading position per book under `/ferris/`. Opening a `.epub` decodes it once
-  into a plain-text cache (`/ferris/cache/<hash>.txt`) — a bounded streaming
-  zip+XHTML decode in `ferris-core::book` — and then pages that cache exactly
-  like a `.txt`; later opens hit the cache and are instant. `.md` still shows a
+  into a structured block cache (`/ferris/cache/<hash>.fbk`) — a bounded
+  streaming zip+XHTML decode in `ferris-core::book` that keeps headings, rules
+  and reading order — and then pages that cache; later opens hit the cache and
+  are instant. `.md` still shows a
   "coming soon" notice. Two device-specific details make EPUB work here:
   `SdStorage::read_at` keeps the book's file handle **open** across reads (a
   fresh handle re-walks the FAT from the start each call — O(offset) — which

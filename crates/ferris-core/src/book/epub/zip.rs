@@ -242,7 +242,7 @@ impl Archive {
 
 /// A resumable decoder for one ZIP entry. Each [`pump`](EntryReader::pump)
 /// advances the decode by one bounded step and hands the freshly produced bytes
-/// to a sink, so the driver can flush them (e.g. to the text cache on the same
+/// to a sink, so the driver can flush them (e.g. to the block cache on the same
 /// SD card) before the next step. Holds ~44 KB for the DEFLATE window while it
 /// lives — one at a time, and dropped as soon as the section is done.
 pub struct EntryReader {

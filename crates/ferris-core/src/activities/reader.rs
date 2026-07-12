@@ -1,7 +1,7 @@
 //! The reader: page through a book and render one screen at a time.
 //!
 //! This activity is a thin controller now. It resolves what to read (a `.txt`
-//! directly, or an EPUB via its decoded text cache — see [`crate::book`]),
+//! directly, or an EPUB via its decoded block cache — see [`crate::book`]),
 //! restores and persists the reading position, turns button/tilt input into
 //! page moves, and draws the current page. All the layout work — streaming the
 //! book, wrapping it, and tracking the resumable position and back-stack —
@@ -18,7 +18,9 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage, TiltDirection};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::doc::paginate::{PageItem, Pager};
+use crate::doc::structured::StructuredDocument;
 use crate::doc::text::TextDocument;
+use crate::doc::Document;
 use crate::layout::{MainAlign, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
@@ -43,7 +45,7 @@ const BOTTOM_GAP: u32 = 8;
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
-    /// (for an EPUB this is the `.epub` itself, not its text cache).
+    /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
     /// Title shown at the top: the file name without directory or extension.
     title: String,
@@ -63,14 +65,18 @@ pub struct ReaderActivity {
 
 impl ReaderActivity {
     /// Open `path`, resuming at its saved place (or the start). `model` fixes
-    /// the wrap geometry for the session. An EPUB is decoded to a plain-text
-    /// cache here (once); the reader then pages that cache like a `.txt`.
+    /// the wrap geometry for the session. An EPUB is decoded to a structured
+    /// block cache here (once); the reader then pages that cache through a
+    /// [`StructuredDocument`], a `.txt` through a [`TextDocument`].
     pub fn open(path: String, model: DeviceModel, storage: &mut dyn Storage) -> Self {
         let title = display_name(&path).to_string();
-        let (content_path, notice) = resolve_content(&path, storage);
-        let pager = notice.is_none().then(|| {
+        let (content, notice) = resolve_content(&path, storage);
+        let pager = content.map(|content| {
             let (content_width, page_height) = geometry(model);
-            let doc = Box::new(TextDocument::new(content_path));
+            let doc: Box<dyn Document + Send> = match content {
+                Content::Text(p) => Box::new(TextDocument::new(p)),
+                Content::Structured(p) => Box::new(StructuredDocument::new(p)),
+            };
             let mut pager = Pager::open(doc, content_width, page_height, storage);
             if let Some(saved) = Progress::load(storage).position_for(&path) {
                 pager.resume(storage, saved);
@@ -238,7 +244,7 @@ enum Format {
     Text,
     /// Markdown: still awaits a real styling pass, so it shows a notice.
     Markdown,
-    /// EPUB: decoded to a plain-text cache, which is then read as text.
+    /// EPUB: decoded to a structured block cache, then paged from it.
     Epub,
 }
 
@@ -250,23 +256,31 @@ fn format_of(path: &str) -> Format {
     }
 }
 
-/// Decide where a book's readable text lives and whether it can be rendered.
-/// Returns the content path to page through and, if the book can't be shown, a
-/// notice to display instead. An EPUB is decoded to its text cache here (built
-/// on first open); a decode failure degrades to a notice rather than an error
-/// screen, and saves no reading position.
-fn resolve_content(path: &str, storage: &mut dyn Storage) -> (String, Option<&'static str>) {
+/// A book's readable content: the path to page through, and which document
+/// reads it — a plain-text file, or an EPUB's structured block cache.
+enum Content {
+    Text(String),
+    Structured(String),
+}
+
+/// Decide where a book's readable content lives and whether it can be rendered.
+/// Returns the content to page through (`None` when it can't be shown) and, in
+/// that case, a notice to display instead. An EPUB is decoded to its block cache
+/// here (built on first open); a decode failure degrades to a notice rather than
+/// an error screen, and saves no reading position.
+fn resolve_content(
+    path: &str,
+    storage: &mut dyn Storage,
+) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
-        Format::Text => (path.to_string(), None),
-        Format::Markdown => (path.to_string(), Some("Markdown support coming soon")),
-        Format::Epub => match crate::book::open_epub_as_text(path, storage) {
-            Ok(cache) => (cache, None),
+        Format::Text => (Some(Content::Text(path.to_string())), None),
+        Format::Markdown => (None, Some("Markdown support coming soon")),
+        Format::Epub => match crate::book::open_epub(path, storage) {
+            Ok(cache) => (Some(Content::Structured(cache)), None),
             // A decode that ran out of heap gets its own message; everything
             // else (bad zip, malformed EPUB) is one generic notice.
-            Err(crate::book::EpubError::OutOfMemory) => {
-                (path.to_string(), Some("Book too large to open"))
-            }
-            Err(_) => (path.to_string(), Some("Can't open this EPUB")),
+            Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
+            Err(_) => (None, Some("Can't open this EPUB")),
         },
     }
 }

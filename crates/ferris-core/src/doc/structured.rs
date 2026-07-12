@@ -1,0 +1,385 @@
+//! A structured block-stream [`Document`]: the cache an EPUB decodes to, and the
+//! reader that pages it.
+//!
+//! A `.txt` carries no structure, so decoding an EPUB through a plain-text cache
+//! (as the reader once did) *threw away* everything the [content IR](super)
+//! models — a heading became a body paragraph, styling vanished, an image left
+//! no trace. This cache keeps the structure instead: it is a flat sequence of
+//! self-describing **block records**, one per [`Block`], that the reader decodes
+//! straight back into the IR the paginator already lays out.
+//!
+//! The memory discipline is identical to the text path: [`block_at`] reads one
+//! record into the caller's buffer and the returned [`Block`] *borrows* it — no
+//! allocation per page, the whole book never in RAM. Records are position
+//! independent (no back-references), so the two-pass builder can concatenate
+//! sections in any order, and a saved reading position is just the byte offset
+//! of a record.
+//!
+//! Wire format (little-endian), one record:
+//!
+//! ```text
+//! u8  kind      0 Paragraph | 1 Heading | 2 Rule | 3 Image
+//! u8  flags     bit0 = continues (this block does NOT end its paragraph)
+//! -- kind-specific --
+//!   Heading: u8 level
+//!   Image:   u32 id, u16 width, u16 height
+//! -- text payload (Paragraph, Heading only) --
+//! u8  run_count
+//! run × { u8 style, u16 len, [u8; len] utf8 }
+//! ```
+//!
+//! The record set is deliberately extensible: unknown kinds decode as
+//! end-of-document (so a misaligned/corrupt offset degrades safely rather than
+//! yielding garbage), and the multi-run text payload already carries per-run
+//! styling the builder does not yet emit — both are forward room for later
+//! passes (list markers, styled runs, decoded images) without a format break.
+//!
+//! [`block_at`]: Document::block_at
+
+use alloc::collections::TryReserveError;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use ferris_hal::Storage;
+
+use super::{Block, DocError, Document, ImageRef, InlineStyle, Read, Run, Text, MAX_RUNS};
+
+/// Largest text payload a single record carries. Sized so a whole record stays
+/// within the pager's per-block read buffer; the builder splits a longer block
+/// into `continues`-flagged records, so this also bounds the builder's live
+/// per-block memory during decode.
+pub const MAX_BLOCK_TEXT: usize = 4096;
+
+/// A book stored as a stream of block records (the EPUB block cache). Stateless
+/// and seek-based, exactly like [`super::text::TextDocument`]: a byte offset
+/// names a record, and reading re-opens the file through [`Storage`].
+pub struct StructuredDocument {
+    path: String,
+}
+
+impl StructuredDocument {
+    #[must_use]
+    pub fn new(path: String) -> Self {
+        Self { path }
+    }
+}
+
+/// Append a paragraph record. `continues` is set when this record is the
+/// non-final piece of a block too long for one record (its text flows into the
+/// next), so the reader draws no paragraph break between them.
+pub fn write_paragraph(
+    out: &mut Vec<u8>,
+    text: &str,
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    write_text_block(out, KIND_PARAGRAPH, 0, text, continues)
+}
+
+/// Append a heading record at `level` (1–6, as in `<h1>`…`<h6>`).
+pub fn write_heading(
+    out: &mut Vec<u8>,
+    level: u8,
+    text: &str,
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    write_text_block(out, KIND_HEADING, level, text, continues)
+}
+
+/// Append a horizontal-rule record (no text, never a continuation).
+pub fn write_rule(out: &mut Vec<u8>) -> Result<(), TryReserveError> {
+    out.try_reserve(2)?;
+    out.push(KIND_RULE);
+    out.push(0);
+    Ok(())
+}
+
+impl Document for StructuredDocument {
+    fn block_at<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+    ) -> Result<Option<Read<'b>>, DocError> {
+        let n = storage.read_at(&self.path, at, buf)?;
+        if n == 0 {
+            return Ok(None); // nothing at `at`: end of document
+        }
+        // A record fits within `MAX_BLOCK_TEXT` + a few header bytes, well under
+        // the read buffer, so one read always holds a whole record. A record
+        // that does not parse (a stale offset into an older cache, a corrupt
+        // card) is treated as end-of-document rather than decoded into garbage.
+        let Some((block, len, continues)) = decode_block(&buf[..n]) else {
+            return Ok(None);
+        };
+        Ok(Some(Read {
+            block,
+            next: at + len as u64,
+            ends_paragraph: !continues,
+        }))
+    }
+}
+
+// Record kinds (the leading byte of every record).
+const KIND_PARAGRAPH: u8 = 0;
+const KIND_HEADING: u8 = 1;
+const KIND_RULE: u8 = 2;
+/// Reserved: the decoder reads it so a future build can emit pre-rendered
+/// images, but the XHTML pass does not produce it yet.
+const KIND_IMAGE: u8 = 3;
+
+/// `flags` bit 0: this record does not end its paragraph — the next record
+/// continues the same block (a block split because its text outran one record).
+const FLAG_CONTINUES: u8 = 1 << 0;
+
+fn write_text_block(
+    out: &mut Vec<u8>,
+    kind: u8,
+    level: u8,
+    text: &str,
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    debug_assert!(text.len() <= MAX_BLOCK_TEXT, "record text exceeds the cap");
+    let has_level = kind == KIND_HEADING;
+    let need = 2 + usize::from(has_level) + 1 + (1 + 2 + text.len());
+    out.try_reserve(need)?;
+    out.push(kind);
+    out.push(if continues { FLAG_CONTINUES } else { 0 });
+    if has_level {
+        out.push(level);
+    }
+    // One PLAIN run for now; the payload is a run *sequence* so styled runs are
+    // a later addition, not a format change.
+    out.push(1);
+    out.push(InlineStyle::PLAIN.bits());
+    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+/// Decode the record at the front of `buf`: the block (borrowing `buf`), the
+/// record's byte length, and its `continues` flag. `None` on an unknown kind or
+/// a payload that runs past `buf` (truncated read / stale offset / corruption).
+fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
+    let kind = *buf.first()?;
+    let continues = *buf.get(1)? & FLAG_CONTINUES != 0;
+    let mut pos = 2;
+    let block = match kind {
+        KIND_PARAGRAPH => {
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            Block::Paragraph(text)
+        }
+        KIND_HEADING => {
+            let level = *buf.get(pos)?;
+            pos += 1;
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            Block::Heading { level, text }
+        }
+        KIND_RULE => Block::Rule,
+        KIND_IMAGE => {
+            let id = u32_le(buf, pos)?;
+            let width = u16_le(buf, pos + 4)?;
+            let height = u16_le(buf, pos + 6)?;
+            pos += 8;
+            Block::Image(ImageRef { id, width, height })
+        }
+        _ => return None,
+    };
+    Some((block, pos, continues))
+}
+
+/// Decode a text payload (`run_count` then that many runs) starting at `pos`,
+/// returning the [`Text`] and the offset just past it.
+fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
+    let run_count = *buf.get(pos)? as usize;
+    pos += 1;
+    if run_count > MAX_RUNS {
+        return None; // more runs than a block can hold: corrupt
+    }
+    let mut runs = heapless::Vec::new();
+    for _ in 0..run_count {
+        let style = InlineStyle::from_bits(*buf.get(pos)?);
+        pos += 1;
+        let len = u16_le(buf, pos)? as usize;
+        pos += 2;
+        let bytes = buf.get(pos..pos + len)?;
+        pos += len;
+        let text = core::str::from_utf8(bytes).ok()?;
+        // `run_count <= MAX_RUNS` (checked above) is exactly the Vec's capacity.
+        runs.push(Run { style, text }).ok()?;
+    }
+    Some((Text { runs }, pos))
+}
+
+fn u16_le(b: &[u8], i: usize) -> Option<u16> {
+    b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn u32_le(b: &[u8], i: usize) -> Option<u32> {
+    b.get(i..i + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::string::ToString;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::test_support::MemStorage;
+
+    /// A decoded block flattened to `(kind, text, ends_paragraph)` for asserting.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Decoded {
+        kind: &'static str,
+        text: std::string::String,
+        ends_paragraph: bool,
+    }
+
+    /// Read every record of a cache built from `bytes`, from offset 0.
+    fn decode_all(bytes: &[u8]) -> Vec<Decoded> {
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", bytes);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut out = Vec::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
+            let (kind, text) = match &read.block {
+                Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect()),
+                Block::Heading { level, text } => (
+                    heading_kind(*level),
+                    text.runs.iter().map(|r| r.text).collect(),
+                ),
+                Block::Rule => ("rule", std::string::String::new()),
+                Block::Image(_) => ("image", std::string::String::new()),
+                _ => ("other", std::string::String::new()),
+            };
+            out.push(Decoded {
+                kind,
+                text,
+                ends_paragraph: read.ends_paragraph,
+            });
+            assert!(read.next > at, "must make progress");
+            at = read.next;
+        }
+        out
+    }
+
+    fn heading_kind(level: u8) -> &'static str {
+        match level {
+            1 => "h1",
+            2 => "h2",
+            _ => "h",
+        }
+    }
+
+    #[test]
+    fn roundtrips_paragraph_heading_and_rule_in_order() {
+        let mut out = Vec::new();
+        write_heading(&mut out, 1, "Chapter One", false).unwrap();
+        write_paragraph(&mut out, "First body.", false).unwrap();
+        write_rule(&mut out).unwrap();
+        write_paragraph(&mut out, "After the rule.", false).unwrap();
+
+        let got = decode_all(&out);
+        assert_eq!(
+            got,
+            std::vec![
+                Decoded {
+                    kind: "h1",
+                    text: "Chapter One".into(),
+                    ends_paragraph: true
+                },
+                Decoded {
+                    kind: "p",
+                    text: "First body.".into(),
+                    ends_paragraph: true
+                },
+                Decoded {
+                    kind: "rule",
+                    text: "".into(),
+                    ends_paragraph: true
+                },
+                Decoded {
+                    kind: "p",
+                    text: "After the rule.".into(),
+                    ends_paragraph: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn continues_flag_becomes_ends_paragraph_false() {
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "A long paragraph split", true).unwrap();
+        write_paragraph(&mut out, "across two records.", false).unwrap();
+
+        let got = decode_all(&out);
+        assert_eq!(got.len(), 2);
+        assert!(
+            !got[0].ends_paragraph,
+            "the split piece does not end the paragraph"
+        );
+        assert!(got[1].ends_paragraph, "the final piece ends it");
+    }
+
+    #[test]
+    fn heading_level_is_preserved() {
+        let mut out = Vec::new();
+        write_heading(&mut out, 2, "Subsection", false).unwrap();
+        assert_eq!(decode_all(&out)[0].kind, "h2");
+    }
+
+    #[test]
+    fn an_unknown_kind_byte_reads_as_end_of_document() {
+        // A stale offset from an older cache format, or a corrupt card, must not
+        // decode into a garbage block — it ends the document instead, which the
+        // pager's resume guard turns into a restart.
+        let bytes = std::vec![0xFEu8, 0x00, 0x11, 0x22];
+        assert!(decode_all(&bytes).is_empty());
+    }
+
+    #[test]
+    fn a_truncated_record_reads_as_end_of_document() {
+        // A record header claiming a longer payload than the bytes present.
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "hello", false).unwrap();
+        out.truncate(out.len() - 2); // chop the tail of the run text
+        assert!(decode_all(&out).is_empty());
+    }
+
+    #[test]
+    fn decodes_a_hand_written_multi_run_block() {
+        // The builder emits single PLAIN runs today, but the format carries a run
+        // sequence: a two-run styled paragraph must decode both runs, so styling
+        // is a later addition and not a format break.
+        let mut out = Vec::new();
+        out.push(KIND_PARAGRAPH);
+        out.push(0); // flags
+        out.push(2); // run_count
+        for (style, text) in [(InlineStyle::PLAIN, "plain "), (InlineStyle::BOLD, "bold")] {
+            out.push(style.bits());
+            out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", &out);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut buf = std::vec![0u8; 8192];
+        let read = doc.block_at(0, &mut storage, &mut buf).unwrap().unwrap();
+        let Block::Paragraph(text) = read.block else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(text.runs.len(), 2);
+        assert_eq!(text.runs[0].text, "plain ");
+        assert_eq!(text.runs[0].style, InlineStyle::PLAIN);
+        assert_eq!(text.runs[1].text, "bold");
+        assert_eq!(text.runs[1].style, InlineStyle::BOLD);
+    }
+}

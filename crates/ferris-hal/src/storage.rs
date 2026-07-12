@@ -71,8 +71,8 @@ pub trait Storage {
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
 
     /// Append `bytes` to the end of the file at `path`, creating it if absent.
-    /// Lets the EPUB engine build its plain-text cache in bounded chunks so a
-    /// whole decoded book never has to sit in RAM at once.
+    /// Lets the EPUB engine build its block cache in bounded chunks so a whole
+    /// decoded book never has to sit in RAM at once.
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
 
     /// Create the directory at `path`; succeeds if it already exists.

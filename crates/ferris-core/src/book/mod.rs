@@ -1,10 +1,11 @@
-//! Turning book files into the plain text the reader pages.
+//! Turning book files into the block records the reader pages.
 //!
-//! The reader itself only understands plain text: it streams a `.txt` page by
-//! page and never holds a whole book in RAM. This module is the bridge for
-//! richer formats — currently EPUB — decoding a book *once* into a plain-text
-//! cache file on storage, after which the reader opens that cache exactly like
-//! any `.txt`.
+//! The reader understands one thing: a [`Document`](crate::doc::Document) — a
+//! stream of blocks it pages one at a time, never holding a whole book in RAM.
+//! A `.txt` is one such document; this module is the bridge for richer formats —
+//! currently EPUB — decoding a book *once* into a structured block cache on
+//! storage ([`crate::doc::structured`]), after which the reader pages that cache
+//! through a [`StructuredDocument`](crate::doc::structured::StructuredDocument).
 //!
 //! Two things fall out of that choice, both deliberate:
 //! - **Separation.** All parsing (ZIP, XHTML, the OPF spine) lives here and in
@@ -13,8 +14,9 @@
 //! - **The cache is the point.** The expensive zip+XHTML decode runs once per
 //!   book, not on every page turn, and the result is random-accessible on the
 //!   SD card — so resume and back-paging stay instant, on a device whose heap
-//!   can't hold a single 140 KB chapter, let alone the book. This is the
-//!   "book cache (`epub_<hash>/…`)" the architecture roadmap places here.
+//!   can't hold a single 140 KB chapter, let alone the book. Unlike a flat
+//!   `.txt`, the block cache keeps the structure the reader renders (headings,
+//!   rules) and reserves room for what comes next (images).
 
 mod epub;
 
@@ -26,13 +28,14 @@ use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
 pub use epub::EpubError;
 
-/// Ensure a plain-text cache exists for the EPUB at `epub_path`, returning the
-/// cache file's path for the text reader to open. The cache is built on first
-/// open (streaming, bounded memory); later opens find it and return at once.
-pub fn open_epub_as_text(epub_path: &str, storage: &mut dyn Storage) -> Result<String, EpubError> {
+/// Ensure a structured block cache exists for the EPUB at `epub_path`, returning
+/// the cache file's path for a [`StructuredDocument`](crate::doc::structured::StructuredDocument)
+/// to page. The cache is built on first open (streaming, bounded memory); later
+/// opens find it and return at once.
+pub fn open_epub(epub_path: &str, storage: &mut dyn Storage) -> Result<String, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
-    let cache = cache_file(&key, "txt");
+    let cache = cache_file(&key, "fbk");
     let marker = cache_file(&key, "don");
     if storage.exists(&marker) && storage.exists(&cache) {
         return Ok(cache);
@@ -45,7 +48,7 @@ pub fn open_epub_as_text(epub_path: &str, storage: &mut dyn Storage) -> Result<S
     Ok(cache)
 }
 
-/// Decode the EPUB to a spine-ordered plain-text `cache`, in two passes so the
+/// Decode the EPUB to a spine-ordered block-record `cache`, in two passes so the
 /// whole book never sits in RAM *and* the source is read in one forward pass:
 /// [`decode_sections_to_scratch`] then [`concatenate_spine_order`].
 fn build_cache(
@@ -87,32 +90,33 @@ fn decode_sections_to_scratch(
         .map_err(|_| EpubError::OutOfMemory)?;
     extents.resize(count, (0u64, 0u64));
 
-    // Reserve `text` up front to its bounded peak (a flush happens at
-    // `FLUSH_BYTES` and a single pump adds at most one output block), so the
-    // streaming stripper's appends never reallocate — hence never panic —
-    // mid-decode.
+    // A reused buffer for the block records a section decodes to, flushed to the
+    // scratch file every `FLUSH_BYTES`. Reserved up front only to spare repeated
+    // small grows — OOM-safety comes from the record encoder itself, which
+    // `try_reserve`s each record and reports failure via the emitter.
     let mut scratch_writer = CacheWriter::new(scratch);
-    let mut text = String::new();
-    text.try_reserve(TEXT_CAPACITY)
+    let mut records: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    records
+        .try_reserve(RECORD_CAPACITY)
         .map_err(|_| EpubError::OutOfMemory)?;
     let mut pos = 0u64;
     for idx in epub.file_order() {
         let start = pos;
         let mut section = epub.section_text(idx, storage)?;
         loop {
-            let more = section.pump(storage, &mut text)?;
-            if text.len() >= FLUSH_BYTES {
-                pos += text.len() as u64;
-                scratch_writer.write(&text, storage)?;
-                text.clear();
+            let more = section.pump(storage, &mut records)?;
+            if records.len() >= FLUSH_BYTES {
+                pos += records.len() as u64;
+                scratch_writer.write_bytes(&records, storage)?;
+                records.clear();
             }
             if !more {
                 break;
             }
         }
-        pos += text.len() as u64;
-        scratch_writer.write(&text, storage)?;
-        text.clear();
+        pos += records.len() as u64;
+        scratch_writer.write_bytes(&records, storage)?;
+        records.clear();
         extents[idx] = (start, pos - start);
     }
     scratch_writer.finish(storage)?;
@@ -120,8 +124,10 @@ fn decode_sections_to_scratch(
 }
 
 /// Pass 2: concatenate the decoded sections in spine (reading) order into
-/// `cache`, reading each `extents` entry back out of the small `scratch` file,
-/// with a blank line between sections so chapters don't run together.
+/// `cache`, reading each `extents` entry back out of the `scratch` file. No
+/// separator is needed between sections — each section's records are whole
+/// blocks, and a section's last block ends its paragraph, so the paginator
+/// already spaces them apart.
 fn concatenate_spine_order(
     extents: &[(u64, u64)],
     scratch: &str,
@@ -146,24 +152,20 @@ fn concatenate_spine_order(
             off += read as u64;
             left -= read as u64;
         }
-        // A blank line between sections so chapters don't run together.
-        cache_writer.write("\n\n", storage)?;
     }
     cache_writer.finish(storage)?;
     Ok(())
 }
 
-/// How much decoded text to accumulate before flushing to storage. Small on
+/// How many record bytes to accumulate before flushing to storage. Small on
 /// purpose: it shares the heap with the ~44 KB DEFLATE window during a build.
 const FLUSH_BYTES: usize = 8192;
 
-/// Capacity reserved for the pass-1 text buffer. Its live size peaks at just
-/// under `FLUSH_BYTES` (the buffer flushes the moment it reaches the threshold)
-/// plus one decode block's appended text (a pump appends at most `OUT_CHUNK` =
-/// `FLUSH_BYTES`, since stripping never grows the byte count), so two flushes'
-/// worth is the tight upper bound. Reserving it up front means the stripper's
-/// appends never reallocate — the reason they can't OOM mid-decode.
-const TEXT_CAPACITY: usize = 2 * FLUSH_BYTES;
+/// Capacity reserved up front for the pass-1 record buffer — a churn hint, not a
+/// bound: the buffer flushes near `FLUSH_BYTES`, so two flushes' worth easily
+/// covers a pump's output, and the record encoder `try_reserve`s anything beyond
+/// it rather than reallocating blindly, so exceeding it can't OOM-panic.
+const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 
 /// Appends decoded text to the cache in chunks. The first write truncates (or
 /// creates) the file, so a stale partial cache from a failed build is replaced;
@@ -179,10 +181,6 @@ impl<'a> CacheWriter<'a> {
             path,
             started: false,
         }
-    }
-
-    fn write(&mut self, text: &str, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        self.write_bytes(text.as_bytes(), storage)
     }
 
     fn write_bytes(&mut self, bytes: &[u8], storage: &mut dyn Storage) -> Result<(), StorageError> {
@@ -219,19 +217,26 @@ fn cache_file(key: &str, ext: &str) -> String {
     s
 }
 
+/// The cache-format version, mixed into every [`cache_key`] so a format change
+/// yields entirely different keys — caches from an older layout miss and rebuild
+/// instead of being misread. Bump on any incompatible change to the block format.
+const CACHE_FORMAT: u8 = 1;
+
 /// An 8-hex-char cache key from the EPUB's path and length — 8.3-clean for the
 /// SD FAT filesystem (like the firmware's other `/ferris/…` files). The length
-/// guards against a different file swapped in under the same name.
+/// guards against a different file swapped in under the same name, and the
+/// leading [`CACHE_FORMAT`] byte guards against reading an older layout's cache.
 ///
-/// ponytail: 32-bit FNV over path+len. Collisions are astronomically unlikely
-/// for a personal library; widen the key if a huge shared library ever needs
-/// it, and add a content sample if same-length edits must invalidate.
+/// ponytail: 32-bit FNV over format+path+len. Collisions are astronomically
+/// unlikely for a personal library; widen the key if a huge shared library ever
+/// needs it, and add a content sample if same-length edits must invalidate.
 fn cache_key(path: &str, len: u64) -> String {
     let mut hash: u32 = 0x811c_9dc5; // FNV-1a offset basis
     let mix = |byte: u8, h: &mut u32| {
         *h ^= byte as u32;
         *h = h.wrapping_mul(0x0100_0193);
     };
+    mix(CACHE_FORMAT, &mut hash);
     for byte in path.bytes() {
         mix(byte, &mut hash);
     }
@@ -250,7 +255,11 @@ fn cache_key(path: &str, len: u64) -> String {
 mod tests {
     extern crate std;
 
+    use std::string::{String, ToString};
+
     use super::*;
+    use crate::doc::structured::StructuredDocument;
+    use crate::doc::Document;
     use crate::test_support::MemStorage;
 
     /// A real EPUB fixture with two spine sections.
@@ -264,14 +273,31 @@ mod tests {
         ])
     }
 
+    /// Page the block cache back to a single string of its block texts.
+    fn decoded(storage: &mut MemStorage, cache: &str) -> String {
+        let mut doc = StructuredDocument::new(cache.to_string());
+        let mut out = String::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, storage, &mut buf).expect("decode") {
+            if let Some(text) = read.block.text() {
+                for run in &text.runs {
+                    out.push_str(run.text);
+                }
+            }
+            out.push('\n');
+            at = read.next;
+        }
+        out
+    }
+
     #[test]
-    fn builds_a_text_cache_and_reuses_it() {
+    fn builds_a_block_cache_and_reuses_it() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
 
-        let cache = open_epub_as_text("/book.epub", &mut storage).expect("build cache");
-        let bytes = storage.files.get(&cache).expect("cache file exists");
-        let text = std::string::String::from_utf8(bytes.clone()).unwrap();
+        let cache = open_epub("/book.epub", &mut storage).expect("build cache");
+        let text = decoded(&mut storage, &cache);
         assert!(text.contains("Chapter One"), "decoded text: {text:?}");
         assert!(text.contains("The second chapter, with an & entity."));
 
@@ -279,7 +305,7 @@ mod tests {
         // without rebuilding. Prove "no rebuild" by tampering with the cache: a
         // reuse leaves the sentinel intact, a rebuild would overwrite it.
         storage.seed(&cache, b"SENTINEL");
-        let again = open_epub_as_text("/book.epub", &mut storage).expect("reuse cache");
+        let again = open_epub("/book.epub", &mut storage).expect("reuse cache");
         assert_eq!(again, cache);
         assert_eq!(
             storage.files.get(&cache).map(|b| b.as_slice()),
@@ -291,7 +317,7 @@ mod tests {
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");
-        assert!(open_epub_as_text("/bad.epub", &mut storage).is_err());
+        assert!(open_epub("/bad.epub", &mut storage).is_err());
         // No completion marker for a failed build.
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
     }
