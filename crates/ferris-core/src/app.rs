@@ -244,6 +244,20 @@ impl App {
         elements
     }
 
+    /// The active screen's widget tree, *before* layout — what
+    /// [`scene`](Self::scene) lowers into positioned elements. The serial debug
+    /// channel dumps this to inspect layout structure (nesting, spacing, per-node
+    /// measure) rather than only the final positions. The tree is laid into the
+    /// full width, so measures match what `scene` produces.
+    #[must_use]
+    pub fn widget_tree(&self, dimensions: Dimensions) -> crate::layout::Widget<'_> {
+        let ctx = RenderCtx {
+            model: self.model,
+            dimensions,
+        };
+        self.top().scene(ctx)
+    }
+
     /// Render the top activity and present it on the panel, if anything
     /// requested it. Returns the refresh mode used, if any; errors are the
     /// panel's transport errors.

@@ -15,7 +15,8 @@
 //!
 //! ```text
 //! ferris-debug --port /dev/ttyACM1 press confirm
-//! ferris-debug --port /dev/ttyACM1 scene
+//! ferris-debug --port /dev/ttyACM1 scene      # positioned draw primitives
+//! ferris-debug --port /dev/ttyACM1 tree       # widget tree before layout
 //! ferris-debug --port /dev/ttyACM1 --out screen.png shot
 //! ferris-debug --port /dev/ttyACM1            # interactive; Ctrl-D to quit
 //! ```
@@ -34,7 +35,7 @@ const DEFAULT_PORT: &str = "/dev/ttyACM1";
 
 /// Response line prefixes the firmware uses; everything else on the wire is a
 /// plain `esp-println` log line and is passed through untouched.
-const PREFIXES: [&str; 4] = ["[DBG]", "[SCENE]", "[SHOT]", "[TRACE]"];
+const PREFIXES: [&str; 5] = ["[DBG]", "[SCENE]", "[TREE]", "[SHOT]", "[TRACE]"];
 
 fn main() {
     let mut port = DEFAULT_PORT.to_string();
@@ -48,7 +49,7 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage: ferris-debug [--port DEV] [--out FILE] [command...]\n\
-                     commands: press|long <btn>, tilt fwd|back, scene, shot, trace on|off"
+                     commands: press|long <btn>, tilt fwd|back, scene, tree, shot, trace on|off"
                 );
                 return;
             }

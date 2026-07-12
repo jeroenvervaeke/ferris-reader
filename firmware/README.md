@@ -39,7 +39,8 @@ What it does on real hardware:
   |---|---|
   | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
   | `tilt fwd\|back` | inject an IMU tilt gesture |
-  | `scene` | dump the current screen as a structured `[SCENE]` element list |
+  | `scene` | dump the current screen as a structured `[SCENE]` element list (positioned draw primitives) |
+  | `tree` | dump the active screen's `[TREE]` widget tree *before* layout (nesting, spacing, per-node measure) |
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
   | `trace on\|off` | log a `[TRACE]` line on every render |
 

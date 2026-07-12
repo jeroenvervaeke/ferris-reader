@@ -9,7 +9,8 @@
 //! The loop also serves a **serial debug channel** over the same
 //! USB-Serial-JTAG the logs go out on, so an agent or developer can drive the
 //! device without touching the buttons: inject presses, dump the current scene
-//! as structured data, capture the framebuffer, and toggle a per-render trace.
+//! as structured data, dump the pre-layout widget tree, capture the framebuffer,
+//! and toggle a per-render trace.
 //! The command grammar and the scene/framebuffer serializers are the pure,
 //! host-tested `ferris_core::debug` half; this module only owns the wire I/O.
 
@@ -76,7 +77,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, tilt fwd|back, scene, shot, trace on|off"
+        "[DBG] serial debug ready: press|long <btn>, tilt fwd|back, scene, tree, shot, trace on|off"
     );
     tx.flush();
     loop {
@@ -223,6 +224,11 @@ fn handle_command<S: Storage>(
             let (width, height) = fb.size();
             let elements = app.scene(Dimensions { width, height });
             let _ = debug::write_scene(tx, &elements);
+        }
+        DebugCommand::Tree => {
+            let (width, height) = fb.size();
+            let tree = app.widget_tree(Dimensions { width, height });
+            let _ = debug::write_tree(tx, &tree, width);
         }
         DebugCommand::Shot => {
             let frame = fb.packed();
