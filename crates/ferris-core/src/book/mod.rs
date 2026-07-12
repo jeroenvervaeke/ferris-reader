@@ -37,14 +37,15 @@ pub fn open_epub(epub_path: &str, storage: &mut dyn Storage) -> Result<String, E
     let key = cache_key(epub_path, len);
     let cache = cache_file(&key, "fbk");
     let marker = cache_file(&key, "don");
-    if storage.exists(&marker) && storage.exists(&cache) {
+    if storage.exists(&cache) && marker_is_current(&marker, storage) {
         return Ok(cache);
     }
     build_cache(epub_path, &key, &cache, storage)?;
-    // Completion marker, written only after a full build: a build interrupted
-    // partway (power loss, pulled card) leaves no marker and is rebuilt next
-    // time rather than read back as a silently truncated book.
-    storage.write_file(&marker, len.to_string().as_bytes())?;
+    // Completion marker, written only after a full build (a build interrupted by
+    // power loss or a pulled card leaves none and is rebuilt rather than read
+    // back truncated). It records the cache-format version, so a firmware whose
+    // format differs rebuilds this book instead of paging a stale layout.
+    storage.write_file(&marker, CACHE_FORMAT.to_string().as_bytes())?;
     Ok(cache)
 }
 
@@ -217,26 +218,46 @@ fn cache_file(key: &str, ext: &str) -> String {
     s
 }
 
-/// The cache-format version, mixed into every [`cache_key`] so a format change
-/// yields entirely different keys — caches from an older layout miss and rebuild
-/// instead of being misread. Bump on any incompatible change to the block format.
+/// The cache-format version, recorded in each cache's completion marker. A build
+/// stamps the current value; [`marker_is_current`] rebuilds any cache whose
+/// stamp differs, so a firmware with a newer (or older) block format regenerates
+/// the book rather than paging a layout it can't read. Bump on any incompatible
+/// change to the block format.
 const CACHE_FORMAT: u8 = 1;
+
+/// Whether the cache guarded by `marker` was built by this firmware's format.
+/// A missing, unreadable, or differently-versioned marker means "not current" —
+/// the caller then rebuilds. (An interrupted build leaves no marker at all.)
+fn marker_is_current(marker: &str, storage: &mut dyn Storage) -> bool {
+    let mut buf = [0u8; MARKER_CAP];
+    let Ok(n) = storage.read_file(marker, &mut buf) else {
+        return false;
+    };
+    core::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        == Some(CACHE_FORMAT)
+}
+
+/// Upper bound on the marker's size — it holds only a small version number.
+const MARKER_CAP: usize = 16;
 
 /// An 8-hex-char cache key from the EPUB's path and length — 8.3-clean for the
 /// SD FAT filesystem (like the firmware's other `/ferris/…` files). The length
-/// guards against a different file swapped in under the same name, and the
-/// leading [`CACHE_FORMAT`] byte guards against reading an older layout's cache.
+/// guards against a different file swapped in under the same name. (The
+/// cache-format version is handled separately, by the marker — see
+/// [`CACHE_FORMAT`] — so a format bump reuses the same file rather than
+/// orphaning a hash-named one.)
 ///
-/// ponytail: 32-bit FNV over format+path+len. Collisions are astronomically
-/// unlikely for a personal library; widen the key if a huge shared library ever
-/// needs it, and add a content sample if same-length edits must invalidate.
+/// ponytail: 32-bit FNV over path+len. Collisions are astronomically unlikely
+/// for a personal library; widen the key if a huge shared library ever needs
+/// it, and add a content sample if same-length edits must invalidate.
 fn cache_key(path: &str, len: u64) -> String {
     let mut hash: u32 = 0x811c_9dc5; // FNV-1a offset basis
     let mix = |byte: u8, h: &mut u32| {
         *h ^= byte as u32;
         *h = h.wrapping_mul(0x0100_0193);
     };
-    mix(CACHE_FORMAT, &mut hash);
     for byte in path.bytes() {
         mix(byte, &mut hash);
     }
@@ -310,6 +331,30 @@ mod tests {
         assert_eq!(
             storage.files.get(&cache).map(|b| b.as_slice()),
             Some(&b"SENTINEL"[..])
+        );
+    }
+
+    #[test]
+    fn a_stale_marker_version_forces_a_rebuild() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let cache = open_epub("/book.epub", &mut storage).expect("build cache");
+        let marker = cache.replace(".fbk", ".don");
+
+        // A cache left by a different firmware format: stamp the marker with an
+        // unrecognised version and clobber the cache so a rebuild is observable.
+        storage.seed(&marker, b"99");
+        storage.seed(&cache, b"STALE");
+
+        let again = open_epub("/book.epub", &mut storage).expect("rebuild");
+        assert_eq!(again, cache);
+        // Rebuilt at the same path: real blocks decode again, not "STALE".
+        let text = decoded(&mut storage, &cache);
+        assert!(text.contains("Chapter One"), "must rebuild: {text:?}");
+        // ...and the marker is re-stamped with the current version.
+        assert_eq!(
+            storage.files.get(&marker).map(|b| b.as_slice()),
+            Some(&b"1"[..])
         );
     }
 
