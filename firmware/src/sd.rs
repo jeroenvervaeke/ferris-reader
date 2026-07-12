@@ -20,8 +20,8 @@ use core::fmt::Write as _;
 
 use embedded_hal_bus::spi::RefCellDevice;
 use embedded_sdmmc::{
-    Directory, Error as SdError, LfnBuffer, Mode, SdCard, ShortFileName, TimeSource, Timestamp,
-    VolumeIdx, VolumeManager,
+    Directory, Error as SdError, LfnBuffer, Mode, RawFile, RawVolume, SdCard, ShortFileName,
+    TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use esp_hal::delay::Delay;
 use esp_hal::gpio::Output;
@@ -49,8 +49,27 @@ impl TimeSource for FixedTime {
     }
 }
 
+/// Longest book path we keep a sticky read handle for. Real library paths
+/// (`/[Author]/Title.epub`) are well under this; a longer one just reads
+/// without the sticky optimisation.
+const MAX_STICKY_PATH: usize = 256;
+
+/// A file kept open across [`Storage::read_at`] calls so consecutive reads of
+/// the same book reuse its position instead of re-walking the FAT from the
+/// start each call. See [`SdStorage::read_at`] for why this is load-bearing.
+struct ReadHandle {
+    path: heapless::String<MAX_STICKY_PATH>,
+    file: RawFile,
+}
+
 pub struct SdStorage<'d> {
     volume_mgr: VolumeManager<Card<'d>, FixedTime>,
+    /// The card's FAT volume, opened once and kept open (a fresh volume per
+    /// operation would forbid holding a read handle across a write, since the
+    /// manager allows only one volume at a time).
+    volume: Option<RawVolume>,
+    /// The currently-open book file for streaming reads, if any.
+    read: Option<ReadHandle>,
 }
 
 impl<'d> SdStorage<'d> {
@@ -59,19 +78,108 @@ impl<'d> SdStorage<'d> {
     pub fn new(card: Card<'d>) -> Self {
         Self {
             volume_mgr: VolumeManager::new(card, FixedTime),
+            volume: None,
+            read: None,
         }
     }
 
-    /// Run `f` against the FAT root directory; every public operation is
-    /// one such transaction (volume and directory handles close on drop,
-    /// so the fixed handle pool can't leak).
+    /// Run `f` against the FAT root directory. The root handle closes on drop;
+    /// the volume is the shared persistent one. A device error (card gone)
+    /// drops the cached volume/read so the next call re-acquires the card.
     fn with_root<R>(
         &mut self,
         f: impl FnOnce(Dir<'_, 'd>) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let volume = self.volume_mgr.open_volume(VolumeIdx(0)).map_err(map_err)?;
-        let root = volume.open_root_dir().map_err(map_err)?;
-        f(root)
+        let result = self.with_root_inner(f);
+        if matches!(result, Err(StorageError::NotAvailable)) {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn with_root_inner<R>(
+        &mut self,
+        f: impl FnOnce(Dir<'_, 'd>) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let volume = self.ensure_volume()?;
+        let root = self.volume_mgr.open_root_dir(volume).map_err(map_err)?;
+        f(root.to_directory(&self.volume_mgr))
+    }
+
+    /// The persistent FAT volume, opened on first use.
+    fn ensure_volume(&mut self) -> Result<RawVolume, StorageError> {
+        if let Some(volume) = self.volume {
+            return Ok(volume);
+        }
+        let volume = self
+            .volume_mgr
+            .open_raw_volume(VolumeIdx(0))
+            .map_err(map_err)?;
+        self.volume = Some(volume);
+        Ok(volume)
+    }
+
+    /// Close the sticky read handle (if any); the next read reopens.
+    fn close_read(&mut self) {
+        if let Some(handle) = self.read.take() {
+            let _ = self.volume_mgr.close_file(handle.file);
+        }
+    }
+
+    /// Drop all cached handles after a card error, so the next operation
+    /// re-acquires from scratch (matching the old per-operation behaviour).
+    fn invalidate(&mut self) {
+        self.close_read();
+        if let Some(volume) = self.volume.take() {
+            let _ = self.volume_mgr.close_volume(volume);
+        }
+    }
+
+    /// The body of [`Storage::read_at`], via the sticky handle. Kept separate so
+    /// the trait method can invalidate the caches on a device error.
+    fn read_at_inner(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        let volume = self.ensure_volume()?;
+        // A path too long to cache falls back to a one-shot open (never a real
+        // library path).
+        let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) else {
+            self.close_read();
+            return self.with_root(|root| read_at_in_dir(root, path, offset, buf));
+        };
+        // (Re)open only when switching books; otherwise reuse the handle.
+        if self.read.as_ref().is_none_or(|h| h.path != key) {
+            self.close_read();
+            let file = open_read_file(&self.volume_mgr, volume, path)?;
+            self.read = Some(ReadHandle { path: key, file });
+        }
+        let file = self.read.as_ref().expect("just set").file;
+
+        // Clamp in u64 *before* narrowing: a stale/garbled saved position past
+        // the file end — including a >4 GiB value from a torn progress write —
+        // seeks to EOF and reads 0, which the reader self-heals. Narrowing
+        // first would instead error and strand the book. FAT32 files are
+        // <4 GiB, so the clamped value always fits a u32.
+        let len = self.volume_mgr.file_length(file).map_err(map_err)?;
+        let want = offset.min(u64::from(len)) as u32;
+        self.volume_mgr
+            .file_seek_from_start(file, want)
+            .map_err(map_err)?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = self
+                .volume_mgr
+                .read(file, &mut buf[filled..])
+                .map_err(map_err)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(filled)
     }
 }
 
@@ -130,30 +238,34 @@ impl Storage for SdStorage<'_> {
         })
     }
 
+    /// Streaming read, keyed to a **sticky** open file handle.
+    ///
+    /// embedded-sdmmc resolves an offset to a disk block by walking the FAT
+    /// cluster chain from the file's current position, and a freshly-opened
+    /// handle starts at cluster zero — so opening the file anew on every call
+    /// (the old behaviour) makes each read O(offset): reaching a chapter late
+    /// in an 11 MB image-heavy EPUB re-walks thousands of FAT entries *per
+    /// 8 KB chunk*, turning one book's decode into minutes. Holding the handle
+    /// open lets consecutive forward reads advance the cached cluster in O(1),
+    /// and it survives the interleaved cache-file writes during a decode
+    /// because the volume is persistent (see the struct fields). Opening a
+    /// different book transparently swaps the handle.
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let result = self.read_at_inner(path, offset, buf);
+        if matches!(result, Err(StorageError::NotAvailable)) {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
             let file = dir
                 .open_file_in_dir(&short, Mode::ReadOnly)
                 .map_err(map_err)?;
-            // Clamp in u64 *before* narrowing: a stale/garbled saved position
-            // past the file end — including a >4 GiB value from a torn
-            // progress write — seeks to EOF and reads 0, which the reader
-            // self-heals. Narrowing first would instead error and strand the
-            // book (the reader can't self-heal a read error). FAT32 files are
-            // <4 GiB, so the clamped value always fits a u32.
-            let want = offset.min(u64::from(file.length())) as u32;
-            file.seek_from_start(want).map_err(map_err)?;
-            let mut filled = 0;
-            while filled < buf.len() {
-                let n = file.read(&mut buf[filled..]).map_err(map_err)?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            Ok(filled)
+            Ok(u64::from(file.length()))
         })
     }
 
@@ -172,6 +284,22 @@ impl Storage for SdStorage<'_> {
             file.write(bytes).map_err(map_err)?;
             // Explicit close so a failed directory-entry/FAT flush is an
             // error, not a silently dropped write.
+            file.close().map_err(map_err)
+        })
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.with_root(|root| {
+            let (dir, name) = walk_to_parent(root, path)?;
+            // Append to an existing file, or create it 8.3-clean (as with
+            // write_file, only names the firmware itself picks reach here —
+            // the cache uses 8-hex-char stems).
+            let file = match resolve(&dir, name)? {
+                Some(short) => dir.open_file_in_dir(&short, Mode::ReadWriteAppend),
+                None => dir.open_file_in_dir(name, Mode::ReadWriteCreateOrAppend),
+            }
+            .map_err(map_err)?;
+            file.write(bytes).map_err(map_err)?;
             file.close().map_err(map_err)
         })
     }
@@ -219,6 +347,51 @@ fn walk_to_parent<'a, 'd, 'p>(
         return Err(StorageError::NotFound);
     }
     Ok((walk(root, parent)?, name))
+}
+
+/// Open `path` read-only and return a raw file handle that *stays open* (the
+/// directory handles used to reach it close as this returns; the file does
+/// not). The caller keeps the handle so later reads reuse its FAT position —
+/// see [`SdStorage::read_at`].
+fn open_read_file<'d>(
+    mgr: &VolumeManager<Card<'d>, FixedTime>,
+    volume: RawVolume,
+    path: &str,
+) -> Result<RawFile, StorageError> {
+    let root = mgr.open_root_dir(volume).map_err(map_err)?;
+    let (dir, name) = walk_to_parent(root.to_directory(mgr), path)?;
+    let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
+    let file = dir
+        .open_file_in_dir(&short, Mode::ReadOnly)
+        .map_err(map_err)?;
+    Ok(file.to_raw_file())
+}
+
+/// One-shot streaming read, used only for paths too long to keep a sticky
+/// handle for (never a real library path). Same clamp-then-read as the sticky
+/// path, but opens and closes the file within the call.
+fn read_at_in_dir(
+    root: Dir<'_, '_>,
+    path: &str,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, StorageError> {
+    let (dir, name) = walk_to_parent(root, path)?;
+    let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
+    let file = dir
+        .open_file_in_dir(&short, Mode::ReadOnly)
+        .map_err(map_err)?;
+    let want = offset.min(u64::from(file.length())) as u32;
+    file.seek_from_start(want).map_err(map_err)?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..]).map_err(map_err)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
 /// Find the on-disk short name for `name` in `dir`: the long name matches

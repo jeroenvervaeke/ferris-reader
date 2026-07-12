@@ -63,8 +63,12 @@ async fn boot_ticker() {
 async fn main(spawner: Spawner) {
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
-    // The framebuffer (52,272B on X3) plus activity allocations live here.
-    esp_alloc::heap_allocator!(size: 128 * 1024);
+    // The framebuffer (52,272B on X3) plus activity allocations live here, and
+    // — during an EPUB first-open — the ~44 KB streaming-inflate window and
+    // decode buffers on top of that. 128 KB left too little headroom for that
+    // (it OOM-panicked mid-decode); the ESP32-C3 has ~380 KB usable SRAM, so
+    // grow the heap and leave the rest for stacks and static data.
+    esp_alloc::heap_allocator!(size: 256 * 1024);
 
     // esp-rtos needs a timer and the FROM_CPU0 software interrupt
     // (see esp-rtos crate docs); it also provides the embassy time driver.
