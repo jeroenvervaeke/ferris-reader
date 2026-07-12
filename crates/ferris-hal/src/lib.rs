@@ -20,7 +20,5 @@ mod storage;
 
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
 pub use display::{EinkPanel, PackedFrame, RefreshMode};
-pub use input::{
-    Button, ButtonSet, InputEvent, InputTracker, TiltDirection, DEBOUNCE_MS, LONG_PRESS_MS,
-};
+pub use input::{Button, InputEvent, TiltDirection};
 pub use storage::{DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};

@@ -900,6 +900,7 @@ dependencies = [
  "esp-rtos",
  "ferris-core",
  "ferris-hal",
+ "ferris-input",
  "heapless 0.9.3",
  "nb 1.1.0",
  "static_cell",
@@ -908,6 +909,13 @@ dependencies = [
 [[package]]
 name = "ferris-hal"
 version = "0.1.0"
+
+[[package]]
+name = "ferris-input"
+version = "0.1.0"
+dependencies = [
+ "ferris-hal",
+]
 
 [[package]]
 name = "find-msvc-tools"
