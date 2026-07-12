@@ -92,11 +92,30 @@ impl Storage for MemStorage {
         Ok(n)
     }
 
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        if self.broken {
+            return Err(StorageError::NotAvailable);
+        }
+        let bytes = self.files.get(path).ok_or(StorageError::NotFound)?;
+        Ok(bytes.len() as u64)
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         if self.broken {
             return Err(StorageError::NotAvailable);
         }
         self.files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        if self.broken {
+            return Err(StorageError::NotAvailable);
+        }
+        self.files
+            .entry(path.to_string())
+            .or_default()
+            .extend_from_slice(bytes);
         Ok(())
     }
 

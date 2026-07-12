@@ -7,7 +7,7 @@
 //! books in it and browse them).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -119,9 +119,24 @@ impl Storage for MemoryStorage {
         Ok(n)
     }
 
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        let tree = self.inner.lock().unwrap();
+        let bytes = tree.files.get(path).ok_or(StorageError::NotFound)?;
+        Ok(bytes.len() as u64)
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let mut tree = self.inner.lock().unwrap();
         tree.files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let mut tree = self.inner.lock().unwrap();
+        tree.files
+            .entry(path.to_string())
+            .or_default()
+            .extend_from_slice(bytes);
         Ok(())
     }
 
@@ -229,9 +244,24 @@ impl Storage for DirStorage {
         Ok(filled)
     }
 
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        let file = self.resolve(path)?;
+        Ok(std::fs::metadata(file).map_err(map_io)?.len())
+    }
+
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let file = self.resolve(path)?;
         std::fs::write(file, bytes).map_err(map_io)
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let file = self.resolve(path)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(map_io)
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
