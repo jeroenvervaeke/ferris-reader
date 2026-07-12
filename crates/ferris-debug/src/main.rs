@@ -23,10 +23,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Write};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ferris_core::{FrameBuffer, Rotation};
+use ferris_emulator::GrayFrame;
 use ferris_hal::PanelGeometry;
 
 /// Default port for the Xteink X3's USB-Serial-JTAG (VID 303a:1001). The other
@@ -212,30 +214,12 @@ fn finish_shot(shot: &mut ShotCollector, out_path: Option<&str>) {
         println!("(shot received; pass --out FILE.png to save it)");
         return;
     };
-    match write_png(&fb, path) {
+    // Reuse the emulator's screenshot encoder so a captured device frame
+    // renders identically to an emulated one.
+    match GrayFrame::from_framebuffer(&fb).save_png(Path::new(path)) {
         Ok(()) => println!("wrote {path}"),
         Err(e) => eprintln!("shot: writing {path} failed: {e}"),
     }
-}
-
-fn write_png(fb: &FrameBuffer, path: &str) -> std::io::Result<()> {
-    let (width, height) = fb.size();
-    let mut pixels = Vec::with_capacity((width * height) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            pixels.push(if fb.pixel(x, y) { 0u8 } else { 255u8 });
-        }
-    }
-    let file = File::create(path)?;
-    let mut encoder = png::Encoder::new(file, width, height);
-    encoder.set_color(png::ColorType::Grayscale);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    writer
-        .write_image_data(&pixels)
-        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Minimal base64 decoder: skips `=` padding and whitespace, decodes the rest.

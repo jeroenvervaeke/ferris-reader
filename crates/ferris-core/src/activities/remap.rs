@@ -84,7 +84,13 @@ impl ButtonRemapActivity {
         if self.step < ROLES.len() {
             return Outcome::Stay(RenderRequest::Fast);
         }
-        // All four assigned: build roles-in-physical-order and commit.
+        // All four assigned: assemble the mapping and commit.
+        self.commit()
+    }
+
+    /// Assemble the four assignments into a physical-order role permutation and
+    /// commit it (settings update + pop). Called once the final role is assigned.
+    fn commit(&self) -> Outcome {
         let mut roles = FRONT_POSITIONS;
         for (role, physical) in ROLES.iter().zip(self.assigned) {
             // Slots are all Some once step reaches ROLES.len(); the

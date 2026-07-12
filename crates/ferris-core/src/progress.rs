@@ -15,10 +15,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use crate::doc::Position;
-use crate::settings::FERRIS_DIR;
-
-/// Where reading positions live on storage.
-pub const PROGRESS_PATH: &str = "/ferris/progress.txt";
+use crate::state_paths::{FERRIS_DIR, PROGRESS_PATH};
 
 /// How many books keep a saved place. Generous next to the 10-entry recents
 /// list — a place is two dozen bytes, and remembering more costs almost

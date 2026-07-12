@@ -18,6 +18,7 @@ use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
 use crate::layout::Rect;
+use crate::refresh::RefreshPolicy;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
 use crate::ui::METRICS;
@@ -38,15 +39,14 @@ pub struct App {
     /// Set when an activity committed new settings; cleared when the shell
     /// collects them via [`App::take_dirty_settings`].
     settings_dirty: bool,
-    /// Consecutive Fast refreshes actually presented since the last
-    /// ghost-clearing Full/Half — drives the refresh-frequency escalation.
-    fast_streak: u8,
     /// The bottom of the stack. Kept separate from `overlay` so an empty
     /// stack is unrepresentable and popping the root is structurally a
     /// no-op.
     root: ActivityState,
     overlay: heapless::Vec<ActivityState, OVERLAY_DEPTH>,
-    pending: Option<RefreshMode>,
+    /// Coalesces refresh requests and escalates Fast streaks to a ghost-clearing
+    /// Full flash. Independent of the stack — see [`RefreshPolicy`].
+    refresh: RefreshPolicy,
 }
 
 impl App {
@@ -58,15 +58,16 @@ impl App {
     #[must_use]
     pub fn new(ctx: Ctx, settings: Settings) -> Self {
         let Ctx { model, storage } = ctx;
+        let mut refresh = RefreshPolicy::default();
+        // The boot splash needs an initial full paint.
+        refresh.request(Some(RefreshMode::Full));
         Self {
             model,
             settings,
             settings_dirty: false,
-            fast_streak: 0,
             root: ActivityState::create(ActivityKind::Boot, model, &settings, storage),
             overlay: heapless::Vec::new(),
-            // The boot splash needs an initial full paint.
-            pending: Some(RefreshMode::Full),
+            refresh,
         }
     }
 
@@ -146,7 +147,7 @@ impl App {
             storage: &mut *storage,
         };
         match self.top_mut().on_event(ctx, event) {
-            Outcome::Stay(request) => self.request(request.mode()),
+            Outcome::Stay(request) => self.refresh.request(request.mode()),
             Outcome::Push(kind) => {
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
@@ -163,24 +164,24 @@ impl App {
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
-                    self.request(Some(RefreshMode::Fast));
+                    self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Pop => {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 if self.overlay.pop().is_some() {
-                    self.request(Some(RefreshMode::Fast));
+                    self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Replace(kind) => {
                 *self.top_mut() = ActivityState::create(kind, self.model, &self.settings, storage);
-                self.request(Some(RefreshMode::Fast));
+                self.refresh.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {
                 self.settings = settings;
                 self.settings_dirty = true;
-                self.request(Some(RefreshMode::Fast));
+                self.refresh.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettingsAndPop(settings) => {
                 self.settings = settings;
@@ -190,30 +191,15 @@ impl App {
                     // Settings screen under the wizard) — re-sync its copy.
                     self.top_mut().on_settings_changed(settings);
                 }
-                self.request(Some(RefreshMode::Fast));
+                self.refresh.request(Some(RefreshMode::Fast));
             }
         }
-    }
-
-    fn request(&mut self, mode: Option<RefreshMode>) {
-        // Stronger pending refreshes are never downgraded: Full > Half > Fast.
-        fn strength(mode: RefreshMode) -> u8 {
-            match mode {
-                RefreshMode::Fast => 0,
-                RefreshMode::Half => 1,
-                RefreshMode::Full => 2,
-            }
-        }
-        self.pending = match (self.pending, mode) {
-            (Some(a), Some(b)) => Some(if strength(a) >= strength(b) { a } else { b }),
-            (a, b) => a.or(b),
-        };
     }
 
     /// True if an event since the last render requested a screen update.
     #[must_use]
     pub fn needs_render(&self) -> bool {
-        self.pending.is_some()
+        self.refresh.needs_render()
     }
 
     /// The current on-screen scene as structured [`Element`]s — the activity's
@@ -266,32 +252,13 @@ impl App {
         fb: &mut FrameBuffer,
         panel: &mut P,
     ) -> Result<Option<RefreshMode>, P::Error> {
-        // Note: `pending` is consumed before the panel push; a failed push
-        // is a transport error the shell must handle (currently: log +
-        // panic with backtrace during bring-up), not a state to retry from
-        // here.
-        let Some(mut mode) = self.pending.take() else {
+        // The policy consumes the pending request before the panel push (a
+        // failed push is a transport error the shell must handle — currently
+        // log + panic with backtrace during bring-up — not a state to retry
+        // from here) and escalates a ghosting Fast streak to a Full flash.
+        let Some(mode) = self.refresh.take(self.settings.refresh_frequency.updates()) else {
             return Ok(None);
         };
-        // Refresh-frequency policy (the C++ firmware's REFRESH_FREQUENCY
-        // setting): fast differential updates accumulate ghosting, so the
-        // Nth consecutive Fast is escalated to a FULL flash. Full, not the
-        // Half scrub, on hardware evidence: the scrub drives pixels to
-        // target but does not neutralize the charge the FAST turbo waveform
-        // builds up, and the residue stays visible (observed on the X3 at
-        // "every 5"). Only Full's white-baseline pass + settle refresh
-        // actually clears it — which is also exactly what the C++ firmware
-        // uses this setting for. Counted on presented frames, not requests,
-        // so coalesced requests don't inflate the streak.
-        if mode == RefreshMode::Fast {
-            self.fast_streak += 1;
-            if self.fast_streak >= self.settings.refresh_frequency.updates() {
-                mode = RefreshMode::Full;
-            }
-        }
-        if mode != RefreshMode::Fast {
-            self.fast_streak = 0;
-        }
         // The whole frame is one element list: the activity's own scene, then
         // the button-sheet chrome on top. `execute` is the only place it
         // touches pixels.

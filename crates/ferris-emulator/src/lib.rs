@@ -17,6 +17,7 @@ mod storage;
 
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
@@ -56,11 +57,38 @@ pub struct GrayFrame {
 }
 
 impl GrayFrame {
+    /// Extract the logical (rotation-applied) screen from a framebuffer:
+    /// 0 = black ink, 255 = white paper, row-major. The one place framebuffer
+    /// pixels become a gray frame, shared by the emulator and the serial debug
+    /// CLI so a captured device frame matches an emulated one.
+    #[must_use]
+    pub fn from_framebuffer(fb: &FrameBuffer) -> Self {
+        let (width, height) = fb.size();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(if fb.pixel(x, y) { 0u8 } else { 255u8 });
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     /// Encode as an 8-bit grayscale PNG (shared by snapshots and the web
     /// front-end).
     #[must_use]
     pub fn to_png(&self) -> Vec<u8> {
         snapshot::encode_png(self)
+    }
+
+    /// Write the frame as a PNG to `path`, creating parent directories. The one
+    /// screenshot path shared by snapshot files, the web front-end, and the
+    /// serial debug CLI, so every captured frame renders identically.
+    pub fn save_png(&self, path: &Path) -> std::io::Result<()> {
+        snapshot::write_png(self, path)
     }
 }
 
@@ -214,23 +242,12 @@ impl Emulator {
     }
 
     /// Save the current screen as a PNG (logical orientation, 1x scale).
-    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        snapshot::write_png(&self.gray_frame(), path)
+    pub fn save_png(&self, path: &Path) -> std::io::Result<()> {
+        self.gray_frame().save_png(path)
     }
 
     /// The screen as the reader sees it — for encoders and pixel diffing.
     pub fn gray_frame(&self) -> GrayFrame {
-        let (width, height) = self.fb.size();
-        let mut pixels = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                pixels.push(if self.fb.pixel(x, y) { 0u8 } else { 255u8 });
-            }
-        }
-        GrayFrame {
-            width,
-            height,
-            pixels,
-        }
+        GrayFrame::from_framebuffer(&self.fb)
     }
 }

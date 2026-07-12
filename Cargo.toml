@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/ferris-hal", "crates/ferris-core", "crates/ferris-emulator", "crates/ferris-debug"]
+members = [
+    "crates/ferris-hal",
+    "crates/ferris-input",
+    "crates/ferris-core",
+    "crates/ferris-emulator",
+    "crates/ferris-debug",
+]
 # The ESP32-C3 firmware lives in `firmware/` as its own workspace because it
 # builds for a different target (riscv32imc-unknown-none-elf) with its own
 # .cargo/config.toml. See firmware/README.md.
@@ -13,7 +19,9 @@ repository = "https://github.com/jeroenvervaeke/ferris-reader"
 
 [workspace.dependencies]
 ferris-hal = { path = "crates/ferris-hal" }
+ferris-input = { path = "crates/ferris-input" }
 ferris-core = { path = "crates/ferris-core" }
+ferris-emulator = { path = "crates/ferris-emulator" }
 embedded-graphics = "0.8"
 embassy-sync = "0.8"
 heapless = "0.9"

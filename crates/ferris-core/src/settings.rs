@@ -10,17 +10,7 @@
 
 use ferris_hal::{Button, InputEvent, Storage, StorageError, SETTINGS_MAX_BYTES};
 
-/// Directory on the storage medium holding every ferris state file
-/// (settings, recent books, later caches) — the role of CrossPoint's
-/// `.crosspoint/`. Living on the card means user state survives reflashing
-/// and travels with the card. Not dot-prefixed like CrossPoint's: a leading
-/// dot is an invalid FAT 8.3 short name and the device FAT layer
-/// (embedded-sdmmc) cannot create long-file-name entries, so the name must
-/// be 8.3-clean. The library browser hides it by name instead.
-pub const FERRIS_DIR: &str = "/ferris";
-
-/// Where the settings blob lives on storage.
-pub const SETTINGS_PATH: &str = "/ferris/settings.bin";
+use crate::state_paths::{FERRIS_DIR, SETTINGS_PATH};
 
 /// The four physical front-button positions, in hardware order. Used to
 /// index [`FrontButtonMap`] and to place button-sheet tabs.

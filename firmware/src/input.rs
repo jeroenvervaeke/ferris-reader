@@ -12,7 +12,7 @@
 //!
 //! This module owns only the hardware sampling (ADC bands, power GPIO);
 //! debounce and press/long-press discrimination live in
-//! `ferris_hal::InputTracker` so the gesture logic is host-tested. Emitted
+//! `ferris_input::InputTracker` so the gesture logic is host-tested. Emitted
 //! events go into the core's event channel.
 
 use crate::runner::EventChannel;
@@ -22,7 +22,8 @@ use esp_hal::gpio::Input;
 use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
 use esp_hal::Blocking;
 use esp_println::println;
-use ferris_hal::{Button, ButtonSet, InputTracker};
+use ferris_hal::Button;
+use ferris_input::{ButtonSet, InputTracker};
 
 /// One resistor-divider band: readings in `(floor, upper]` decode to
 /// `button`, where `floor` is the next band's `upper` (or `i32::MIN` for

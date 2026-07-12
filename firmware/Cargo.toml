@@ -11,6 +11,7 @@ license = "MIT"
 
 [dependencies]
 ferris-hal = { path = "../crates/ferris-hal" }
+ferris-input = { path = "../crates/ferris-input" }
 ferris-core = { path = "../crates/ferris-core" }
 
 # esp-hal and esp-rtos are release-paired; keep these pinned together

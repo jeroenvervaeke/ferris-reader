@@ -9,8 +9,7 @@
 
 use std::path::PathBuf;
 
-use ferris_core::recents::RECENT_PATH;
-use ferris_core::settings::SETTINGS_PATH;
+use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 

@@ -40,9 +40,12 @@ pub mod progress;
 pub mod recents;
 pub mod render;
 pub mod settings;
+pub mod state_paths;
+pub mod typography;
 
 mod activities;
 mod book;
+mod refresh;
 mod ui;
 
 /// The document model the reader pages over — the content IR, the [`doc::Document`]

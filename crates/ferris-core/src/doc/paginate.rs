@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{Block, Document, ImageRef, Position};
-use crate::render::{text_width, Font, Weight};
+use crate::typography::{text_width, Font, Weight};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
@@ -61,7 +61,7 @@ pub struct Pager {
     /// One-block read scratch, reused.
     scratch: Vec<u8>,
     /// The current page's laid-out components, reused every page.
-    items: heapless::Vec<Placed, MAX_ITEMS>,
+    items: Items,
 
     /// Start of the current page.
     position: Position,
@@ -80,6 +80,17 @@ enum Placed {
     Line { start: u32, len: u32, font: Font },
     Image(ImageRef),
     Rule,
+}
+
+/// The current page's laid-out components, reused every page.
+type Items = heapless::Vec<Placed, MAX_ITEMS>;
+
+/// Outcome of placing one block (or spacer) onto the page: either it fit and
+/// streaming continues, or the budget is full and the next page begins at the
+/// returned position (mid-block for a partially-placed text run).
+enum Placement {
+    Placed,
+    Full(Position),
 }
 
 /// Read granularity for one block, and the page-buffer ceiling.
@@ -202,9 +213,11 @@ impl Pager {
         true
     }
 
-    /// Lay out the page starting at `from`: stream blocks into `page`, pack their
-    /// components against the height budget, and record where the next page
-    /// begins. Allocates nothing (the page buffer and item list are reused).
+    /// Lay out the page starting at `from`: stream blocks in, delegate each to a
+    /// `place_*` helper against the height budget, and record where the next page
+    /// begins. The helpers do the packing; this loop only streams and stops on
+    /// the first [`Placement::Full`]. Allocates nothing (the page buffer and item
+    /// list are reused).
     fn layout(&mut self, storage: &mut dyn Storage, from: Position) {
         self.position = from;
         self.page.clear();
@@ -242,106 +255,164 @@ impl Pager {
                 self.next = None; // end of document
                 return;
             };
+            // Copied out so the borrow of `read` (and thus `scratch`) can end
+            // before the next iteration reads the following block.
+            let next = read.next;
+            let ends_paragraph = read.ends_paragraph;
 
             // A blank spacer separating this block from the previous paragraph.
-            // If it does not fit, the page ends before this block.
             if leading_blank {
-                if !pack.fits(Font::Body.line_advance()) {
-                    self.next = Some(Position {
-                        block: at,
-                        within: within as u32,
-                    });
+                if let Placement::Full(pos) = place_spacer(
+                    &mut pack,
+                    &mut self.items,
+                    self.page.len() as u32,
+                    at,
+                    within,
+                ) {
+                    self.next = Some(pos);
                     return;
                 }
-                let base = self.page.len() as u32;
-                let _ = self.items.push(Placed::Line {
-                    start: base,
-                    len: 0,
-                    font: Font::Body,
-                });
-                pack.advance(Font::Body.line_advance());
             }
 
-            match &read.block {
-                block if block.text().is_some() => {
-                    let font = block_font(block);
-                    let base = self.page.len();
-                    // Copy every run's text into the page buffer (normalising
-                    // tabs / stray CRs to spaces, byte-for-byte so offsets — and
-                    // thus `within` — are preserved), then wrap from `within`.
-                    if let Some(text) = block.text() {
-                        for run in &text.runs {
-                            for &b in run.text.as_bytes() {
-                                self.page
-                                    .push(if b == b'\t' || b == b'\r' { b' ' } else { b });
-                            }
-                        }
-                    }
-                    let block_len = self.page.len() - base;
-                    // `page` is filtered UTF-8 and `within` is a line boundary,
-                    // so this slice is valid.
-                    let tail = core::str::from_utf8(&self.page[base + within..]).unwrap_or("");
-
-                    let adv = font.line_advance();
-                    let mut pos = 0;
-                    while pos < tail.len() {
-                        if !pack.fits(adv) || self.items.is_full() {
-                            self.next = Some(Position {
-                                block: at,
-                                within: (within + pos) as u32,
-                            });
-                            return;
-                        }
-                        let (visible, consumed) =
-                            measure_line(&tail[pos..], self.content_width, font);
-                        let _ = self.items.push(Placed::Line {
-                            start: (base + within + pos) as u32,
-                            len: visible as u32,
-                            font,
-                        });
-                        pack.advance(adv);
-                        pos += consumed;
-                    }
-                    debug_assert_eq!(within + pos, block_len, "whole block consumed");
-                }
-                Block::Image(image) => {
-                    let h = crate::layout::scaled_image_height(
-                        image.width as u32,
-                        image.height as u32,
-                        self.content_width,
-                    );
-                    if !pack.fits(h) {
-                        self.next = Some(Position {
-                            block: at,
-                            within: 0,
-                        });
-                        return;
-                    }
-                    let _ = self.items.push(Placed::Image(*image));
-                    pack.advance(h);
-                }
-                Block::Rule => {
-                    if !pack.fits(RULE_HEIGHT) {
-                        self.next = Some(Position {
-                            block: at,
-                            within: 0,
-                        });
-                        return;
-                    }
-                    let _ = self.items.push(Placed::Rule);
-                    pack.advance(RULE_HEIGHT);
-                }
+            let placement = match &read.block {
                 // `text().is_some()` covers every text-bearing variant; the arms
-                // above cover the rest. Unreachable, kept total.
-                _ => {}
+                // below cover the rest. The final arm is unreachable, kept total.
+                block if block.text().is_some() => place_text(
+                    &mut pack,
+                    &mut self.page,
+                    &mut self.items,
+                    block,
+                    self.content_width,
+                    at,
+                    within,
+                ),
+                Block::Image(image) => {
+                    place_image(&mut pack, &mut self.items, *image, self.content_width, at)
+                }
+                Block::Rule => place_rule(&mut pack, &mut self.items, at),
+                _ => Placement::Placed,
+            };
+            if let Placement::Full(pos) = placement {
+                self.next = Some(pos);
+                return;
             }
 
             // Whole block laid out: on to the next.
-            at = read.next;
+            at = next;
             within = 0;
-            leading_blank = read.ends_paragraph;
+            leading_blank = ends_paragraph;
         }
     }
+}
+
+/// Place the blank spacer that separates a block from the previous paragraph.
+/// `Full` (the page ends before this block) if it does not fit; the spacer is a
+/// zero-length [`Placed::Line`] at the current page-buffer end.
+fn place_spacer(
+    pack: &mut Packer,
+    items: &mut Items,
+    page_len: u32,
+    at: u64,
+    within: usize,
+) -> Placement {
+    let adv = Font::Body.line_advance();
+    if !pack.fits(adv) {
+        return Placement::Full(Position {
+            block: at,
+            within: within as u32,
+        });
+    }
+    let _ = items.push(Placed::Line {
+        start: page_len,
+        len: 0,
+        font: Font::Body,
+    });
+    pack.advance(adv);
+    Placement::Placed
+}
+
+/// Copy a text block's runs into `page` (normalising tabs / stray CRs to spaces,
+/// byte-for-byte so offsets — and thus `within` — are preserved) and wrap it
+/// from `within` into budget-limited display lines. `Full` at the first line
+/// that would overflow (the next page resumes mid-block at that byte offset).
+fn place_text(
+    pack: &mut Packer,
+    page: &mut Vec<u8>,
+    items: &mut Items,
+    block: &Block<'_>,
+    content_width: u32,
+    at: u64,
+    within: usize,
+) -> Placement {
+    let font = block_font(block);
+    let base = page.len();
+    if let Some(text) = block.text() {
+        for run in &text.runs {
+            for &b in run.text.as_bytes() {
+                page.push(if b == b'\t' || b == b'\r' { b' ' } else { b });
+            }
+        }
+    }
+    let block_len = page.len() - base;
+    // `page` is filtered UTF-8 and `within` is a line boundary, so this is valid.
+    let tail = core::str::from_utf8(&page[base + within..]).unwrap_or("");
+
+    let adv = font.line_advance();
+    let mut pos = 0;
+    while pos < tail.len() {
+        if !pack.fits(adv) || items.is_full() {
+            return Placement::Full(Position {
+                block: at,
+                within: (within + pos) as u32,
+            });
+        }
+        let (visible, consumed) = measure_line(&tail[pos..], content_width, font);
+        let _ = items.push(Placed::Line {
+            start: (base + within + pos) as u32,
+            len: visible as u32,
+            font,
+        });
+        pack.advance(adv);
+        pos += consumed;
+    }
+    debug_assert_eq!(within + pos, block_len, "whole block consumed");
+    Placement::Placed
+}
+
+/// Place a whole image, laid out scaled-to-width. `Full` if it does not fit
+/// (the next page starts at this block).
+fn place_image(
+    pack: &mut Packer,
+    items: &mut Items,
+    image: ImageRef,
+    content_width: u32,
+    at: u64,
+) -> Placement {
+    let h =
+        crate::layout::scaled_image_height(image.width as u32, image.height as u32, content_width);
+    if !pack.fits(h) {
+        return Placement::Full(Position {
+            block: at,
+            within: 0,
+        });
+    }
+    let _ = items.push(Placed::Image(image));
+    pack.advance(h);
+    Placement::Placed
+}
+
+/// Place a horizontal rule. `Full` if it does not fit (the next page starts at
+/// this block).
+fn place_rule(pack: &mut Packer, items: &mut Items, at: u64) -> Placement {
+    if !pack.fits(RULE_HEIGHT) {
+        return Placement::Full(Position {
+            block: at,
+            within: 0,
+        });
+    }
+    let _ = items.push(Placed::Rule);
+    pack.advance(RULE_HEIGHT);
+    Placement::Placed
 }
 
 /// The running height cursor for one page: how much vertical space is used and

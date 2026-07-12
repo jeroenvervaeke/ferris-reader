@@ -13,11 +13,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
-use crate::settings::FERRIS_DIR;
-
-/// Where the recent-books list lives on storage (see
-/// [`FERRIS_DIR`](crate::settings::FERRIS_DIR) for why not dot-prefixed).
-pub const RECENT_PATH: &str = "/ferris/recent.txt";
+use crate::state_paths::{FERRIS_DIR, RECENT_PATH};
 
 /// List bound, same as CrossPoint's `MAX_RECENT_BOOKS`.
 pub const MAX_RECENT_BOOKS: usize = 10;

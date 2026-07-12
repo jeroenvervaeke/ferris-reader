@@ -23,9 +23,11 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::DeviceModel;
+use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
+use u8g2_fonts::FontRenderer;
 
 use crate::framebuffer::FrameBuffer;
-use crate::ui::text;
+use crate::typography::{font_renderer, Align, Font, Weight};
 
 /// Logical screen size in pixels. A named pair so width and height can't be
 /// silently swapped the way a bare `(u32, u32)` invites at a call site.
@@ -43,56 +45,6 @@ pub struct Dimensions {
 pub struct RenderCtx {
     pub model: DeviceModel,
     pub dimensions: Dimensions,
-}
-
-/// Font role, named as data so an element can carry one without holding a
-/// `FontRenderer`. Mirrors the roles in [`crate::ui::text`]; `Mono` is the
-/// compact built-in `FONT_10X20` the home menu uses. Each role has a bold
-/// weight (carried on [`Element::Text`]), used for headings and bold inline
-/// runs; `Mono` has no bold face and renders regular either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Font {
-    Title,
-    /// Section headings; a bold mid-size face (see [`crate::doc::Block::Heading`]).
-    Heading,
-    Body,
-    Medium,
-    Small,
-    Mono,
-}
-
-impl Font {
-    /// Vertical line advance for this role, in logical pixels — the height one
-    /// line of this font occupies when [`crate::layout`] stacks it. A
-    /// calibration knob against the real panel, not a derived value.
-    #[must_use]
-    pub fn line_advance(self) -> u32 {
-        match self {
-            Font::Title => 40,
-            Font::Heading => 30,
-            Font::Body => 28,
-            Font::Medium => 24,
-            Font::Small => 20,
-            Font::Mono => 24,
-        }
-    }
-}
-
-/// Text weight. A separate axis from [`Font`] so bold applies to any role
-/// (bold body, bold heading) without multiplying the role enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Weight {
-    #[default]
-    Regular,
-    Bold,
-}
-
-/// Horizontal alignment of text about its anchor `x`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    Center,
-    Right,
 }
 
 /// One element of a screen layout, positioned in logical (rotation-aware)
@@ -208,38 +160,6 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
     }
 }
 
-/// Horizontal advance of `s` in the given role/weight, in pixels — the single
-/// measurer both [`crate::layout`] and text truncation call, so measurement and
-/// painting always agree on width.
-#[must_use]
-pub fn text_width(font: Font, weight: Weight, s: &str) -> u32 {
-    if font == Font::Mono {
-        // FONT_10X20: a fixed 10px advance per character.
-        return s.chars().count() as u32 * 10;
-    }
-    text::width(&font_renderer(font, weight), s)
-}
-
-/// The u8g2 renderer for a role/weight pair — the one place role maps to a
-/// concrete face, shared by measuring and drawing. `Mono` has no u8g2 face and
-/// must be handled by the caller.
-fn font_renderer(font: Font, weight: Weight) -> u8g2_fonts::FontRenderer {
-    let bold = weight == Weight::Bold;
-    match font {
-        Font::Title if bold => text::title_bold_font(),
-        Font::Title => text::title_font(),
-        // Headings are already a bold face; bold weight leaves them as-is.
-        Font::Heading => text::heading_font(),
-        Font::Body if bold => text::body_bold_font(),
-        Font::Body => text::body_font(),
-        Font::Medium if bold => text::medium_bold_font(),
-        Font::Medium => text::medium_font(),
-        Font::Small if bold => text::small_bold_font(),
-        Font::Small => text::small_font(),
-        Font::Mono => unreachable!("Mono has no u8g2 face; caller handles it"),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     fb: &mut FrameBuffer,
@@ -258,9 +178,9 @@ fn draw_text(
     }
     let renderer = font_renderer(font, weight);
     match align {
-        Align::Left => text::draw_left(&renderer, text, x, y, color, fb),
-        Align::Center => text::draw_centered(&renderer, text, x, y, color, fb),
-        Align::Right => text::draw_right(&renderer, text, x, y, color, fb),
+        Align::Left => draw_left(&renderer, text, x, y, color, fb),
+        Align::Center => draw_centered(&renderer, text, x, y, color, fb),
+        Align::Right => draw_right(&renderer, text, x, y, color, fb),
     }
 }
 
@@ -270,6 +190,66 @@ fn mono_align(align: Align) -> Alignment {
         Align::Center => Alignment::Center,
         Align::Right => Alignment::Right,
     }
+}
+
+/// Draw left-aligned text with its vertical center at `y`.
+fn draw_left(
+    font: &FontRenderer,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: BinaryColor,
+    fb: &mut FrameBuffer,
+) {
+    let _ = font.render_aligned(
+        text,
+        Point::new(x, y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(color),
+        fb,
+    );
+}
+
+/// Draw right-aligned text (ending at `x`) with its vertical center at `y`.
+fn draw_right(
+    font: &FontRenderer,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: BinaryColor,
+    fb: &mut FrameBuffer,
+) {
+    let _ = font.render_aligned(
+        text,
+        Point::new(x, y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Right,
+        FontColor::Transparent(color),
+        fb,
+    );
+}
+
+/// Draw horizontally centered text with its vertical center at `y`.
+fn draw_centered(
+    font: &FontRenderer,
+    text: &str,
+    center_x: i32,
+    y: i32,
+    color: BinaryColor,
+    fb: &mut FrameBuffer,
+) {
+    // Rendering is infallible on our framebuffer (Error = Infallible); the only
+    // failure is a glyph missing from the font, which we ignore like the
+    // embedded-graphics draw calls elsewhere.
+    let _ = font.render_aligned(
+        text,
+        Point::new(center_x, y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Center,
+        FontColor::Transparent(color),
+        fb,
+    );
 }
 
 #[cfg(test)]
@@ -349,17 +329,5 @@ mod tests {
             "bottom-right corner of the border is inked"
         );
         assert!(!fb.pixel(20, 15), "the placeholder interior stays white");
-    }
-
-    #[test]
-    fn text_width_scales_with_length_and_weight() {
-        assert!(
-            text_width(Font::Body, Weight::Regular, "iii")
-                < text_width(Font::Body, Weight::Regular, "iiiii")
-        );
-        // Mono is a fixed 10px advance per character.
-        assert_eq!(text_width(Font::Mono, Weight::Regular, "abcd"), 40);
-        // A non-empty string measures wider than the empty string in every role.
-        assert!(text_width(Font::Title, Weight::Bold, "X") > 0);
     }
 }

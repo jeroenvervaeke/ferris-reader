@@ -95,8 +95,8 @@ name = "ferris-debug"
 version = "0.1.0"
 dependencies = [
  "ferris-core",
+ "ferris-emulator",
  "ferris-hal",
- "png",
 ]
 
 [[package]]
@@ -111,6 +111,13 @@ dependencies = [
 [[package]]
 name = "ferris-hal"
 version = "0.1.0"
+
+[[package]]
+name = "ferris-input"
+version = "0.1.0"
+dependencies = [
+ "ferris-hal",
+]
 
 [[package]]
 name = "flate2"

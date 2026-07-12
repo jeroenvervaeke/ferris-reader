@@ -22,12 +22,9 @@ use alloc::string::{String, ToString};
 
 use ferris_hal::{Storage, StorageError};
 
-use crate::settings::FERRIS_DIR;
+use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
 pub use epub::EpubError;
-
-/// Directory holding decoded book-text caches.
-pub const CACHE_DIR: &str = "/ferris/cache";
 
 /// Ensure a plain-text cache exists for the EPUB at `epub_path`, returning the
 /// cache file's path for the text reader to open. The cache is built on first
@@ -50,13 +47,7 @@ pub fn open_epub_as_text(epub_path: &str, storage: &mut dyn Storage) -> Result<S
 
 /// Decode the EPUB to a spine-ordered plain-text `cache`, in two passes so the
 /// whole book never sits in RAM *and* the source is read in one forward pass:
-///
-/// 1. Decode sections in on-disk order ([`epub::Epub::file_order`]) into a
-///    scratch file, recording each spine section's byte extent. Reading forward
-///    keeps the device's SD seeks cheap — a scattered spine would otherwise
-///    cost an O(offset) FAT walk per section, minutes on a big book.
-/// 2. Concatenate the sections in spine (reading) order into the cache, reading
-///    each extent back out of the small scratch file.
+/// [`decode_sections_to_scratch`] then [`concatenate_spine_order`].
 fn build_cache(
     epub_path: &str,
     key: &str,
@@ -68,6 +59,24 @@ fn build_cache(
     storage.create_dir(CACHE_DIR)?;
 
     let scratch = cache_file(key, "tmp");
+    let extents = decode_sections_to_scratch(&epub, &scratch, storage)?;
+    concatenate_spine_order(&extents, &scratch, cache, storage)?;
+    // ponytail: the scratch `<key>.tmp` is left on the card — hidden from the
+    // library and overwritten on any rebuild. Add a Storage::delete if the
+    // few-hundred-KB-per-book clutter ever matters.
+    Ok(())
+}
+
+/// Pass 1: decode every spine section in on-disk order
+/// ([`epub::Epub::file_order`]) into the `scratch` file, returning each spine
+/// section's `(start, len)` byte extent within it. Reading forward keeps the
+/// device's SD seeks cheap — a scattered spine would otherwise cost an
+/// O(offset) FAT walk per section, minutes on a big book.
+fn decode_sections_to_scratch(
+    epub: &epub::Epub,
+    scratch: &str,
+    storage: &mut dyn Storage,
+) -> Result<alloc::vec::Vec<(u64, u64)>, EpubError> {
     let count = epub.section_count();
     // (start, len) of each spine section within the scratch file. Fallibly
     // allocated (with everything below) so an oversized book becomes a notice,
@@ -78,11 +87,11 @@ fn build_cache(
         .map_err(|_| EpubError::OutOfMemory)?;
     extents.resize(count, (0u64, 0u64));
 
-    // Pass 1 — decode in file order into the scratch file. Reserve `text` up
-    // front to its bounded peak (a flush happens at `FLUSH_BYTES` and a single
-    // pump adds at most one output block), so the streaming stripper's appends
-    // never reallocate — hence never panic — mid-decode.
-    let mut scratch_writer = CacheWriter::new(&scratch);
+    // Reserve `text` up front to its bounded peak (a flush happens at
+    // `FLUSH_BYTES` and a single pump adds at most one output block), so the
+    // streaming stripper's appends never reallocate — hence never panic —
+    // mid-decode.
+    let mut scratch_writer = CacheWriter::new(scratch);
     let mut text = String::new();
     text.try_reserve(TEXT_CAPACITY)
         .map_err(|_| EpubError::OutOfMemory)?;
@@ -107,19 +116,29 @@ fn build_cache(
         extents[idx] = (start, pos - start);
     }
     scratch_writer.finish(storage)?;
+    Ok(extents)
+}
 
-    // Pass 2 — concatenate in spine order into the cache.
+/// Pass 2: concatenate the decoded sections in spine (reading) order into
+/// `cache`, reading each `extents` entry back out of the small `scratch` file,
+/// with a blank line between sections so chapters don't run together.
+fn concatenate_spine_order(
+    extents: &[(u64, u64)],
+    scratch: &str,
+    cache: &str,
+    storage: &mut dyn Storage,
+) -> Result<(), EpubError> {
     let mut cache_writer = CacheWriter::new(cache);
     let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     buf.try_reserve_exact(FLUSH_BYTES)
         .map_err(|_| EpubError::OutOfMemory)?;
     buf.resize(FLUSH_BYTES, 0);
-    for &(start, len) in &extents {
+    for &(start, len) in extents {
         let mut off = start;
         let mut left = len;
         while left > 0 {
             let want = left.min(buf.len() as u64) as usize;
-            let read = storage.read_at(&scratch, off, &mut buf[..want])?;
+            let read = storage.read_at(scratch, off, &mut buf[..want])?;
             if read == 0 {
                 break; // scratch truncated unexpectedly; stop this section
             }
@@ -131,9 +150,6 @@ fn build_cache(
         cache_writer.write("\n\n", storage)?;
     }
     cache_writer.finish(storage)?;
-    // ponytail: the scratch `<key>.tmp` is left on the card — hidden from the
-    // library and overwritten on any rebuild. Add a Storage::delete if the
-    // few-hundred-KB-per-book clutter ever matters.
     Ok(())
 }
 
