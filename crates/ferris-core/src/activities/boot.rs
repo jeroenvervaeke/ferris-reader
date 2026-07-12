@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::vec;
 
-use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
+use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::Widget;
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font};
@@ -23,6 +23,11 @@ impl Activity for BootActivity {
         match event {
             // First tick or any key skips straight to Home.
             Event::Tick | Event::Input(_) => Outcome::Replace(ActivityKind::Home),
+            // The app intercepts battery samples before any activity, so this
+            // is unreachable in practice — but a background poll must never
+            // dismiss the splash, so it stays put rather than falling through
+            // to the wake-and-go-home arm above.
+            Event::Battery(_) => Outcome::Stay(RenderRequest::None),
         }
     }
 

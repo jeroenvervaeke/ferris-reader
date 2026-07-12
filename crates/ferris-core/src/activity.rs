@@ -7,7 +7,9 @@
 
 use alloc::string::String;
 
-use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
+use ferris_hal::{
+    BatteryReading, DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage,
+};
 
 use crate::layout::Widget;
 use crate::render::RenderCtx;
@@ -34,7 +36,10 @@ impl Ctx<'_> {
     }
 }
 
-/// Events delivered to the active activity.
+/// Events the shell delivers to the app. Most flow on to the active activity
+/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`] is ambient device
+/// state the app stores and the chrome reads, so it stops at [`crate::App`]
+/// and never reaches an activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Input(InputEvent),
@@ -42,6 +47,10 @@ pub enum Event {
     /// decides *when* ticks happen; activities only decide what they mean.
     /// This keeps time out of the core so tests stay deterministic.
     Tick,
+    /// Latest fuel-gauge sample, polled by the shell (firmware BQ27220 task /
+    /// emulator). The app stores it for the battery indicator; it does not
+    /// repaint on its own (see [`crate::App::set_battery`]).
+    Battery(BatteryReading),
 }
 
 impl From<InputEvent> for Event {

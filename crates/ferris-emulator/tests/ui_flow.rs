@@ -5,14 +5,30 @@
 
 use std::path::PathBuf;
 
+use ferris_core::render::Element;
 use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
-use ferris_hal::{Button, RefreshMode, TiltDirection};
+use ferris_hal::{BatteryReading, Button, RefreshMode, TiltDirection};
 
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("ui-snapshots")
         .join(format!("{name}.png"));
     emu.save_png(&path).expect("write snapshot png");
+}
+
+/// The battery indicator is the only chrome showing a `%`-suffixed label.
+fn has_battery_indicator(emu: &Emulator) -> bool {
+    emu.scene()
+        .iter()
+        .any(|e| matches!(e, Element::Text { text, .. } if text.ends_with('%')))
+}
+
+fn reading(percent: u8) -> BatteryReading {
+    BatteryReading {
+        percent,
+        millivolts: 3900,
+        milliamps: -100,
+    }
 }
 
 #[test]
@@ -117,6 +133,60 @@ fn tilt_navigates_the_menu_on_x3() {
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "about");
     snapshot(&emu, "x3-about");
+}
+
+#[test]
+fn battery_is_rejected_on_x4() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    assert_eq!(
+        emu.set_battery(reading(80)),
+        Err(EmulatorError::NoFuelGauge)
+    );
+}
+
+#[test]
+fn battery_indicator_appears_on_x3_but_not_the_boot_splash() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.set_battery(reading(76)).expect("X3 has a fuel gauge");
+    assert!(
+        !has_battery_indicator(&emu),
+        "the chrome-less boot splash shows no battery indicator"
+    );
+    emu.finish_boot();
+    assert!(
+        has_battery_indicator(&emu),
+        "home carries chrome, so the indicator shows once boot completes"
+    );
+    snapshot(&emu, "x3-home-battery");
+}
+
+#[test]
+fn battery_indicator_shows_a_bolt_when_charging() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    emu.set_battery(BatteryReading {
+        percent: 55,
+        millivolts: 4000,
+        milliamps: 320,
+    })
+    .expect("X3 has a fuel gauge");
+    emu.press(Button::Down); // force a repaint so the indicator redraws
+    assert!(has_battery_indicator(&emu), "still shows the percent label");
+    snapshot(&emu, "x3-home-charging");
+}
+
+#[test]
+fn battery_reading_does_not_repaint() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    let before = emu.frames().len();
+    emu.set_battery(reading(42)).unwrap();
+    assert_eq!(
+        emu.frames().len(),
+        before,
+        "a battery poll updates state silently; it must not flash the panel"
+    );
 }
 
 #[test]

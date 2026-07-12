@@ -174,6 +174,7 @@ impl<'a> Widget<'a> {
                 y: rect.y,
                 w: rect.w,
                 h: *weight,
+                color: BinaryColor::On,
             }),
             Widget::Image { id, w, h } => {
                 let draw_w = (*w).min(rect.w);
@@ -474,6 +475,7 @@ mod tests {
             y: 2,
             w: 3,
             h: 4,
+            color: BinaryColor::On,
         }]);
         let mut out = Vec::new();
         w.layout(Rect::new(0, 0, 10, 10), &mut out);
