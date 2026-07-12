@@ -5,13 +5,14 @@
 //! absent until a second theme exists.
 //!
 //! - [`METRICS`] — every shared dimension.
-//! - [`text`] — font roles (title/body/medium/small) + aligned drawing.
 //! - [`widgets`] — header, list row, footer hint, button-sheet.
+//!
+//! Font roles and text drawing live in [`crate::typography`] (the measurement
+//! vocabulary) and [`crate::render`] (the painter), not here.
 //!
 //! Rule: activities never hardcode a dimension that appears here, and new
 //! shared dimensions land here, not inline.
 
-pub mod text;
 pub mod widgets;
 
 /// Every shared layout dimension, in logical (portrait) pixels.

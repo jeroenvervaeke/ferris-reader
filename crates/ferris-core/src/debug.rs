@@ -294,7 +294,7 @@ mod tests {
 
     use embedded_graphics::pixelcolor::BinaryColor;
 
-    use crate::render::{Align, Font, Weight};
+    use crate::typography::{Align, Font, Weight};
 
     #[test]
     fn parses_press_for_each_button() {

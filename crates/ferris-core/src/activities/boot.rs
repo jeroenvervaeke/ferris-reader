@@ -6,7 +6,8 @@ use alloc::vec;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
 use crate::layout::Widget;
-use crate::render::{Align, Font, RenderCtx};
+use crate::render::RenderCtx;
+use crate::typography::{Align, Font};
 use crate::ui::widgets;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 

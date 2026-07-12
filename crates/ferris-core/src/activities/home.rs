@@ -10,7 +10,8 @@ use ferris_hal::{Button, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::{MainAlign, Widget};
-use crate::render::{Align, Font, RenderCtx};
+use crate::render::RenderCtx;
+use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
 use crate::FIRMWARE_NAME;
 

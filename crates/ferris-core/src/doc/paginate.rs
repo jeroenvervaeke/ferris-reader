@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{Block, Document, ImageRef, Position};
-use crate::render::{text_width, Font, Weight};
+use crate::typography::{text_width, Font, Weight};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it

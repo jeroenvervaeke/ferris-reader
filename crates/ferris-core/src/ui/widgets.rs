@@ -19,7 +19,8 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
 use crate::layout::{MainAlign, Widget};
-use crate::render::{text_width, Align, Dimensions, Element, Font, Weight};
+use crate::render::{Dimensions, Element};
+use crate::typography::{text_width, Align, Font, Weight};
 use crate::ui::METRICS;
 
 /// The standard list-screen frame: a left-aligned header (title + rule) over a

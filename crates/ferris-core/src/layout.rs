@@ -30,7 +30,8 @@ use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
 
-use crate::render::{Align, Element, Font, Weight};
+use crate::render::Element;
+use crate::typography::{Align, Font, Weight};
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
 /// into. `x`/`y` are signed so an inset can legally reach past a parent edge

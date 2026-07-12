@@ -21,7 +21,8 @@ use crate::doc::paginate::{PageItem, Pager};
 use crate::doc::text::TextDocument;
 use crate::layout::{MainAlign, Widget};
 use crate::progress::Progress;
-use crate::render::{Align, Font, RenderCtx};
+use crate::render::RenderCtx;
+use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
 
 /// Height of the title strip (the centered book name plus the gap under it),
