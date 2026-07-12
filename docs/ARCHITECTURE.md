@@ -164,9 +164,23 @@ scope, not a checklist to replicate one-to-one.
    from both the Library and Recent Books; `.md` is browsable but still shows a
    "coming soon" notice. The decode allocates fallibly (see the memory note
    below), so an oversized book declines with a notice rather than OOM-panics.
-   EPUB support is text-only — no images, styling, tables, or navigation;
+
+   The reader is **layered** so it can grow past plain text (`ferris-core::doc`):
+   a **content IR** — a borrowed stream of styled `Block`s (`Paragraph` today,
+   with `Heading`/`ListItem`/`Quote`/`Image`/`Rule` reserved) of `Run`s whose
+   text is a `&str` into the read buffer, never an owned `String`; a `Document`
+   trait each format implements (`TextDocument` now, an EPUB adapter later); and
+   a format-agnostic `Pager` that streams blocks into one reused page buffer and
+   wraps them into fixed-capacity line spans — so a page turn allocates nothing
+   and the drawn line text borrows the buffer. The reader activity is just the
+   controller (input → page moves, resume, draw); adding images or inline
+   styling enriches the IR + paginator, not the activity. A book position is a
+   resumable `(block, within)` cursor persisted in `progress.txt`.
+
+   EPUB support is still text-only — no images, styling, tables, or navigation;
    [`epub-support.md`](epub-support.md) is the full supported/unsupported
-   feature matrix. Remaining: markdown styling and per-chapter page breaks.
+   feature matrix. Remaining: styled runs and images (which the IR is now shaped
+   for), markdown styling, and per-chapter page breaks.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
