@@ -1,7 +1,8 @@
 //! Reader flows, driven through the real application core: opening a book from
 //! the library, paging forward and back, resuming at the saved place across a
-//! "reboot", the end-of-book state, empty books, EPUB (decoded to text and
-//! paged like a `.txt`) and the Markdown notice — plus X3 tilt paging.
+//! "reboot", the end-of-book state, empty books, EPUB (decoded incrementally in
+//! the background to a block cache) and the Markdown notice — plus X3 tilt
+//! paging.
 //!
 //! Pages are compared by their rendered pixels (`gray_frame`): the reader has
 //! no state accessor, so "the page changed" / "we came back to the same page"
@@ -324,7 +325,15 @@ fn opens_an_epub_and_pages_its_decoded_text() {
         ]),
     );
     let mut emu = open_book(store.clone());
-    assert!(emu.ink_coverage() > 0.0, "an epub must render decoded text");
+    // The first section renders immediately — before the whole book is decoded.
+    assert!(
+        emu.ink_coverage() > 0.0,
+        "an epub must render its first section"
+    );
+    assert!(
+        emu.has_background_work(),
+        "the second section is still decoding in the background"
+    );
     snapshot(&emu, "x4-reader-epub-page0");
 
     let page0 = frame(&emu);
@@ -336,6 +345,10 @@ fn opens_an_epub_and_pages_its_decoded_text() {
     );
     snapshot(&emu, "x4-reader-epub-page1");
 
+    // Let the background decode finish; the whole book is then paged.
+    emu.run_background_to_idle();
+    assert!(!emu.has_background_work(), "background decode completes");
+
     // A renderable epub persists its reading position, like a .txt.
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "library");
@@ -343,6 +356,46 @@ fn opens_an_epub_and_pages_its_decoded_text() {
         store.file(PROGRESS_PATH).is_some(),
         "an epub must persist its reading position"
     );
+}
+
+#[test]
+fn resumes_background_decode_across_a_reboot() {
+    let store = MemoryStorage::new();
+    // Several sections, so decoding is meaningfully incremental.
+    let body = "Body sentence for this chapter. ".repeat(40);
+    let chapters: Vec<(String, String)> = (0..5)
+        .map(|i| {
+            (
+                format!("Ch{i}"),
+                format!("<h1>Chapter {i}</h1><p>{body}</p>"),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = chapters
+        .iter()
+        .map(|(t, b)| (t.as_str(), b.as_str()))
+        .collect();
+    store.seed("/book.epub", &epub_bytes(&refs));
+
+    // Open (decodes section 0), advance the background decode a little, then
+    // close the book — which stops decoding.
+    let mut emu = open_book(store.clone());
+    assert!(emu.has_background_work(), "sections remain after the first");
+    emu.step_background();
+    emu.step_background();
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library");
+
+    // Reopen the same book: it resumes decoding the remaining sections (the core
+    // guarantees it does not re-decode the ones already cached) and finishes.
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    assert!(
+        emu.has_background_work(),
+        "resumes with sections still to decode"
+    );
+    emu.run_background_to_idle();
+    assert!(!emu.has_background_work(), "resume completes the decode");
 }
 
 #[test]
