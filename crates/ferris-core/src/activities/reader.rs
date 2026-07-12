@@ -68,9 +68,16 @@ impl ReaderActivity {
     /// the wrap geometry for the session. An EPUB is decoded to a structured
     /// block cache here (once); the reader then pages that cache through a
     /// [`StructuredDocument`], a `.txt` through a [`TextDocument`].
-    pub fn open(path: String, model: DeviceModel, storage: &mut dyn Storage) -> Self {
+    /// `disable_cache` (the debug setting) forces the EPUB to re-decode instead
+    /// of reusing its cache.
+    pub fn open(
+        path: String,
+        model: DeviceModel,
+        disable_cache: bool,
+        storage: &mut dyn Storage,
+    ) -> Self {
         let title = display_name(&path).to_string();
-        let (content, notice) = resolve_content(&path, storage);
+        let (content, notice) = resolve_content(&path, disable_cache, storage);
         let pager = content.map(|content| {
             let (content_width, page_height) = geometry(model);
             let doc: Box<dyn Document + Send> = match content {
@@ -266,16 +273,18 @@ enum Content {
 /// Decide where a book's readable content lives and whether it can be rendered.
 /// Returns the content to page through (`None` when it can't be shown) and, in
 /// that case, a notice to display instead. An EPUB is decoded to its block cache
-/// here (built on first open); a decode failure degrades to a notice rather than
-/// an error screen, and saves no reading position.
+/// here (built on first open, or every open when `disable_cache` is set); a
+/// decode failure degrades to a notice rather than an error screen, and saves no
+/// reading position.
 fn resolve_content(
     path: &str,
+    disable_cache: bool,
     storage: &mut dyn Storage,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
-        Format::Epub => match crate::book::open_epub(path, storage) {
+        Format::Epub => match crate::book::open_epub(path, storage, disable_cache) {
             Ok(cache) => (Some(Content::Structured(cache)), None),
             // A decode that ran out of heap gets its own message; everything
             // else (bad zip, malformed EPUB) is one generic notice.

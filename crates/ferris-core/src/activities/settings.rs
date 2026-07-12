@@ -25,15 +25,21 @@ use crate::ui::{widgets, METRICS};
 enum Item {
     FrontButtons,
     RefreshFrequency,
+    DisableCache,
 }
 
 impl Item {
-    const ALL: [Item; 2] = [Item::FrontButtons, Item::RefreshFrequency];
+    const ALL: [Item; 3] = [
+        Item::FrontButtons,
+        Item::RefreshFrequency,
+        Item::DisableCache,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Item::FrontButtons => "Front buttons",
             Item::RefreshFrequency => "Full refresh",
+            Item::DisableCache => "Disable cache",
         }
     }
 }
@@ -87,6 +93,13 @@ impl SettingsActivity {
             Item::RefreshFrequency => {
                 let _ = write!(value, "{}", self.settings.refresh_frequency.label());
             }
+            Item::DisableCache => {
+                let _ = value.push_str(if self.settings.disable_cache {
+                    "On"
+                } else {
+                    "Off"
+                });
+            }
         }
         value
     }
@@ -106,6 +119,10 @@ impl SettingsActivity {
                     self.settings.refresh_frequency,
                     true,
                 );
+                Outcome::UpdateSettings(self.settings)
+            }
+            Item::DisableCache => {
+                self.settings.disable_cache = !self.settings.disable_cache;
                 Outcome::UpdateSettings(self.settings)
             }
         }
@@ -153,6 +170,7 @@ impl Activity for SettingsActivity {
             confirm: Some(match self.selected {
                 Item::FrontButtons => "Remap",
                 Item::RefreshFrequency => "Change",
+                Item::DisableCache => "Toggle",
             }),
             left: Some("Up"),
             right: Some("Down"),

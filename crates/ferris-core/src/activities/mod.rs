@@ -75,9 +75,12 @@ impl ActivityState {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }
             ActivityKind::About => ActivityState::About(AboutActivity),
-            ActivityKind::Reader { path } => {
-                ActivityState::Reader(Box::new(ReaderActivity::open(path, model, storage)))
-            }
+            ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
+                path,
+                model,
+                settings.disable_cache,
+                storage,
+            ))),
         }
     }
 

@@ -31,13 +31,19 @@ pub use epub::EpubError;
 /// Ensure a structured block cache exists for the EPUB at `epub_path`, returning
 /// the cache file's path for a [`StructuredDocument`](crate::doc::structured::StructuredDocument)
 /// to page. The cache is built on first open (streaming, bounded memory); later
-/// opens find it and return at once.
-pub fn open_epub(epub_path: &str, storage: &mut dyn Storage) -> Result<String, EpubError> {
+/// opens find it and return at once — unless `force` is set (the "disable cache"
+/// debug setting), which re-decodes every time so a decoder change takes effect
+/// without bumping [`CACHE_FORMAT`] or clearing the card.
+pub fn open_epub(
+    epub_path: &str,
+    storage: &mut dyn Storage,
+    force: bool,
+) -> Result<String, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
     let cache = cache_file(&key, "fbk");
     let marker = cache_file(&key, "don");
-    if storage.exists(&cache) && marker_is_current(&marker, storage) {
+    if !force && storage.exists(&cache) && marker_is_current(&marker, storage) {
         return Ok(cache);
     }
     build_cache(epub_path, &key, &cache, storage)?;
@@ -317,7 +323,7 @@ mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
 
-        let cache = open_epub("/book.epub", &mut storage).expect("build cache");
+        let cache = open_epub("/book.epub", &mut storage, false).expect("build cache");
         let text = decoded(&mut storage, &cache);
         assert!(text.contains("Chapter One"), "decoded text: {text:?}");
         assert!(text.contains("The second chapter, with an & entity."));
@@ -326,7 +332,7 @@ mod tests {
         // without rebuilding. Prove "no rebuild" by tampering with the cache: a
         // reuse leaves the sentinel intact, a rebuild would overwrite it.
         storage.seed(&cache, b"SENTINEL");
-        let again = open_epub("/book.epub", &mut storage).expect("reuse cache");
+        let again = open_epub("/book.epub", &mut storage, false).expect("reuse cache");
         assert_eq!(again, cache);
         assert_eq!(
             storage.files.get(&cache).map(|b| b.as_slice()),
@@ -335,10 +341,29 @@ mod tests {
     }
 
     #[test]
+    fn force_rebuilds_even_a_current_cache() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let cache = open_epub("/book.epub", &mut storage, false).expect("build cache");
+
+        // A current, reusable cache (marker stamped, file present) — tampered so
+        // a rebuild is observable. `force` (the disable-cache setting) must
+        // re-decode it anyway.
+        storage.seed(&cache, b"SENTINEL");
+        let again = open_epub("/book.epub", &mut storage, true).expect("forced rebuild");
+        assert_eq!(again, cache);
+        let text = decoded(&mut storage, &cache);
+        assert!(
+            text.contains("Chapter One"),
+            "force must re-decode: {text:?}"
+        );
+    }
+
+    #[test]
     fn a_stale_marker_version_forces_a_rebuild() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
-        let cache = open_epub("/book.epub", &mut storage).expect("build cache");
+        let cache = open_epub("/book.epub", &mut storage, false).expect("build cache");
         let marker = cache.replace(".fbk", ".don");
 
         // A cache left by a different firmware format: stamp the marker with an
@@ -346,7 +371,7 @@ mod tests {
         storage.seed(&marker, b"99");
         storage.seed(&cache, b"STALE");
 
-        let again = open_epub("/book.epub", &mut storage).expect("rebuild");
+        let again = open_epub("/book.epub", &mut storage, false).expect("rebuild");
         assert_eq!(again, cache);
         // Rebuilt at the same path: real blocks decode again, not "STALE".
         let text = decoded(&mut storage, &cache);
@@ -362,7 +387,7 @@ mod tests {
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");
-        assert!(open_epub("/bad.epub", &mut storage).is_err());
+        assert!(open_epub("/bad.epub", &mut storage, false).is_err());
         // No completion marker for a failed build.
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
     }
