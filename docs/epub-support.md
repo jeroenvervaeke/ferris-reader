@@ -1,0 +1,126 @@
+# EPUB feature support
+
+What ferris-reader's EPUB reader does and does not do today, measured against the
+EPUB specification. The reader's model is deliberately narrow: **decode an EPUB
+once into plain text and page it like a `.txt`** (see
+[`ARCHITECTURE.md`](ARCHITECTURE.md) → Reader engine, and the `ferris-core::book`
+module). That makes the structural plumbing (container → package → spine → XHTML)
+work well and leaves everything presentational (CSS, images, fonts, layout) out
+of scope for now.
+
+EPUB layers, for reference: an EPUB is a ZIP **OCF container** holding a **package
+document (OPF)** — metadata, a manifest of resources, and a spine (reading order)
+— plus a **navigation document** (or legacy NCX) and the **content documents**
+(XHTML/SVG) with their CSS, fonts, images and media. Sources at the bottom.
+
+Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
+
+## Container & packaging (OCF)
+
+| Feature | Status | Notes |
+|---|---|---|
+| ZIP container, `DEFLATE` + `STORE` entries | ✅ | Streaming central-directory reader (`book/epub/zip.rs`). |
+| UTF-8 entry names | ✅ | |
+| `META-INF/container.xml` → OPF path | ✅ | First `<rootfile full-path>` only. |
+| Multiple renditions / rootfiles | ❌ | Only the first rendition is opened. |
+| `mimetype` entry | ◐ | Not validated — the reader goes straight to the central directory and `container.xml`. Harmless, but a non-EPUB ZIP isn't rejected on that basis. |
+| ZIP encryption / DRM (Adobe ADEPT, etc.) | ❌ | Encrypted entries error out → "Can't open this EPUB". No DRM removal. |
+| ZIP64 (> 4 GB) | ❌ | Errors out (no real EPUB needs it). |
+| Font obfuscation (IDPF/Adept) | ❌ | Fonts aren't used at all (see below). |
+
+## Package document (OPF)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Manifest `<item>` (id → href) | ✅ | Only content documents are kept; images/fonts/CSS entries are filtered out. |
+| Spine `<itemref>` reading order | ✅ | Drives the order text is concatenated in. |
+| `spine` `linear="no"` | ◐ | Ignored — non-linear items are still included in the flow. |
+| `<metadata>` (title, author, language, identifier…) | ❌ | The on-screen title comes from the **file name**, not OPF metadata. Author/series/language are unused. |
+| `<guide>` (EPUB 2 structural refs) | ❌ | Ignored. |
+| Manifest `fallback` chains | ❌ | Ignored. |
+| Collections / multiple-rendition metadata | ❌ | Ignored. |
+
+## Navigation
+
+| Feature | Status | Notes |
+|---|---|---|
+| EPUB 3 navigation document (`nav.xhtml` TOC) | ❌ | If the nav doc is in the spine its text renders as a plain list, but there is **no clickable table of contents or chapter jump**. |
+| EPUB 2 `toc.ncx` | ❌ | Ignored. |
+| Page list / landmarks | ❌ | Ignored. |
+| Internal hyperlinks, cross-references, footnotes | ❌ | `<a>` is stripped; links are not followable. |
+
+## Content documents & text
+
+| Feature | Status | Notes |
+|---|---|---|
+| XHTML → plain text extraction | ✅ | Streaming stripper (`book/epub/xhtml.rs`). |
+| Reading order across all spine documents | ✅ | |
+| Paragraphs, line breaks (`<p>`, `<br>`, `<div>`) | ✅ | Rendered as paragraph / line breaks. |
+| Headings (`<h1>`–`<h6>`) | ◐ | Kept as text on their own line; **no** larger/bold heading styling. |
+| Lists (`<ul>`/`<ol>`/`<li>`) | ◐ | Each item on its own line; **no** bullets or numbers. |
+| Blockquotes, `<pre>` | ◐ | Kept as text; no indentation / monospacing. |
+| Tables (`<table>`/`<tr>`/`<td>`) | ◐ | **Flattened.** Rows break to new lines, but cells are inline and run together — columns and alignment are lost. |
+| Character entities (`&amp;`, `&#8212;`, `&#x2019;`, `&nbsp;`, …) | ✅ | Numeric (dec/hex) + a common named set; unknown named entities pass through literally. |
+| `<head>`, `<style>`, `<script>` contents | ✅ | Correctly dropped (not rendered as text). |
+| UTF-8 / Latin / accented text | ✅ | |
+| SVG content documents (in the spine) | ❌ | Not kept; an SVG-only spine item contributes nothing. |
+| Complex-script shaping, ligatures, kerning | ❌ | Bitmap/monospace font, no shaping. |
+
+## Styling & presentation
+
+| Feature | Status | Notes |
+|---|---|---|
+| CSS (any: fonts, sizes, colors, margins, layout) | ❌ | All CSS is dropped. Everything renders in one body font. |
+| Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`) | ❌ | Stripped — bold/italic are not distinguished. |
+| Embedded fonts (`@font-face`, WOFF/OTF) | ❌ | Not used. |
+| Text alignment / indentation / drop caps | ❌ | Left-aligned body text only. |
+| Right-to-left, bidirectional, vertical writing, page-progression-direction | ❌ | Rendered left-to-right. |
+| Ruby annotations | ❌ | |
+| Fixed-layout EPUB (comics, children's books, magazines) | ❌ | Rendered as reflowed text, which for a fixed-layout title means little/nothing useful. |
+
+## Media & rich content
+
+| Feature | Status | Notes |
+|---|---|---|
+| Images — cover (`<img epub:type="cover">`) | ❌ | The cover is dropped; the reader shows the first text page instead. |
+| Images — inline figures (raster `PNG`/`JPEG`/`GIF`/`WebP`, `SVG`) | ❌ | All `<img>` are dropped, including their `alt` text. In a figure-heavy book this loses real content. |
+| MathML | ❌ | Stripped to (mangled) text; equations are lost. |
+| Audio / video | ❌ | |
+| Media Overlays (SMIL read-along narration) | ❌ | |
+| Scripting / JavaScript | ❌ | Dropped — intentional (safe, and no scripting engine). |
+| Remote resources (external URLs) | ❌ | Never fetched. |
+
+## Reader behaviours (ferris-reader, not EPUB spec)
+
+| Feature | Status | Notes |
+|---|---|---|
+| Reflowable word-wrap pagination | ✅ | One screen per page, wrapped to the device width. |
+| Reading position persistence + resume | ✅ | Per book, in `/ferris/progress.txt`. |
+| Back-navigation (page history) | ✅ | |
+| Decoded-text cache (instant re-open) | ✅ | `/ferris/cache/<hash>.txt`; the expensive decode runs once. |
+| Fallible decode (declines a too-large book instead of crashing) | ✅ | Shows "Book too large to open". |
+| Chapters start on a new page | ❌ | Spine sections are separated by a blank line only. |
+
+## Summary
+
+Structurally the reader handles the **common EPUB 2 / EPUB 3 core** that virtually
+every ebook shares — OCF ZIP → `container.xml` → OPF spine → XHTML reading order —
+and extracts clean, reflowable, resumable **text**. It does **not** do
+presentation or rich media: no CSS/fonts/styling, no images (cover or inline), no
+tables (beyond flattening), no MathML, no SVG, no navigation/TOC, no fixed layout,
+no audio/scripting, and no DRM. For a prose novel that is close to complete; for
+an illustrated, tabular, or mathematical title (or a fixed-layout one) a lot of
+content is currently missing.
+
+Likely next steps, roughly in value order: cover image, then inline images
+(needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache), a
+navigable table of contents from the nav/NCX document, OPF metadata for the
+title/author, table column layout, and inline bold/italic.
+
+### Sources
+
+- [EPUB 3 Overview (W3C, EPUB 3.3)](https://www.w3.org/TR/epub-overview-33/)
+- [EPUB 3.3 specification (W3C)](https://www.w3.org/TR/epub-33/)
+- [Anatomy of an EPUB 3 file — EDRLab](https://www.edrlab.org/open-standards/anatomy-of-an-epub-3-file/)
+- [EPUB — Wikipedia](https://en.wikipedia.org/wiki/EPUB)
+- [Open Packaging Format (OPF) 2.0.1](https://idpf.org/epub/20/spec/OPF_2.0.1_draft.htm)

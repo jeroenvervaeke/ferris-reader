@@ -164,7 +164,9 @@ scope, not a checklist to replicate one-to-one.
    from both the Library and Recent Books; `.md` is browsable but still shows a
    "coming soon" notice. The decode allocates fallibly (see the memory note
    below), so an oversized book declines with a notice rather than OOM-panics.
-   Remaining: markdown styling and per-chapter page breaks.
+   EPUB support is text-only — no images, styling, tables, or navigation;
+   [`epub-support.md`](epub-support.md) is the full supported/unsupported
+   feature matrix. Remaining: markdown styling and per-chapter page breaks.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
