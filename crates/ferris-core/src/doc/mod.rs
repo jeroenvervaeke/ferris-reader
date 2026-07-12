@@ -2,16 +2,20 @@
 //!
 //! A book is a *stream of blocks* (paragraphs, headings, images…) of styled
 //! inline *runs*, read one block at a time from storage so a large book never
-//! sits in RAM. Parsing is per-format ([`Document`] implementors —
-//! [`text::TextDocument`] today, an EPUB adapter later); the paginator and the
-//! reader activity only ever see this IR, never a file format.
+//! sits in RAM. Parsing is per-format ([`Document`](crate::doc::Document)
+//! implementors — [`TextDocument`](crate::doc::text::TextDocument) for a `.txt`,
+//! [`StructuredDocument`](crate::doc::structured::StructuredDocument) for an
+//! EPUB's block cache); the paginator and the reader activity only ever see this
+//! IR, never a file format.
 //!
-//! Memory discipline drives the shape: the IR **borrows** — a [`Run`]'s text is
-//! a `&str` into the caller's read buffer, never an owned `String` — and the
-//! per-block collections are fixed-capacity [`heapless::Vec`], so streaming and
-//! wrapping a page allocate nothing. See [`paginate`].
+//! Memory discipline drives the shape: the IR **borrows** — a
+//! [`Run`](crate::doc::Run)'s text is a `&str` into the caller's read buffer,
+//! never an owned `String` — and the per-block collections are fixed-capacity
+//! [`heapless::Vec`], so streaming and wrapping a page allocate nothing. See
+//! [`paginate`](crate::doc::paginate).
 
 pub mod paginate;
+pub mod structured;
 pub mod text;
 
 use ferris_hal::{Storage, StorageError};
@@ -145,6 +149,12 @@ impl InlineStyle {
     pub const ITALIC: Self = Self(1 << 1);
     pub const CODE: Self = Self(1 << 2);
 
+    /// The union of the three known flags — the mask [`from_bits`] applies so an
+    /// unknown bit in a cache byte can never smuggle in a phantom style.
+    ///
+    /// [`from_bits`]: Self::from_bits
+    const KNOWN: u8 = Self::BOLD.0 | Self::ITALIC.0 | Self::CODE.0;
+
     #[must_use]
     pub const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -153,6 +163,19 @@ impl InlineStyle {
     #[must_use]
     pub const fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
+    }
+
+    /// The raw flag bits, for serialising a run's style into the block cache.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Rebuild a style from cache bytes, ignoring any bit outside the known
+    /// flags (forward compatibility / corruption safety).
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::KNOWN)
     }
 }
 

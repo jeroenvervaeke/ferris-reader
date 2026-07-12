@@ -159,6 +159,11 @@ pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -
 pub struct Settings {
     pub front_buttons: FrontButtonMap,
     pub refresh_frequency: RefreshFrequency,
+    /// Debug aid: when set, an EPUB is re-decoded to its block cache on every
+    /// open instead of reusing the cached copy — so a change to the decoder or
+    /// block format takes effect without bumping `CACHE_FORMAT` or clearing the
+    /// card. Off by default; costs a full re-decode per open.
+    pub disable_cache: bool,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -170,8 +175,8 @@ const MAGIC: [u8; 2] = *b"FR";
 const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
-/// Current payload: 4 role bytes + refresh frequency.
-const PAYLOAD_LEN: usize = 5;
+/// Current payload: 4 role bytes + refresh frequency + disable-cache flag.
+const PAYLOAD_LEN: usize = 6;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -224,6 +229,7 @@ impl Settings {
             roles[2] as u8,
             roles[3] as u8,
             self.refresh_frequency as u8,
+            self.disable_cache as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -295,6 +301,11 @@ impl Settings {
                 settings.refresh_frequency = freq;
             }
         }
+        // disable_cache appends after refresh (v2+); a v1 or pre-flag blob is too
+        // short here, leaving the default (off).
+        if let Some(&raw) = payload.get(5) {
+            settings.disable_cache = raw != 0;
+        }
         Some(settings)
     }
 
@@ -347,11 +358,14 @@ mod tests {
     fn encode_decode_roundtrips() {
         for map in [FrontButtonMap::default(), swapped()] {
             for &freq in &RefreshFrequency::ALL {
-                let settings = Settings {
-                    front_buttons: map,
-                    refresh_frequency: freq,
-                };
-                assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                for disable_cache in [false, true] {
+                    let settings = Settings {
+                        front_buttons: map,
+                        refresh_frequency: freq,
+                        disable_cache,
+                    };
+                    assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                }
             }
         }
     }
@@ -413,7 +427,8 @@ mod tests {
 
     #[test]
     fn shorter_payload_defaults_missing_fields() {
-        // A v2 blob written before refresh_frequency existed: roles only.
+        // A v2 blob written before refresh_frequency and disable_cache existed:
+        // roles only.
         let roles = swapped().roles();
         let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 4];
         blob.extend(roles.iter().map(|&r| r as u8));
@@ -421,18 +436,21 @@ mod tests {
         let settings = Settings::decode(&blob).expect("valid short blob");
         assert_eq!(settings.front_buttons, swapped());
         assert_eq!(settings.refresh_frequency, RefreshFrequency::default());
+        assert!(!settings.disable_cache, "missing flag defaults off");
     }
 
     #[test]
     fn future_longer_payload_still_decodes_known_fields() {
         let roles = FrontButtonMap::default().roles();
-        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 6];
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 7];
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
-        blob.push(7); // a field this firmware doesn't know
+        blob.push(1); // disable_cache = on
+        blob.push(9); // a trailing field this firmware doesn't know
         blob.push(crc8(&blob));
         let settings = Settings::decode(&blob).expect("valid longer blob");
         assert_eq!(settings.refresh_frequency, RefreshFrequency::Every30);
+        assert!(settings.disable_cache);
     }
 
     #[test]
@@ -476,6 +494,7 @@ mod tests {
         Settings {
             front_buttons: swapped(),
             refresh_frequency: RefreshFrequency::Every5,
+            disable_cache: true,
         }
     }
 

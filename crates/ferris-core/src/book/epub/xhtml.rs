@@ -1,83 +1,106 @@
-//! XHTML → plain text: turn EPUB content documents into the flowing text the
-//! reader paginates.
+//! XHTML → structured blocks: turn EPUB content documents into the block
+//! records the reader pages (see [`crate::doc::structured`]).
 //!
-//! This is deliberately *not* a DOM or an XML parser — the reader only needs
-//! readable prose, so this is a single streaming pass that keeps text, turns
-//! block-level elements into paragraph breaks, drops every tag and the whole
-//! contents of `<head>`/`<script>`/`<style>`, and decodes character entities.
-//! Pure: text in, text out — no storage, no zip, no rendering.
+//! This is deliberately *not* a DOM or an XML parser — the reader needs readable
+//! prose with the little structure it renders, so this is a single streaming
+//! pass that keeps text, turns block-level elements into [`Block`] boundaries
+//! (paragraphs, headings, a rule for `<hr>`), drops every inline tag and the
+//! whole contents of `<head>`/`<script>`/`<style>`, and decodes character
+//! entities. Pure: text in, block-record bytes out — no storage, no zip, no
+//! rendering.
 //!
-//! It is **streaming** ([`Stripper`]) so the cache builder can feed it a
+//! [`Block`]: crate::doc::Block
+//!
+//! It is **streaming** ([`BlockEmitter`]) so the cache builder can feed it a
 //! bounded window of freshly-inflated bytes at a time and never hold a whole
 //! chapter in RAM (chapters reach 140 KB on the ~380 KB device). A token split
-//! across two chunks (`<sp` … `an>`) is carried to the next `push`. A caller
-//! with a whole document already in memory just calls `push` once then
-//! `finish`.
+//! across two chunks (`<sp` … `an>`) is carried to the next `push`. The block
+//! currently being built is likewise bounded: a paragraph longer than
+//! [`MAX_BLOCK_TEXT`] is emitted as several `continues`-flagged records rather
+//! than accumulated whole, so a giant `<p>` costs fixed scratch.
 //!
-//! The output's whitespace is normalised the way a browser collapses it: any
-//! run of source whitespace becomes a single space, and structure comes only
-//! from block-element boundaries (`\n\n` between paragraphs, `\n` for a
-//! `<br>`). That matches what the paginator (`wrap_page`) already expects from
-//! a `.txt` file, which is exactly what the EPUB cache becomes.
+//! Whitespace is normalised the way a browser collapses it: any run of source
+//! whitespace becomes a single space, structure comes only from block-element
+//! boundaries, and a `<br>` is a hard line break kept inside the block's text
+//! (exactly what the paginator expects of a run).
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
-/// A streaming XHTML-to-text converter. Feed it chunks with [`push`] and end
-/// with [`finish`]; decoded text is appended to the caller's buffer.
+use crate::doc::structured::{self, MAX_BLOCK_TEXT};
+
+/// A streaming XHTML-to-blocks converter. Feed it chunks with [`push`] and end
+/// with [`finish`]; encoded block records are appended to the caller's buffer.
 ///
-/// [`push`]: Stripper::push
-/// [`finish`]: Stripper::finish
-#[derive(Default)]
-pub struct Stripper {
+/// [`push`]: BlockEmitter::push
+/// [`finish`]: BlockEmitter::finish
+pub struct BlockEmitter {
     /// `Some` while inside an element whose text content is dropped.
     skip: Option<SkipKind>,
-    pending: Pending,
     /// Input carried from a previous `push` that ended mid-token.
     carry: String,
+    /// The block currently being accumulated.
+    cur: CurBlock,
+    /// Set if appending a record failed to allocate; the driver turns it into an
+    /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
+    error: Option<alloc::collections::TryReserveError>,
 }
 
-impl Stripper {
+impl BlockEmitter {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            skip: None,
+            carry: String::new(),
+            cur: CurBlock::new(BlockKind::Paragraph),
+            error: None,
+        }
     }
 
-    /// Feed one chunk of XHTML, appending decoded text to `out`. A tag or
-    /// entity cut by the chunk boundary is buffered until the next `push`.
-    pub fn push(&mut self, chunk: &str, out: &mut String) {
+    /// Feed one chunk of XHTML, appending any completed block records to `out`. A
+    /// tag or entity cut by the chunk boundary is buffered until the next `push`.
+    pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         self.carry.push_str(chunk);
         let buf = core::mem::take(&mut self.carry);
         let consumed = self.run(&buf, out, false);
         // Keep the unconsumed tail (an incomplete token) for next time.
         self.carry = buf[consumed..].into();
-        // An unterminated `<`/`&` (never-closing tag, binary junk) must not
-        // grow the carry without bound: past the cap, emit it as literal text.
+        // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
+        // the carry without bound: past the cap, emit it as literal text.
         if self.carry.len() > MAX_CARRY {
             let stuck = core::mem::take(&mut self.carry);
             if self.skip.is_none() {
-                self.pending.push_text(&stuck, out);
+                self.push_text(&stuck, out);
             }
         }
     }
 
-    /// Flush any buffered input at end of document; a still-incomplete token is
-    /// treated as complete (best effort on a truncated document).
-    pub fn finish(&mut self, out: &mut String) {
+    /// Flush any buffered input and the final open block at end of document; a
+    /// still-incomplete token is treated as complete (best effort on a truncated
+    /// document).
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
         let buf = core::mem::take(&mut self.carry);
         self.run(&buf, out, true);
+        self.flush_block(out);
+    }
+
+    /// Whether a record append ran out of heap during decoding.
+    #[must_use]
+    pub fn out_of_memory(&self) -> bool {
+        self.error.is_some()
     }
 
     /// Process `s`, returning the number of bytes consumed. With `is_final`
     /// false, stop before a token not yet fully present so the caller can carry
     /// it; with `is_final` true, consume everything.
-    fn run(&mut self, s: &str, out: &mut String, is_final: bool) -> usize {
+    fn run(&mut self, s: &str, out: &mut Vec<u8>, is_final: bool) -> usize {
         let mut rest = s;
         let mut consumed = 0;
         while !rest.is_empty() {
             let next = rest.find(['<', '&']).unwrap_or(rest.len());
             if next > 0 {
                 if self.skip.is_none() {
-                    self.pending.push_text(&rest[..next], out);
+                    self.push_text(&rest[..next], out);
                 }
                 consumed += next;
                 rest = &rest[next..];
@@ -86,7 +109,7 @@ impl Stripper {
             let span = if rest.as_bytes()[0] == b'<' {
                 match tag_span(rest, is_final) {
                     Some((len, tag)) => {
-                        apply_tag(tag, &mut self.skip, &mut self.pending);
+                        self.apply_tag(tag, out);
                         len
                     }
                     None => break, // incomplete tag: wait for more input
@@ -96,8 +119,8 @@ impl Stripper {
                     Some((len, decoded)) => {
                         if self.skip.is_none() {
                             match decoded {
-                                Some(ch) => self.pending.push_char(ch, out),
-                                None => self.pending.push_text(&rest[..len], out),
+                                Some(ch) => self.push_char(ch, out),
+                                None => self.push_text(&rest[..len], out),
                             }
                         }
                         len
@@ -110,12 +133,197 @@ impl Stripper {
         }
         consumed
     }
+
+    fn apply_tag(&mut self, tag: Tag, out: &mut Vec<u8>) {
+        // Inside a skipped element only its own close tag matters.
+        if let Some(open) = self.skip {
+            if let Tag::Close(name) = tag {
+                if name.eq_ignore_ascii_case(open.name()) {
+                    self.skip = None;
+                }
+            }
+            return;
+        }
+        match tag {
+            Tag::SkipOpen(kind) => self.skip = Some(kind),
+            // A block boundary (open or close) ends the current block and sets
+            // the kind of the next one; the writer drops an empty block.
+            Tag::Block(kind) => {
+                self.flush_block(out);
+                self.cur.kind = kind;
+            }
+            Tag::Rule => {
+                self.flush_block(out);
+                self.emit_rule(out);
+                self.cur.kind = BlockKind::Paragraph;
+            }
+            Tag::LineBreak => self.cur.newline = true,
+            Tag::Close(_) | Tag::Ignore => {}
+        }
+    }
+
+    fn push_text(&mut self, text: &str, out: &mut Vec<u8>) {
+        for ch in text.chars() {
+            self.push_char(ch, out);
+        }
+    }
+
+    fn push_char(&mut self, ch: char, out: &mut Vec<u8>) {
+        if ch.is_whitespace() {
+            // A pending hard break wins over a collapsed space.
+            if !self.cur.newline {
+                self.cur.space = true;
+            }
+            return;
+        }
+        // Flush the pending break/space before the visible char — but never as a
+        // leading one (nothing visible emitted yet).
+        if self.cur.started {
+            if self.cur.newline {
+                self.append('\n', out);
+            } else if self.cur.space {
+                self.append(' ', out);
+            }
+        }
+        self.cur.space = false;
+        self.cur.newline = false;
+        self.append(ch, out);
+        self.cur.started = true;
+    }
+
+    /// Append one char to the current block, splitting off a `continues` record
+    /// once the block reaches the size cap so its live text stays bounded.
+    fn append(&mut self, ch: char, out: &mut Vec<u8>) {
+        // Grow the (capped) block buffer fallibly, so a push on the constrained
+        // device surfaces an OOM notice rather than panicking (`String::push`
+        // cannot fail gracefully). The buffer never exceeds one char past the
+        // cap before `split` drains it, so this reserves a fixed small size.
+        if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
+            let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
+            if let Err(e) = self.cur.text.try_reserve(want) {
+                self.error = Some(e);
+                return;
+            }
+        }
+        self.cur.text.push(ch);
+        if self.cur.text.len() >= MAX_BLOCK_TEXT {
+            self.split(out);
+        }
+    }
+
+    /// Emit the accumulated text as a non-final (`continues`) record and keep the
+    /// remainder, so an over-long block spans several records without ever
+    /// holding more than one record's worth of text.
+    fn split(&mut self, out: &mut Vec<u8>) {
+        let (cut, keep) = self.split_point();
+        if cut == 0 {
+            return; // nothing splittable yet (should not happen at the cap)
+        }
+        let tail = self.cur.text.split_off(keep);
+        self.cur.text.truncate(cut);
+        self.emit_current(true, out);
+        self.cur.text = tail;
+        self.cur.started = !self.cur.text.is_empty();
+    }
+
+    /// The byte index to cut the current text at, and where the remainder
+    /// resumes — the last whitespace (dropped at the seam) so a word is not
+    /// broken, or a hard char-boundary cut for a single over-long word.
+    fn split_point(&self) -> (usize, usize) {
+        let text = &self.cur.text;
+        match text.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
+            Some((i, c)) if i > 0 => (i, i + c.len_utf8()),
+            _ => {
+                let mut j = MAX_BLOCK_TEXT.min(text.len());
+                while j > 0 && !text.is_char_boundary(j) {
+                    j -= 1;
+                }
+                (j, j)
+            }
+        }
+    }
+
+    /// Emit the current block if it has visible text, then reset for the next.
+    fn flush_block(&mut self, out: &mut Vec<u8>) {
+        if self.cur.started {
+            self.emit_current(false, out);
+        }
+        self.cur.text.clear();
+        self.cur.started = false;
+        self.cur.space = false;
+        self.cur.newline = false;
+    }
+
+    fn emit_current(&mut self, continues: bool, out: &mut Vec<u8>) {
+        let res = match self.cur.kind {
+            BlockKind::Paragraph => structured::write_paragraph(out, &self.cur.text, continues),
+            BlockKind::Heading(level) => {
+                structured::write_heading(out, level, &self.cur.text, continues)
+            }
+        };
+        if let Err(e) = res {
+            self.error = Some(e);
+        }
+    }
+
+    fn emit_rule(&mut self, out: &mut Vec<u8>) {
+        if let Err(e) = structured::write_rule(out) {
+            self.error = Some(e);
+        }
+    }
 }
 
-/// Longest input tail buffered while waiting for a token to close. A real tag
-/// or entity is far shorter; the cap only bounds memory against malformed
-/// input with a never-closing `<` or `&`.
+impl Default for BlockEmitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Longest input tail buffered while waiting for a token to close. A real tag or
+/// entity is far shorter; the cap only bounds memory against malformed input
+/// with a never-closing `<` or `&`.
 const MAX_CARRY: usize = 8192;
+
+/// Bytes in the widest UTF-8 char, the headroom [`BlockEmitter::append`] keeps
+/// past the block cap so one more push never reallocates.
+const MAX_CHAR: usize = 4;
+
+/// The block currently being accumulated: its kind, its collapsed text, and the
+/// pending-whitespace state that collapses source spacing within it.
+struct CurBlock {
+    kind: BlockKind,
+    /// Accumulated run text, kept at or under `MAX_BLOCK_TEXT` by [`split`].
+    ///
+    /// [`split`]: BlockEmitter::split
+    text: String,
+    /// A collapsed space is pending before the next visible char.
+    space: bool,
+    /// A `<br>` hard break is pending before the next visible char.
+    newline: bool,
+    /// Some visible char has been emitted (leading breaks/spaces are swallowed).
+    started: bool,
+}
+
+impl CurBlock {
+    fn new(kind: BlockKind) -> Self {
+        Self {
+            kind,
+            text: String::new(),
+            space: false,
+            newline: false,
+            started: false,
+        }
+    }
+}
+
+/// The kind of block a boundary starts. Only the variants the paginator renders
+/// distinctly today; list markers and quote depth stay folded into `Paragraph`
+/// until the renderer grows to show them.
+#[derive(Clone, Copy)]
+enum BlockKind {
+    Paragraph,
+    Heading(u8),
+}
 
 /// The three elements whose text content is markup/metadata, not prose.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,83 +356,15 @@ enum Tag<'a> {
     SkipOpen(SkipKind),
     /// Close tag; carries the name so a `SkipOpen` can be matched.
     Close(&'a str),
-    /// A block-level boundary (`<p>`, `</div>`, `<h2>`, `<li>`, …).
-    Block,
+    /// A block-level boundary (`<p>`, `</div>`, `<h2>`, `<li>`, …); the kind is
+    /// the block that *starts* after it.
+    Block(BlockKind),
+    /// An `<hr>`: a horizontal rule.
+    Rule,
     /// A `<br>`: a single hard line break.
     LineBreak,
     /// Inline element, comment, doctype, or `<?xml …?>`: contributes nothing.
     Ignore,
-}
-
-/// Accumulates output, collapsing whitespace and coalescing breaks so
-/// leading/trailing blank space never reaches the page. A pending break wins
-/// over a pending space, and breaks cap at two newlines (one blank line).
-#[derive(Default)]
-struct Pending {
-    space: bool,
-    newlines: u8,
-    /// Nothing visible emitted yet — leading breaks/spaces are swallowed.
-    started: bool,
-}
-
-impl Pending {
-    fn push_text(&mut self, text: &str, out: &mut String) {
-        for ch in text.chars() {
-            self.push_char(ch, out);
-        }
-    }
-
-    fn push_char(&mut self, ch: char, out: &mut String) {
-        if ch.is_whitespace() {
-            if self.newlines == 0 {
-                self.space = true;
-            }
-        } else {
-            self.flush(out);
-            out.push(ch);
-            self.started = true;
-        }
-    }
-
-    /// Request a paragraph break (`lines` newlines, capped at 2).
-    fn request_break(&mut self, lines: u8) {
-        self.newlines = self.newlines.max(lines);
-    }
-
-    fn flush(&mut self, out: &mut String) {
-        if self.newlines > 0 {
-            if self.started {
-                for _ in 0..self.newlines.min(2) {
-                    out.push('\n');
-                }
-            }
-        } else if self.space && self.started {
-            out.push(' ');
-        }
-        self.space = false;
-        self.newlines = 0;
-    }
-}
-
-fn apply_tag(tag: Tag, skip: &mut Option<SkipKind>, pending: &mut Pending) {
-    // Inside a skipped element only its own close tag matters.
-    if let Some(open) = *skip {
-        if let Tag::Close(name) = tag {
-            if name.eq_ignore_ascii_case(open.name()) {
-                *skip = None;
-            }
-        }
-        return;
-    }
-    match tag {
-        Tag::SkipOpen(kind) => *skip = Some(kind),
-        // Both a block open and a block close request the break (`classify`
-        // maps closing block names to `Block` too), coalesced by the writer, so
-        // a block is always separated from its neighbours.
-        Tag::Block => pending.request_break(2),
-        Tag::LineBreak => pending.request_break(1),
-        Tag::Close(_) | Tag::Ignore => {}
-    }
 }
 
 /// Classify the tag starting at `s[0] == '<'`. Returns how many bytes it spans
@@ -261,8 +401,8 @@ fn tag_span(s: &str, is_final: bool) -> Option<(usize, Tag<'_>)> {
     Some((end, classify(tag_name(inner), closing)))
 }
 
-/// The element name at the start of a tag body (after any leading `/`),
-/// bounded to ASCII letters/digits — `p`, `h2`, `br`, `div`.
+/// The element name at the start of a tag body (after any leading `/`), bounded
+/// to ASCII letters/digits — `p`, `h2`, `br`, `div`.
 fn tag_name(inner: &str) -> &str {
     let inner = inner.strip_prefix('/').unwrap_or(inner);
     let end = inner
@@ -277,11 +417,23 @@ fn classify(name: &str, closing: bool) -> Tag<'_> {
             return Tag::SkipOpen(kind);
         }
     }
+    if let Some(level) = heading_level(name) {
+        // Opening a heading starts a Heading block; closing one ends it and the
+        // following text falls back to a paragraph.
+        return Tag::Block(if closing {
+            BlockKind::Paragraph
+        } else {
+            BlockKind::Heading(level)
+        });
+    }
     if name.eq_ignore_ascii_case("br") {
         return Tag::LineBreak;
     }
+    if name.eq_ignore_ascii_case("hr") {
+        return if closing { Tag::Ignore } else { Tag::Rule };
+    }
     if is_block(name) {
-        return Tag::Block;
+        return Tag::Block(BlockKind::Paragraph);
     }
     if closing {
         Tag::Close(name)
@@ -290,19 +442,23 @@ fn classify(name: &str, closing: bool) -> Tag<'_> {
     }
 }
 
-/// Block-level elements: their boundaries become paragraph breaks. Both open
-/// and close map to a break (coalesced), so a block is always separated from
-/// its neighbours regardless of which side carries text.
+/// The heading level of an `h1`…`h6` element name, or `None` for any other name.
+fn heading_level(name: &str) -> Option<u8> {
+    let b = name.as_bytes();
+    match b {
+        [h, d] if h | 0x20 == b'h' && (b'1'..=b'6').contains(d) => Some(d - b'0'),
+        _ => None,
+    }
+}
+
+/// Block-level elements (excluding headings and `<hr>`, handled by [`classify`]
+/// directly): their boundaries become paragraph breaks. Both open and close map
+/// to a break, so a block is always separated from its neighbours regardless of
+/// which side carries text.
 fn is_block(name: &str) -> bool {
     const BLOCK: &[&str] = &[
         "p",
         "div",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
         "li",
         "ul",
         "ol",
@@ -311,7 +467,6 @@ fn is_block(name: &str) -> bool {
         "dt",
         "blockquote",
         "pre",
-        "hr",
         "table",
         "tr",
         "section",
@@ -378,43 +533,96 @@ fn entity_span(s: &str, is_final: bool) -> Option<(usize, Option<char>)> {
 mod tests {
     extern crate std;
 
-    use std::string::String;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
 
     use super::*;
+    use crate::doc::structured::StructuredDocument;
+    use crate::doc::{Block, Document};
+    use crate::test_support::MemStorage;
 
-    /// Whole-document convenience: drive the streaming stripper to completion on
-    /// one input, the way a caller with the document already in memory would.
-    fn to_text(input: &str) -> String {
-        let mut stripper = Stripper::new();
-        let mut out = String::new();
-        stripper.push(input, &mut out);
-        stripper.finish(&mut out);
+    /// One decoded block, flattened for asserting.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Blk {
+        kind: &'static str,
+        text: String,
+    }
+
+    /// Run the emitter over `input` (as one chunk) and decode the records back
+    /// into blocks — the round trip the reader actually performs.
+    fn blocks(input: &str) -> Vec<Blk> {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(input, &mut out);
+        emitter.finish(&mut out);
+        assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
+        decode(&out)
+    }
+
+    /// Decode a record buffer via the real [`StructuredDocument`].
+    fn decode(bytes: &[u8]) -> Vec<Blk> {
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", bytes);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut out = Vec::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
+            let (kind, text): (&'static str, String) = match &read.block {
+                Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect()),
+                Block::Heading { level, text } => {
+                    let k = match level {
+                        1 => "h1",
+                        2 => "h2",
+                        _ => "h",
+                    };
+                    (k, text.runs.iter().map(|r| r.text).collect())
+                }
+                Block::Rule => ("rule", String::new()),
+                _ => ("other", String::new()),
+            };
+            out.push(Blk { kind, text });
+            at = read.next;
+        }
         out
     }
 
-    #[test]
-    fn drops_tags_and_keeps_text() {
-        assert_eq!(to_text("<p>Hello <em>world</em>.</p>"), "Hello world.");
+    fn blk(kind: &'static str, text: &str) -> Blk {
+        Blk {
+            kind,
+            text: text.to_string(),
+        }
     }
 
     #[test]
-    fn separates_paragraphs_with_a_blank_line() {
+    fn drops_inline_tags_and_keeps_text() {
         assert_eq!(
-            to_text("<p>First para.</p><p>Second para.</p>"),
-            "First para.\n\nSecond para."
+            blocks("<p>Hello <em>world</em>.</p>"),
+            std::vec![blk("p", "Hello world.")]
         );
     }
 
     #[test]
-    fn br_is_a_single_line_break() {
-        assert_eq!(to_text("line one<br/>line two"), "line one\nline two");
+    fn each_paragraph_is_its_own_block() {
+        assert_eq!(
+            blocks("<p>First para.</p><p>Second para.</p>"),
+            std::vec![blk("p", "First para."), blk("p", "Second para.")]
+        );
+    }
+
+    #[test]
+    fn br_is_a_single_line_break_within_a_block() {
+        assert_eq!(
+            blocks("line one<br/>line two"),
+            std::vec![blk("p", "line one\nline two")]
+        );
     }
 
     #[test]
     fn collapses_source_whitespace_to_single_spaces() {
         assert_eq!(
-            to_text("<p>lots\n   of\t\twhitespace</p>"),
-            "lots of whitespace"
+            blocks("<p>lots\n   of\t\twhitespace</p>"),
+            std::vec![blk("p", "lots of whitespace")]
         );
     }
 
@@ -422,84 +630,136 @@ mod tests {
     fn drops_head_script_and_style_content() {
         let html = "<html><head><title>T</title><style>p{color:red}</style>\
             </head><body><script>alert(1)</script><p>Body only.</p></body></html>";
-        assert_eq!(to_text(html), "Body only.");
+        assert_eq!(blocks(html), std::vec![blk("p", "Body only.")]);
     }
 
     #[test]
     fn decodes_named_and_numeric_entities() {
         let html = "<p>Tom &amp; Jerry &#8212; &#x2018;hi&#x2019; &lt;3</p>";
-        assert_eq!(to_text(html), "Tom & Jerry \u{2014} \u{2018}hi\u{2019} <3");
+        assert_eq!(
+            blocks(html),
+            std::vec![blk("p", "Tom & Jerry \u{2014} \u{2018}hi\u{2019} <3")]
+        );
     }
 
     #[test]
     fn unknown_entity_is_left_literal() {
-        assert_eq!(to_text("a &frobnicate; b"), "a &frobnicate; b");
-        assert_eq!(to_text("bare & ampersand"), "bare & ampersand");
+        assert_eq!(
+            blocks("a &frobnicate; b"),
+            std::vec![blk("p", "a &frobnicate; b")]
+        );
+        assert_eq!(
+            blocks("bare & ampersand"),
+            std::vec![blk("p", "bare & ampersand")]
+        );
     }
 
     #[test]
     fn skips_comments_doctype_and_pi() {
         let html = "<?xml version=\"1.0\"?><!DOCTYPE html><!-- a > b comment -->\
             <p>Visible.</p>";
-        assert_eq!(to_text(html), "Visible.");
+        assert_eq!(blocks(html), std::vec![blk("p", "Visible.")]);
     }
 
     #[test]
-    fn headings_and_list_items_break_as_paragraphs() {
+    fn headings_become_heading_blocks_and_list_items_paragraphs() {
         assert_eq!(
-            to_text("<h1>Title</h1><ul><li>one</li><li>two</li></ul>"),
-            "Title\n\none\n\ntwo"
+            blocks("<h1>Title</h1><ul><li>one</li><li>two</li></ul>"),
+            std::vec![blk("h1", "Title"), blk("p", "one"), blk("p", "two")]
+        );
+    }
+
+    #[test]
+    fn heading_level_is_carried_through() {
+        assert_eq!(
+            blocks("<h2>Subsection</h2><p>body</p>"),
+            std::vec![blk("h2", "Subsection"), blk("p", "body")]
+        );
+    }
+
+    #[test]
+    fn hr_becomes_a_rule_block() {
+        assert_eq!(
+            blocks("<p>above</p><hr/><p>below</p>"),
+            std::vec![blk("p", "above"), blk("rule", ""), blk("p", "below")]
         );
     }
 
     #[test]
     fn leading_and_trailing_whitespace_is_trimmed() {
         assert_eq!(
-            to_text("\n\n  <p>  centered content  </p>  \n"),
-            "centered content"
+            blocks("\n\n  <p>  centered content  </p>  \n"),
+            std::vec![blk("p", "centered content")]
         );
     }
 
     #[test]
-    fn empty_or_markup_only_yields_empty_string() {
-        assert_eq!(to_text(""), "");
-        assert_eq!(to_text("<html><head></head><body></body></html>"), "");
+    fn empty_or_markup_only_yields_no_blocks() {
+        assert!(blocks("").is_empty());
+        assert!(blocks("<html><head></head><body></body></html>").is_empty());
     }
 
     #[test]
     fn unterminated_tag_or_entity_does_not_panic() {
-        // A document truncated mid-token still terminates cleanly: a dangling
-        // tag contributes nothing, a dangling entity is kept as literal text.
-        assert_eq!(to_text("<p>text<span"), "text");
-        assert_eq!(to_text("text &#x"), "text &#x");
+        assert_eq!(blocks("<p>text<span"), std::vec![blk("p", "text")]);
+        assert_eq!(blocks("text &#x"), std::vec![blk("p", "text &#x")]);
     }
 
-    /// Feed the document one byte at a time: a token split across every
-    /// possible boundary must still decode identically to the one-shot path.
+    #[test]
+    fn a_paragraph_longer_than_the_cap_splits_into_continuation_records() {
+        // Distinct words so a rejoin is unambiguous; long enough to exceed the
+        // record cap several times over.
+        let body: String = (0..2000).map(|i| std::format!("word{i} ")).collect();
+        let html = std::format!("<p>{}</p>", body.trim_end());
+        let got = blocks(&html);
+        assert!(got.len() > 1, "an over-long paragraph must split");
+        assert!(
+            got.iter().all(|b| b.kind == "p"),
+            "all pieces are paragraphs"
+        );
+        // No word is lost or broken: rejoining the pieces reproduces the source.
+        let joined: String = got
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>(),
+            body.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
+    /// Feed the document one byte at a time: a token split across every possible
+    /// boundary must still decode identically to the one-shot path.
     #[test]
     fn streaming_byte_by_byte_matches_whole() {
         let html = "<h1>Ch. 1</h1><p>Tom &amp; Jerry ran<br/>away &#8212; fast.</p>";
-        let mut stripper = Stripper::new();
-        let mut out = String::new();
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
         for ch in html.chars() {
             let mut buf = [0u8; 4];
-            stripper.push(ch.encode_utf8(&mut buf), &mut out);
+            emitter.push(ch.encode_utf8(&mut buf), &mut out);
         }
-        stripper.finish(&mut out);
-        assert_eq!(out, to_text(html));
-        assert_eq!(out, "Ch. 1\n\nTom & Jerry ran\naway \u{2014} fast.");
+        emitter.finish(&mut out);
+        assert_eq!(
+            decode(&out),
+            std::vec![
+                blk("h1", "Ch. 1"),
+                blk("p", "Tom & Jerry ran\naway \u{2014} fast.")
+            ]
+        );
     }
 
-    /// A tag and an entity split across a two-chunk boundary are carried, not
+    /// A tag and an entity split across chunk boundaries are carried, not
     /// corrupted.
     #[test]
-    fn token_split_across_two_chunks_is_carried() {
-        let mut stripper = Stripper::new();
-        let mut out = String::new();
-        stripper.push("<p>a &amp", &mut out); // entity split here
-        stripper.push("; b</p", &mut out); // and the closing tag split here
-        stripper.push(">", &mut out);
-        stripper.finish(&mut out);
-        assert_eq!(out, "a & b");
+    fn token_split_across_chunks_is_carried() {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push("<p>a &amp", &mut out); // entity split here
+        emitter.push("; b</p", &mut out); // and the closing tag split here
+        emitter.push(">", &mut out);
+        emitter.finish(&mut out);
+        assert_eq!(decode(&out), std::vec![blk("p", "a & b")]);
     }
 }

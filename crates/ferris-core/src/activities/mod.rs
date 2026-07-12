@@ -75,9 +75,12 @@ impl ActivityState {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }
             ActivityKind::About => ActivityState::About(AboutActivity),
-            ActivityKind::Reader { path } => {
-                ActivityState::Reader(Box::new(ReaderActivity::open(path, model, storage)))
-            }
+            ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
+                path,
+                model,
+                settings.disable_cache,
+                storage,
+            ))),
         }
     }
 
@@ -125,6 +128,14 @@ impl ActivityState {
 
     pub fn uses_physical_buttons(&self) -> bool {
         self.as_dyn().uses_physical_buttons()
+    }
+
+    pub fn has_background_work(&self) -> bool {
+        self.as_dyn().has_background_work()
+    }
+
+    pub fn run_background(&mut self, storage: &mut dyn Storage) -> crate::activity::Background {
+        self.as_dyn_mut().run_background(storage)
     }
 
     /// Propagate a settings change committed by a child activity, so this

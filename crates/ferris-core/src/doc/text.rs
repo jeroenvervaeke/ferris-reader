@@ -1,5 +1,6 @@
-//! A plain-text [`Document`]: paragraphs streamed out of a `.txt` file (or an
-//! EPUB's decoded text cache, which is also plain text).
+//! A plain-text [`Document`]: paragraphs streamed out of a `.txt` file. (An
+//! EPUB decodes instead to a structured block cache — see
+//! [`super::structured`].)
 //!
 //! A block is a paragraph — text up to the next blank line (`\n\n`). A single
 //! `\n` inside a paragraph is a hard line break, kept in the run. A paragraph

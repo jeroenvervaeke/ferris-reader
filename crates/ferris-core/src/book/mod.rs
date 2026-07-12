@@ -1,20 +1,23 @@
-//! Turning book files into the plain text the reader pages.
+//! Turning book files into the block records the reader pages.
 //!
-//! The reader itself only understands plain text: it streams a `.txt` page by
-//! page and never holds a whole book in RAM. This module is the bridge for
-//! richer formats — currently EPUB — decoding a book *once* into a plain-text
-//! cache file on storage, after which the reader opens that cache exactly like
-//! any `.txt`.
+//! The reader understands one thing: a [`Document`](crate::doc::Document) — a
+//! stream of blocks it pages one at a time, never holding a whole book in RAM.
+//! A `.txt` is one such document; this module is the bridge for richer formats —
+//! currently EPUB — decoding a book into a structured block cache on storage
+//! ([`crate::doc::structured`]), which the reader pages through a
+//! [`SectionedDocument`](crate::doc::structured::SectionedDocument).
 //!
-//! Two things fall out of that choice, both deliberate:
-//! - **Separation.** All parsing (ZIP, XHTML, the OPF spine) lives here and in
-//!   [`epub`]; rendering stays entirely in the reader, which is unaware EPUB
-//!   exists.
-//! - **The cache is the point.** The expensive zip+XHTML decode runs once per
-//!   book, not on every page turn, and the result is random-accessible on the
-//!   SD card — so resume and back-paging stay instant, on a device whose heap
-//!   can't hold a single 140 KB chapter, let alone the book. This is the
-//!   "book cache (`epub_<hash>/…`)" the architecture roadmap places here.
+//! **Incremental & resumable.** The cache is one file *per spine section*
+//! (`<CACHE_DIR>/<key>/N.fbk`), built in spine order. [`open_epub`] decodes just
+//! the first section (a page's worth) and hands back a [`Builder`] for the rest;
+//! the reader drives [`Builder::step`] one bounded slice at a time in the
+//! background while the user reads, so the first page appears without waiting for
+//! the whole book. A per-section file is atomic (rewritten whole), so closing
+//! mid-decode simply stops — the next open resumes from the completion marker's
+//! section count, re-decoding at most the one section that was in flight.
+//!
+//! All parsing (ZIP, XHTML, the OPF spine) lives here and in [`epub`]; rendering
+//! stays entirely in the reader, which is unaware EPUB exists.
 
 mod epub;
 
@@ -26,188 +29,316 @@ use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
 pub use epub::EpubError;
 
-/// Ensure a plain-text cache exists for the EPUB at `epub_path`, returning the
-/// cache file's path for the text reader to open. The cache is built on first
-/// open (streaming, bounded memory); later opens find it and return at once.
-pub fn open_epub_as_text(epub_path: &str, storage: &mut dyn Storage) -> Result<String, EpubError> {
+/// A prepared EPUB: where its block cache lives, plus the remaining background
+/// decode work. `build` is `None` when the whole book is already cached (a
+/// reused cache, or a book fully decoded during [`open_epub`]).
+pub struct Prepared {
+    /// Directory holding the per-section cache files (`<CACHE_DIR>/<key>`).
+    pub cache_dir: String,
+    /// The completion marker (`<CACHE_DIR>/<key>.don`), recording how many
+    /// sections are decoded.
+    pub marker: String,
+    /// Resumable decoder for the not-yet-cached sections, or `None` if complete.
+    pub build: Option<Builder>,
+}
+
+/// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
+/// partial one, or start a fresh build — decoding just the first section so the
+/// reader can show a page at once. `force` (the "disable cache" debug setting)
+/// ignores any existing cache and re-decodes from the start.
+pub fn open_epub(
+    epub_path: &str,
+    storage: &mut dyn Storage,
+    force: bool,
+) -> Result<Prepared, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
-    let cache = cache_file(&key, "txt");
+    let dir = cache_dir(&key);
     let marker = cache_file(&key, "don");
-    if storage.exists(&marker) && storage.exists(&cache) {
-        return Ok(cache);
-    }
-    build_cache(epub_path, &key, &cache, storage)?;
-    // Completion marker, written only after a full build: a build interrupted
-    // partway (power loss, pulled card) leaves no marker and is rebuilt next
-    // time rather than read back as a silently truncated book.
-    storage.write_file(&marker, len.to_string().as_bytes())?;
-    Ok(cache)
-}
 
-/// Decode the EPUB to a spine-ordered plain-text `cache`, in two passes so the
-/// whole book never sits in RAM *and* the source is read in one forward pass:
-/// [`decode_sections_to_scratch`] then [`concatenate_spine_order`].
-fn build_cache(
-    epub_path: &str,
-    key: &str,
-    cache: &str,
-    storage: &mut dyn Storage,
-) -> Result<(), EpubError> {
+    let marker_state = if force {
+        None
+    } else {
+        read_marker(&marker, storage)
+    };
+    // Fully-cached fast path: reuse without even opening the archive.
+    if let Some(m) = &marker_state {
+        if m.complete >= m.total {
+            return Ok(Prepared {
+                cache_dir: dir,
+                marker,
+                build: None,
+            });
+        }
+    }
+    let resume_from = marker_state.map_or(0, |m| m.complete);
+
     let epub = epub::Epub::open(epub_path, storage)?;
+    let total = epub.section_count();
     storage.create_dir(FERRIS_DIR)?;
     storage.create_dir(CACHE_DIR)?;
+    storage.create_dir(&dir)?;
 
-    let scratch = cache_file(key, "tmp");
-    let extents = decode_sections_to_scratch(&epub, &scratch, storage)?;
-    concatenate_spine_order(&extents, &scratch, cache, storage)?;
-    // ponytail: the scratch `<key>.tmp` is left on the card — hidden from the
-    // library and overwritten on any rebuild. Add a Storage::delete if the
-    // few-hundred-KB-per-book clutter ever matters.
-    Ok(())
+    let resume_from = resume_from.min(total);
+    if resume_from >= total {
+        // Nothing to decode (an empty book): record completion so later opens
+        // take the fast path.
+        write_marker(&marker, total, total, storage)?;
+        return Ok(Prepared {
+            cache_dir: dir,
+            marker,
+            build: None,
+        });
+    }
+
+    let mut builder = Builder::new(epub, dir.clone(), marker.clone(), total, resume_from)?;
+    // A fresh open decodes just enough for the first page (the first flush), so
+    // the reader shows content at once even when the first section is one big
+    // chapter — the rest, including the rest of that section, streams in the
+    // background as a pageable frontier. A resume leaves sections
+    // `0..resume_from` already cached (the saved place is within them).
+    if resume_from == 0 {
+        builder.decode_first_page(storage)?;
+    }
+    let build = (!builder.is_finished()).then_some(builder);
+    Ok(Prepared {
+        cache_dir: dir,
+        marker,
+        build,
+    })
 }
 
-/// Pass 1: decode every spine section in on-disk order
-/// ([`epub::Epub::file_order`]) into the `scratch` file, returning each spine
-/// section's `(start, len)` byte extent within it. Reading forward keeps the
-/// device's SD seeks cheap — a scattered spine would otherwise cost an
-/// O(offset) FAT walk per section, minutes on a big book.
-fn decode_sections_to_scratch(
-    epub: &epub::Epub,
-    scratch: &str,
-    storage: &mut dyn Storage,
-) -> Result<alloc::vec::Vec<(u64, u64)>, EpubError> {
-    let count = epub.section_count();
-    // (start, len) of each spine section within the scratch file. Fallibly
-    // allocated (with everything below) so an oversized book becomes a notice,
-    // not an OOM panic.
-    let mut extents: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    extents
-        .try_reserve_exact(count)
-        .map_err(|_| EpubError::OutOfMemory)?;
-    extents.resize(count, (0u64, 0u64));
+/// One bounded outcome of [`Builder::step`].
+#[derive(Debug, Clone, Copy)]
+pub struct Step {
+    /// This step wrote content bytes to a section file (a flush). Used on open to
+    /// decode just far enough for the first page of *content* — an empty section
+    /// (e.g. an image-only cover) does not count, so the reader never opens on a
+    /// blank page.
+    pub revealed: bool,
+    /// The whole book is now decoded (no more work).
+    pub finished: bool,
+}
 
-    // Reserve `text` up front to its bounded peak (a flush happens at
-    // `FLUSH_BYTES` and a single pump adds at most one output block), so the
-    // streaming stripper's appends never reallocate — hence never panic —
-    // mid-decode.
-    let mut scratch_writer = CacheWriter::new(scratch);
-    let mut text = String::new();
-    text.try_reserve(TEXT_CAPACITY)
-        .map_err(|_| EpubError::OutOfMemory)?;
-    let mut pos = 0u64;
-    for idx in epub.file_order() {
-        let start = pos;
-        let mut section = epub.section_text(idx, storage)?;
+/// A resumable EPUB decoder: streams spine sections to per-section cache files,
+/// one bounded slice ([`step`](Builder::step)) at a time, so the shell can
+/// interleave it with the UI. Cheap to hold; drop it to stop decoding.
+pub struct Builder {
+    epub: epub::Epub,
+    dir: String,
+    marker: String,
+    total: usize,
+    /// Next spine section to decode; equals the number already fully cached.
+    next: usize,
+    section: Option<epub::SectionText>,
+    /// Whether the current section's file has been created (truncating any
+    /// leftover partial) — the first write truncates, the rest append.
+    section_written: bool,
+    records: alloc::vec::Vec<u8>,
+}
+
+impl Builder {
+    fn new(
+        epub: epub::Epub,
+        dir: String,
+        marker: String,
+        total: usize,
+        next: usize,
+    ) -> Result<Self, EpubError> {
+        let mut records = alloc::vec::Vec::new();
+        records
+            .try_reserve(RECORD_CAPACITY)
+            .map_err(|_| EpubError::OutOfMemory)?;
+        Ok(Self {
+            epub,
+            dir,
+            marker,
+            total,
+            next,
+            section: None,
+            section_written: false,
+            records,
+        })
+    }
+
+    /// Whether all spine sections are decoded.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.next >= self.total
+    }
+
+    /// Advance the decode by one bounded slice (one inflate block). Completing a
+    /// section writes its cache file and bumps the marker *after* the bytes are
+    /// durable, so the marker never over-counts.
+    pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
+        if self.next >= self.total {
+            return Ok(Step {
+                revealed: false,
+                finished: true,
+            });
+        }
+        if self.section.is_none() {
+            self.section = Some(self.epub.section_text(self.next, storage)?);
+            self.section_written = false;
+        }
+        let section = self.section.as_mut().expect("section just set");
+        let more = section.pump(storage, &mut self.records)?;
+        let mut revealed = false;
+        if self.records.len() >= FLUSH_BYTES {
+            revealed |= self.flush_records(storage)?;
+        }
+        if more {
+            return Ok(Step {
+                revealed,
+                finished: false,
+            });
+        }
+        // Section done: flush its tail, guarantee its file exists, advance, and
+        // only then commit the marker (bytes before count). `revealed` tracks
+        // whether *content* was written, so an empty section (an image-only
+        // cover, say) doesn't count as the first page — the eager open keeps
+        // going until there is something to read.
+        revealed |= self.flush_records(storage)?;
+        if !self.section_written {
+            storage.write_file(&section_file(&self.dir, self.next), b"")?;
+            self.section_written = true;
+        }
+        self.section = None;
+        self.next += 1;
+        write_marker(&self.marker, self.next, self.total, storage)?;
+        Ok(Step {
+            revealed,
+            finished: self.next >= self.total,
+        })
+    }
+
+    /// Drive [`step`](Builder::step) until the first content is readable — the
+    /// first flush of the first section (several pages' worth), or the whole book
+    /// if it is tiny. Used on open so the reader shows a page at once regardless
+    /// of how the book is split into sections.
+    fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
         loop {
-            let more = section.pump(storage, &mut text)?;
-            if text.len() >= FLUSH_BYTES {
-                pos += text.len() as u64;
-                scratch_writer.write(&text, storage)?;
-                text.clear();
-            }
-            if !more {
-                break;
+            let step = self.step(storage)?;
+            if step.revealed || step.finished {
+                return Ok(());
             }
         }
-        pos += text.len() as u64;
-        scratch_writer.write(&text, storage)?;
-        text.clear();
-        extents[idx] = (start, pos - start);
     }
-    scratch_writer.finish(storage)?;
-    Ok(extents)
-}
 
-/// Pass 2: concatenate the decoded sections in spine (reading) order into
-/// `cache`, reading each `extents` entry back out of the small `scratch` file,
-/// with a blank line between sections so chapters don't run together.
-fn concatenate_spine_order(
-    extents: &[(u64, u64)],
-    scratch: &str,
-    cache: &str,
-    storage: &mut dyn Storage,
-) -> Result<(), EpubError> {
-    let mut cache_writer = CacheWriter::new(cache);
-    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    buf.try_reserve_exact(FLUSH_BYTES)
-        .map_err(|_| EpubError::OutOfMemory)?;
-    buf.resize(FLUSH_BYTES, 0);
-    for &(start, len) in extents {
-        let mut off = start;
-        let mut left = len;
-        while left > 0 {
-            let want = left.min(buf.len() as u64) as usize;
-            let read = storage.read_at(scratch, off, &mut buf[..want])?;
-            if read == 0 {
-                break; // scratch truncated unexpectedly; stop this section
-            }
-            cache_writer.write_bytes(&buf[..read], storage)?;
-            off += read as u64;
-            left -= read as u64;
+    /// Write the buffered records to the current section's file: the first write
+    /// truncates (replacing any leftover partial from an interrupted build), the
+    /// rest append. Returns whether anything was written (so the caller knows the
+    /// section file — the reader's decoded frontier — grew).
+    fn flush_records(&mut self, storage: &mut dyn Storage) -> Result<bool, EpubError> {
+        if self.records.is_empty() {
+            return Ok(false);
         }
-        // A blank line between sections so chapters don't run together.
-        cache_writer.write("\n\n", storage)?;
+        let path = section_file(&self.dir, self.next);
+        if self.section_written {
+            storage.append_file(&path, &self.records)?;
+        } else {
+            storage.write_file(&path, &self.records)?;
+            self.section_written = true;
+        }
+        self.records.clear();
+        Ok(true)
     }
-    cache_writer.finish(storage)?;
-    Ok(())
 }
 
-/// How much decoded text to accumulate before flushing to storage. Small on
-/// purpose: it shares the heap with the ~44 KB DEFLATE window during a build.
+// A `Builder` must be `Send`: it lives inside the reader activity, which the
+// pager requires to be `Send` (so the emulator can drive the app from threads).
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Builder>();
+};
+
+/// How many record bytes to accumulate before flushing to a section file. Small
+/// on purpose: it shares the heap with the ~44 KB DEFLATE window during a build.
 const FLUSH_BYTES: usize = 8192;
 
-/// Capacity reserved for the pass-1 text buffer. Its live size is bounded by
-/// `FLUSH_BYTES` (the flush threshold) plus one decode block, so reserving four
-/// flushes' worth up front guarantees the stripper's appends stay within
-/// capacity and never reallocate — the reason they can't OOM mid-decode.
-const TEXT_CAPACITY: usize = 4 * FLUSH_BYTES;
+/// Capacity reserved up front for the record buffer — a churn hint, not a bound:
+/// the buffer flushes near `FLUSH_BYTES`, and the record encoder `try_reserve`s
+/// anything beyond it rather than reallocating blindly, so exceeding it can't
+/// OOM-panic.
+const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 
-/// Appends decoded text to the cache in chunks. The first write truncates (or
-/// creates) the file, so a stale partial cache from a failed build is replaced;
-/// the rest append.
-struct CacheWriter<'a> {
-    path: &'a str,
-    started: bool,
+/// The cache-format version, recorded in each cache's marker. Bump on any
+/// incompatible change to the on-disk block format or the cache layout, so old
+/// caches miss and rebuild. (v1 was a single flat `.fbk`; v2 is per-section
+/// files under `<CACHE_DIR>/<key>/`.)
+const CACHE_FORMAT: u8 = 2;
+
+/// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
+/// three small integers.
+const MARKER_CAP: usize = 32;
+
+/// The number of fully-cached spine sections recorded in `marker`, or 0 if the
+/// marker is missing, unreadable, or from an incompatible format. Shared with
+/// [`SectionedDocument`](crate::doc::structured::SectionedDocument), which reads
+/// it to learn how far a background build has progressed.
+pub(crate) fn cached_section_count(marker: &str, storage: &mut dyn Storage) -> usize {
+    read_marker(marker, storage).map_or(0, |m| m.complete)
 }
 
-impl<'a> CacheWriter<'a> {
-    fn new(path: &'a str) -> Self {
-        Self {
-            path,
-            started: false,
-        }
-    }
-
-    fn write(&mut self, text: &str, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        self.write_bytes(text.as_bytes(), storage)
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8], storage: &mut dyn Storage) -> Result<(), StorageError> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        // The first write truncates/creates (replacing a stale partial build);
-        // the rest append.
-        if self.started {
-            storage.append_file(self.path, bytes)
-        } else {
-            self.started = true;
-            storage.write_file(self.path, bytes)
-        }
-    }
-
-    /// Guarantee the cache file exists, even for a book with no text.
-    fn finish(&mut self, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        if !self.started {
-            self.started = true;
-            storage.write_file(self.path, b"")?;
-        }
-        Ok(())
-    }
+/// The cache file path for section `index` within `dir` (`<dir>/<index>.fbk`).
+/// Shared with the reader/document so both agree on the layout.
+pub(crate) fn section_file(dir: &str, index: usize) -> String {
+    let mut s = String::from(dir);
+    s.push('/');
+    s.push_str(&index.to_string());
+    s.push_str(".fbk");
+    s
 }
 
-/// The cache file path for `key` with extension `ext`.
+/// The completion marker's counts.
+#[derive(Clone, Copy)]
+struct MarkerState {
+    complete: usize,
+    total: usize,
+}
+
+/// Parse the marker (`"<format> <complete> <total>"`). `None` if missing,
+/// unreadable, malformed, or written by a different [`CACHE_FORMAT`] — the
+/// caller then rebuilds.
+fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<MarkerState> {
+    let mut buf = [0u8; MARKER_CAP];
+    let n = storage.read_file(marker, &mut buf).ok()?;
+    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    let mut parts = text.split_whitespace();
+    let format: u8 = parts.next()?.parse().ok()?;
+    if format != CACHE_FORMAT {
+        return None;
+    }
+    let complete: usize = parts.next()?.parse().ok()?;
+    let total: usize = parts.next()?.parse().ok()?;
+    Some(MarkerState { complete, total })
+}
+
+/// Stamp the marker with the current format and section counts.
+fn write_marker(
+    marker: &str,
+    complete: usize,
+    total: usize,
+    storage: &mut dyn Storage,
+) -> Result<(), StorageError> {
+    let mut body = CACHE_FORMAT.to_string();
+    body.push(' ');
+    body.push_str(&complete.to_string());
+    body.push(' ');
+    body.push_str(&total.to_string());
+    storage.write_file(marker, body.as_bytes())
+}
+
+/// The per-book cache directory (`<CACHE_DIR>/<key>`).
+fn cache_dir(key: &str) -> String {
+    let mut s = String::from(CACHE_DIR);
+    s.push('/');
+    s.push_str(key);
+    s
+}
+
+/// A cache file path directly under [`CACHE_DIR`] (`<CACHE_DIR>/<key>.<ext>`) —
+/// used for the marker.
 fn cache_file(key: &str, ext: &str) -> String {
     let mut s = String::from(CACHE_DIR);
     s.push('/');
@@ -218,8 +349,9 @@ fn cache_file(key: &str, ext: &str) -> String {
 }
 
 /// An 8-hex-char cache key from the EPUB's path and length — 8.3-clean for the
-/// SD FAT filesystem (like the firmware's other `/ferris/…` files). The length
-/// guards against a different file swapped in under the same name.
+/// SD FAT filesystem. The length guards against a different file swapped in
+/// under the same name. (The cache-format version lives in the marker — see
+/// [`CACHE_FORMAT`].)
 ///
 /// ponytail: 32-bit FNV over path+len. Collisions are astronomically unlikely
 /// for a personal library; widen the key if a huge shared library ever needs
@@ -248,7 +380,11 @@ fn cache_key(path: &str, len: u64) -> String {
 mod tests {
     extern crate std;
 
+    use std::string::String;
+
     use super::*;
+    use crate::doc::structured::SectionedDocument;
+    use crate::doc::Document;
     use crate::test_support::MemStorage;
 
     /// A real EPUB fixture with two spine sections.
@@ -262,35 +398,233 @@ mod tests {
         ])
     }
 
+    /// Drive a prepared build to completion (the "read until the whole book is
+    /// decoded" path).
+    fn drain(prepared: &mut Prepared, storage: &mut MemStorage) {
+        if let Some(builder) = &mut prepared.build {
+            while !builder.is_finished() {
+                builder.step(storage).expect("step");
+            }
+        }
+        prepared.build = None;
+    }
+
+    /// Page the whole (decoded-so-far) cache back to a single string of block
+    /// texts, one block per line.
+    fn decoded(storage: &mut MemStorage, prepared: &Prepared) -> String {
+        let mut doc =
+            SectionedDocument::new(prepared.cache_dir.clone(), prepared.marker.clone(), storage);
+        let mut out = String::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, storage, &mut buf).expect("decode") {
+            if let Some(text) = read.block.text() {
+                for run in &text.runs {
+                    out.push_str(run.text);
+                }
+            }
+            out.push('\n');
+            at = read.next;
+        }
+        out
+    }
+
     #[test]
-    fn builds_a_text_cache_and_reuses_it() {
+    fn decodes_first_section_on_open_then_the_rest_on_demand() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
 
-        let cache = open_epub_as_text("/book.epub", &mut storage).expect("build cache");
-        let bytes = storage.files.get(&cache).expect("cache file exists");
-        let text = std::string::String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.contains("Chapter One"), "decoded text: {text:?}");
-        assert!(text.contains("The second chapter, with an & entity."));
-
-        // A second open finds the completion marker and returns the same path
-        // without rebuilding. Prove "no rebuild" by tampering with the cache: a
-        // reuse leaves the sentinel intact, a rebuild would overwrite it.
-        storage.seed(&cache, b"SENTINEL");
-        let again = open_epub_as_text("/book.epub", &mut storage).expect("reuse cache");
-        assert_eq!(again, cache);
-        assert_eq!(
-            storage.files.get(&cache).map(|b| b.as_slice()),
-            Some(&b"SENTINEL"[..])
+        // A fresh open decodes only section 0 (the first chapter) — enough to
+        // page — and hands back a builder for the rest.
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        assert!(prepared.build.is_some(), "more sections remain to decode");
+        let after_open = decoded(&mut storage, &prepared);
+        assert!(
+            after_open.contains("Chapter One"),
+            "first section pages at once: {after_open:?}"
         );
+        assert!(
+            !after_open.contains("second chapter"),
+            "second section not decoded yet: {after_open:?}"
+        );
+
+        // Draining the builder decodes the rest.
+        drain(&mut prepared, &mut storage);
+        let full = decoded(&mut storage, &prepared);
+        assert!(full.contains("Chapter One"));
+        assert!(full.contains("The second chapter, with an & entity."));
+    }
+
+    #[test]
+    fn a_complete_cache_is_reused_without_rebuilding() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        // Reopening a fully-decoded book needs no builder and re-reads nothing.
+        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        assert!(reopened.build.is_none(), "complete cache reused");
+        let full = decoded(&mut storage, &reopened);
+        assert!(full.contains("Chapter One"));
+        assert!(full.contains("The second chapter, with an & entity."));
+    }
+
+    #[test]
+    fn a_reopen_resumes_from_the_marker_without_re_decoding_done_sections() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+
+        // Open + decode section 0 only (leave the builder mid-book), then "close"
+        // by dropping the prepared build.
+        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        assert!(prepared.build.is_some());
+        let section0_path = section_file(&prepared.cache_dir, 0);
+        let section0_before = storage
+            .files
+            .get(&section0_path)
+            .cloned()
+            .expect("section 0");
+        drop(prepared); // close mid-decode
+
+        // Reopen: resumes from the marker (section 1), leaving section 0 untouched.
+        let mut reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        assert!(reopened.build.is_some(), "still has section 1 to decode");
+        assert_eq!(
+            storage.files.get(&section0_path),
+            Some(&section0_before),
+            "resume must not re-decode an already-cached section"
+        );
+        drain(&mut reopened, &mut storage);
+        let full = decoded(&mut storage, &reopened);
+        assert!(full.contains("Chapter One"));
+        assert!(full.contains("The second chapter, with an & entity."));
+    }
+
+    #[test]
+    fn force_re_decodes_from_the_start() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        // `force` ignores the complete cache and rebuilds from section 0.
+        let mut forced = open_epub("/book.epub", &mut storage, true).expect("forced");
+        assert!(forced.build.is_some(), "force re-decodes, so work remains");
+        drain(&mut forced, &mut storage);
+        let full = decoded(&mut storage, &forced);
+        assert!(full.contains("Chapter One"));
+    }
+
+    #[test]
+    fn a_stale_format_marker_forces_a_fresh_build() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let marker = cache_file(
+            &cache_key("/book.epub", storage.len("/book.epub").unwrap()),
+            "don",
+        );
+        // A marker from an older cache format (v1 stored just the version).
+        storage.seed(&marker, b"1");
+
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        // Rebuilt from scratch: builder present, marker re-stamped at v2.
+        assert!(prepared.build.is_some());
+        drain(&mut prepared, &mut storage);
+        assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
+        let restamped = storage.files.get(&marker).expect("marker");
+        assert!(
+            restamped.starts_with(b"2 "),
+            "marker re-stamped at v2: {restamped:?}"
+        );
+    }
+
+    #[test]
+    fn the_in_flight_section_is_pageable_before_it_finishes() {
+        // A tiny cover section, then a large body section that needs several
+        // flushes to decode — so the reader can page into it while it is still
+        // decoding (the "second page after the cover" case).
+        let mut storage = MemStorage::default();
+        let big = std::format!("<p>{}</p>", "Frontier sentence. ".repeat(2000));
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[("cover", "<p>Cover page.</p>"), ("body", &big)]),
+        );
+
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let builder = prepared
+            .build
+            .as_mut()
+            .expect("body section still to decode");
+        // Flush the first part of the in-flight body section.
+        loop {
+            let step = builder.step(&mut storage).expect("step");
+            if step.revealed {
+                break;
+            }
+        }
+        // The big body section is nowhere near finished after one flush.
+        assert!(!prepared.build.as_ref().unwrap().is_finished());
+
+        // The partially-written body section is already pageable — its decoded
+        // prefix shows without waiting for the whole section.
+        let text = decoded(&mut storage, &prepared);
+        assert!(text.contains("Cover page."), "{text:.40?}");
+        assert!(
+            text.contains("Frontier sentence"),
+            "the in-flight section's decoded prefix must page: {text:.60?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_first_section_is_skipped_so_the_first_page_has_content() {
+        // An image-only cover decodes to an empty section; the eager open must
+        // skip past it and decode into the first section that has text, so the
+        // reader never opens on a blank "· Decoding… ·" page.
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[
+                ("cover", ""),
+                ("body", "<p>Real reading content here.</p>"),
+            ]),
+        );
+        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let text = decoded(&mut storage, &prepared);
+        assert!(
+            text.contains("Real reading content here."),
+            "open must decode past the empty cover: {text:?}"
+        );
+    }
+
+    #[test]
+    fn handles_an_empty_middle_section() {
+        // A section whose XHTML has no prose decodes to an empty section file;
+        // paging must cross it seamlessly (the SectionedDocument skips it).
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[
+                ("one", "<p>Alpha.</p>"),
+                ("two", ""),
+                ("three", "<p>Gamma.</p>"),
+            ]),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+        // The empty section's file exists but is zero bytes.
+        let empty = section_file(&prepared.cache_dir, 1);
+        assert_eq!(storage.files.get(&empty).map(|bytes| bytes.len()), Some(0));
+        let text = decoded(&mut storage, &prepared);
+        assert!(text.contains("Alpha."), "{text:?}");
+        assert!(text.contains("Gamma."), "{text:?}");
     }
 
     #[test]
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");
-        assert!(open_epub_as_text("/bad.epub", &mut storage).is_err());
-        // No completion marker for a failed build.
+        assert!(open_epub("/bad.epub", &mut storage, false).is_err());
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
     }
 }

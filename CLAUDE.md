@@ -62,3 +62,30 @@ positioned draw primitives; `tree` shows the widget tree before layout
 
 Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`
 `no_main`, so `--all-targets` fails trying to build a `test` harness.
+
+## Book cache format — bump `CACHE_FORMAT`
+
+An EPUB is decoded into a structured block cache on the SD card — one file per
+spine section (`/ferris/cache/<hash>/N.fbk`), streaming and bounded-memory —
+and paged from there (`ferris-core::doc::structured`). Decoding is **incremental
+and resumable**: `open_epub` decodes only the first section (so the first page
+shows at once) and hands back a `Builder` the reader steps in the background
+while reading; the marker (`/ferris/cache/<hash>.don`,
+`"<CACHE_FORMAT> <complete> <total>"`) records how many sections are done, so a
+close stops decoding and the next open resumes. A marker whose format stamp
+differs from the running firmware rebuilds the book from scratch.
+
+**Bump `CACHE_FORMAT` (in `crates/ferris-core/src/book/mod.rs`) whenever an
+already-built cache would decode wrong under the new code** — i.e. any change to
+the on-disk block format or the code that produces/reads it: the wire layout in
+`doc::structured`, the block kinds emitted by `book::epub::xhtml`, or a bugfix in
+the XHTML→blocks pass whose output should reach existing books. Bumping forces
+every cached book to regenerate on next open; skipping it leaves readers paging
+stale caches built by the old format. It is a manual, format-level version — it
+is **not** tied to the firmware version, so ordinary releases don't needlessly
+re-cache every book.
+
+For *local iteration* on the decoder there is a **Settings → "Disable cache"**
+toggle that re-decodes every open without touching `CACHE_FORMAT` or the card —
+use it while developing, and still bump `CACHE_FORMAT` in the commit that ships
+the format change.

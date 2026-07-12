@@ -146,6 +146,20 @@ impl Pager {
         }
     }
 
+    /// Re-lay-out the current page against a cache that has grown — a background
+    /// decode appended more sections since the last layout. Appends only add
+    /// content *after* the current page start, so `position` and the back-stack
+    /// stay valid; only the last page (the one whose `next` was `None`) can gain
+    /// lines or make a following page reachable. Returns whether the visible page
+    /// changed, so the caller repaints only when something actually appeared.
+    /// Meant to be called at the decoded edge ([`at_end`](Self::at_end)).
+    pub fn refresh_tail(&mut self, storage: &mut dyn Storage) -> bool {
+        let before_items = self.items.len();
+        let before_at_end = self.next.is_none();
+        self.layout(storage, self.position);
+        self.items.len() != before_items || self.next.is_none() != before_at_end
+    }
+
     /// The current page's start (persist this to resume here later).
     #[must_use]
     pub fn position(&self) -> Position {
@@ -202,6 +216,34 @@ impl Pager {
         push_bounded(&mut self.back, self.position);
         self.layout(storage, next);
         true
+    }
+
+    /// Advance, but only onto a *complete* page. With `require_complete` set (a
+    /// background decode is still running), a candidate page whose content runs
+    /// out early is only the decode frontier — a half-decoded page — so the move
+    /// is refused and the reader stays put rather than showing a partial page
+    /// that would later fill in. With it clear (the book is fully decoded) the
+    /// genuinely-short last page is shown. Returns whether the page advanced.
+    pub fn advance_if_complete(
+        &mut self,
+        storage: &mut dyn Storage,
+        require_complete: bool,
+    ) -> bool {
+        let Some(next) = self.next else {
+            return false;
+        };
+        let previous = self.position;
+        self.layout(storage, next);
+        // After laying out the candidate page, `self.next` is `Some` exactly when
+        // that page filled the height budget (there is a page after it) — i.e. it
+        // is a complete page, not the ragged decode frontier.
+        if self.next.is_some() || !require_complete {
+            push_bounded(&mut self.back, previous);
+            true
+        } else {
+            self.layout(storage, previous); // not a full page yet: stay put
+            false
+        }
     }
 
     /// Go back to the previous page; a no-op on the first page.
@@ -539,6 +581,23 @@ mod tests {
         let (p, _) = pager(b"one\n\nthree", 1000, 10);
         assert_eq!(page(&p), "one\n\nthree");
         assert!(p.at_end());
+    }
+
+    #[test]
+    fn refresh_tail_reveals_appended_content() {
+        // A one-line book, showing its only (and last) page.
+        let (mut p, mut storage) = pager(b"one", 1000, 1);
+        assert!(p.at_end());
+        assert_eq!(page(&p), "one");
+
+        // A background decode appended more sections: refresh_tail re-lays the
+        // current page, reveals that a next page now exists, and reports change.
+        storage.seed("/b.txt", b"one\n\ntwo\n\nthree");
+        assert!(p.refresh_tail(&mut storage), "appended content revealed");
+        assert!(!p.at_end(), "no longer the last page");
+        assert_eq!(page(&p), "one", "page start is preserved");
+        // Idempotent: with no further growth it reports no change.
+        assert!(!p.refresh_tail(&mut storage));
     }
 
     #[test]

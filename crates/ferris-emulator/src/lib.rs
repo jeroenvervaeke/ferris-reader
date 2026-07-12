@@ -183,6 +183,32 @@ impl Emulator {
         Ok(())
     }
 
+    /// Whether the current screen has resumable background work pending (an EPUB
+    /// still decoding in the background).
+    pub fn has_background_work(&self) -> bool {
+        self.app.has_background_work()
+    }
+
+    /// Run one bounded slice of background work (e.g. decoding the next chunk of
+    /// an EPUB while the reader is open), presenting if it asked for a repaint.
+    /// Returns whether more background work remains. Deterministic — no clock —
+    /// so a test can pump decoding exactly, simulating a user reading while the
+    /// book streams in.
+    pub fn step_background(&mut self) -> bool {
+        if !self.app.has_background_work() {
+            return false;
+        }
+        self.app.run_background(&mut *self.storage);
+        self.present();
+        self.app.has_background_work()
+    }
+
+    /// Drive background work to completion — the "sit idle until the whole book
+    /// has decoded" path.
+    pub fn run_background_to_idle(&mut self) {
+        while self.step_background() {}
+    }
+
     fn dispatch(&mut self, event: Event) {
         self.app.handle_event(event, &mut *self.storage);
         // Persist committed settings changes, exactly like the firmware

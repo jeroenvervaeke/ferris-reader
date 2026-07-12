@@ -94,6 +94,26 @@ fn confirm_cycles_refresh_frequency() {
 }
 
 #[test]
+fn confirm_toggles_disable_cache_and_it_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    emu.press(Button::Down); // Full refresh
+    emu.press(Button::Down); // Disable cache
+    assert!(!emu.settings().disable_cache, "off by default");
+    emu.press(Button::Confirm); // toggle on
+    assert!(emu.settings().disable_cache);
+    emu.press(Button::Confirm); // toggle back off
+    assert!(!emu.settings().disable_cache);
+    emu.press(Button::Confirm); // on again, to persist
+    drop(emu);
+
+    // Reboot: the flag survives through the store.
+    let rebooted = boot_on(store);
+    assert!(rebooted.settings().disable_cache, "toggle survives reboot");
+}
+
+#[test]
 fn wizard_assigns_all_roles_and_saves() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_wizard(&mut emu);

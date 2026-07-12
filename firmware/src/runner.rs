@@ -16,7 +16,8 @@
 
 use core::fmt::{self, Write};
 
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
@@ -45,6 +46,14 @@ const SERIAL_POLL: Duration = Duration::from_millis(20);
 /// Longest command line accepted. No command comes close; a longer line is
 /// truncated and simply fails to parse.
 const CMD_MAX: usize = 64;
+
+/// What one iteration of the main loop resolved to: an input event, a serial
+/// command, or an idle-time background decode slice.
+enum LoopAction {
+    Event(Event),
+    Command(Result<DebugCommand, &'static str>),
+    Background,
+}
 
 /// Main application loop: receive events (buttons *or* serial commands),
 /// update state, repaint, persist.
@@ -81,17 +90,41 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     );
     tx.flush();
     loop {
-        // Race the button channel against a typed serial command. During a
-        // multi-second panel refresh below we are not in this select, so
-        // commands buffer in the JTAG FIFO and are drained next time around —
+        // Race the button channel against a typed serial command — and, while a
+        // background decode is pending, against a single executor yield so a
+        // bounded decode slice runs whenever no input is waiting. `yield_now`
+        // (not a ready future) keeps input/commands strictly higher priority:
+        // `select3` polls them first, and the yield only wins after the other
+        // producer tasks have had a turn, so decoding never starves input.
+        // During a multi-second panel refresh below we are not in this select,
+        // so commands buffer in the JTAG FIFO and are drained next time around —
         // fine at debug cadence.
-        match select(events.receive(), next_command(&mut rx, &mut line)).await {
-            Either::First(event) => app.handle_event(event, storage),
-            Either::Second(command) => {
+        let action = if app.has_background_work() {
+            match select3(
+                events.receive(),
+                next_command(&mut rx, &mut line),
+                yield_now(),
+            )
+            .await
+            {
+                Either3::First(event) => LoopAction::Event(event),
+                Either3::Second(command) => LoopAction::Command(command),
+                Either3::Third(()) => LoopAction::Background,
+            }
+        } else {
+            match select(events.receive(), next_command(&mut rx, &mut line)).await {
+                Either::First(event) => LoopAction::Event(event),
+                Either::Second(command) => LoopAction::Command(command),
+            }
+        };
+        match action {
+            LoopAction::Event(event) => app.handle_event(event, storage),
+            LoopAction::Command(command) => {
                 tx.begin();
                 handle_command(command, &mut app, fb, &mut tx, storage, &mut trace);
                 tx.flush();
             }
+            LoopAction::Background => app.run_background(storage),
         }
         let rendered = app.render_if_needed(fb, panel).await?;
         if trace {

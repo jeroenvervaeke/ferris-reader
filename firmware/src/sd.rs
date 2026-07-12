@@ -270,6 +270,12 @@ impl Storage for SdStorage<'_> {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        // Drop the sticky read handle first: this write mutates the directory /
+        // FAT, which would leave an open read handle's cached cluster chain stale
+        // and make later reads return wrong bytes. Reads and writes now
+        // interleave (the reader pages the cache while a background decode
+        // appends to it), so this invariant has to be enforced per write.
+        self.close_read();
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             // Re-use the on-disk short name when the file exists (so the
@@ -289,6 +295,9 @@ impl Storage for SdStorage<'_> {
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        // Invalidate the sticky read handle before mutating the filesystem (see
+        // `write_file`).
+        self.close_read();
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             // Append to an existing file, or create it 8.3-clean (as with
@@ -305,6 +314,9 @@ impl Storage for SdStorage<'_> {
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        // Invalidate the sticky read handle before mutating the filesystem (see
+        // `write_file`).
+        self.close_read();
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             if resolve(&dir, name)?.is_some() {

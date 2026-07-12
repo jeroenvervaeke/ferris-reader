@@ -96,12 +96,12 @@ impl Archive {
         self.entry(name).is_some()
     }
 
-    /// The on-disk (local-header) offset of a content entry, for reading
-    /// entries in file order — each backward seek on the SD card is an
-    /// O(offset) FAT walk, so a single forward pass is far cheaper.
+    /// The index of the content entry named `name`, for callers that keep a set
+    /// of entries and want to refer to them without re-storing their paths (the
+    /// spine does this — see [`super::Epub`]).
     #[must_use]
-    pub fn entry_offset(&self, name: &str) -> Option<u64> {
-        self.entry(name).map(|e| e.local_offset)
+    pub fn entry_index(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.name == name)
     }
 
     /// Read a whole (small) entry into memory — for the container manifest and
@@ -159,6 +159,26 @@ impl Archive {
         storage: &mut dyn Storage,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entry(name).ok_or(ZipError::NotFound)?;
+        self.open_entry_ref(entry, storage)
+    }
+
+    /// Like [`open_entry`](Archive::open_entry) but addressed by the entry index
+    /// (from [`entry_index`](Archive::entry_index)), so a caller holding indices
+    /// need not carry the entry names too.
+    pub fn open_entry_at(
+        &self,
+        index: usize,
+        storage: &mut dyn Storage,
+    ) -> Result<EntryReader, ZipError> {
+        let entry = self.entries.get(index).ok_or(ZipError::NotFound)?;
+        self.open_entry_ref(entry, storage)
+    }
+
+    fn open_entry_ref(
+        &self,
+        entry: &Entry,
+        storage: &mut dyn Storage,
+    ) -> Result<EntryReader, ZipError> {
         if entry.encrypted {
             return Err(ZipError::Unsupported);
         }
@@ -214,7 +234,7 @@ impl Archive {
 
 /// A resumable decoder for one ZIP entry. Each [`pump`](EntryReader::pump)
 /// advances the decode by one bounded step and hands the freshly produced bytes
-/// to a sink, so the driver can flush them (e.g. to the text cache on the same
+/// to a sink, so the driver can flush them (e.g. to the block cache on the same
 /// SD card) before the next step. Holds ~44 KB for the DEFLATE window while it
 /// lives — one at a time, and dropped as soon as the section is done.
 pub struct EntryReader {

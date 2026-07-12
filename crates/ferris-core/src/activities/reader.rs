@@ -1,7 +1,7 @@
 //! The reader: page through a book and render one screen at a time.
 //!
 //! This activity is a thin controller now. It resolves what to read (a `.txt`
-//! directly, or an EPUB via its decoded text cache — see [`crate::book`]),
+//! directly, or an EPUB via its decoded block cache — see [`crate::book`]),
 //! restores and persists the reading position, turns button/tilt input into
 //! page moves, and draws the current page. All the layout work — streaming the
 //! book, wrapping it, and tracking the resumable position and back-stack —
@@ -16,9 +16,12 @@ use alloc::vec;
 
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, TiltDirection};
 
-use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::book::{Builder, Prepared};
 use crate::doc::paginate::{PageItem, Pager};
+use crate::doc::structured::SectionedDocument;
 use crate::doc::text::TextDocument;
+use crate::doc::Document;
 use crate::layout::{MainAlign, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
@@ -43,7 +46,7 @@ const BOTTOM_GAP: u32 = 8;
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
-    /// (for an EPUB this is the `.epub` itself, not its text cache).
+    /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
     /// Title shown at the top: the file name without directory or extension.
     title: String,
@@ -59,29 +62,74 @@ pub struct ReaderActivity {
     ///
     /// [`notice`]: Self::notice
     pager: Option<Pager>,
+    /// The resumable EPUB decoder while a background build is in progress;
+    /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
+    /// when the reader is popped, which stops decoding.
+    build: Option<Builder>,
 }
 
 impl ReaderActivity {
     /// Open `path`, resuming at its saved place (or the start). `model` fixes
-    /// the wrap geometry for the session. An EPUB is decoded to a plain-text
-    /// cache here (once); the reader then pages that cache like a `.txt`.
-    pub fn open(path: String, model: DeviceModel, storage: &mut dyn Storage) -> Self {
+    /// the wrap geometry for the session. An EPUB has just its first section
+    /// decoded here (so a page shows at once); the rest streams in the background
+    /// via [`run_background`]. The reader pages the cache through a
+    /// [`SectionedDocument`], a `.txt` through a [`TextDocument`]. `disable_cache`
+    /// (the debug setting) forces the EPUB to re-decode instead of reusing its
+    /// cache.
+    ///
+    /// [`run_background`]: Activity::run_background
+    pub fn open(
+        path: String,
+        model: DeviceModel,
+        disable_cache: bool,
+        storage: &mut dyn Storage,
+    ) -> Self {
         let title = display_name(&path).to_string();
-        let (content_path, notice) = resolve_content(&path, storage);
-        let pager = notice.is_none().then(|| {
+        let (content, notice) = resolve_content(&path, disable_cache, storage);
+        let mut build = None;
+        let mut pager = content.map(|content| {
             let (content_width, page_height) = geometry(model);
-            let doc = Box::new(TextDocument::new(content_path));
+            let doc: Box<dyn Document + Send> = match content {
+                Content::Text(p) => Box::new(TextDocument::new(p)),
+                Content::Epub(prepared) => {
+                    let Prepared {
+                        cache_dir,
+                        marker,
+                        build: remaining,
+                    } = *prepared;
+                    build = remaining;
+                    Box::new(SectionedDocument::new(cache_dir, marker, storage))
+                }
+            };
             let mut pager = Pager::open(doc, content_width, page_height, storage);
             if let Some(saved) = Progress::load(storage).position_for(&path) {
                 pager.resume(storage, saved);
             }
             pager
         });
+        // Never open on a blank page: if the page the reader lands on has no
+        // content yet — an empty leading cover section, or a resume position in a
+        // section still being decoded — decode (synchronously, bounded to this
+        // page) until it does, so the first thing shown is real text.
+        if let Some(pager) = &mut pager {
+            while pager.item_count() == 0 && build.is_some() {
+                let done = match build.as_mut() {
+                    // A decode error stops the loop but keeps whatever is cached.
+                    Some(builder) => builder.step(storage).map_or(true, |step| step.finished),
+                    None => true,
+                };
+                if done {
+                    build = None;
+                }
+                pager.refresh_tail(storage);
+            }
+        }
         Self {
             path,
             title,
             notice,
             pager,
+            build,
         }
     }
 
@@ -109,6 +157,7 @@ impl Activity for ReaderActivity {
             Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
 
+        let decoding = self.build.is_some();
         let Some(pager) = &mut self.pager else {
             // A notice screen: only Back does anything (return to the list).
             return if back_pressed {
@@ -120,7 +169,14 @@ impl Activity for ReaderActivity {
 
         let turned = match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right))
-            | Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => pager.next_page(storage),
+            | Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
+                // Pick up any page the background decode produced silently, then
+                // advance only onto a fully-decoded page — never a half-drawn one.
+                if pager.at_end() {
+                    pager.refresh_tail(storage);
+                }
+                pager.advance_if_complete(storage, decoding)
+            }
             Event::Input(InputEvent::Press(Button::Up | Button::Left))
             | Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => pager.prev_page(storage),
             _ if back_pressed => return self.exit(storage),
@@ -176,11 +232,17 @@ impl Activity for ReaderActivity {
             }
         }
 
-        // A quiet end-of-book marker under the last line.
+        // A quiet marker under the last line: the true end of the book, or the
+        // decoded edge while more sections are still streaming in.
         if pager.at_end() {
+            let marker = if self.build.is_some() {
+                "· Decoding… ·"
+            } else {
+                "· End ·"
+            };
             children.push(Widget::Spacer { height: 8 });
             children.push(widgets::text(
-                Cow::Borrowed("· End ·"),
+                Cow::Borrowed(marker),
                 Font::Small,
                 Align::Center,
             ));
@@ -194,6 +256,45 @@ impl Activity for ReaderActivity {
             confirm: None,
             left: Some("Prev"),
             right: Some("Next"),
+        }
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.build.is_some()
+    }
+
+    fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
+        let Some(builder) = &mut self.build else {
+            return Background::default();
+        };
+        let step = match builder.step(storage) {
+            Ok(step) => step,
+            Err(_) => {
+                // Decode failed mid-book (e.g. the card was pulled): stop, but
+                // keep the already-cached prefix readable.
+                self.build = None;
+                return Background::default();
+            }
+        };
+        // Decode *silently*: the frontier grows in the cache, but the page is not
+        // repainted as it fills, so it never visibly streams in on the e-ink
+        // panel (and rapid repaints can't hold up input). New content is picked
+        // up on the next page turn instead. The one exception is completion:
+        // refresh the last page once so its final paragraph fills out and the
+        // "· Decoding… ·" marker flips to "· End ·".
+        let mut repaint = false;
+        if step.finished {
+            self.build = None;
+            if let Some(pager) = &mut self.pager {
+                if pager.at_end() {
+                    pager.refresh_tail(storage);
+                    repaint = true;
+                }
+            }
+        }
+        Background {
+            repaint,
+            more: self.build.is_some(),
         }
     }
 }
@@ -238,7 +339,7 @@ enum Format {
     Text,
     /// Markdown: still awaits a real styling pass, so it shows a notice.
     Markdown,
-    /// EPUB: decoded to a plain-text cache, which is then read as text.
+    /// EPUB: decoded to a structured block cache, then paged from it.
     Epub,
 }
 
@@ -250,23 +351,35 @@ fn format_of(path: &str) -> Format {
     }
 }
 
-/// Decide where a book's readable text lives and whether it can be rendered.
-/// Returns the content path to page through and, if the book can't be shown, a
-/// notice to display instead. An EPUB is decoded to its text cache here (built
-/// on first open); a decode failure degrades to a notice rather than an error
-/// screen, and saves no reading position.
-fn resolve_content(path: &str, storage: &mut dyn Storage) -> (String, Option<&'static str>) {
+/// A book's readable content: a plain-text file to page directly, or a prepared
+/// EPUB (its section-cache paths plus the resumable background build). The EPUB
+/// variant is boxed — it carries the sizeable [`Builder`] — so the enum stays
+/// small (it is a transient, moved straight into [`ReaderActivity::open`]).
+enum Content {
+    Text(String),
+    Epub(Box<Prepared>),
+}
+
+/// Decide where a book's readable content lives and whether it can be rendered.
+/// Returns the content to page through (`None` when it can't be shown) and, in
+/// that case, a notice to display instead. An EPUB has its first section decoded
+/// here (or every section re-decoded when `disable_cache` is set); a decode
+/// failure degrades to a notice rather than an error screen, and saves no
+/// reading position.
+fn resolve_content(
+    path: &str,
+    disable_cache: bool,
+    storage: &mut dyn Storage,
+) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
-        Format::Text => (path.to_string(), None),
-        Format::Markdown => (path.to_string(), Some("Markdown support coming soon")),
-        Format::Epub => match crate::book::open_epub_as_text(path, storage) {
-            Ok(cache) => (cache, None),
+        Format::Text => (Some(Content::Text(path.to_string())), None),
+        Format::Markdown => (None, Some("Markdown support coming soon")),
+        Format::Epub => match crate::book::open_epub(path, storage, disable_cache) {
+            Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
             // A decode that ran out of heap gets its own message; everything
             // else (bad zip, malformed EPUB) is one generic notice.
-            Err(crate::book::EpubError::OutOfMemory) => {
-                (path.to_string(), Some("Book too large to open"))
-            }
-            Err(_) => (path.to_string(), Some("Can't open this EPUB")),
+            Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
+            Err(_) => (None, Some("Can't open this EPUB")),
         },
     }
 }

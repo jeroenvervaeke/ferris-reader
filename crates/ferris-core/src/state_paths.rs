@@ -21,5 +21,5 @@ pub const RECENT_PATH: &str = "/ferris/recent.txt";
 /// Per-book reading progress.
 pub const PROGRESS_PATH: &str = "/ferris/progress.txt";
 
-/// Directory holding decoded book-text caches (`epub_<hash>/…`).
+/// Directory holding decoded book caches (`<hash>.fbk`, plus build markers).
 pub const CACHE_DIR: &str = "/ferris/cache";
