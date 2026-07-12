@@ -1,9 +1,13 @@
-//! Button press tracking: debounce + press/long-press discrimination.
+//! Input event types and the button press tracker.
 //!
-//! This is the *time-parametrized but clock-free* part of the input driver:
-//! the firmware feeds it raw sampled button state plus a millisecond
-//! timestamp, and it emits [`InputEvent`]s. Keeping it here (instead of in
-//! the firmware crate) makes the gesture logic host-testable — the same
+//! The types ([`Button`], [`TiltDirection`], [`InputEvent`]) are what the
+//! application core consumes; the tracker below turns raw sampled button state
+//! into those events.
+//!
+//! The tracker is the *time-parametrized but clock-free* part of the input
+//! driver: the firmware feeds it raw sampled button state plus a millisecond
+//! timestamp, and it emits [`InputEvent`]s. Keeping it host-side (rather than
+//! in the firmware crate) makes the gesture logic host-testable — the same
 //! reason `ferris-core` owns no clocks.
 //!
 //! Semantics (debounce values from the freeink-sdk `InputManager`):
@@ -20,7 +24,70 @@
 //! the driver classifies the gesture once and activities consume semantic
 //! `Press`/`LongPress` events.
 
-use crate::{Button, InputEvent};
+/// Physical buttons, mirroring `HalGPIO::BTN_*` in the C++ firmware.
+/// Logical remapping (Back/Confirm swap, page-turn side swap) is an
+/// application-core concern layered on top, exactly like C++
+/// `MappedInputManager`.
+///
+/// The discriminants are the `InputManager` BTN_* indices; bitmask-based
+/// input code derives bit positions from them (`1 << button as u8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Button {
+    Back = 0,
+    Confirm = 1,
+    Left = 2,
+    Right = 3,
+    /// Side button (upper).
+    Up = 4,
+    /// Side button (lower).
+    Down = 5,
+    Power = 6,
+}
+
+impl Button {
+    /// Every button, in discriminant order. Input drivers iterate this to
+    /// translate edge masks back to buttons.
+    pub const ALL: [Button; 7] = [
+        Button::Back,
+        Button::Confirm,
+        Button::Left,
+        Button::Right,
+        Button::Up,
+        Button::Down,
+        Button::Power,
+    ];
+}
+
+// Compile-time enforcement of the ALL/discriminant contract: the table must
+// be dense and in discriminant order, and every discriminant must fit a u8
+// bitmask. A misordered ALL or a discriminant >= 8 fails the build instead
+// of aliasing buttons at runtime.
+const _: () = {
+    let mut i = 0;
+    while i < Button::ALL.len() {
+        assert!(Button::ALL[i] as usize == i);
+        i += 1;
+    }
+    assert!(Button::ALL.len() <= 8);
+};
+
+/// Tilt gesture direction reported by the IMU (X3 only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiltDirection {
+    Forward,
+    Backward,
+}
+
+/// A single input event delivered to the application core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Press(Button),
+    LongPress(Button),
+    /// IMU tilt gesture. Only ever produced on devices where
+    /// [`DeviceCapabilities::imu`](crate::DeviceCapabilities::imu) is true.
+    Tilt(TiltDirection),
+}
 
 /// Raw state must hold this long before press/release edges are applied
 /// (freeink-sdk `InputManager` DEBOUNCE_DELAY).
