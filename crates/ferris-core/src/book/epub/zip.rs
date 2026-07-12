@@ -96,12 +96,20 @@ impl Archive {
         self.entry(name).is_some()
     }
 
-    /// The on-disk (local-header) offset of a content entry, for reading
+    /// The index of the content entry named `name`, for callers that keep a set
+    /// of entries and want to refer to them without re-storing their paths (the
+    /// spine does this — see [`super::Epub`]).
+    #[must_use]
+    pub fn entry_index(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.name == name)
+    }
+
+    /// The on-disk (local-header) offset of the entry at `index`, for reading
     /// entries in file order — each backward seek on the SD card is an
     /// O(offset) FAT walk, so a single forward pass is far cheaper.
     #[must_use]
-    pub fn entry_offset(&self, name: &str) -> Option<u64> {
-        self.entry(name).map(|e| e.local_offset)
+    pub fn entry_offset_at(&self, index: usize) -> Option<u64> {
+        self.entries.get(index).map(|e| e.local_offset)
     }
 
     /// Read a whole (small) entry into memory — for the container manifest and
@@ -159,6 +167,26 @@ impl Archive {
         storage: &mut dyn Storage,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entry(name).ok_or(ZipError::NotFound)?;
+        self.open_entry_ref(entry, storage)
+    }
+
+    /// Like [`open_entry`](Archive::open_entry) but addressed by the entry index
+    /// (from [`entry_index`](Archive::entry_index)), so a caller holding indices
+    /// need not carry the entry names too.
+    pub fn open_entry_at(
+        &self,
+        index: usize,
+        storage: &mut dyn Storage,
+    ) -> Result<EntryReader, ZipError> {
+        let entry = self.entries.get(index).ok_or(ZipError::NotFound)?;
+        self.open_entry_ref(entry, storage)
+    }
+
+    fn open_entry_ref(
+        &self,
+        entry: &Entry,
+        storage: &mut dyn Storage,
+    ) -> Result<EntryReader, ZipError> {
         if entry.encrypted {
             return Err(ZipError::Unsupported);
         }

@@ -26,12 +26,13 @@ use ferris_hal::{Storage, StorageError};
 use self::xhtml::Stripper;
 use self::zip::{Archive, EntryReader, ZipError};
 
-/// A parsed EPUB: its ZIP archive and the resolved, ordered list of spine
-/// document entry names. Cheap to hold — the heavy per-section decode happens
-/// only while a [`SectionText`] is alive.
+/// A parsed EPUB: its ZIP archive and the resolved reading order as indices
+/// into the archive's entry list (never the paths again — those already live in
+/// the archive). Cheap to hold — the heavy per-section decode happens only while
+/// a [`SectionText`] is alive.
 pub struct Epub {
     archive: Archive,
-    spine: Vec<String>,
+    spine: Vec<usize>,
 }
 
 /// Why an EPUB could not be opened.
@@ -88,13 +89,13 @@ impl Epub {
         let (items, idrefs) = parser.finish();
 
         let base = parent_dir(&opf_path);
-        let mut spine: Vec<String> = Vec::new();
+        let mut spine: Vec<usize> = Vec::new();
         for idref in &idrefs {
             if let Some(item) = items.iter().find(|item| item.id == *idref) {
                 let name = resolve(base, &item.href);
-                if archive.has(&name) {
+                if let Some(index) = archive.entry_index(&name) {
                     spine.try_reserve(1).map_err(|_| EpubError::OutOfMemory)?;
-                    spine.push(name);
+                    spine.push(index);
                 }
             }
         }
@@ -119,7 +120,7 @@ impl Epub {
     #[must_use]
     pub fn file_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.spine.len()).collect();
-        order.sort_by_key(|&i| self.archive.entry_offset(&self.spine[i]).unwrap_or(0));
+        order.sort_by_key(|&i| self.archive.entry_offset_at(self.spine[i]).unwrap_or(0));
         order
     }
 
@@ -129,8 +130,8 @@ impl Epub {
         idx: usize,
         storage: &mut dyn Storage,
     ) -> Result<SectionText, EpubError> {
-        let name = self.spine.get(idx).ok_or(EpubError::Malformed)?;
-        let reader = self.archive.open_entry(name, storage)?;
+        let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
+        let reader = self.archive.open_entry_at(entry_index, storage)?;
         Ok(SectionText {
             reader,
             stripper: Stripper::new(),
