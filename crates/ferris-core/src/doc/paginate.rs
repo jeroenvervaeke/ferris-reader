@@ -218,6 +218,34 @@ impl Pager {
         true
     }
 
+    /// Advance, but only onto a *complete* page. With `require_complete` set (a
+    /// background decode is still running), a candidate page whose content runs
+    /// out early is only the decode frontier — a half-decoded page — so the move
+    /// is refused and the reader stays put rather than showing a partial page
+    /// that would later fill in. With it clear (the book is fully decoded) the
+    /// genuinely-short last page is shown. Returns whether the page advanced.
+    pub fn advance_if_complete(
+        &mut self,
+        storage: &mut dyn Storage,
+        require_complete: bool,
+    ) -> bool {
+        let Some(next) = self.next else {
+            return false;
+        };
+        let previous = self.position;
+        self.layout(storage, next);
+        // After laying out the candidate page, `self.next` is `Some` exactly when
+        // that page filled the height budget (there is a page after it) — i.e. it
+        // is a complete page, not the ragged decode frontier.
+        if self.next.is_some() || !require_complete {
+            push_bounded(&mut self.back, previous);
+            true
+        } else {
+            self.layout(storage, previous); // not a full page yet: stay put
+            false
+        }
+    }
+
     /// Go back to the previous page; a no-op on the first page.
     pub fn prev_page(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(previous) = self.back.pop_back() else {

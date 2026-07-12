@@ -87,7 +87,7 @@ impl ReaderActivity {
         let title = display_name(&path).to_string();
         let (content, notice) = resolve_content(&path, disable_cache, storage);
         let mut build = None;
-        let pager = content.map(|content| {
+        let mut pager = content.map(|content| {
             let (content_width, page_height) = geometry(model);
             let doc: Box<dyn Document + Send> = match content {
                 Content::Text(p) => Box::new(TextDocument::new(p)),
@@ -107,6 +107,23 @@ impl ReaderActivity {
             }
             pager
         });
+        // Never open on a blank page: if the page the reader lands on has no
+        // content yet — an empty leading cover section, or a resume position in a
+        // section still being decoded — decode (synchronously, bounded to this
+        // page) until it does, so the first thing shown is real text.
+        if let Some(pager) = &mut pager {
+            while pager.item_count() == 0 && build.is_some() {
+                let done = match build.as_mut() {
+                    // A decode error stops the loop but keeps whatever is cached.
+                    Some(builder) => builder.step(storage).map_or(true, |step| step.finished),
+                    None => true,
+                };
+                if done {
+                    build = None;
+                }
+                pager.refresh_tail(storage);
+            }
+        }
         Self {
             path,
             title,
@@ -140,6 +157,7 @@ impl Activity for ReaderActivity {
             Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
 
+        let decoding = self.build.is_some();
         let Some(pager) = &mut self.pager else {
             // A notice screen: only Back does anything (return to the list).
             return if back_pressed {
@@ -151,7 +169,14 @@ impl Activity for ReaderActivity {
 
         let turned = match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right))
-            | Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => pager.next_page(storage),
+            | Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
+                // Pick up any page the background decode produced silently, then
+                // advance only onto a fully-decoded page — never a half-drawn one.
+                if pager.at_end() {
+                    pager.refresh_tail(storage);
+                }
+                pager.advance_if_complete(storage, decoding)
+            }
             Event::Input(InputEvent::Press(Button::Up | Button::Left))
             | Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => pager.prev_page(storage),
             _ if back_pressed => return self.exit(storage),
@@ -251,20 +276,20 @@ impl Activity for ReaderActivity {
                 return Background::default();
             }
         };
-        // Only the last page (the decoded edge) can change as the frontier
-        // grows; interior pages are already within immutable, decoded content.
-        let at_edge = self.pager.as_ref().is_some_and(Pager::at_end);
+        // Decode *silently*: the frontier grows in the cache, but the page is not
+        // repainted as it fills, so it never visibly streams in on the e-ink
+        // panel (and rapid repaints can't hold up input). New content is picked
+        // up on the next page turn instead. The one exception is completion:
+        // refresh the last page once so its final paragraph fills out and the
+        // "· Decoding… ·" marker flips to "· End ·".
         let mut repaint = false;
-        if step.revealed && at_edge {
-            if let Some(pager) = &mut self.pager {
-                repaint = pager.refresh_tail(storage);
-            }
-        }
         if step.finished {
             self.build = None;
-            if at_edge {
-                // Flip "· Decoding… ·" to "· End ·"; at_end() itself is unchanged.
-                repaint = true;
+            if let Some(pager) = &mut self.pager {
+                if pager.at_end() {
+                    pager.refresh_tail(storage);
+                    repaint = true;
+                }
             }
         }
         Background {

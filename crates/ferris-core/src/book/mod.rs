@@ -111,10 +111,10 @@ pub fn open_epub(
 /// One bounded outcome of [`Builder::step`].
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
-    /// This step made more content readable — it flushed records to the current
-    /// section's file, or completed a section. The reader re-lays the page at the
-    /// decoded edge when this is set, so the in-flight section is pageable as it
-    /// grows (not only once it finishes).
+    /// This step wrote content bytes to a section file (a flush). Used on open to
+    /// decode just far enough for the first page of *content* — an empty section
+    /// (e.g. an image-only cover) does not count, so the reader never opens on a
+    /// blank page.
     pub revealed: bool,
     /// The whole book is now decoded (no more work).
     pub finished: bool,
@@ -194,8 +194,11 @@ impl Builder {
             });
         }
         // Section done: flush its tail, guarantee its file exists, advance, and
-        // only then commit the marker (bytes before count).
-        self.flush_records(storage)?;
+        // only then commit the marker (bytes before count). `revealed` tracks
+        // whether *content* was written, so an empty section (an image-only
+        // cover, say) doesn't count as the first page — the eager open keeps
+        // going until there is something to read.
+        revealed |= self.flush_records(storage)?;
         if !self.section_written {
             storage.write_file(&section_file(&self.dir, self.next), b"")?;
             self.section_written = true;
@@ -204,7 +207,7 @@ impl Builder {
         self.next += 1;
         write_marker(&self.marker, self.next, self.total, storage)?;
         Ok(Step {
-            revealed: true,
+            revealed,
             finished: self.next >= self.total,
         })
     }
@@ -570,6 +573,27 @@ mod tests {
         assert!(
             text.contains("Frontier sentence"),
             "the in-flight section's decoded prefix must page: {text:.60?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_first_section_is_skipped_so_the_first_page_has_content() {
+        // An image-only cover decodes to an empty section; the eager open must
+        // skip past it and decode into the first section that has text, so the
+        // reader never opens on a blank "· Decoding… ·" page.
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[
+                ("cover", ""),
+                ("body", "<p>Real reading content here.</p>"),
+            ]),
+        );
+        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let text = decoded(&mut storage, &prepared);
+        assert!(
+            text.contains("Real reading content here."),
+            "open must decode past the empty cover: {text:?}"
         );
     }
 

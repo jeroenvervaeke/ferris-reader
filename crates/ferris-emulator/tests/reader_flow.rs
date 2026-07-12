@@ -391,6 +391,48 @@ fn pages_into_a_section_that_is_still_decoding() {
 }
 
 #[test]
+fn does_not_open_on_a_blank_cover_page() {
+    // An image-only cover decodes to an empty section; the reader must skip it
+    // and open on real text, not a blank "· Decoding… ·" page.
+    let store = MemoryStorage::new();
+    let body = format!(
+        "<p>{}</p>",
+        "Real reading content fills the page. ".repeat(40)
+    );
+    store.seed("/book.epub", &epub_bytes(&[("cover", ""), ("body", &body)]));
+    let emu = open_book(store);
+    assert!(
+        emu.ink_coverage() > 0.03,
+        "must open on a page of content, not a near-blank marker: {}",
+        emu.ink_coverage()
+    );
+}
+
+#[test]
+fn background_decode_is_visually_silent() {
+    // Decoding more of the book in the background must not repaint the page — the
+    // reader shows a stable page, not content streaming in line by line.
+    let store = MemoryStorage::new();
+    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("cover", "<p>Cover.</p>"), ("body", &big)]),
+    );
+
+    let mut emu = open_book(store);
+    let opened = frame(&emu);
+    for _ in 0..3 {
+        emu.step_background();
+    }
+    assert!(emu.has_background_work(), "still decoding the body");
+    assert_eq!(
+        frame(&emu),
+        opened,
+        "background decode must not visibly repaint the page"
+    );
+}
+
+#[test]
 fn resumes_background_decode_across_a_reboot() {
     let store = MemoryStorage::new();
     // Several sections, so decoding is meaningfully incremental.
