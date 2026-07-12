@@ -62,3 +62,21 @@ positioned draw primitives; `tree` shows the widget tree before layout
 
 Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`
 `no_main`, so `--all-targets` fails trying to build a `test` harness.
+
+## Book cache format — bump `CACHE_FORMAT`
+
+An EPUB is decoded once into a structured block cache on the SD card
+(`/ferris/cache/<hash>.fbk`, streaming and bounded-memory) and paged from there
+(`ferris-core::doc::structured`). The cache's completion marker records the
+`CACHE_FORMAT` constant; on open, a book whose stamp differs from the running
+firmware is rebuilt in place.
+
+**Bump `CACHE_FORMAT` (in `crates/ferris-core/src/book/mod.rs`) whenever an
+already-built cache would decode wrong under the new code** — i.e. any change to
+the on-disk block format or the code that produces/reads it: the wire layout in
+`doc::structured`, the block kinds emitted by `book::epub::xhtml`, or a bugfix in
+the XHTML→blocks pass whose output should reach existing books. Bumping forces
+every cached book to regenerate on next open; skipping it leaves readers paging
+stale caches built by the old format. It is a manual, format-level version — it
+is **not** tied to the firmware version, so ordinary releases don't needlessly
+re-cache every book.
