@@ -103,6 +103,15 @@ pub enum Outcome {
     UpdateSettingsAndPop(Settings),
 }
 
+/// Result of one bounded slice of background work (see
+/// [`Activity::run_background`]): whether the screen should repaint (new content
+/// appeared) and whether more work remains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Background {
+    pub repaint: bool,
+    pub more: bool,
+}
+
 /// How the screen should update after an event that stays on-screen.
 ///
 /// There is deliberately no `Half` variant: the scrub waveform is a
@@ -179,5 +188,22 @@ pub trait Activity {
     /// treats [`Activity::button_labels`] as physical positions directly.
     fn uses_physical_buttons(&self) -> bool {
         false
+    }
+
+    /// Whether this activity has resumable background work pending — the shell
+    /// polls this to decide whether to spend idle time on [`run_background`].
+    ///
+    /// [`run_background`]: Activity::run_background
+    fn has_background_work(&self) -> bool {
+        false
+    }
+
+    /// Advance background work by one bounded slice (kept short so the UI stays
+    /// responsive between slices). The shell calls this during idle time — it is
+    /// *not* an event, so it never flows through the activity state machine or
+    /// carries time into the core. Only the reader implements it (streaming an
+    /// EPUB's block cache while the user reads).
+    fn run_background(&mut self, _storage: &mut dyn Storage) -> Background {
+        Background::default()
     }
 }

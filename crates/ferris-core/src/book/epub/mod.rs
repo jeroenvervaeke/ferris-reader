@@ -112,19 +112,6 @@ impl Epub {
         self.spine.len()
     }
 
-    /// Spine section indices ordered by their position on disk. Decoding in
-    /// this order reads the EPUB front-to-back in one forward pass; the caller
-    /// reorders the result back into spine order. This matters enormously on
-    /// the device, where a spine whose documents are scattered through an
-    /// 11 MB archive (they routinely are) would otherwise force an O(offset)
-    /// FAT walk per section — minutes instead of seconds.
-    #[must_use]
-    pub fn file_order(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.spine.len()).collect();
-        order.sort_by_key(|&i| self.archive.entry_offset_at(self.spine[i]).unwrap_or(0));
-        order
-    }
-
     /// Begin streaming section `idx` as block records.
     pub fn section_text(
         &self,

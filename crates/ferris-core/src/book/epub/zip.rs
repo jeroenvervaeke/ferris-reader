@@ -104,14 +104,6 @@ impl Archive {
         self.entries.iter().position(|e| e.name == name)
     }
 
-    /// The on-disk (local-header) offset of the entry at `index`, for reading
-    /// entries in file order — each backward seek on the SD card is an
-    /// O(offset) FAT walk, so a single forward pass is far cheaper.
-    #[must_use]
-    pub fn entry_offset_at(&self, index: usize) -> Option<u64> {
-        self.entries.get(index).map(|e| e.local_offset)
-    }
-
     /// Read a whole (small) entry into memory — for the container manifest and
     /// the OPF, which are a few KB. `cap` bounds the decompressed size so a
     /// hostile entry can't exhaust the heap.

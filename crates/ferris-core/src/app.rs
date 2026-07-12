@@ -202,6 +202,26 @@ impl App {
         self.refresh.needs_render()
     }
 
+    /// Whether the top activity has resumable background work — the shell polls
+    /// this to decide whether to spend idle time on [`run_background`].
+    ///
+    /// [`run_background`]: Self::run_background
+    #[must_use]
+    pub fn has_background_work(&self) -> bool {
+        self.top().has_background_work()
+    }
+
+    /// Advance the top activity's background work by one bounded slice (the shell
+    /// calls this during idle time). A repaint request is a Fast differential —
+    /// background work never forces a Full flash; the refresh-frequency policy
+    /// still escalates a Fast streak on its own schedule.
+    pub fn run_background(&mut self, storage: &mut dyn Storage) {
+        let background = self.top_mut().run_background(storage);
+        if background.repaint {
+            self.refresh.request(Some(RefreshMode::Fast));
+        }
+    }
+
     /// The current on-screen scene as structured [`Element`]s — the activity's
     /// own scene plus the button-sheet chrome, exactly what
     /// [`render_if_needed`](Self::render_if_needed) paints. Lets the serial

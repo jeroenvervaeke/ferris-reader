@@ -119,6 +119,102 @@ impl Document for StructuredDocument {
     }
 }
 
+/// A book stored as **one file per spine section** (the incremental EPUB cache
+/// under `<CACHE_DIR>/<key>/N.fbk`), paged as a single continuous document.
+///
+/// A page position is a global byte offset over the concatenation of the
+/// completed section files, mapped internally to `(section, local offset)` — so
+/// [`Position`](super::Position) stays an opaque `u64` and the paginator needs no
+/// changes. As a background build finishes more sections, `block_at` at the
+/// decoded edge re-reads the completion marker and extends its section table, so
+/// the document reveals new content with no back-channel from the reader.
+pub struct SectionedDocument {
+    /// Directory of the per-section files (`<CACHE_DIR>/<key>`).
+    dir: String,
+    /// The completion marker recording how many sections are decoded.
+    marker: String,
+    /// Sections known available so far.
+    complete: usize,
+    /// `starts[s]` is the global offset where section `s` begins; length is
+    /// `complete + 1`, so `starts[complete]` is the end of readable content.
+    starts: Vec<u64>,
+}
+
+impl SectionedDocument {
+    #[must_use]
+    pub fn new(dir: String, marker: String, storage: &mut dyn Storage) -> Self {
+        let mut doc = Self {
+            dir,
+            marker,
+            complete: 0,
+            starts: alloc::vec![0u64],
+        };
+        doc.extend(storage);
+        doc
+    }
+
+    /// Global offset just past the last readable byte.
+    fn readable_end(&self) -> u64 {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// Re-read the marker and, for each newly-completed section, append its file
+    /// length to `starts`. Bounded by the marker's count; a growth allocation
+    /// failure just stops early (the extra sections stay hidden until next call).
+    fn extend(&mut self, storage: &mut dyn Storage) {
+        let target = crate::book::cached_section_count(&self.marker, storage);
+        while self.complete < target {
+            if self.starts.try_reserve(1).is_err() {
+                break;
+            }
+            let path = crate::book::section_file(&self.dir, self.complete);
+            let len = storage.len(&path).unwrap_or(0);
+            self.starts.push(self.readable_end() + len);
+            self.complete += 1;
+        }
+    }
+
+    /// The section index owning global offset `at` (`at < readable_end`).
+    fn section_of(&self, at: u64) -> usize {
+        // Number of section starts at or before `at`, minus one. An empty
+        // section (`starts[s] == starts[s+1]`) is skipped to the next non-empty
+        // one, which is correct — it has no bytes at that offset.
+        self.starts.partition_point(|&start| start <= at).max(1) - 1
+    }
+}
+
+impl Document for SectionedDocument {
+    fn block_at<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+    ) -> Result<Option<Read<'b>>, DocError> {
+        if at >= self.readable_end() {
+            // At the decoded edge: a background build may have added sections.
+            self.extend(storage);
+            if at >= self.readable_end() {
+                return Ok(None); // truly the end of decoded content
+            }
+        }
+        let section = self.section_of(at);
+        let local = at - self.starts[section];
+        let path = crate::book::section_file(&self.dir, section);
+        let n = storage.read_at(&path, local, buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let Some((block, len, continues)) = decode_block(&buf[..n]) else {
+            return Ok(None);
+        };
+        Ok(Some(Read {
+            block,
+            next: at + len as u64,
+            ends_paragraph: !continues,
+        }))
+    }
+}
+
 // Record kinds (the leading byte of every record).
 const KIND_PARAGRAPH: u8 = 0;
 const KIND_HEADING: u8 = 1;

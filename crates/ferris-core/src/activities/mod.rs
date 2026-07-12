@@ -130,6 +130,14 @@ impl ActivityState {
         self.as_dyn().uses_physical_buttons()
     }
 
+    pub fn has_background_work(&self) -> bool {
+        self.as_dyn().has_background_work()
+    }
+
+    pub fn run_background(&mut self, storage: &mut dyn Storage) -> crate::activity::Background {
+        self.as_dyn_mut().run_background(storage)
+    }
+
     /// Propagate a settings change committed by a child activity, so this
     /// screen's copy is current when it repaints after the child pops.
     pub fn on_settings_changed(&mut self, settings: Settings) {
