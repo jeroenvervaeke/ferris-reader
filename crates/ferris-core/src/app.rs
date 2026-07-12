@@ -227,14 +227,16 @@ impl App {
             model: self.model,
             dimensions,
         };
-        // The activity lays itself out into the area above the button sheet, so
-        // it never has to reserve that strip by hand; the sheet chrome is
-        // composed over the result.
+        // The activity lays itself out into the area between a top margin (so
+        // titles clear the panel edge) and the button sheet, so it never has to
+        // reserve either by hand; the sheet chrome is composed over the result.
         let body_rect = Rect {
             x: 0,
-            y: 0,
+            y: METRICS.content_top as i32,
             w: dimensions.width,
-            h: dimensions.height.saturating_sub(METRICS.sheet_height),
+            h: dimensions
+                .height
+                .saturating_sub(METRICS.sheet_height + METRICS.content_top),
         };
         let mut elements = Vec::new();
         self.top().scene(ctx).layout(body_rect, &mut elements);

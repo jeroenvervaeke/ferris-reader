@@ -216,7 +216,9 @@ fn geometry(model: DeviceModel) -> (u32, u32) {
     let screen_w = g.height; // portrait width
     let screen_h = g.width; // portrait height
     let content_width = screen_w - 2 * METRICS.margin as u32;
-    let reserved = METRICS.sheet_height + TITLE_STRIP + BOTTOM_GAP + END_ROOM;
+    // The app insets the body by content_top and the sheet; the title strip,
+    // bottom gap and end-marker room live inside what's left.
+    let reserved = METRICS.content_top + METRICS.sheet_height + TITLE_STRIP + BOTTOM_GAP + END_ROOM;
     let page_height = screen_h
         .saturating_sub(reserved)
         .max(Font::Body.line_advance());

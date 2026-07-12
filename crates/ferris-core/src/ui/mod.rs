@@ -18,6 +18,8 @@ pub mod widgets;
 pub struct Metrics {
     /// Side margin for headers, list content, and rules.
     pub margin: i32,
+    /// Top margin above a screen's content, so titles clear the panel edge.
+    pub content_top: u32,
     /// Thickness of the rule under the header title.
     pub header_rule_weight: u32,
     /// Where the first list row sits under the header — used to size how many
@@ -38,6 +40,7 @@ pub struct Metrics {
 
 pub const METRICS: Metrics = Metrics {
     margin: 24,
+    content_top: 28,
     header_rule_weight: 3,
     list_top: 110,
     row_height: 40,
