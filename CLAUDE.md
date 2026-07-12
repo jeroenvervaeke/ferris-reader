@@ -65,11 +65,15 @@ Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`
 
 ## Book cache format — bump `CACHE_FORMAT`
 
-An EPUB is decoded once into a structured block cache on the SD card
-(`/ferris/cache/<hash>.fbk`, streaming and bounded-memory) and paged from there
-(`ferris-core::doc::structured`). The cache's completion marker records the
-`CACHE_FORMAT` constant; on open, a book whose stamp differs from the running
-firmware is rebuilt in place.
+An EPUB is decoded into a structured block cache on the SD card — one file per
+spine section (`/ferris/cache/<hash>/N.fbk`), streaming and bounded-memory —
+and paged from there (`ferris-core::doc::structured`). Decoding is **incremental
+and resumable**: `open_epub` decodes only the first section (so the first page
+shows at once) and hands back a `Builder` the reader steps in the background
+while reading; the marker (`/ferris/cache/<hash>.don`,
+`"<CACHE_FORMAT> <complete> <total>"`) records how many sections are done, so a
+close stops decoding and the next open resumes. A marker whose format stamp
+differs from the running firmware rebuilds the book from scratch.
 
 **Bump `CACHE_FORMAT` (in `crates/ferris-core/src/book/mod.rs`) whenever an
 already-built cache would decode wrong under the new code** — i.e. any change to
