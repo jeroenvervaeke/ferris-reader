@@ -157,11 +157,13 @@ fn concatenate_spine_order(
 /// purpose: it shares the heap with the ~44 KB DEFLATE window during a build.
 const FLUSH_BYTES: usize = 8192;
 
-/// Capacity reserved for the pass-1 text buffer. Its live size is bounded by
-/// `FLUSH_BYTES` (the flush threshold) plus one decode block, so reserving four
-/// flushes' worth up front guarantees the stripper's appends stay within
-/// capacity and never reallocate — the reason they can't OOM mid-decode.
-const TEXT_CAPACITY: usize = 4 * FLUSH_BYTES;
+/// Capacity reserved for the pass-1 text buffer. Its live size peaks at just
+/// under `FLUSH_BYTES` (the buffer flushes the moment it reaches the threshold)
+/// plus one decode block's appended text (a pump appends at most `OUT_CHUNK` =
+/// `FLUSH_BYTES`, since stripping never grows the byte count), so two flushes'
+/// worth is the tight upper bound. Reserving it up front means the stripper's
+/// appends never reallocate — the reason they can't OOM mid-decode.
+const TEXT_CAPACITY: usize = 2 * FLUSH_BYTES;
 
 /// Appends decoded text to the cache in chunks. The first write truncates (or
 /// creates) the file, so a stale partial cache from a failed build is replaced;
