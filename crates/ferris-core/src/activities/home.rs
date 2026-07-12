@@ -2,15 +2,21 @@
 //! `HomeActivity`.
 
 use alloc::borrow::Cow;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, InputEvent, TiltDirection};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Element, Font, RenderCtx};
-use crate::ui::METRICS;
+use crate::layout::{MainAlign, Widget};
+use crate::render::{Align, Font, RenderCtx};
+use crate::ui::{widgets, METRICS};
 use crate::FIRMWARE_NAME;
+
+/// Home menu row pitch — the compact 10x20 mono rows read comfortably on glass
+/// at this height (verified on the device).
+const MENU_ROW_HEIGHT: u32 = 48;
 
 /// The home menu's entries: a closed set, so labels, navigation targets,
 /// and ordering can never drift apart.
@@ -126,59 +132,53 @@ impl Activity for HomeActivity {
     /// Menu rows deliberately keep the compact 10x20 mono font (the larger
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        const ROW_HEIGHT: i32 = 48;
-        const TOP: i32 = 130;
-        let w = ctx.dimensions.width;
-        let h = ctx.dimensions.height;
-        let center_x = (w / 2) as i32;
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+        let mut children = vec![
+            widgets::text(Cow::Borrowed(FIRMWARE_NAME), Font::Title, Align::Center),
+            Widget::Spacer { height: 40 },
+        ];
 
-        let mut elements = alloc::vec![Element::Text {
-            text: Cow::Borrowed(FIRMWARE_NAME),
-            font: Font::Title,
-            align: Align::Center,
-            x: center_x,
-            y: 50,
-            color: BinaryColor::On,
-        },];
-
-        for (i, item) in MenuItem::ALL.iter().enumerate() {
-            let y = TOP + i as i32 * ROW_HEIGHT;
-            let selected = *item == self.selected;
+        for item in MenuItem::ALL {
+            let selected = item == self.selected;
+            let ink = if selected {
+                BinaryColor::Off
+            } else {
+                BinaryColor::On
+            };
+            let mut cell = Vec::new();
             if selected {
-                // Highlight bar; the label below draws inverted over it.
-                elements.push(Element::Fill {
-                    x: 20,
-                    y: y - 30,
-                    w: w - 40,
-                    h: ROW_HEIGHT as u32 - 6,
+                // Highlight bar; the label draws inverted over it.
+                cell.push(Widget::Highlight {
+                    radius: METRICS.corner_radius,
+                    inset_x: -4,
+                    inset_y: 3,
                 });
             }
-            elements.push(Element::Text {
-                text: Cow::Borrowed(item.label()),
-                font: Font::Mono,
-                align: Align::Center,
-                x: center_x,
-                y,
-                color: if selected {
-                    BinaryColor::Off
-                } else {
-                    BinaryColor::On
-                },
+            cell.push(widgets::colored(
+                Cow::Borrowed(item.label()),
+                Font::Mono,
+                Align::Center,
+                ink,
+            ));
+            children.push(Widget::Stack {
+                height: MENU_ROW_HEIGHT,
+                children: cell,
             });
         }
 
-        // Device line sits above the button-sheet strip.
-        elements.push(Element::Text {
-            text: Cow::Borrowed(ctx.model.name()),
-            font: Font::Small,
-            align: Align::Center,
-            x: center_x,
-            y: h as i32 - METRICS.sheet_height as i32 - 16,
-            color: BinaryColor::On,
-        });
+        // Device line under the menu.
+        children.push(Widget::Spacer { height: 40 });
+        children.push(widgets::text(
+            Cow::Borrowed(ctx.model.name()),
+            Font::Small,
+            Align::Center,
+        ));
 
-        elements
+        widgets::margin(Widget::Column {
+            spacing: 0,
+            main_align: MainAlign::Start,
+            children,
+        })
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -196,7 +196,8 @@ impl Activity for HomeActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::Dimensions;
+    use crate::layout::Rect;
+    use crate::render::{Dimensions, Element};
     use ferris_hal::DeviceModel;
 
     fn ctx() -> RenderCtx {
@@ -207,6 +208,14 @@ mod tests {
                 height: 800,
             },
         }
+    }
+
+    /// Lay the home scene out into a full-screen rect and collect its elements.
+    fn scene_elements(home: &HomeActivity) -> Vec<Element<'_>> {
+        let mut out = Vec::new();
+        home.scene(ctx())
+            .layout(Rect::new(0, 0, 480, 800), &mut out);
+        out
     }
 
     /// Labels drawn in inverted ink — i.e. on top of a highlight bar.
@@ -224,9 +233,9 @@ mod tests {
             .collect()
     }
 
-    fn fill_y(elements: &[Element]) -> Option<i32> {
+    fn highlight_y(elements: &[Element]) -> Option<i32> {
         elements.iter().find_map(|c| match c {
-            Element::Fill { y, .. } => Some(*y),
+            Element::FillRounded { y, .. } => Some(*y),
             _ => None,
         })
     }
@@ -236,7 +245,7 @@ mod tests {
         let home = HomeActivity {
             selected: MenuItem::Library,
         };
-        let elements = home.scene(ctx());
+        let elements = scene_elements(&home);
         assert!(
             matches!(
                 elements.first(),
@@ -250,17 +259,17 @@ mod tests {
     fn exactly_the_selected_row_is_highlighted_and_inverted() {
         for selected in MenuItem::ALL {
             let home = HomeActivity { selected };
-            let elements = home.scene(ctx());
+            let elements = scene_elements(&home);
             assert_eq!(
                 inverted_labels(&elements),
                 [selected.label()],
                 "only the selected row draws inverted"
             );
-            let fills = elements
+            let highlights = elements
                 .iter()
-                .filter(|c| matches!(c, Element::Fill { .. }))
+                .filter(|c| matches!(c, Element::FillRounded { .. }))
                 .count();
-            assert_eq!(fills, 1, "exactly one highlight bar");
+            assert_eq!(highlights, 1, "exactly one highlight bar");
         }
     }
 
@@ -272,8 +281,12 @@ mod tests {
         let second = HomeActivity {
             selected: MenuItem::Library.next(),
         };
-        let here = fill_y(&first.scene(ctx())).expect("a highlight");
-        let next = fill_y(&second.scene(ctx())).expect("a highlight");
-        assert_eq!(next - here, 48, "next item's highlight is one row lower");
+        let here = highlight_y(&scene_elements(&first)).expect("a highlight");
+        let next = highlight_y(&scene_elements(&second)).expect("a highlight");
+        assert_eq!(
+            next - here,
+            MENU_ROW_HEIGHT as i32,
+            "next item's highlight is one row lower"
+        );
     }
 }

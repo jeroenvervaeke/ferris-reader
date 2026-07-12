@@ -17,8 +17,10 @@ use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::layout::Rect;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
+use crate::ui::METRICS;
 
 /// Deepest legal activity nesting (root + overlays). The C++ firmware's
 /// deepest real flow is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
@@ -225,7 +227,17 @@ impl App {
             model: self.model,
             dimensions,
         };
-        let mut elements = self.top().scene(ctx);
+        // The activity lays itself out into the area above the button sheet, so
+        // it never has to reserve that strip by hand; the sheet chrome is
+        // composed over the result.
+        let body_rect = Rect {
+            x: 0,
+            y: 0,
+            w: dimensions.width,
+            h: dimensions.height.saturating_sub(METRICS.sheet_height),
+        };
+        let mut elements = Vec::new();
+        self.top().scene(ctx).layout(body_rect, &mut elements);
         self.append_button_sheet(&mut elements, dimensions);
         elements
     }

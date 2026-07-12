@@ -3,13 +3,14 @@
 //! the emulator).
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
+use alloc::vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Align, Element, Font, RenderCtx};
+use crate::layout::Widget;
+use crate::render::{Align, Font, RenderCtx};
+use crate::ui::widgets;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -27,33 +28,18 @@ impl Activity for AboutActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let center_x = (ctx.dimensions.width / 2) as i32;
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let caps = ctx.model.caps();
+        let line = |text| widgets::text(text, Font::Body, Align::Center);
 
-        let centered = |text, y| Element::Text {
-            text,
-            font: Font::Body,
-            align: Align::Center,
-            x: center_x,
-            y,
-            color: BinaryColor::On,
-        };
-
-        let mut elements = alloc::vec![
-            Element::Text {
-                text: Cow::Borrowed("About"),
-                font: Font::Title,
-                align: Align::Center,
-                x: center_x,
-                y: 50,
-                color: BinaryColor::On,
-            },
-            centered(
-                Cow::Owned(alloc::format!("{FIRMWARE_NAME} v{FIRMWARE_VERSION}")),
-                130
-            ),
-            centered(Cow::Borrowed(ctx.model.name()), 170),
+        let mut children = vec![
+            widgets::text(Cow::Borrowed("About"), Font::Title, Align::Center),
+            Widget::Spacer { height: 24 },
+            line(Cow::Owned(alloc::format!(
+                "{FIRMWARE_NAME} v{FIRMWARE_VERSION}"
+            ))),
+            line(Cow::Borrowed(ctx.model.name())),
+            Widget::Spacer { height: 24 },
         ];
 
         let features = [
@@ -61,14 +47,11 @@ impl Activity for AboutActivity {
             ("BQ27220 fuel gauge", caps.fuel_gauge),
             ("External RTC", caps.rtc),
         ];
-        for (i, (label, present)) in features.iter().enumerate() {
-            let yes_no = if *present { "yes" } else { "no" };
-            elements.push(centered(
-                Cow::Owned(alloc::format!("{label}: {yes_no}")),
-                240 + i as i32 * 40,
-            ));
+        for (label, present) in features {
+            let yes_no = if present { "yes" } else { "no" };
+            children.push(line(Cow::Owned(alloc::format!("{label}: {yes_no}"))));
         }
-        elements
+        widgets::centered_screen(8, children)
     }
 
     fn button_labels(&self) -> ButtonLabels {

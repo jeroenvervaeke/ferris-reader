@@ -1,11 +1,19 @@
-//! The paginator: lay a [`Document`]'s block stream out into screen pages.
+//! The paginator: pack a [`Document`]'s block stream into screen pages against a
+//! **height budget** — the reader's page widget.
 //!
-//! This is the layout engine the reader activity used to inline. It owns the
-//! book cursor and the back-navigation stack, streams blocks into a single
-//! reused **page buffer**, and wraps them into fixed-capacity **line spans**
-//! (byte ranges into that buffer). So a page turn allocates nothing on the hot
-//! path — the memory discipline the whole project runs on — and the rendered
-//! line text borrows the page buffer directly (see [`Pager::line`]).
+//! This is the measurable-widget model applied to the most demanding client. It
+//! owns the book cursor and the back-navigation stack, streams blocks into a
+//! single reused **page buffer**, and *pushes* each block's components (wrapped
+//! text lines, an image, a rule) onto the page until the next one would overflow
+//! the budget — that overflow is the signal to stop streaming. So a page turn
+//! allocates nothing on the hot path (the memory discipline the whole project
+//! runs on), and the rendered text borrows the page buffer directly (see
+//! [`Pager::item`]).
+//!
+//! A page's laid-out contents are a list of [`PageItem`]s — each carries the
+//! font it measured and lays out with, so the reader renders headings, rules and
+//! images alongside body text with the same [`crate::layout`] machinery as every
+//! other screen.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -13,12 +21,28 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
-use super::{Document, Position};
-use crate::ui::text;
+use super::{Block, Document, ImageRef, Position};
+use crate::render::{text_width, Font, Weight};
 
-/// Most lines a page can hold. Comfortably above any device's rows-per-page
-/// (~15–25); layout stops at the caller's `lines_per_page` well before this.
-const MAX_LINES: usize = 48;
+/// Most components a page can hold. Comfortably above any device's items-per-page
+/// (~15–25 body lines); the height budget stops layout well before this, so it
+/// is only a runaway backstop.
+const MAX_ITEMS: usize = 64;
+
+/// Height of a horizontal-rule component, in pixels.
+const RULE_HEIGHT: u32 = 12;
+
+/// One laid-out component of the current page, borrowed from the reused page
+/// buffer. The reader lowers each to a [`crate::layout::Widget`].
+pub enum PageItem<'a> {
+    /// A wrapped line of text in its role font; an empty string is a blank
+    /// spacer between paragraphs.
+    Line { text: &'a str, font: Font },
+    /// A whole image, laid out scaled-to-width by the layout pass.
+    Image(ImageRef),
+    /// A horizontal rule.
+    Rule,
+}
 
 /// A laid-out page of a book, plus the cursor and history to move through it.
 pub struct Pager {
@@ -27,16 +51,17 @@ pub struct Pager {
     // doesn't care.
     doc: Box<dyn Document + Send>,
     content_width: u32,
-    lines_per_page: usize,
+    /// The pixel height one page may fill — the budget components are packed
+    /// against.
+    page_height: u32,
 
     /// The current page's text, filtered (`\t`/`\r` → space) and reused every
     /// page — line spans index into this.
     page: Vec<u8>,
     /// One-block read scratch, reused.
     scratch: Vec<u8>,
-    /// The current page's lines, as byte ranges into `page` (an empty range is a
-    /// blank spacer line).
-    lines: heapless::Vec<Span, MAX_LINES>,
+    /// The current page's laid-out components, reused every page.
+    items: heapless::Vec<Placed, MAX_ITEMS>,
 
     /// Start of the current page.
     position: Position,
@@ -48,31 +73,34 @@ pub struct Pager {
     error: Option<StorageError>,
 }
 
-/// A line's byte range within [`Pager::page`]; `len == 0` is a blank spacer.
+/// A placed component; the text-bearing case stores a byte range into
+/// [`Pager::page`] (`len == 0` is a blank spacer) plus the font it uses.
 #[derive(Clone, Copy)]
-struct Span {
-    start: u32,
-    len: u32,
+enum Placed {
+    Line { start: u32, len: u32, font: Font },
+    Image(ImageRef),
+    Rule,
 }
 
 /// Read granularity for one block, and the page-buffer ceiling.
 const SCRATCH_BYTES: usize = 8192;
 
 impl Pager {
-    /// Open `doc` at the start and lay out the first page.
+    /// Open `doc` at the start and lay out the first page. `page_height` is the
+    /// pixel height available for page content.
     pub fn open(
         doc: Box<dyn Document + Send>,
         content_width: u32,
-        lines_per_page: usize,
+        page_height: u32,
         storage: &mut dyn Storage,
     ) -> Self {
         let mut pager = Self {
             doc,
             content_width,
-            lines_per_page,
+            page_height,
             page: Vec::new(),
             scratch: alloc::vec![0u8; SCRATCH_BYTES],
-            lines: heapless::Vec::new(),
+            items: heapless::Vec::new(),
             position: Position::default(),
             next: None,
             back: VecDeque::new(),
@@ -101,7 +129,7 @@ impl Pager {
         }
         self.layout(storage, start);
         // A saved place past an edited/shrunk book lays out empty: restart.
-        if self.error.is_none() && self.lines.is_empty() && start != Position::default() {
+        if self.error.is_none() && self.items.is_empty() && start != Position::default() {
             self.back.clear();
             self.layout(storage, Position::default());
         }
@@ -125,19 +153,34 @@ impl Pager {
         self.error.is_some()
     }
 
-    /// The current page's lines, as borrowed text (empty string = blank line).
-    pub fn line(&self, index: usize) -> Option<&str> {
-        let span = self.lines.get(index)?;
-        let bytes = self
-            .page
-            .get(span.start as usize..(span.start + span.len) as usize)?;
-        core::str::from_utf8(bytes).ok()
+    /// Number of laid-out components on the current page.
+    #[must_use]
+    pub fn item_count(&self) -> usize {
+        self.items.len()
     }
 
-    /// Number of lines on the current page.
-    #[must_use]
-    pub fn line_count(&self) -> usize {
-        self.lines.len()
+    /// The `index`-th laid-out component, borrowing the page buffer for text.
+    pub fn item(&self, index: usize) -> Option<PageItem<'_>> {
+        match self.items.get(index)? {
+            Placed::Line { start, len, font } => {
+                let bytes = self.page.get(*start as usize..(*start + *len) as usize)?;
+                Some(PageItem::Line {
+                    text: core::str::from_utf8(bytes).ok()?,
+                    font: *font,
+                })
+            }
+            Placed::Image(image) => Some(PageItem::Image(*image)),
+            Placed::Rule => Some(PageItem::Rule),
+        }
+    }
+
+    /// The `index`-th component's text, if it is a text line (empty string = a
+    /// blank spacer). A convenience over [`Pager::item`] for the text-only paths.
+    pub fn line(&self, index: usize) -> Option<&str> {
+        match self.item(index)? {
+            PageItem::Line { text, .. } => Some(text),
+            _ => None,
+        }
     }
 
     /// Advance to the next page; a no-op on the last page.
@@ -159,32 +202,35 @@ impl Pager {
         true
     }
 
-    /// Lay out the page starting at `from`: stream blocks into `page`, wrap them
-    /// into `lines`, and record where the next page begins.
+    /// Lay out the page starting at `from`: stream blocks into `page`, pack their
+    /// components against the height budget, and record where the next page
+    /// begins. Allocates nothing (the page buffer and item list are reused).
     fn layout(&mut self, storage: &mut dyn Storage, from: Position) {
         self.position = from;
         self.page.clear();
-        self.lines.clear();
+        self.items.clear();
         self.error = None;
         self.next = None;
 
+        let mut pack = Packer {
+            y: 0,
+            budget: self.page_height,
+        };
         let mut at = from.block;
         let mut within = from.within as usize;
         // No blank line before the first block on the page.
         let mut leading_blank = false;
 
-        while self.lines.len() < self.lines_per_page {
-            let Self {
-                doc,
-                scratch,
-                page,
-                lines,
-                content_width,
-                lines_per_page,
-                ..
-            } = self;
+        loop {
+            if self.items.is_full() {
+                self.next = Some(Position {
+                    block: at,
+                    within: within as u32,
+                });
+                return;
+            }
 
-            let read = match doc.block_at(at, storage, scratch) {
+            let read = match self.doc.block_at(at, storage, &mut self.scratch) {
                 Ok(read) => read,
                 Err(super::DocError::Storage(e)) => {
                     self.error = Some(e);
@@ -197,50 +243,97 @@ impl Pager {
                 return;
             };
 
-            // Copy this block's text into the page buffer, normalising tabs and
-            // stray carriage returns to spaces (byte-for-byte, so offsets — and
-            // thus `within` — are preserved) so line spans are clean slices.
-            let base = page.len();
-            let block_text = read.block.text().map(|t| t.runs[0].text).unwrap_or("");
-            for &b in block_text.as_bytes() {
-                page.push(if b == b'\t' || b == b'\r' { b' ' } else { b });
-            }
-
+            // A blank spacer separating this block from the previous paragraph.
+            // If it does not fit, the page ends before this block.
             if leading_blank {
-                // A blank spacer between paragraphs; it counts as a line.
-                let _ = lines.push(Span {
-                    start: base as u32,
-                    len: 0,
-                });
-                if lines.len() >= *lines_per_page {
-                    // The spacer filled the page; the next page is this block.
+                if !pack.fits(Font::Body.line_advance()) {
                     self.next = Some(Position {
                         block: at,
                         within: within as u32,
                     });
                     return;
                 }
+                let base = self.page.len() as u32;
+                let _ = self.items.push(Placed::Line {
+                    start: base,
+                    len: 0,
+                    font: Font::Body,
+                });
+                pack.advance(Font::Body.line_advance());
             }
 
-            // `page` is filtered UTF-8 and `within` is a line boundary (a char
-            // boundary), so this slice is valid.
-            let tail = core::str::from_utf8(&page[base + within..]).unwrap_or("");
-            let consumed = wrap_block(
-                tail,
-                base as u32 + within as u32,
-                *content_width,
-                *lines_per_page - lines.len(),
-                lines,
-            );
-            let block_len = block_text.len();
+            match &read.block {
+                block if block.text().is_some() => {
+                    let font = block_font(block);
+                    let base = self.page.len();
+                    // Copy every run's text into the page buffer (normalising
+                    // tabs / stray CRs to spaces, byte-for-byte so offsets — and
+                    // thus `within` — are preserved), then wrap from `within`.
+                    if let Some(text) = block.text() {
+                        for run in &text.runs {
+                            for &b in run.text.as_bytes() {
+                                self.page
+                                    .push(if b == b'\t' || b == b'\r' { b' ' } else { b });
+                            }
+                        }
+                    }
+                    let block_len = self.page.len() - base;
+                    // `page` is filtered UTF-8 and `within` is a line boundary,
+                    // so this slice is valid.
+                    let tail = core::str::from_utf8(&self.page[base + within..]).unwrap_or("");
 
-            if within + consumed < block_len {
-                // The page filled inside this block; continue it next page.
-                self.next = Some(Position {
-                    block: at,
-                    within: (within + consumed) as u32,
-                });
-                return;
+                    let adv = font.line_advance();
+                    let mut pos = 0;
+                    while pos < tail.len() {
+                        if !pack.fits(adv) || self.items.is_full() {
+                            self.next = Some(Position {
+                                block: at,
+                                within: (within + pos) as u32,
+                            });
+                            return;
+                        }
+                        let (visible, consumed) =
+                            measure_line(&tail[pos..], self.content_width, font);
+                        let _ = self.items.push(Placed::Line {
+                            start: (base + within + pos) as u32,
+                            len: visible as u32,
+                            font,
+                        });
+                        pack.advance(adv);
+                        pos += consumed;
+                    }
+                    debug_assert_eq!(within + pos, block_len, "whole block consumed");
+                }
+                Block::Image(image) => {
+                    let h = crate::layout::scaled_image_height(
+                        image.width as u32,
+                        image.height as u32,
+                        self.content_width,
+                    );
+                    if !pack.fits(h) {
+                        self.next = Some(Position {
+                            block: at,
+                            within: 0,
+                        });
+                        return;
+                    }
+                    let _ = self.items.push(Placed::Image(*image));
+                    pack.advance(h);
+                }
+                Block::Rule => {
+                    if !pack.fits(RULE_HEIGHT) {
+                        self.next = Some(Position {
+                            block: at,
+                            within: 0,
+                        });
+                        return;
+                    }
+                    let _ = self.items.push(Placed::Rule);
+                    pack.advance(RULE_HEIGHT);
+                }
+                // `text().is_some()` covers every text-bearing variant; the arms
+                // above cover the rest. Unreachable, kept total.
+                _ => {}
             }
 
             // Whole block laid out: on to the next.
@@ -248,46 +341,45 @@ impl Pager {
             within = 0;
             leading_blank = read.ends_paragraph;
         }
-
-        // Page filled exactly at a block boundary.
-        self.next = Some(Position {
-            block: at,
-            within: within as u32,
-        });
     }
 }
 
-/// Wrap `text` into line spans appended to `lines`, up to `max_lines`, returning
-/// how many bytes of `text` were consumed. Spans are offset by `base` so they
-/// index the page buffer. `text` is already tab/CR-free.
-fn wrap_block(
-    text: &str,
-    base: u32,
-    max_width: u32,
-    max_lines: usize,
-    lines: &mut heapless::Vec<Span, MAX_LINES>,
-) -> usize {
-    let mut pos = 0;
-    let mut produced = 0;
-    while produced < max_lines && pos < text.len() {
-        let (visible, consumed) = measure_line(&text[pos..], max_width);
-        let _ = lines.push(Span {
-            start: base + pos as u32,
-            len: visible as u32,
-        });
-        pos += consumed;
-        produced += 1;
+/// The running height cursor for one page: how much vertical space is used and
+/// how much the budget allows. The first component on a page always fits (so an
+/// oversized image or an over-tall line can never stall paging).
+struct Packer {
+    y: u32,
+    budget: u32,
+}
+
+impl Packer {
+    /// Whether a component of height `h` fits the remaining budget. The first
+    /// component (`y == 0`) always fits, guaranteeing forward progress.
+    fn fits(&self, h: u32) -> bool {
+        self.y == 0 || self.y + h <= self.budget
     }
-    pos
+
+    fn advance(&mut self, h: u32) {
+        self.y += h;
+    }
+}
+
+/// The role font a block lays out in.
+fn block_font(block: &Block<'_>) -> Font {
+    match block {
+        Block::Heading { .. } => Font::Heading,
+        // Paragraph, list item and quote read as body text for now; distinct
+        // list/quote treatment (markers, indent) is a later stage.
+        _ => Font::Body,
+    }
 }
 
 /// Take one display line off the front of `s`: characters up to `max_width`
-/// pixels, broken at the last space where possible, else hard-broken inside an
-/// over-long word. A `\n` ends the line and is consumed. Returns the line's
-/// visible byte length and the bytes of `s` consumed (including any trailing
-/// break character). `s` is tab/CR-free.
-fn measure_line(s: &str, max_width: u32) -> (usize, usize) {
-    let font = text::body_font();
+/// pixels in `font`, broken at the last space where possible, else hard-broken
+/// inside an over-long word. A `\n` ends the line and is consumed. Returns the
+/// line's visible byte length and the bytes of `s` consumed (including any
+/// trailing break character). `s` is tab/CR-free.
+fn measure_line(s: &str, max_width: u32, font: Font) -> (usize, usize) {
     // Last soft break: (visible bytes to keep, bytes to consume through the space).
     let mut soft: Option<(usize, usize)> = None;
 
@@ -296,7 +388,7 @@ fn measure_line(s: &str, max_width: u32) -> (usize, usize) {
             return (i, i + 1);
         }
         let end = i + ch.len_utf8();
-        if i > 0 && text::width(&font, &s[..end]) > max_width {
+        if i > 0 && text_width(font, Weight::Regular, &s[..end]) > max_width {
             // `ch` overflows the line; break before it.
             return soft.unwrap_or((i, i));
         }
@@ -334,17 +426,23 @@ mod tests {
     use crate::doc::text::TextDocument;
     use crate::test_support::MemStorage;
 
-    fn pager(text: &[u8], width: u32, rows: usize) -> (Pager, MemStorage) {
+    /// A page height that holds `rows` body lines exactly — so the tests read as
+    /// "this many lines per page" against the new pixel budget.
+    fn budget(rows: u32) -> u32 {
+        rows * Font::Body.line_advance()
+    }
+
+    fn pager(text: &[u8], width: u32, rows: u32) -> (Pager, MemStorage) {
         let mut storage = MemStorage::default();
         storage.seed("/b.txt", text);
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
-        let pager = Pager::open(doc, width, rows, &mut storage);
+        let pager = Pager::open(doc, width, budget(rows), &mut storage);
         (pager, storage)
     }
 
     /// The current page as a single string, blank lines included.
     fn page(p: &Pager) -> String {
-        (0..p.line_count())
+        (0..p.item_count())
             .map(|i| p.line(i).unwrap())
             .collect::<std::vec::Vec<_>>()
             .join("\n")
@@ -353,8 +451,8 @@ mod tests {
     #[test]
     fn wraps_words_without_splitting_them() {
         let (p, _) = pager(b"the quick brown fox jumps over the lazy dog", 120, 10);
-        for i in 0..p.line_count() {
-            assert!(text::width(&text::body_font(), p.line(i).unwrap()) <= 120);
+        for i in 0..p.item_count() {
+            assert!(text_width(Font::Body, Weight::Regular, p.line(i).unwrap()) <= 120);
         }
         let flat = page(&p).replace('\n', " ");
         assert_eq!(
@@ -381,11 +479,20 @@ mod tests {
     #[test]
     fn hard_breaks_a_word_longer_than_the_line() {
         let (p, _) = pager(b"supercalifragilisticexpialidocious", 80, 10);
-        assert!(p.line_count() > 1, "long word must wrap");
+        assert!(p.item_count() > 1, "long word must wrap");
         assert_eq!(
             page(&p).replace('\n', ""),
             "supercalifragilisticexpialidocious"
         );
+    }
+
+    #[test]
+    fn a_page_holds_only_what_the_height_budget_allows() {
+        // Six one-word paragraphs, each its own line plus a blank spacer: with a
+        // 3-line budget the first page can only hold "a", blank, "b".
+        let (p, _) = pager(b"a\n\nb\n\nc\n\nd", 1000, 3);
+        assert_eq!(page(&p), "a\n\nb");
+        assert!(!p.at_end(), "more pages follow the budget-filled first one");
     }
 
     #[test]
@@ -428,12 +535,89 @@ mod tests {
 
         // Fresh pager, resume at the saved position.
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
-        let mut q = Pager::open(doc, 200, 6, &mut s);
+        let mut q = Pager::open(doc, 200, budget(6), &mut s);
         q.resume(&mut s, saved);
         assert_eq!(page(&q), expected, "resume lands on the saved page");
         // And back-navigation works after a resume.
         assert!(q.prev_page(&mut s));
         assert!(q.prev_page(&mut s));
         assert!(!q.prev_page(&mut s), "reached the first page");
+    }
+
+    /// A document of one of each non-paragraph block, so the packer's
+    /// heading / image / rule arms are exercised (the plain-text and EPUB paths
+    /// only ever produce paragraphs today).
+    struct MixedDoc;
+
+    impl Document for MixedDoc {
+        fn block_at<'b>(
+            &mut self,
+            at: u64,
+            _storage: &mut dyn Storage,
+            buf: &'b mut [u8],
+        ) -> Result<Option<super::super::Read<'b>>, super::super::DocError> {
+            use super::super::{Block, ImageRef, Read, Text};
+            let read = |block, next| {
+                Some(Read {
+                    block,
+                    next,
+                    ends_paragraph: false, // no blank spacers, so kinds are adjacent
+                })
+            };
+            Ok(match at {
+                0 => {
+                    let s = b"A Heading";
+                    buf[..s.len()].copy_from_slice(s);
+                    let text = core::str::from_utf8(&buf[..s.len()]).unwrap();
+                    read(
+                        Block::Heading {
+                            level: 1,
+                            text: Text::plain(text),
+                        },
+                        1,
+                    )
+                }
+                1 => read(Block::Rule, 2),
+                2 => read(
+                    Block::Image(ImageRef {
+                        id: 7,
+                        width: 100,
+                        height: 60,
+                    }),
+                    3,
+                ),
+                3 => {
+                    let s = b"body";
+                    buf[..s.len()].copy_from_slice(s);
+                    let text = core::str::from_utf8(&buf[..s.len()]).unwrap();
+                    read(Block::Paragraph(Text::plain(text)), 4)
+                }
+                _ => None,
+            })
+        }
+    }
+
+    #[test]
+    fn packs_headings_rules_and_images_with_their_own_kinds() {
+        let mut storage = MemStorage::default();
+        let mut p = Pager::open(Box::new(MixedDoc), 400, budget(20), &mut storage);
+        p.resume(&mut storage, Position::default());
+
+        let kinds: std::vec::Vec<&str> = (0..p.item_count())
+            .map(|i| match p.item(i).unwrap() {
+                PageItem::Line {
+                    font: Font::Heading,
+                    ..
+                } => "heading",
+                PageItem::Line {
+                    font: Font::Body, ..
+                } => "body",
+                PageItem::Line { .. } => "line",
+                PageItem::Image(_) => "image",
+                PageItem::Rule => "rule",
+            })
+            .collect();
+        assert_eq!(kinds, ["heading", "rule", "image", "body"]);
+        assert!(p.at_end(), "the whole mixed document fits one page");
     }
 }

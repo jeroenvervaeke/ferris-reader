@@ -12,27 +12,31 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use alloc::vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, TiltDirection};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::doc::paginate::Pager;
+use crate::doc::paginate::{PageItem, Pager};
 use crate::doc::text::TextDocument;
+use crate::layout::{MainAlign, Widget};
 use crate::progress::Progress;
-use crate::render::{Align, Element, Font, RenderCtx};
+use crate::render::{Align, Font, RenderCtx};
 use crate::ui::{widgets, METRICS};
 
-/// Logical pixels per text line. A calibration knob, not just a constant: the
-/// body font's real height on glass wants tuning against a device.
-const LINE_HEIGHT: i32 = 28;
+/// Height of the title strip (the centered book name plus the gap under it),
+/// above the page content.
+const TITLE_STRIP: u32 = 44;
 
-/// Top of the first text line, below the title strip.
-const TEXT_TOP: i32 = 52;
+/// Vertical gap under the title line before the page body.
+const TITLE_GAP: u32 = 24;
 
-/// Gap between the last text line and the button-sheet strip.
-const BOTTOM_GAP: i32 = 8;
+/// Space reserved under the page for the end-of-book marker, so a full final
+/// page plus the marker still clears the button sheet.
+const END_ROOM: u32 = 28;
+
+/// Gap between the page content and the button-sheet strip.
+const BOTTOM_GAP: u32 = 8;
 
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
@@ -64,9 +68,9 @@ impl ReaderActivity {
         let title = display_name(&path).to_string();
         let (content_path, notice) = resolve_content(&path, storage);
         let pager = notice.is_none().then(|| {
-            let (content_width, lines_per_page) = geometry(model);
+            let (content_width, page_height) = geometry(model);
             let doc = Box::new(TextDocument::new(content_path));
-            let mut pager = Pager::open(doc, content_width, lines_per_page, storage);
+            let mut pager = Pager::open(doc, content_width, page_height, storage);
             if let Some(saved) = Progress::load(storage).position_for(&path) {
                 pager.resume(storage, saved);
             }
@@ -129,54 +133,58 @@ impl Activity for ReaderActivity {
         })
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let w = ctx.dimensions.width;
-
+    fn scene(&self, _ctx: RenderCtx) -> Widget<'_> {
         // Title strip: the book name, centered, small print.
-        let mut elements = alloc::vec![Element::Text {
-            text: Cow::Borrowed(self.title.as_str()),
-            font: Font::Small,
-            align: Align::Center,
-            x: (w / 2) as i32,
-            y: 24,
-            color: BinaryColor::On,
-        }];
+        let mut children = vec![
+            widgets::text(
+                Cow::Borrowed(self.title.as_str()),
+                Font::Small,
+                Align::Center,
+            ),
+            Widget::Spacer { height: TITLE_GAP },
+        ];
 
         if let Some(message) = self.notice {
-            widgets::note_below_rows(&mut elements, message, 0, w);
-            return elements;
+            children.push(widgets::note(message));
+            return body(children);
         }
         let pager = self.pager.as_ref().expect("no notice implies a pager");
         if pager.errored() {
-            widgets::note_below_rows(&mut elements, "Can't read book", 0, w);
-            return elements;
+            children.push(widgets::note("Can't read book"));
+            return body(children);
         }
 
-        for i in 0..pager.line_count() {
-            let y = TEXT_TOP + i as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            elements.push(Element::Text {
-                text: Cow::Borrowed(pager.line(i).unwrap_or("")),
-                font: Font::Body,
-                align: Align::Left,
-                x: METRICS.margin,
-                y,
-                color: BinaryColor::On,
-            });
+        for i in 0..pager.item_count() {
+            match pager.item(i) {
+                Some(PageItem::Line { text: "", font }) => {
+                    // A blank spacer between paragraphs keeps its line height.
+                    children.push(Widget::Spacer {
+                        height: font.line_advance(),
+                    });
+                }
+                Some(PageItem::Line { text, font }) => {
+                    children.push(widgets::text(Cow::Borrowed(text), font, Align::Left));
+                }
+                Some(PageItem::Image(image)) => children.push(Widget::Image {
+                    id: image.id,
+                    w: image.width as u32,
+                    h: image.height as u32,
+                }),
+                Some(PageItem::Rule) => children.push(Widget::Rule { weight: 2 }),
+                None => {}
+            }
         }
 
         // A quiet end-of-book marker under the last line.
         if pager.at_end() {
-            let y = TEXT_TOP + pager.line_count() as i32 * LINE_HEIGHT + LINE_HEIGHT / 2;
-            elements.push(Element::Text {
-                text: Cow::Borrowed("· End ·"),
-                font: Font::Small,
-                align: Align::Center,
-                x: (w / 2) as i32,
-                y,
-                color: BinaryColor::On,
-            });
+            children.push(Widget::Spacer { height: 8 });
+            children.push(widgets::text(
+                Cow::Borrowed("· End ·"),
+                Font::Small,
+                Align::Center,
+            ));
         }
-        elements
+        body(children)
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -189,16 +197,30 @@ impl Activity for ReaderActivity {
     }
 }
 
-/// Wrap width and rows-per-page for a device, in portrait. The panel is
-/// natively landscape, so the logical (portrait) width is its native height.
-fn geometry(model: DeviceModel) -> (u32, usize) {
+/// The reader body frame: `children` stacked from the top, inset by the side
+/// margins. The app lays this into the area above the button sheet.
+fn body(children: alloc::vec::Vec<Widget<'_>>) -> Widget<'_> {
+    widgets::margin(Widget::Column {
+        spacing: 0,
+        main_align: MainAlign::Start,
+        children,
+    })
+}
+
+/// Wrap width and page-height budget for a device, in portrait. The panel is
+/// natively landscape, so the logical (portrait) width is its native height. The
+/// budget leaves room for the title strip, the bottom gap, and the end marker so
+/// content never collides with the button sheet.
+fn geometry(model: DeviceModel) -> (u32, u32) {
     let g = model.geometry();
     let screen_w = g.height; // portrait width
-    let screen_h = g.width as i32; // portrait height
+    let screen_h = g.width; // portrait height
     let content_width = screen_w - 2 * METRICS.margin as u32;
-    let text_bottom = screen_h - METRICS.sheet_height as i32 - BOTTOM_GAP;
-    let lines_per_page = ((text_bottom - TEXT_TOP) / LINE_HEIGHT).max(1) as usize;
-    (content_width, lines_per_page)
+    let reserved = METRICS.sheet_height + TITLE_STRIP + BOTTOM_GAP + END_ROOM;
+    let page_height = screen_h
+        .saturating_sub(reserved)
+        .max(Font::Body.line_advance());
+    (content_width, page_height)
 }
 
 /// Book title for the strip: file name without directory or extension.
@@ -253,9 +275,16 @@ mod tests {
     #[test]
     fn geometry_gives_a_sane_page_on_both_devices() {
         for model in [DeviceModel::X3, DeviceModel::X4] {
-            let (width, rows) = geometry(model);
+            let (width, page_height) = geometry(model);
             assert!(width > 200, "content width too small: {width}");
-            assert!((10..40).contains(&rows), "unexpected row count: {rows}");
+            // The budget must hold a screenful of body lines, but not the whole
+            // panel (the sheet, title strip and margins are reserved).
+            let rows = page_height / Font::Body.line_advance();
+            assert!((10..40).contains(&rows), "unexpected rows-per-page: {rows}");
+            assert!(
+                page_height < model.geometry().width,
+                "budget leaves no chrome room"
+            );
         }
     }
 

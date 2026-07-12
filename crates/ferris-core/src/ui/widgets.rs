@@ -1,162 +1,207 @@
-//! The widget vocabulary: header, list row, notes/footers, button-sheet.
-//! Every dimension comes from [`METRICS`](crate::ui::METRICS); look and
-//! geometry follow the CrossPoint Lyra theme (`LyraTheme` in the reference
-//! firmware).
+//! The widget vocabulary: the shared building blocks every screen composes —
+//! screen frame, header, list row, notes/footers, and the button-sheet. Every
+//! dimension comes from [`METRICS`](crate::ui::METRICS); look and geometry
+//! follow the CrossPoint Lyra theme (`LyraTheme` in the reference firmware).
 //!
-//! Widgets don't draw — they *append* [`Element`]s to a screen's layout, so
-//! a screen is testable data ([`crate::render`]). Multi-row list labels are
-//! borrowed (`Cow`) to stay zero-copy; single short lines (notes, footers)
-//! are copied, which costs nothing worth a lifetime for.
+//! These build [`Widget`]s (a screen is a tree of them, laid out by
+//! [`crate::layout`]) rather than drawing — so a screen stays testable data. The
+//! one exception is [`sheet`]: it is app-level chrome positioned at the physical
+//! button locations (not flow content), so it still appends [`Element`]s
+//! directly, and the app composes it over the laid-out body.
 
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
-use crate::render::{Align, Dimensions, Element, Font};
-use crate::ui::{text, METRICS};
+use crate::layout::{MainAlign, Widget};
+use crate::render::{text_width, Align, Dimensions, Element, Font, Weight};
+use crate::ui::METRICS;
 
-/// Screen header: bold title with a bold rule under it.
-pub fn header<'a>(elements: &mut Vec<Element<'a>>, title: &'a str, screen_w: u32) {
-    elements.push(Element::Text {
-        text: Cow::Borrowed(title),
-        font: Font::Title,
-        align: Align::Left,
-        x: METRICS.margin,
-        y: METRICS.header_title_y,
-        color: BinaryColor::On,
-    });
-    elements.push(Element::Fill {
-        x: METRICS.margin,
-        y: METRICS.header_rule_y,
-        w: screen_w - 2 * METRICS.margin as u32,
-        h: METRICS.header_rule_weight,
-    });
+/// The standard list-screen frame: a left-aligned header (title + rule) over a
+/// margin-inset column of `body` widgets. Screens that are a list under a header
+/// (library, recents, settings, remap) build with this so none of them repeats
+/// the margin/header geometry.
+#[must_use]
+pub fn screen<'a>(title: &'a str, body: Vec<Widget<'a>>) -> Widget<'a> {
+    let mut children = vec![header(title)];
+    children.extend(body);
+    margin(Widget::Column {
+        spacing: 0,
+        main_align: MainAlign::Start,
+        children,
+    })
 }
 
-/// One list row at `index` (0-based from `METRICS.list_top`): label left in
-/// the body font, value right in the small font, rounded dark highlight
-/// when selected. A label too long for the space left by `value` is
-/// truncated with `...` so the two never collide.
-pub fn row<'a>(
-    elements: &mut Vec<Element<'a>>,
-    index: usize,
+/// A centered splash: `children` stacked and centered both axes within the
+/// content area (the boot screen, the About page).
+#[must_use]
+pub fn centered_screen<'a>(spacing: u32, children: Vec<Widget<'a>>) -> Widget<'a> {
+    margin(Widget::Column {
+        spacing,
+        main_align: MainAlign::Center,
+        children,
+    })
+}
+
+/// Screen header: bold title over a bold rule, with a gap before the list.
+#[must_use]
+pub fn header(title: &str) -> Widget<'_> {
+    Widget::Column {
+        spacing: 6,
+        main_align: MainAlign::Start,
+        children: vec![
+            text(Cow::Borrowed(title), Font::Title, Align::Left),
+            Widget::Rule {
+                weight: METRICS.header_rule_weight,
+            },
+            Widget::Spacer { height: 20 },
+        ],
+    }
+}
+
+/// One list row: a fixed-height stack of the selection highlight (when
+/// `selected`) behind the label (left) and its value (right). The label is
+/// truncated with `...` so it never collides with the value; an empty value
+/// draws nothing. `content_w` is the width the row lays out into (the
+/// margin-inset content area), used to size the truncation.
+#[must_use]
+pub fn list_row<'a>(
     label: Cow<'a, str>,
     value: &str,
     selected: bool,
-    screen_w: u32,
-) {
-    let height = METRICS.row_height;
-    let y = METRICS.list_top + index as i32 * height + height / 2;
+    content_w: u32,
+) -> Widget<'a> {
     let ink = if selected {
-        elements.push(Element::FillRounded {
-            x: METRICS.margin - 8,
-            y: y - height / 2 + 3,
-            w: screen_w - 2 * (METRICS.margin as u32 - 8),
-            h: height as u32 - 6,
-            radius: METRICS.corner_radius,
-        });
         BinaryColor::Off
     } else {
         BinaryColor::On
     };
-    elements.push(Element::Text {
-        text: fit_label(label, value, screen_w),
-        font: Font::Body,
-        align: Align::Left,
-        x: METRICS.margin + 4,
-        y,
-        color: ink,
-    });
-    // An empty value draws nothing; skip it (and its allocation).
-    if !value.is_empty() {
-        elements.push(Element::Text {
-            text: Cow::Owned(String::from(value)),
-            font: Font::Small,
-            align: Align::Right,
-            x: screen_w as i32 - METRICS.margin - 4,
-            y,
-            color: ink,
+    let mut children: Vec<Widget<'a>> = Vec::new();
+    if selected {
+        children.push(Widget::Highlight {
+            radius: METRICS.corner_radius,
+            inset_x: -8,
+            inset_y: 3,
         });
+    }
+    children.push(Widget::Padding {
+        left: 4,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        child: Box::new(colored(
+            fit_label(label, value, content_w),
+            Font::Body,
+            Align::Left,
+            ink,
+        )),
+    });
+    if !value.is_empty() {
+        children.push(Widget::Padding {
+            left: 0,
+            right: 4,
+            top: 0,
+            bottom: 0,
+            child: Box::new(colored(
+                Cow::Owned(String::from(value)),
+                Font::Small,
+                Align::Right,
+                ink,
+            )),
+        });
+    }
+    Widget::Stack {
+        height: METRICS.row_height as u32,
+        children,
     }
 }
 
-/// A centered helper sentence (medium font) under `count` list rows.
-pub fn note_below_rows<'a>(
-    elements: &mut Vec<Element<'a>>,
-    message: &str,
-    count: usize,
-    screen_w: u32,
-) {
-    let y = METRICS.list_top + count as i32 * METRICS.row_height + 32;
-    elements.push(Element::Text {
-        text: Cow::Owned(String::from(message)),
-        font: Font::Medium,
-        align: Align::Center,
-        x: (screen_w / 2) as i32,
-        y,
-        color: BinaryColor::On,
-    });
+/// A centered helper sentence (medium font) — e.g. an empty-list message or a
+/// wizard prompt. Placed wherever the caller stacks it.
+#[must_use]
+pub fn note(message: &str) -> Widget<'static> {
+    text(
+        Cow::Owned(String::from(message)),
+        Font::Medium,
+        Align::Center,
+    )
 }
 
-/// A file path as small print just above the button-sheet strip,
-/// left-truncated with `...` so the deepest path segment stays visible
-/// (CrossPoint's ellipsized path line in the file browser).
-pub fn path_footer<'a>(elements: &mut Vec<Element<'a>>, path: &str, dims: Dimensions) {
-    let Dimensions {
-        width: w,
-        height: h,
-    } = dims;
-    let font = text::small_font();
-    let available = w as i32 - 2 * METRICS.margin;
+/// Centered small print, for a hint line above the sheet.
+#[must_use]
+pub fn footer_hint(message: &str) -> Widget<'static> {
+    text(
+        Cow::Owned(String::from(message)),
+        Font::Small,
+        Align::Center,
+    )
+}
+
+/// A file path as centered small print, left-truncated with `...` so the deepest
+/// path segment stays visible (CrossPoint's ellipsized path line). `content_w`
+/// is the width it lays out into.
+#[must_use]
+pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
     let mut line = String::from(path);
-    if text::width(&font, path) as i32 > available {
+    if text_width(Font::Small, Weight::Regular, path) > content_w {
         line = String::from("...");
         for (i, _) in path.char_indices().skip(1) {
             let mut out = String::from("...");
             out.push_str(&path[i..]);
-            if text::width(&font, &out) as i32 <= available {
+            if text_width(Font::Small, Weight::Regular, &out) <= content_w {
                 line = out;
                 break;
             }
         }
     }
-    elements.push(Element::Text {
-        text: Cow::Owned(line),
-        font: Font::Small,
-        align: Align::Center,
-        x: (w / 2) as i32,
-        y: h as i32 - METRICS.sheet_height as i32 - METRICS.footer_gap,
-        color: BinaryColor::On,
-    });
+    text(Cow::Owned(line), Font::Small, Align::Center)
 }
 
-/// Centered small print just above the button-sheet strip.
-pub fn footer_hint<'a>(elements: &mut Vec<Element<'a>>, message: &str, dims: Dimensions) {
-    let Dimensions {
-        width: w,
-        height: h,
-    } = dims;
-    elements.push(Element::Text {
-        text: Cow::Owned(String::from(message)),
-        font: Font::Small,
-        align: Align::Center,
-        x: (w / 2) as i32,
-        y: h as i32 - METRICS.sheet_height as i32 - METRICS.footer_gap,
-        color: BinaryColor::On,
-    });
+/// A single line of text in `font`/`align`, normal ink.
+#[must_use]
+pub fn text(content: Cow<'_, str>, font: Font, align: Align) -> Widget<'_> {
+    colored(content, font, align, BinaryColor::On)
 }
 
-/// The button-sheet: rounded tabs rising from the bottom edge showing what
-/// each physical front button currently does. `labels` are per *physical
-/// position* in hardware order; `None` = short stub tab, so the row of
-/// four always shows which physical buttons exist.
+/// A single line of text in `font`/`align` with an explicit ink color.
+#[must_use]
+pub fn colored(content: Cow<'_, str>, font: Font, align: Align, color: BinaryColor) -> Widget<'_> {
+    Widget::Text {
+        text: content,
+        font,
+        weight: Weight::Regular,
+        align,
+        color,
+    }
+}
+
+/// Wrap a widget in the standard side margins.
+#[must_use]
+pub fn margin(child: Widget<'_>) -> Widget<'_> {
+    Widget::Padding {
+        left: METRICS.margin,
+        right: METRICS.margin,
+        top: 0,
+        bottom: 0,
+        child: Box::new(child),
+    }
+}
+
+/// The button-sheet: rounded tabs rising from the bottom edge showing what each
+/// physical front button currently does. `labels` are per *physical position* in
+/// hardware order; `None` = short stub tab, so the row of four always shows which
+/// physical buttons exist.
 ///
-/// Appended by `App` as chrome after the activity's own elements — activities
-/// only declare logical labels (`Activity::button_labels`) and never place
-/// tabs themselves, which is what keeps the sheet truthful under any remap.
+/// Appended by `App` as chrome over the laid-out body — activities only declare
+/// logical labels ([`crate::activity::Activity::button_labels`]) and never place
+/// tabs themselves, which is what keeps the sheet truthful under any remap. It
+/// emits [`Element`]s directly because tab x-positions are physical hardware
+/// locations, not flow layout.
 pub fn sheet<'a>(
     elements: &mut Vec<Element<'a>>,
     model: DeviceModel,
@@ -185,6 +230,7 @@ pub fn sheet<'a>(
             elements.push(Element::Text {
                 text: Cow::Borrowed(label),
                 font: Font::Small,
+                weight: Weight::Regular,
                 align: Align::Center,
                 x: x + METRICS.sheet_tab_width as i32 / 2,
                 y: top + METRICS.sheet_height as i32 / 2 - 4,
@@ -195,22 +241,21 @@ pub fn sheet<'a>(
 }
 
 /// Truncate `label` with a trailing `...` so it never collides with the
-/// right-aligned `value` on a `screen_w`-wide row. Returns the label
-/// unchanged when it already fits (the common case), borrowing straight
-/// through without allocating.
-fn fit_label<'a>(label: Cow<'a, str>, value: &str, screen_w: u32) -> Cow<'a, str> {
-    let font = text::body_font();
-    let value_w = text::width(&text::small_font(), value) as i32;
-    // Label runs from `margin + 4` to where the value begins, less a gap.
-    let available = screen_w as i32 - 2 * METRICS.margin - 8 - value_w - 16;
-    if text::width(&font, &label) as i32 <= available {
+/// right-aligned `value` on a `content_w`-wide row. Returns the label
+/// unchanged when it already fits (the common case), borrowing straight through
+/// without allocating.
+fn fit_label<'a>(label: Cow<'a, str>, value: &str, content_w: u32) -> Cow<'a, str> {
+    let value_w = text_width(Font::Small, Weight::Regular, value);
+    // Label runs from the content edge to where the value begins, less a gap.
+    let available = content_w.saturating_sub(value_w + 24);
+    if text_width(Font::Body, Weight::Regular, &label) <= available {
         return label;
     }
-    let ellipsis_w = text::width(&font, "...") as i32;
+    let ellipsis_w = text_width(Font::Body, Weight::Regular, "...");
     let mut out = String::new();
     for c in label.chars() {
         out.push(c);
-        if text::width(&font, &out) as i32 + ellipsis_w > available {
+        if text_width(Font::Body, Weight::Regular, &out) + ellipsis_w > available {
             out.pop();
             break;
         }
@@ -231,15 +276,55 @@ fn sheet_tab_positions(model: DeviceModel) -> [i32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect;
+    use alloc::string::ToString;
 
     const W: u32 = 480;
+    const CONTENT_W: u32 = W - 2 * METRICS.margin as u32;
+
+    /// Lay a widget out into the content area and collect its elements.
+    fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
+        let mut out = Vec::new();
+        widget.layout(Rect::new(METRICS.margin, 0, CONTENT_W, 200), &mut out);
+        // The row tests only inspect kind/text/color, which are owned or
+        // 'static here, so cloning to 'static is sound for assertions.
+        out.into_iter()
+            .map(|e| match e {
+                Element::Text {
+                    text,
+                    font,
+                    weight,
+                    align,
+                    x,
+                    y,
+                    color,
+                } => Element::Text {
+                    text: Cow::Owned(text.into_owned()),
+                    font,
+                    weight,
+                    align,
+                    x,
+                    y,
+                    color,
+                },
+                Element::Fill { x, y, w, h } => Element::Fill { x, y, w, h },
+                Element::FillRounded { x, y, w, h, radius } => {
+                    Element::FillRounded { x, y, w, h, radius }
+                }
+                Element::TabOutline { x, y, w, h, radius } => {
+                    Element::TabOutline { x, y, w, h, radius }
+                }
+                Element::Image { x, y, w, h, id } => Element::Image { x, y, w, h, id },
+            })
+            .collect()
+    }
 
     /// (text, ink) of every `Element::Text`, in order.
-    fn texts<'a>(elements: &'a [Element<'a>]) -> Vec<(&'a str, BinaryColor)> {
+    fn texts(elements: &[Element<'_>]) -> Vec<(String, BinaryColor)> {
         elements
             .iter()
             .filter_map(|c| match c {
-                Element::Text { text, color, .. } => Some((text.as_ref(), *color)),
+                Element::Text { text, color, .. } => Some((text.to_string(), *color)),
                 _ => None,
             })
             .collect()
@@ -247,8 +332,8 @@ mod tests {
 
     #[test]
     fn selected_row_draws_a_highlight_and_inverts_its_label() {
-        let mut elements = Vec::new();
-        row(&mut elements, 0, Cow::Borrowed("Item"), "", true, W);
+        let row = list_row(Cow::Borrowed("Item"), "", true, CONTENT_W);
+        let elements = lay(&row);
         assert!(
             elements
                 .iter()
@@ -257,21 +342,24 @@ mod tests {
         );
         assert_eq!(
             texts(&elements),
-            [("Item", BinaryColor::Off)],
+            [(String::from("Item"), BinaryColor::Off)],
             "label draws inverted over the bar"
         );
     }
 
     #[test]
     fn unselected_row_has_no_highlight_and_normal_ink() {
-        let mut elements = Vec::new();
-        row(&mut elements, 0, Cow::Borrowed("Item"), "v", false, W);
+        let row = list_row(Cow::Borrowed("Item"), "v", false, CONTENT_W);
+        let elements = lay(&row);
         assert!(!elements
             .iter()
             .any(|c| matches!(c, Element::FillRounded { .. })));
         assert_eq!(
             texts(&elements),
-            [("Item", BinaryColor::On), ("v", BinaryColor::On)],
+            [
+                (String::from("Item"), BinaryColor::On),
+                (String::from("v"), BinaryColor::On)
+            ],
             "label and value both in normal ink"
         );
     }
@@ -279,14 +367,24 @@ mod tests {
     #[test]
     fn overlong_row_label_is_truncated_with_an_ellipsis() {
         let long = "a very very very very very very very very long book title here";
-        let mut elements = Vec::new();
-        row(&mut elements, 0, Cow::Borrowed(long), "txt", false, W);
-        let (label, _) = texts(&elements)[0];
+        let row = list_row(Cow::Borrowed(long), "txt", false, CONTENT_W);
+        let elements = lay(&row);
+        let (label, _) = &texts(&elements)[0];
         assert!(
             label.ends_with("..."),
             "expected an ellipsis, got {label:?}"
         );
         assert!(label.len() < long.len(), "truncated below the original");
+    }
+
+    #[test]
+    fn empty_value_draws_only_the_label() {
+        let row = list_row(Cow::Borrowed("Only"), "", false, CONTENT_W);
+        assert_eq!(
+            texts(&lay(&row)).len(),
+            1,
+            "no value text for an empty value"
+        );
     }
 
     #[test]

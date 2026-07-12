@@ -16,9 +16,26 @@ pub fn title_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_inr24_mf>()
 }
 
+/// Bold title, for the bold weight of the title role.
+pub fn title_bold_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_inb24_mf>()
+}
+
+/// Section headings (`Block::Heading`): a bold face between body and title.
+/// One size for every heading level today — level→size is the upgrade path
+/// once structured documents drive it (see [`crate::doc::Block::Heading`]).
+pub fn heading_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_inb19_mf>()
+}
+
 /// List row labels and reading surfaces: ~16 px cap height.
 pub fn body_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_inr16_mf>()
+}
+
+/// Bold body, for bold inline runs on a reading surface.
+pub fn body_bold_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_inb16_mf>()
 }
 
 /// Prompts and helper sentences: ~14 px proportional — readable at arm's
@@ -27,9 +44,19 @@ pub fn medium_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvR14_tf>()
 }
 
+/// Bold medium, for emphasis in prompts.
+pub fn medium_bold_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_helvB14_tf>()
+}
+
 /// Small print (footers, row values, sheet tabs): ~11 px.
 pub fn small_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvR10_tf>()
+}
+
+/// Bold small print.
+pub fn small_bold_font() -> FontRenderer {
+    FontRenderer::new::<fonts::u8g2_font_helvB10_tf>()
 }
 
 /// Horizontal advance of `text` in pixels — for fit checks before drawing

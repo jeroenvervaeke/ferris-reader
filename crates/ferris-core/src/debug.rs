@@ -205,7 +205,7 @@ mod tests {
 
     use embedded_graphics::pixelcolor::BinaryColor;
 
-    use crate::render::{Align, Font};
+    use crate::render::{Align, Font, Weight};
 
     #[test]
     fn parses_press_for_each_button() {
@@ -315,6 +315,7 @@ mod tests {
             Element::Text {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
+                weight: Weight::Regular,
                 align: Align::Left,
                 x: 4,
                 y: 5,
