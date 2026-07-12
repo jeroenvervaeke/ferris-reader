@@ -9,5 +9,6 @@ repository.workspace = true
 [dependencies]
 ferris-hal = { workspace = true }
 ferris-core = { workspace = true }
-# Same PNG encoder the emulator uses, so a captured frame renders identically.
-png = "0.18"
+# Reuse the emulator's screenshot encoder so a captured device frame renders
+# identically to an emulated one (and the PNG path lives in one place).
+ferris-emulator = { workspace = true }

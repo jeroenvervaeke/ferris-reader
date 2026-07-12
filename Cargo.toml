@@ -14,6 +14,7 @@ repository = "https://github.com/jeroenvervaeke/ferris-reader"
 [workspace.dependencies]
 ferris-hal = { path = "crates/ferris-hal" }
 ferris-core = { path = "crates/ferris-core" }
+ferris-emulator = { path = "crates/ferris-emulator" }
 embedded-graphics = "0.8"
 embassy-sync = "0.8"
 heapless = "0.9"

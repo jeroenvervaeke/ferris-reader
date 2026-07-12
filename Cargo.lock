@@ -95,8 +95,8 @@ name = "ferris-debug"
 version = "0.1.0"
 dependencies = [
  "ferris-core",
+ "ferris-emulator",
  "ferris-hal",
- "png",
 ]
 
 [[package]]
