@@ -1,10 +1,13 @@
-//! TXT reader: paginate a plain-text book and page through it.
+//! The reader: paginate a plain-text book and page through it. It renders
+//! `.txt` directly and EPUBs via their decoded text cache — the paging engine
+//! is the same either way, because an EPUB is turned into plain text on open
+//! (in [`crate::book`]) and this activity only ever pages plain text.
 //!
-//! Mirrors the role of CrossPoint's `TxtReaderActivity` — the simplest
-//! reader, the warm-up before EPUB. The book is never held whole in RAM: a
-//! page is a byte *offset* into the file, and rendering one reads an 8 KiB
-//! window at that offset, word-wraps a screenful, and records where the next
-//! page begins (`offset + bytes consumed`). Paging forward walks offsets;
+//! Mirrors the role of CrossPoint's `TxtReaderActivity`. The book is never
+//! held whole in RAM: a page is a byte *offset* into the (text) file, and
+//! rendering one reads an 8 KiB window at that offset, word-wraps a screenful,
+//! and records where the next page begins (`offset + bytes consumed`). Paging
+//! forward walks offsets;
 //! paging back pops a stack of page starts. On open that stack is rebuilt by
 //! replaying page boundaries from the book's beginning up to the saved place
 //! (word-wrap is path-dependent from byte 0, so the earlier page starts can
@@ -59,8 +62,13 @@ const MAX_BACK: usize = 1024;
 /// A plain-text book open at some page. Large enough (the window buffer) that
 /// `activities` boxes this variant rather than bloating every `ActivityState`.
 pub struct ReaderActivity {
-    /// Absolute book path, for streaming reads and the saved place.
+    /// Absolute book path — the title and the saved reading place key off it
+    /// (for an EPUB this is the `.epub` itself, not its text cache).
     path: String,
+    /// Where the readable text actually lives, and what every streaming page
+    /// read pages through: the book itself for `.txt`, or the decoded
+    /// plain-text cache for an EPUB (built once, on open — see [`crate::book`]).
+    content_path: String,
     /// Title shown at the top: the file name without directory or extension.
     title: String,
     /// Byte offset of the first character on the current page.
@@ -83,10 +91,10 @@ pub struct ReaderActivity {
     content_width: u32,
     /// Text lines that fit between the title and the button sheet.
     lines_per_page: usize,
-    /// `Some(message)` when the book is a recognised but not-yet-renderable
-    /// format (EPUB, Markdown): the reader shows that notice instead of
-    /// rendering, and pages/persists nothing. `None` for a plain-text book.
-    /// Real rendering for these formats is a later roadmap stage.
+    /// `Some(message)` when the book can't be paged: Markdown (still awaiting a
+    /// styling pass) or an EPUB that failed to decode. The reader shows the
+    /// notice instead of rendering, and pages/persists nothing. `None` once
+    /// there is text to page — a `.txt` or a decoded EPUB cache.
     notice: Option<&'static str>,
     /// Reusable [`WINDOW_BYTES`] read buffer, allocated for the reader's life.
     window: Vec<u8>,
@@ -94,10 +102,12 @@ pub struct ReaderActivity {
 
 impl ReaderActivity {
     /// Open `path`, resuming at its saved place (or the start), and lay out
-    /// the first page. `model` fixes the wrap geometry for the session.
+    /// the first page. `model` fixes the wrap geometry for the session. An
+    /// EPUB is decoded to a plain-text cache here (once), and the reader then
+    /// pages that cache exactly like a `.txt`.
     pub fn open(path: String, model: DeviceModel, storage: &mut dyn Storage) -> Self {
         let title = display_name(&path).to_string();
-        let notice = unsupported_notice(&path);
+        let (content_path, notice) = resolve_content(&path, storage);
         // A not-yet-renderable book opens at the start next time too; don't
         // disturb any saved place, and don't waste a read we won't render.
         let saved = if notice.is_some() {
@@ -108,6 +118,7 @@ impl ReaderActivity {
         let (content_width, lines_per_page) = geometry(model);
         let mut reader = Self {
             path,
+            content_path,
             title,
             offset: 0,
             next_offset: 0,
@@ -165,7 +176,9 @@ impl ReaderActivity {
     /// start), or `None` at end of file. Measures without building the display
     /// lines, so rebuilding the chain doesn't churn the heap.
     fn page_end(&mut self, storage: &mut dyn Storage, start: u64) -> Option<u64> {
-        let n = storage.read_at(&self.path, start, &mut self.window).ok()?;
+        let n = storage
+            .read_at(&self.content_path, start, &mut self.window)
+            .ok()?;
         if n == 0 {
             return None;
         }
@@ -184,7 +197,7 @@ impl ReaderActivity {
 
     /// Read the window at `offset` and wrap the current page from it.
     fn layout(&mut self, storage: &mut dyn Storage) {
-        let n = match storage.read_at(&self.path, self.offset, &mut self.window) {
+        let n = match storage.read_at(&self.content_path, self.offset, &mut self.window) {
             Ok(n) => n,
             Err(e) => {
                 self.error = Some(e);
@@ -355,19 +368,42 @@ fn push_bounded(stack: &mut VecDeque<u64>, value: u64, cap: usize) {
     stack.push_back(value);
 }
 
-/// The "coming soon" notice for a recognised-but-not-yet-renderable format,
-/// or `None` when `path` should be read as plain text. `.epub` is a zip and
-/// `.md` wants real markdown styling — both are listed by the browser but get
-/// a notice here until their rendering stages land. `.txt` and unknown
-/// extensions are read as text.
-fn unsupported_notice(path: &str) -> Option<&'static str> {
-    let ext = path.rsplit_once('.').map(|(_, ext)| ext)?;
-    if ext.eq_ignore_ascii_case("epub") {
-        Some("EPUB support coming soon")
-    } else if ext.eq_ignore_ascii_case("md") {
-        Some("Markdown support coming soon")
-    } else {
-        None
+/// A recognised book format, by file extension.
+enum Format {
+    /// Plain text (`.txt` and anything unrecognised): read directly.
+    Text,
+    /// Markdown: still awaits a real styling pass, so it shows a notice.
+    Markdown,
+    /// EPUB: decoded to a plain-text cache, which is then read as text.
+    Epub,
+}
+
+fn format_of(path: &str) -> Format {
+    match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some(ext) if ext.eq_ignore_ascii_case("epub") => Format::Epub,
+        Some(ext) if ext.eq_ignore_ascii_case("md") => Format::Markdown,
+        _ => Format::Text,
+    }
+}
+
+/// Decide where a book's readable text lives and whether it can be rendered.
+/// Returns the content path to page through and, if the book can't be shown, a
+/// notice to display instead. An EPUB is decoded to its text cache here (built
+/// on first open); a decode failure degrades to a notice rather than an error
+/// screen, and saves no reading position.
+fn resolve_content(path: &str, storage: &mut dyn Storage) -> (String, Option<&'static str>) {
+    match format_of(path) {
+        Format::Text => (path.to_string(), None),
+        Format::Markdown => (path.to_string(), Some("Markdown support coming soon")),
+        Format::Epub => match crate::book::open_epub_as_text(path, storage) {
+            Ok(cache) => (cache, None),
+            // A decode that ran out of heap gets its own message; everything
+            // else (bad zip, malformed EPUB) is one generic notice.
+            Err(crate::book::EpubError::OutOfMemory) => {
+                (path.to_string(), Some("Book too large to open"))
+            }
+            Err(_) => (path.to_string(), Some("Can't open this EPUB")),
+        },
     }
 }
 
@@ -562,24 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn epub_and_markdown_get_a_coming_soon_notice_others_read_as_text() {
-        assert_eq!(unsupported_notice("/a.txt"), None);
-        assert_eq!(unsupported_notice("/README"), None); // no extension: text
-        assert_eq!(
-            unsupported_notice("/book.epub"),
-            Some("EPUB support coming soon")
-        );
-        assert_eq!(
-            unsupported_notice("/book.EPUB"), // case-insensitive
-            Some("EPUB support coming soon")
-        );
-        assert_eq!(
-            unsupported_notice("/notes.md"),
-            Some("Markdown support coming soon")
-        );
-        assert_eq!(
-            unsupported_notice("/notes.MD"),
-            Some("Markdown support coming soon")
-        );
+    fn format_is_detected_by_extension() {
+        assert!(matches!(format_of("/a.txt"), Format::Text));
+        assert!(matches!(format_of("/README"), Format::Text)); // no extension
+        assert!(matches!(format_of("/book.epub"), Format::Epub));
+        assert!(matches!(format_of("/book.EPUB"), Format::Epub)); // case-insensitive
+        assert!(matches!(format_of("/notes.md"), Format::Markdown));
+        assert!(matches!(format_of("/notes.MD"), Format::Markdown));
     }
 }

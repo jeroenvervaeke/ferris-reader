@@ -1,7 +1,7 @@
-//! TXT reader flows, driven through the real application core: opening a book
-//! from the library, paging forward and back, resuming at the saved place
-//! across a "reboot", the end-of-book state, empty books, and the
-//! not-yet-supported EPUB notice — plus X3 tilt paging.
+//! Reader flows, driven through the real application core: opening a book from
+//! the library, paging forward and back, resuming at the saved place across a
+//! "reboot", the end-of-book state, empty books, EPUB (decoded to text and
+//! paged like a `.txt`) and the Markdown notice — plus X3 tilt paging.
 //!
 //! Pages are compared by their rendered pixels (`gray_frame`): the reader has
 //! no state accessor, so "the page changed" / "we came back to the same page"
@@ -12,6 +12,84 @@ use std::path::PathBuf;
 use ferris_core::progress::PROGRESS_PATH;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, TiltDirection};
+
+/// Build a minimal, valid EPUB in memory (STORE/uncompressed entries): a
+/// container pointing at an OPF whose spine lists one XHTML document per
+/// `(_, body)` section, in order. The DEFLATE decode path is covered by
+/// `ferris-core`'s unit tests and by the real book in interactive use; STORE
+/// keeps this fixture dependency-free while still exercising the whole
+/// open → decode → cache → page flow.
+fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
+    const LOCAL: u32 = 0x0403_4b50;
+    const CDIR: u32 = 0x0201_4b50;
+    const EOCD: u32 = 0x0605_4b50;
+
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push((
+        "META-INF/container.xml".into(),
+        b"<?xml version=\"1.0\"?><container><rootfiles>\
+          <rootfile full-path=\"OPS/content.opf\"/></rootfiles></container>"
+            .to_vec(),
+    ));
+    for (i, (_title, body)) in sections.iter().enumerate() {
+        let (id, href) = (format!("s{i}"), format!("s{i}.xhtml"));
+        manifest.push_str(&format!(
+            "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>"
+        ));
+        spine.push_str(&format!("<itemref idref=\"{id}\"/>"));
+        entries.push((
+            format!("OPS/{href}"),
+            format!("<html><body>{body}</body></html>").into_bytes(),
+        ));
+    }
+    entries.push((
+        "OPS/content.opf".into(),
+        format!("<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>")
+            .into_bytes(),
+    ));
+
+    let mut out = Vec::new();
+    let mut dir = Vec::new();
+    for (name, data) in &entries {
+        let offset = out.len() as u32;
+        out.extend_from_slice(&LOCAL.to_le_bytes());
+        out.extend_from_slice(&[0; 4]); // version + flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        out.extend_from_slice(&[0; 8]); // time/date + crc (unchecked)
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        dir.extend_from_slice(&CDIR.to_le_bytes());
+        dir.extend_from_slice(&[0; 6]); // versions + flags
+        dir.extend_from_slice(&0u16.to_le_bytes()); // method
+        dir.extend_from_slice(&[0; 8]); // time/date + crc
+        dir.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        dir.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        dir.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dir.extend_from_slice(&[0; 6]); // extra/comment len + disk start
+        dir.extend_from_slice(&[0; 2]); // internal attrs
+        dir.extend_from_slice(&[0; 4]); // external attrs
+        dir.extend_from_slice(&offset.to_le_bytes());
+        dir.extend_from_slice(name.as_bytes());
+    }
+    let dir_offset = out.len() as u32;
+    let dir_size = dir.len() as u32;
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&EOCD.to_le_bytes());
+    out.extend_from_slice(&[0; 4]); // disk numbers
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&dir_size.to_le_bytes());
+    out.extend_from_slice(&dir_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
 
 /// Dump the screen to `target/tmp/ui-snapshots/<name>.png` for human review.
 fn snapshot(emu: &Emulator, name: &str) {
@@ -233,27 +311,79 @@ fn an_empty_book_opens_and_exits_cleanly() {
 }
 
 #[test]
-fn epub_shows_the_unsupported_notice_and_saves_no_position() {
+fn opens_an_epub_and_pages_its_decoded_text() {
     let store = MemoryStorage::new();
-    // Real-ish EPUB bytes: a zip local-file header, i.e. binary, not text.
+    // A chapter long enough to span several pages, then a short one, so paging
+    // crosses a spine boundary.
+    let long = "This is a sentence from the very first chapter. ".repeat(60);
     store.seed(
         "/book.epub",
-        b"PK\x03\x04\x14\x00\x00\x00\x08\x00 binary zip payload",
+        &epub_bytes(&[
+            ("Ch1", &format!("<h1>Chapter One</h1><p>{long}</p>")),
+            ("Ch2", "<p>The brief second chapter.</p>"),
+        ]),
     );
     let mut emu = open_book(store.clone());
+    assert!(emu.ink_coverage() > 0.0, "an epub must render decoded text");
+    snapshot(&emu, "x4-reader-epub-page0");
+
+    let page0 = frame(&emu);
+    emu.press(Button::Down);
+    assert_ne!(
+        frame(&emu),
+        page0,
+        "Next must page through the decoded epub"
+    );
+    snapshot(&emu, "x4-reader-epub-page1");
+
+    // A renderable epub persists its reading position, like a .txt.
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library");
+    assert!(
+        store.file(PROGRESS_PATH).is_some(),
+        "an epub must persist its reading position"
+    );
+}
+
+#[test]
+fn resumes_an_epub_at_the_saved_position() {
+    let store = MemoryStorage::new();
+    let long = "Paragraph text that comfortably fills the reader. ".repeat(80);
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("Ch1", &format!("<p>{long}</p>"))]),
+    );
+
+    let mut emu = open_book(store.clone());
+    emu.press(Button::Down);
+    emu.press(Button::Down);
+    let resumed = frame(&emu);
+    emu.press(Button::Back); // saves the place, back to library
+    assert_eq!(emu.activity(), "library");
+
+    emu.press(Button::Confirm); // reopen the same epub
+    assert_eq!(emu.activity(), "reader");
+    assert_eq!(frame(&emu), resumed, "an epub resumes on the saved page");
+}
+
+#[test]
+fn a_broken_epub_shows_a_notice_and_saves_no_position() {
+    let store = MemoryStorage::new();
+    // Looks like a zip (PK signature) but is not a valid archive.
+    store.seed("/book.epub", b"PK\x03\x04 not really a valid zip archive");
+    let mut emu = open_book(store.clone());
     assert!(emu.ink_coverage() > 0.0, "the notice must render");
-    snapshot(&emu, "x4-reader-epub-unsupported");
+    snapshot(&emu, "x4-reader-epub-broken");
 
     let frames = emu.frames().len();
-    emu.press(Button::Down); // paging an unsupported book is inert
+    emu.press(Button::Down); // paging a notice is inert
     assert_eq!(emu.frames().len(), frames);
 
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "library");
-    // No reading position is stored for a format we can't page.
     assert!(
         store.file(PROGRESS_PATH).is_none(),
-        "an unsupported book must not write a saved position"
+        "a book that can't be decoded must not write a saved position"
     );
 }
 

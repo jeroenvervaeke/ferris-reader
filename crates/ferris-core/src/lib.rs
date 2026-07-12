@@ -41,6 +41,7 @@ pub mod render;
 pub mod settings;
 
 mod activities;
+mod book;
 mod ui;
 
 #[cfg(test)]
