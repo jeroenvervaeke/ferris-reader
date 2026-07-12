@@ -22,12 +22,9 @@ use alloc::string::{String, ToString};
 
 use ferris_hal::{Storage, StorageError};
 
-use crate::settings::FERRIS_DIR;
+use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
 pub use epub::EpubError;
-
-/// Directory holding decoded book-text caches.
-pub const CACHE_DIR: &str = "/ferris/cache";
 
 /// Ensure a plain-text cache exists for the EPUB at `epub_path`, returning the
 /// cache file's path for the text reader to open. The cache is built on first

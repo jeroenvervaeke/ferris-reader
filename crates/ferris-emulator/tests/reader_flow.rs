@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use ferris_core::progress::PROGRESS_PATH;
+use ferris_core::state_paths::PROGRESS_PATH;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, TiltDirection};
 

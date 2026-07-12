@@ -40,6 +40,7 @@ pub mod progress;
 pub mod recents;
 pub mod render;
 pub mod settings;
+pub mod state_paths;
 pub mod typography;
 
 mod activities;

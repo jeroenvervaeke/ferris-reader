@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 
-use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS, SETTINGS_PATH};
+use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS};
+use ferris_core::state_paths::SETTINGS_PATH;
 use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
