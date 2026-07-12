@@ -1,15 +1,15 @@
 //! Serial debug protocol: the transport-agnostic half of the on-device debug
 //! channel. Parses a command line into a [`DebugCommand`] and serializes the
-//! two dumpable views of the device — the current scene and the framebuffer —
-//! as prefixed text lines.
+//! dumpable views of the device — the lowered scene, the pre-layout widget tree,
+//! and the framebuffer — as prefixed text lines.
 //!
 //! Everything here is pure and host-tested; the firmware shell owns the actual
 //! serial I/O (see firmware `runner.rs`), so it hands each writer a
 //! [`core::fmt::Write`] sink and streams straight to the wire without
 //! buffering a whole 52KB frame in RAM.
 //!
-//! Line framing: every response line carries a `[SCENE]` / `[SHOT]` / `[DBG]`
-//! prefix. The channel is muxed with `esp-println` log lines on the same
+//! Line framing: every response line carries a `[SCENE]` / `[TREE]` / `[SHOT]` /
+//! `[DBG]` prefix. The channel is muxed with `esp-println` log lines on the same
 //! USB-Serial-JTAG FIFO, so a host tool demuxes a dump by keeping only the
 //! lines with the matching prefix — a stray log line interleaved mid-dump
 //! can't corrupt it.
@@ -18,6 +18,7 @@ use core::fmt::{self, Write};
 
 use ferris_hal::{Button, InputEvent, TiltDirection};
 
+use crate::layout::Widget;
 use crate::render::Element;
 
 /// One command parsed from the serial line. The vocabulary mirrors the
@@ -29,8 +30,13 @@ pub enum DebugCommand {
     /// (`press`/`long <button>`, `tilt fwd|back`). Delivered as a *physical*
     /// press, so the app's front-button remap applies just like real input.
     Inject(InputEvent),
-    /// Dump the current on-screen scene as structured text.
+    /// Dump the current on-screen scene as structured text (the lowered,
+    /// positioned draw primitives).
     Scene,
+    /// Dump the active screen's widget tree *before* layout (nesting, spacing,
+    /// per-node measured height) — for debugging layout structure, not just the
+    /// final positions [`Scene`](Self::Scene) shows.
+    Tree,
     /// Dump the current framebuffer as base64.
     Shot,
     /// Enable/disable per-render trace lines.
@@ -53,6 +59,9 @@ impl DebugCommand {
 
         if verb.eq_ignore_ascii_case("scene") {
             return no_arg(arg, DebugCommand::Scene);
+        }
+        if verb.eq_ignore_ascii_case("tree") {
+            return no_arg(arg, DebugCommand::Tree);
         }
         if verb.eq_ignore_ascii_case("shot") {
             return no_arg(arg, DebugCommand::Shot);
@@ -84,6 +93,86 @@ pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>]) -> fmt::Result
         writeln!(w, "[SCENE] {i} {element:?}")?;
     }
     writeln!(w, "[SCENE] end")
+}
+
+/// Write the widget `tree` as an indented dump, bracketed by `begin`/`end`, each
+/// node annotated with its measured height at the width it lays out into. Shows
+/// the layout *structure* (containers, spacing, insets) that [`write_scene`]
+/// flattens away — for debugging why a widget ends up where it does. `width` is
+/// the content width the tree is laid into (the panel width).
+pub fn write_tree<W: Write>(w: &mut W, root: &Widget<'_>, width: u32) -> fmt::Result {
+    writeln!(w, "[TREE] begin width={width}")?;
+    write_node(w, root, width, 0)?;
+    writeln!(w, "[TREE] end")
+}
+
+/// One node of the tree dump: `[TREE] ` prefix, then `depth` levels of indent,
+/// then the node's kind and its key fields. Recurses into children with the
+/// width each receives (padding narrows it), so every `h=` is the height that
+/// node actually measures to.
+fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) -> fmt::Result {
+    let h = node.measure(width);
+    w.write_str("[TREE] ")?;
+    for _ in 0..depth {
+        w.write_str("  ")?;
+    }
+    match node {
+        Widget::Text {
+            text,
+            font,
+            weight,
+            align,
+            color,
+        } => writeln!(
+            w,
+            "Text h={h} {font:?} {weight:?} {align:?} {color:?} {text:?}"
+        ),
+        Widget::Rule { weight } => writeln!(w, "Rule h={h} weight={weight}"),
+        Widget::Image { id, w: iw, h: ih } => writeln!(w, "Image h={h} id={id} src={iw}x{ih}"),
+        Widget::Spacer { height } => writeln!(w, "Spacer h={height}"),
+        Widget::Highlight {
+            radius,
+            inset_x,
+            inset_y,
+        } => writeln!(
+            w,
+            "Highlight radius={radius} inset_x={inset_x} inset_y={inset_y}"
+        ),
+        Widget::Absolute(elements) => writeln!(w, "Absolute elements={}", elements.len()),
+        Widget::Column {
+            spacing,
+            main_align,
+            children,
+        } => {
+            writeln!(
+                w,
+                "Column h={h} spacing={spacing} {main_align:?} children={}",
+                children.len()
+            )?;
+            for child in children {
+                write_node(w, child, width, depth + 1)?;
+            }
+            Ok(())
+        }
+        Widget::Stack { height, children } => {
+            writeln!(w, "Stack h={height} children={}", children.len())?;
+            for child in children {
+                write_node(w, child, width, depth + 1)?;
+            }
+            Ok(())
+        }
+        Widget::Padding {
+            left,
+            right,
+            top,
+            bottom,
+            child,
+        } => {
+            writeln!(w, "Padding h={h} l={left} r={right} t={top} b={bottom}")?;
+            let inner = (width as i32 - left - right).max(0) as u32;
+            write_node(w, child, inner, depth + 1)
+        }
+    }
 }
 
 /// Write a packed 1bpp frame as base64, bracketed by a `begin` header (native
@@ -205,7 +294,7 @@ mod tests {
 
     use embedded_graphics::pixelcolor::BinaryColor;
 
-    use crate::render::{Align, Font};
+    use crate::render::{Align, Font, Weight};
 
     #[test]
     fn parses_press_for_each_button() {
@@ -246,8 +335,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_scene_and_shot_with_no_argument() {
+    fn parses_scene_tree_and_shot_with_no_argument() {
         assert_eq!(DebugCommand::parse("scene"), Ok(DebugCommand::Scene));
+        assert_eq!(DebugCommand::parse("tree"), Ok(DebugCommand::Tree));
         assert_eq!(DebugCommand::parse("SHOT"), Ok(DebugCommand::Shot));
     }
 
@@ -315,6 +405,7 @@ mod tests {
             Element::Text {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
+                weight: Weight::Regular,
                 align: Align::Left,
                 x: 4,
                 y: 5,
@@ -329,6 +420,42 @@ mod tests {
         assert!(lines.next().unwrap().starts_with("[SCENE] 1 Text"));
         assert_eq!(lines.next(), Some("[SCENE] end"));
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn write_tree_indents_children_and_brackets_the_dump() {
+        use crate::layout::{MainAlign, Widget};
+
+        let tree = Widget::Column {
+            spacing: 4,
+            main_align: MainAlign::Start,
+            children: alloc::vec![
+                Widget::Text {
+                    text: Cow::Borrowed("Title"),
+                    font: Font::Title,
+                    weight: Weight::Regular,
+                    align: Align::Center,
+                    color: BinaryColor::On,
+                },
+                Widget::Spacer { height: 10 },
+            ],
+        };
+        let mut out = String::new();
+        write_tree(&mut out, &tree, 480).unwrap();
+        let lines: alloc::vec::Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "[TREE] begin width=480");
+        assert!(
+            lines[1].starts_with("[TREE] Column h="),
+            "root is the column"
+        );
+        // Children are indented two spaces past the prefix.
+        assert!(
+            lines[2].starts_with("[TREE]   Text h="),
+            "child text indented"
+        );
+        assert!(lines[2].contains("\"Title\""), "carries the text");
+        assert!(lines[3].starts_with("[TREE]   Spacer h=10"));
+        assert_eq!(*lines.last().unwrap(), "[TREE] end");
     }
 
     #[test]

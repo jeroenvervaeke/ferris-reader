@@ -17,8 +17,10 @@ use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
 use crate::framebuffer::FrameBuffer;
+use crate::layout::Rect;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
+use crate::ui::METRICS;
 
 /// Deepest legal activity nesting (root + overlays). The C++ firmware's
 /// deepest real flow is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
@@ -225,9 +227,35 @@ impl App {
             model: self.model,
             dimensions,
         };
-        let mut elements = self.top().scene(ctx);
+        // The activity lays itself out into the area between a top margin (so
+        // titles clear the panel edge) and the button sheet, so it never has to
+        // reserve either by hand; the sheet chrome is composed over the result.
+        let body_rect = Rect {
+            x: 0,
+            y: METRICS.content_top as i32,
+            w: dimensions.width,
+            h: dimensions
+                .height
+                .saturating_sub(METRICS.sheet_height + METRICS.content_top),
+        };
+        let mut elements = Vec::new();
+        self.top().scene(ctx).layout(body_rect, &mut elements);
         self.append_button_sheet(&mut elements, dimensions);
         elements
+    }
+
+    /// The active screen's widget tree, *before* layout — what
+    /// [`scene`](Self::scene) lowers into positioned elements. The serial debug
+    /// channel dumps this to inspect layout structure (nesting, spacing, per-node
+    /// measure) rather than only the final positions. The tree is laid into the
+    /// full width, so measures match what `scene` produces.
+    #[must_use]
+    pub fn widget_tree(&self, dimensions: Dimensions) -> crate::layout::Widget<'_> {
+        let ctx = RenderCtx {
+            model: self.model,
+            dimensions,
+        };
+        self.top().scene(ctx)
     }
 
     /// Render the top activity and present it on the panel, if anything

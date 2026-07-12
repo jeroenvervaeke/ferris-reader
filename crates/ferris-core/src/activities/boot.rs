@@ -2,12 +2,12 @@
 //! Home on the first tick (the shell decides how long that takes).
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
-
-use embedded_graphics::pixelcolor::BinaryColor;
+use alloc::vec;
 
 use crate::activity::{Activity, ActivityKind, Ctx, Event, Outcome};
-use crate::render::{Align, Element, Font, RenderCtx};
+use crate::layout::Widget;
+use crate::render::{Align, Font, RenderCtx};
+use crate::ui::widgets;
 use crate::{FIRMWARE_NAME, FIRMWARE_VERSION};
 
 #[derive(Default)]
@@ -25,35 +25,19 @@ impl Activity for BootActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let w = ctx.dimensions.width;
-        let h = ctx.dimensions.height;
-        let center_x = (w / 2) as i32;
-        alloc::vec![
-            Element::Text {
-                text: Cow::Borrowed(FIRMWARE_NAME),
-                font: Font::Title,
-                align: Align::Center,
-                x: center_x,
-                y: (h / 2) as i32 - 20,
-                color: BinaryColor::On,
-            },
-            Element::Text {
-                text: Cow::Owned(alloc::format!("v{FIRMWARE_VERSION}")),
-                font: Font::Body,
-                align: Align::Center,
-                x: center_x,
-                y: (h / 2) as i32 + 24,
-                color: BinaryColor::On,
-            },
-            Element::Text {
-                text: Cow::Borrowed(ctx.model.name()),
-                font: Font::Small,
-                align: Align::Center,
-                x: center_x,
-                y: h as i32 - 30,
-                color: BinaryColor::On,
-            },
-        ]
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+        widgets::centered_screen(
+            12,
+            vec![
+                widgets::text(Cow::Borrowed(FIRMWARE_NAME), Font::Title, Align::Center),
+                widgets::text(
+                    Cow::Owned(alloc::format!("v{FIRMWARE_VERSION}")),
+                    Font::Body,
+                    Align::Center,
+                ),
+                Widget::Spacer { height: 24 },
+                widgets::text(Cow::Borrowed(ctx.model.name()), Font::Small, Align::Center),
+            ],
+        )
     }
 }

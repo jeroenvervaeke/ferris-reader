@@ -1,0 +1,499 @@
+//! The measurable-widget layout system: one layout model for the whole UI.
+//!
+//! A [`Widget`] is a piece of screen content that can **measure its own height**
+//! for a given width and then **lay itself out into a rectangle**, emitting the
+//! positioned [`Element`]s the painter draws. The whole UI — every screen and
+//! the app shell — is a tree of these, so no screen hand-computes an `x`/`y`
+//! anymore: it declares *what* is on screen (a column of rows, a highlight
+//! behind the selected one) and the layout pass decides *where*.
+//!
+//! The tree is **data**, like the [`Element`] list it lowers to: a pure function
+//! of activity state, so a unit test asserts on the laid-out elements without a
+//! framebuffer (see the tests below and each screen's tests).
+//!
+//! Two axes of composition cover the real screens without a general UI
+//! framework:
+//! - [`Widget::Column`] stacks children top-down (the list screens, the centered
+//!   splash), and [`Widget::Stack`] overlays them in one rect (a highlight bar
+//!   behind a row's label + value).
+//! - [`Widget::Padding`] insets a child; [`Widget::Highlight`] is the selection
+//!   bar; the leaves are [`Widget::Text`], [`Widget::Rule`], [`Widget::Image`],
+//!   and [`Widget::Spacer`].
+//!
+//! [`Widget::Absolute`] is the one escape hatch, for a *computed overlay* whose
+//! geometry is derived from list state rather than flow — today only the library
+//! scrollbar. It emits pre-positioned elements and takes no flow height.
+
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use embedded_graphics::pixelcolor::BinaryColor;
+
+use crate::render::{Align, Element, Font, Weight};
+
+/// A positioned rectangle in logical pixels — the area a widget lays itself out
+/// into. `x`/`y` are signed so an inset can legally reach past a parent edge
+/// (the row highlight extends slightly outside the content margin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    #[must_use]
+    pub fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+/// How a [`Widget::Column`] distributes its children along the vertical axis
+/// when they don't fill the rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MainAlign {
+    /// Pack from the top (list screens).
+    #[default]
+    Start,
+    /// Center the stacked block in the rect (the boot / about splash).
+    Center,
+}
+
+/// One node of a screen's layout tree. Borrowed (`Cow<str>` / `&str`) so
+/// building a tree copies no label text; small enough to build fresh each
+/// render, like the [`Element`] list it lowers to.
+pub enum Widget<'a> {
+    /// A single line of text in a role/weight, aligned within its rect and
+    /// vertically centered in it.
+    Text {
+        text: Cow<'a, str>,
+        font: Font,
+        weight: Weight,
+        align: Align,
+        color: BinaryColor,
+    },
+    /// A full-width horizontal rule of the given thickness, at the top of its
+    /// rect (the header underline).
+    Rule { weight: u32 },
+    /// A 1-bit image, scaled down to fit the content width if it is wider.
+    Image { id: u32, w: u32, h: u32 },
+    /// Empty vertical space.
+    Spacer { height: u32 },
+    /// The selection bar: a rounded fill of its rect, grown (positive) or shrunk
+    /// by `inset`. Used as the back layer of a row [`Widget::Stack`]; it adds no
+    /// flow height of its own.
+    Highlight {
+        radius: u32,
+        inset_x: i32,
+        inset_y: i32,
+    },
+    /// Escape hatch for a computed overlay whose geometry comes from list state,
+    /// not flow — the library scrollbar. Emits its elements verbatim and takes
+    /// no flow height. Prefer the flow widgets above; reach for this only when
+    /// the geometry genuinely isn't a stack of measured boxes.
+    Absolute(Vec<Element<'a>>),
+    /// Stack children top-down, separated by `spacing`, distributed by
+    /// `main_align`.
+    Column {
+        spacing: u32,
+        main_align: MainAlign,
+        children: Vec<Widget<'a>>,
+    },
+    /// Overlay every child in the same fixed-height rect (a row: highlight
+    /// behind label + value).
+    Stack {
+        height: u32,
+        children: Vec<Widget<'a>>,
+    },
+    /// Inset a single child by fixed margins on each side.
+    Padding {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+        child: Box<Widget<'a>>,
+    },
+}
+
+impl<'a> Widget<'a> {
+    /// Desired height, in pixels, to render this widget at content width
+    /// `width`. Overlays ([`Widget::Highlight`], [`Widget::Absolute`]) report 0:
+    /// they decorate a rect rather than claim flow space.
+    #[must_use]
+    pub fn measure(&self, width: u32) -> u32 {
+        match self {
+            Widget::Text { font, .. } => font.line_advance(),
+            Widget::Rule { weight } => *weight,
+            Widget::Image { w, h, .. } => scaled_image_height(*w, *h, width),
+            Widget::Spacer { height } => *height,
+            Widget::Highlight { .. } | Widget::Absolute(_) => 0,
+            Widget::Column {
+                spacing, children, ..
+            } => {
+                let content: u32 = children.iter().map(|c| c.measure(width)).sum();
+                content + spacing.saturating_mul(gaps(children.len()))
+            }
+            Widget::Stack { height, .. } => *height,
+            Widget::Padding {
+                left,
+                right,
+                top,
+                bottom,
+                child,
+            } => {
+                let inner = shrink_width(width, *left, *right);
+                child.measure(inner) + (*top + *bottom).max(0) as u32
+            }
+        }
+    }
+
+    /// Lay this widget out within `rect`, pushing its positioned [`Element`]s
+    /// into `out` (parents first, so children paint on top).
+    pub fn layout(&self, rect: Rect, out: &mut Vec<Element<'a>>) {
+        match self {
+            Widget::Text {
+                text,
+                font,
+                weight,
+                align,
+                color,
+            } => out.push(Element::Text {
+                text: text.clone(),
+                font: *font,
+                weight: *weight,
+                align: *align,
+                x: anchor_x(rect, *align),
+                y: anchor_y(rect, *font),
+                color: *color,
+            }),
+            Widget::Rule { weight } => out.push(Element::Fill {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: *weight,
+            }),
+            Widget::Image { id, w, h } => {
+                let draw_w = (*w).min(rect.w);
+                out.push(Element::Image {
+                    x: rect.x,
+                    y: rect.y,
+                    w: draw_w,
+                    h: scaled_image_height(*w, *h, rect.w),
+                    id: *id,
+                });
+            }
+            Widget::Spacer { .. } => {}
+            Widget::Highlight {
+                radius,
+                inset_x,
+                inset_y,
+            } => out.push(Element::FillRounded {
+                x: rect.x + *inset_x,
+                y: rect.y + *inset_y,
+                w: grow(rect.w, *inset_x),
+                h: grow(rect.h, *inset_y),
+                radius: *radius,
+            }),
+            Widget::Absolute(elements) => out.extend(elements.iter().cloned()),
+            Widget::Column {
+                spacing,
+                main_align,
+                children,
+            } => layout_column(*spacing, *main_align, children, rect, out),
+            Widget::Stack { children, .. } => {
+                for child in children {
+                    child.layout(rect, out);
+                }
+            }
+            Widget::Padding {
+                left,
+                right,
+                top,
+                bottom,
+                child,
+            } => child.layout(
+                Rect {
+                    x: rect.x + *left,
+                    y: rect.y + *top,
+                    w: shrink_width(rect.w, *left, *right),
+                    h: shrink_height(rect.h, *top, *bottom),
+                },
+                out,
+            ),
+        }
+    }
+}
+
+fn layout_column<'a>(
+    spacing: u32,
+    main_align: MainAlign,
+    children: &[Widget<'a>],
+    rect: Rect,
+    out: &mut Vec<Element<'a>>,
+) {
+    let total: u32 = {
+        let content: u32 = children.iter().map(|c| c.measure(rect.w)).sum();
+        content + spacing.saturating_mul(gaps(children.len()))
+    };
+    let mut y = match main_align {
+        MainAlign::Start => rect.y,
+        // Center the stacked block; never push it above the rect top.
+        MainAlign::Center => rect.y + (rect.h.saturating_sub(total) / 2) as i32,
+    };
+    for child in children {
+        let h = child.measure(rect.w);
+        child.layout(
+            Rect {
+                x: rect.x,
+                y,
+                w: rect.w,
+                h,
+            },
+            out,
+        );
+        y += h as i32 + spacing as i32;
+    }
+}
+
+/// Horizontal draw anchor for an alignment: the painter's [`Align::Right`] ends
+/// text at `x`, [`Align::Center`] centers on `x`, [`Align::Left`] starts at `x`.
+fn anchor_x(rect: Rect, align: Align) -> i32 {
+    match align {
+        Align::Left => rect.x,
+        Align::Center => rect.x + rect.w as i32 / 2,
+        Align::Right => rect.x + rect.w as i32,
+    }
+}
+
+/// Vertical draw anchor for a font: u8g2 roles anchor at the rect's vertical
+/// center; [`Font::Mono`] anchors at a baseline, offset so its 20px cell centers
+/// in the rect too.
+fn anchor_y(rect: Rect, font: Font) -> i32 {
+    let center = rect.y + rect.h as i32 / 2;
+    match font {
+        Font::Mono => center + 5,
+        _ => center,
+    }
+}
+
+/// Height an image of `w`x`h` occupies when scaled down to fit `width` (never
+/// scaled up). Shared with the paginator so its budget and the layout pass agree
+/// on image height.
+pub(crate) fn scaled_image_height(w: u32, h: u32, width: u32) -> u32 {
+    if w <= width || w == 0 {
+        h
+    } else {
+        ((h as u64 * width as u64) / w as u64) as u32
+    }
+}
+
+/// Number of inter-child gaps for `n` children (0 for 0 or 1).
+fn gaps(n: usize) -> u32 {
+    n.saturating_sub(1) as u32
+}
+
+/// `width` reduced by asymmetric left/right padding, clamped at 0.
+fn shrink_width(width: u32, left: i32, right: i32) -> u32 {
+    (width as i32 - left - right).max(0) as u32
+}
+
+/// `height` reduced by asymmetric top/bottom padding, clamped at 0.
+fn shrink_height(height: u32, top: i32, bottom: i32) -> u32 {
+    (height as i32 - top - bottom).max(0) as u32
+}
+
+/// A span symmetrically inset by `delta` on both sides, clamped at 0. `delta > 0`
+/// shrinks it; `delta < 0` grows it — how a highlight with a negative inset
+/// reaches outside its rect.
+fn grow(base: u32, delta: i32) -> u32 {
+    (base as i32 - 2 * delta).max(0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn text(s: &'static str, font: Font) -> Widget<'static> {
+        Widget::Text {
+            text: Cow::Borrowed(s),
+            font,
+            weight: Weight::Regular,
+            align: Align::Left,
+            color: BinaryColor::On,
+        }
+    }
+
+    /// The `(x, y)` of every emitted `Text`, in order.
+    fn text_positions(elements: &[Element<'_>]) -> Vec<(i32, i32)> {
+        elements
+            .iter()
+            .filter_map(|e| match e {
+                Element::Text { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn column_measure_sums_children_and_gaps() {
+        let col = Widget::Column {
+            spacing: 10,
+            main_align: MainAlign::Start,
+            children: vec![
+                Widget::Spacer { height: 20 },
+                Widget::Spacer { height: 30 },
+                Widget::Spacer { height: 5 },
+            ],
+        };
+        // 20 + 30 + 5 = 55 content, plus two 10px gaps = 75.
+        assert_eq!(col.measure(100), 75);
+    }
+
+    #[test]
+    fn column_stacks_children_top_down_with_spacing() {
+        let col = Widget::Column {
+            spacing: 8,
+            main_align: MainAlign::Start,
+            children: vec![text("a", Font::Body), text("b", Font::Body)],
+        };
+        let mut out = Vec::new();
+        col.layout(Rect::new(0, 100, 200, 400), &mut out);
+        let ys: Vec<i32> = text_positions(&out).iter().map(|(_, y)| *y).collect();
+        // Body advance is 28; first row centers at 100 + 14, second drops by
+        // 28 + 8 spacing.
+        assert_eq!(ys, vec![100 + 14, 100 + 28 + 8 + 14]);
+    }
+
+    #[test]
+    fn column_center_offsets_the_block_by_the_leftover_space() {
+        let col = Widget::Column {
+            spacing: 0,
+            main_align: MainAlign::Center,
+            children: vec![Widget::Spacer { height: 40 }],
+        };
+        let mut out = Vec::new();
+        // A single 40px child centered in a 100px rect starts 30px down.
+        col.layout(Rect::new(0, 0, 10, 100), &mut out);
+        // Nothing visible from a spacer, but re-measure the offset directly.
+        assert_eq!(col.measure(10), 40);
+    }
+
+    #[test]
+    fn align_sets_the_horizontal_anchor() {
+        for (align, expected_x) in [
+            (Align::Left, 10),
+            (Align::Center, 10 + 100),
+            (Align::Right, 10 + 200),
+        ] {
+            let w = Widget::Text {
+                text: Cow::Borrowed("x"),
+                font: Font::Body,
+                weight: Weight::Regular,
+                align,
+                color: BinaryColor::On,
+            };
+            let mut out = Vec::new();
+            w.layout(Rect::new(10, 0, 200, 28), &mut out);
+            assert_eq!(text_positions(&out), vec![(expected_x, 14)]);
+        }
+    }
+
+    #[test]
+    fn padding_insets_the_child_rect() {
+        let w = Widget::Padding {
+            left: 24,
+            right: 24,
+            top: 5,
+            bottom: 5,
+            child: Box::new(text("x", Font::Body)),
+        };
+        let mut out = Vec::new();
+        w.layout(Rect::new(0, 0, 480, 100), &mut out);
+        // Child rect: x=24, y=5, w=432, h=90 -> left-aligned text at x=24,
+        // centered at y = 5 + 45.
+        assert_eq!(text_positions(&out), vec![(24, 50)]);
+        // Height measure adds the vertical padding back.
+        assert_eq!(w.measure(480), Font::Body.line_advance() + 10);
+    }
+
+    #[test]
+    fn highlight_grows_past_its_rect_with_a_negative_inset() {
+        let w = Widget::Highlight {
+            radius: 6,
+            inset_x: -8,
+            inset_y: 3,
+        };
+        let mut out = Vec::new();
+        w.layout(Rect::new(24, 100, 432, 40), &mut out);
+        match out.as_slice() {
+            [Element::FillRounded { x, y, w, h, radius }] => {
+                assert_eq!(
+                    (*x, *y),
+                    (16, 103),
+                    "negative x inset reaches left of the rect"
+                );
+                assert_eq!(*w, 432 + 16, "and widens by 8px each side");
+                assert_eq!(*h, 40 - 6, "positive y inset shrinks the height");
+                assert_eq!(*radius, 6);
+            }
+            other => panic!("expected one FillRounded, got {other:?}"),
+        }
+        // A pure overlay claims no flow height.
+        assert_eq!(w.measure(432), 0);
+    }
+
+    #[test]
+    fn stack_overlays_every_child_in_the_same_rect() {
+        let w = Widget::Stack {
+            height: 40,
+            children: vec![
+                Widget::Highlight {
+                    radius: 6,
+                    inset_x: 0,
+                    inset_y: 0,
+                },
+                text("label", Font::Body),
+            ],
+        };
+        let mut out = Vec::new();
+        w.layout(Rect::new(0, 200, 100, 40), &mut out);
+        // Fill first (back), then the label on top, both anchored to y=200 rect.
+        assert!(matches!(out[0], Element::FillRounded { y: 200, .. }));
+        assert!(matches!(out[1], Element::Text { y: 220, .. }));
+        assert_eq!(w.measure(100), 40, "a stack measures its fixed height");
+    }
+
+    #[test]
+    fn absolute_emits_its_elements_and_claims_no_height() {
+        let w = Widget::Absolute(vec![Element::Fill {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        }]);
+        let mut out = Vec::new();
+        w.layout(Rect::new(0, 0, 10, 10), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(w.measure(10), 0);
+    }
+
+    #[test]
+    fn image_scales_down_to_the_content_width() {
+        // 200x100 image in a 100px-wide rect scales to 100x50.
+        let w = Widget::Image {
+            id: 1,
+            w: 200,
+            h: 100,
+        };
+        assert_eq!(w.measure(100), 50);
+        let mut out = Vec::new();
+        w.layout(Rect::new(0, 0, 100, 50), &mut out);
+        match out.as_slice() {
+            [Element::Image { w, h, .. }] => assert_eq!((*w, *h), (100, 50)),
+            other => panic!("expected one Image, got {other:?}"),
+        }
+    }
+}

@@ -7,14 +7,16 @@
 //! extension; the selected entry's full path runs along the footer.
 
 use alloc::borrow::Cow;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::layout::Widget;
 use crate::recents::RecentBooks;
-use crate::render::{Element, RenderCtx};
-use crate::ui::widgets;
+use crate::render::RenderCtx;
+use crate::ui::{widgets, METRICS};
 
 pub struct RecentBooksActivity {
     recents: RecentBooks,
@@ -97,29 +99,31 @@ impl Activity for RecentBooksActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let w = ctx.dimensions.width;
-        let mut elements = Vec::new();
-        widgets::header(&mut elements, "Recent Books", w);
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
         if self.recents.paths().is_empty() {
-            widgets::note_below_rows(&mut elements, "No recent books", 0, w);
-            return elements;
+            return widgets::screen("Recent Books", vec![widgets::note("No recent books")]);
         }
-        for (i, path) in self.recents.paths().iter().enumerate() {
-            widgets::row(
-                &mut elements,
-                i,
-                Cow::Borrowed(display_name(path)),
-                "",
-                i == self.selected,
-                w,
-            );
-        }
-        // The selected entry's full path as the footer, like the browser.
+        let mut body: Vec<Widget<'_>> = self
+            .recents
+            .paths()
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                widgets::list_row(
+                    Cow::Borrowed(display_name(path)),
+                    "",
+                    i == self.selected,
+                    content_w,
+                )
+            })
+            .collect();
+        // The selected entry's full path under the list, like the browser.
         if let Some(path) = self.recents.paths().get(self.selected) {
-            widgets::path_footer(&mut elements, path, ctx.dimensions);
+            body.push(Widget::Spacer { height: 16 });
+            body.push(widgets::path_footer(path, content_w));
         }
-        elements
+        widgets::screen("Recent Books", body)
     }
 
     fn button_labels(&self) -> ButtonLabels {

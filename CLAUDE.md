@@ -46,6 +46,7 @@ debug channel"**. In short:
 
 ```bash
 cargo run -p ferris-debug -- --port /dev/ttyACM1 scene             # dump the screen as data
+cargo run -p ferris-debug -- --port /dev/ttyACM1 tree              # dump the widget tree (pre-layout)
 cargo run -p ferris-debug -- --port /dev/ttyACM1 --out s.png shot  # capture a PNG
 cargo run -p ferris-debug -- --port /dev/ttyACM1 press confirm     # inject a tap
 cargo run -p ferris-debug -- --port /dev/ttyACM1 long back         # inject a long-press
@@ -53,7 +54,9 @@ cargo run -p ferris-debug -- --port /dev/ttyACM1 long back         # inject a lo
 
 The X3's USB-Serial-JTAG usually enumerates as `/dev/ttyACM1` (verify with
 `lsusb` for `303a:1001`); commands are `press|long <btn>`, `tilt fwd|back`,
-`scene`, `shot`, `trace on|off`.
+`scene`, `tree`, `shot`, `trace on|off`. `scene` shows the lowered,
+positioned draw primitives; `tree` shows the widget tree before layout
+(structure, spacing, per-node measured height).
 
 ## Firmware clippy
 

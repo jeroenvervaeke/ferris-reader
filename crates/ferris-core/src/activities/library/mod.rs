@@ -17,11 +17,13 @@ mod browser;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::layout::Widget;
 use crate::recents::RecentBooks;
 use crate::render::{Element, RenderCtx};
 use crate::ui::{widgets, METRICS};
@@ -108,9 +110,9 @@ impl Activity for LibraryActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let w = ctx.dimensions.width;
-        let mut elements = Vec::new();
+        let content_w = w - 2 * METRICS.margin as u32;
         let path = self.browser.path();
 
         // Header: the current folder name; the storage medium at the root.
@@ -119,35 +121,47 @@ impl Activity for LibraryActivity {
             Some(cut) => &path[cut + 1..],
             None => path,
         };
-        widgets::header(&mut elements, title, w);
 
         let entries = self.browser.entries();
-        if entries.is_empty() {
-            widgets::note_below_rows(&mut elements, self.empty_message(), 0, w);
-        }
-
         let page = rows_per_page(ctx.model);
         let selected = self.browser.selected();
         let page_start = (selected / page) * page;
-        for (row, entry) in entries.iter().skip(page_start).take(page).enumerate() {
-            let index = page_start + row;
-            let (label, value) = row_content(entry);
-            widgets::row(&mut elements, row, label, value, index == selected, w);
+
+        let mut body: Vec<Widget<'_>> = Vec::new();
+        if entries.is_empty() {
+            body.push(widgets::note(self.empty_message()));
+        } else {
+            for (row, entry) in entries.iter().skip(page_start).take(page).enumerate() {
+                let index = page_start + row;
+                let (label, value) = row_content(entry);
+                body.push(widgets::list_row(
+                    label,
+                    value,
+                    index == selected,
+                    content_w,
+                ));
+            }
         }
 
-        draw_scrollbar(&mut elements, entries.len(), page, page_start, w);
+        // Right-edge scrollbar overlay, aligned to the first row (the header's
+        // measured height), only when the list spans multiple pages.
+        let list_top = widgets::header(title).measure(content_w) as i32;
+        if let Some(bar) = scrollbar(entries.len(), page, page_start, w, list_top) {
+            body.push(bar);
+        }
 
-        // Full path along the bottom; a trailing `+` marks a capped
-        // listing. Left-truncation happens in the widget, and the marker
-        // sits at the tail, so it survives truncation.
+        // Full path under the list; a trailing `+` marks a capped listing.
+        // Left-truncation happens in the widget, and the marker sits at the
+        // tail, so it survives truncation.
+        body.push(Widget::Spacer { height: 12 });
         if self.browser.truncated() {
             let mut path_line = String::from(path);
             path_line.push_str(" +");
-            widgets::path_footer(&mut elements, &path_line, ctx.dimensions);
+            body.push(widgets::path_footer(&path_line, content_w));
         } else {
-            widgets::path_footer(&mut elements, path, ctx.dimensions);
+            body.push(widgets::path_footer(path, content_w));
         }
-        elements
+        widgets::screen(title, body)
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -203,35 +217,38 @@ fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
     }
 }
 
-/// Right-edge scrollbar, only when the list spans multiple pages: a thin
-/// track over the list area with a thumb marking the current page.
-fn draw_scrollbar(
-    elements: &mut Vec<Element<'_>>,
+/// Right-edge scrollbar overlay, only when the list spans multiple pages: a thin
+/// track over the list area with a thumb marking the current page. Returns a
+/// [`Widget::Absolute`] (a computed overlay, not flow content) anchored at
+/// `list_top`, or `None` when everything fits one page.
+fn scrollbar(
     total: usize,
     page: usize,
     page_start: usize,
     screen_w: u32,
-) {
+    list_top: i32,
+) -> Option<Widget<'static>> {
     if total <= page {
-        return;
+        return None;
     }
     let pages = total.div_ceil(page);
     let current = page_start / page;
-    let track_top = METRICS.list_top;
     let track_height = (page * METRICS.row_height as usize) as u32;
     let x = screen_w as i32 - 8;
-    elements.push(Element::Fill {
-        x,
-        y: track_top,
-        w: 2,
-        h: track_height,
-    });
     let thumb_height = (track_height / pages as u32).max(8);
-    let thumb_top = track_top + (current as u32 * track_height / pages as u32) as i32;
-    elements.push(Element::Fill {
-        x: x - 2,
-        y: thumb_top,
-        w: 6,
-        h: thumb_height,
-    });
+    let thumb_top = list_top + (current as u32 * track_height / pages as u32) as i32;
+    Some(Widget::Absolute(vec![
+        Element::Fill {
+            x,
+            y: list_top,
+            w: 2,
+            h: track_height,
+        },
+        Element::Fill {
+            x: x - 2,
+            y: thumb_top,
+            w: 6,
+            h: thumb_height,
+        },
+    ]))
 }

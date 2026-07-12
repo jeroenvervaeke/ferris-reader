@@ -15,9 +15,10 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Element, RenderCtx};
+use crate::layout::Widget;
+use crate::render::RenderCtx;
 use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
-use crate::ui::widgets;
+use crate::ui::{widgets, METRICS};
 
 /// The logical roles being assigned, in wizard step order (same order as
 /// the C++ wizard).
@@ -124,10 +125,9 @@ impl Activity for ButtonRemapActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let w = ctx.dimensions.width;
-        let mut elements = Vec::new();
-        widgets::header(&mut elements, "Remap Front Buttons", w);
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+        let mut body: Vec<Widget<'_>> = Vec::new();
 
         // Role table; the row being assigned gets the highlight.
         for (i, role) in ROLES.iter().enumerate() {
@@ -142,32 +142,27 @@ impl Activity for ButtonRemapActivity {
                 },
                 None => "unassigned",
             };
-            widgets::row(
-                &mut elements,
-                i,
+            body.push(widgets::list_row(
                 Cow::Borrowed(role_name(*role)),
                 value,
                 i == self.step,
-                w,
-            );
+                content_w,
+            ));
         }
 
-        // Prompt (or the duplicate-press error, in its place) centered
-        // under the table.
+        // Prompt (or the duplicate-press error, in its place) under the table.
         let prompt = if self.error {
             "Already assigned - pick another button"
         } else {
             "Press a front button for each role"
         };
-        widgets::note_below_rows(&mut elements, prompt, ROLES.len(), w);
+        body.push(Widget::Spacer { height: 20 });
+        body.push(widgets::note(prompt));
+        // Side-button help below.
+        body.push(Widget::Spacer { height: 16 });
+        body.push(widgets::footer_hint("[Side Up] reset   [Side Down] cancel"));
 
-        // Side-button help above the sheet.
-        widgets::footer_hint(
-            &mut elements,
-            "[Side Up] reset   [Side Down] cancel",
-            ctx.dimensions,
-        );
-        elements
+        widgets::screen("Remap Front Buttons", body)
     }
 
     /// Live preview: in physical mode these fields are read as physical

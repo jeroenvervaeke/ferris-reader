@@ -6,11 +6,11 @@
 //! time directly.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use ferris_hal::{DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage};
 
-use crate::render::{Element, RenderCtx};
+use crate::layout::Widget;
+use crate::render::RenderCtx;
 use crate::settings::Settings;
 
 /// Per-event context handed to an activity: immutable device facts plus the
@@ -160,14 +160,14 @@ pub trait Activity {
     /// screens that browse or persist there — most screens ignore it.
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome;
 
-    /// Build the full screen as an ordered list of layout [`Element`]s. A pure
-    /// function of the activity's current state and the render context `ctx`
-    /// (device model + logical screen size) — no framebuffer, no storage — so a
-    /// screen's layout logic is testable data ([`crate::render`]). The
-    /// framebuffer is cleared before the elements draw, so a scene never emits
-    /// a clear. The app appends the button-sheet chrome afterwards; keep the
-    /// bottom `ui::METRICS.sheet_height` pixels clear.
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>>;
+    /// Build the screen body as a [`Widget`] tree. A pure function of the
+    /// activity's current state and the render context `ctx` (device model +
+    /// logical screen size) — no framebuffer, no storage — so a screen's layout
+    /// logic is testable data ([`crate::layout`]). The app lays the body into the
+    /// area above the button sheet and appends the sheet chrome itself, so a
+    /// screen no longer reserves the bottom `ui::METRICS.sheet_height` pixels by
+    /// hand.
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_>;
 
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {

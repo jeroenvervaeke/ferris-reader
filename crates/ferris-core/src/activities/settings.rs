@@ -15,9 +15,10 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::render::{Element, RenderCtx};
+use crate::layout::Widget;
+use crate::render::RenderCtx;
 use crate::settings::{cycle, RefreshFrequency, Settings};
-use crate::ui::widgets;
+use crate::ui::{widgets, METRICS};
 
 /// The rows of the settings list: a closed set, like the home menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,21 +131,20 @@ impl Activity for SettingsActivity {
         }
     }
 
-    fn scene(&self, ctx: RenderCtx) -> Vec<Element<'_>> {
-        let w = ctx.dimensions.width;
-        let mut elements = Vec::new();
-        widgets::header(&mut elements, "Settings", w);
-        for (i, item) in Item::ALL.iter().enumerate() {
-            widgets::row(
-                &mut elements,
-                i,
-                Cow::Borrowed(item.label()),
-                &self.value_text(*item),
-                *item == self.selected,
-                w,
-            );
-        }
-        elements
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+        let rows: Vec<Widget<'_>> = Item::ALL
+            .iter()
+            .map(|item| {
+                widgets::list_row(
+                    Cow::Borrowed(item.label()),
+                    &self.value_text(*item),
+                    *item == self.selected,
+                    content_w,
+                )
+            })
+            .collect();
+        widgets::screen("Settings", rows)
     }
 
     fn button_labels(&self) -> ButtonLabels {

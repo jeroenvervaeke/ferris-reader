@@ -47,14 +47,44 @@ pub struct RenderCtx {
 
 /// Font role, named as data so an element can carry one without holding a
 /// `FontRenderer`. Mirrors the roles in [`crate::ui::text`]; `Mono` is the
-/// compact built-in `FONT_10X20` the home menu uses.
+/// compact built-in `FONT_10X20` the home menu uses. Each role has a bold
+/// weight (carried on [`Element::Text`]), used for headings and bold inline
+/// runs; `Mono` has no bold face and renders regular either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
     Title,
+    /// Section headings; a bold mid-size face (see [`crate::doc::Block::Heading`]).
+    Heading,
     Body,
     Medium,
     Small,
     Mono,
+}
+
+impl Font {
+    /// Vertical line advance for this role, in logical pixels — the height one
+    /// line of this font occupies when [`crate::layout`] stacks it. A
+    /// calibration knob against the real panel, not a derived value.
+    #[must_use]
+    pub fn line_advance(self) -> u32 {
+        match self {
+            Font::Title => 40,
+            Font::Heading => 30,
+            Font::Body => 28,
+            Font::Medium => 24,
+            Font::Small => 20,
+            Font::Mono => 24,
+        }
+    }
+}
+
+/// Text weight. A separate axis from [`Font`] so bold applies to any role
+/// (bold body, bold heading) without multiplying the role enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Weight {
+    #[default]
+    Regular,
+    Bold,
 }
 
 /// Horizontal alignment of text about its anchor `x`.
@@ -97,10 +127,22 @@ pub enum Element<'a> {
     Text {
         text: Cow<'a, str>,
         font: Font,
+        weight: Weight,
         align: Align,
         x: i32,
         y: i32,
         color: BinaryColor,
+    },
+    /// A 1-bit image blitted into the box `(x, y, w, h)`, identified by its
+    /// cache id. The pixel decode/dither pipeline is a separate stage, so
+    /// until it lands `execute` draws a bordered placeholder of the right size
+    /// rather than book pixels — layout is real, the fill is a stand-in.
+    Image {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        id: u32,
     },
 }
 
@@ -143,19 +185,67 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
             Element::Text {
                 text,
                 font,
+                weight,
                 align,
                 x,
                 y,
                 color,
-            } => draw_text(fb, text, *font, *align, *x, *y, *color),
+            } => draw_text(fb, text, *font, *weight, *align, *x, *y, *color),
+            Element::Image { x, y, w, h, .. } => {
+                // Placeholder until the image pipeline lands: an outlined box of
+                // the laid-out size, so pages that reserve image space read
+                // correctly on glass.
+                let style = PrimitiveStyleBuilder::new()
+                    .fill_color(BinaryColor::Off)
+                    .stroke_color(BinaryColor::On)
+                    .stroke_width(1)
+                    .build();
+                let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
+                    .into_styled(style)
+                    .draw(fb);
+            }
         }
     }
 }
 
+/// Horizontal advance of `s` in the given role/weight, in pixels — the single
+/// measurer both [`crate::layout`] and text truncation call, so measurement and
+/// painting always agree on width.
+#[must_use]
+pub fn text_width(font: Font, weight: Weight, s: &str) -> u32 {
+    if font == Font::Mono {
+        // FONT_10X20: a fixed 10px advance per character.
+        return s.chars().count() as u32 * 10;
+    }
+    text::width(&font_renderer(font, weight), s)
+}
+
+/// The u8g2 renderer for a role/weight pair — the one place role maps to a
+/// concrete face, shared by measuring and drawing. `Mono` has no u8g2 face and
+/// must be handled by the caller.
+fn font_renderer(font: Font, weight: Weight) -> u8g2_fonts::FontRenderer {
+    let bold = weight == Weight::Bold;
+    match font {
+        Font::Title if bold => text::title_bold_font(),
+        Font::Title => text::title_font(),
+        // Headings are already a bold face; bold weight leaves them as-is.
+        Font::Heading => text::heading_font(),
+        Font::Body if bold => text::body_bold_font(),
+        Font::Body => text::body_font(),
+        Font::Medium if bold => text::medium_bold_font(),
+        Font::Medium => text::medium_font(),
+        Font::Small if bold => text::small_bold_font(),
+        Font::Small => text::small_font(),
+        Font::Mono => unreachable!("Mono has no u8g2 face; caller handles it"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     fb: &mut FrameBuffer,
     text: &str,
     font: Font,
+    weight: Weight,
     align: Align,
     x: i32,
     y: i32,
@@ -166,13 +256,7 @@ fn draw_text(
         let _ = Text::with_alignment(text, Point::new(x, y), style, mono_align(align)).draw(fb);
         return;
     }
-    let renderer = match font {
-        Font::Title => text::title_font(),
-        Font::Body => text::body_font(),
-        Font::Medium => text::medium_font(),
-        Font::Small => text::small_font(),
-        Font::Mono => unreachable!("handled above"),
-    };
+    let renderer = font_renderer(font, weight);
     match align {
         Align::Left => text::draw_left(&renderer, text, x, y, color, fb),
         Align::Center => text::draw_centered(&renderer, text, x, y, color, fb),
@@ -234,6 +318,7 @@ mod tests {
             &[Element::Text {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
+                weight: Weight::Regular,
                 align: Align::Left,
                 x: 20,
                 y: 40,
@@ -242,5 +327,39 @@ mod tests {
             &mut fb,
         );
         assert!(black_pixels(&fb) > 0, "glyphs put ink on the page");
+    }
+
+    #[test]
+    fn image_draws_a_placeholder_border_of_its_size() {
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &[Element::Image {
+                x: 10,
+                y: 10,
+                w: 20,
+                h: 12,
+                id: 7,
+            }],
+            &mut fb,
+        );
+        // The outline is inked (corners on the border) but the interior is not.
+        assert!(fb.pixel(10, 10), "top-left corner of the border is inked");
+        assert!(
+            fb.pixel(29, 21),
+            "bottom-right corner of the border is inked"
+        );
+        assert!(!fb.pixel(20, 15), "the placeholder interior stays white");
+    }
+
+    #[test]
+    fn text_width_scales_with_length_and_weight() {
+        assert!(
+            text_width(Font::Body, Weight::Regular, "iii")
+                < text_width(Font::Body, Weight::Regular, "iiiii")
+        );
+        // Mono is a fixed 10px advance per character.
+        assert_eq!(text_width(Font::Mono, Weight::Regular, "abcd"), 40);
+        // A non-empty string measures wider than the empty string in every role.
+        assert!(text_width(Font::Title, Weight::Bold, "X") > 0);
     }
 }
