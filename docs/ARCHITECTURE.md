@@ -146,15 +146,25 @@ scope, not a checklist to replicate one-to-one.
 4. **Text rendering** — font engine (the C++ EpdFont format or embedded
    fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
    a shared list-menu widget: the second list screen (Library/Settings).
-5. ✅(TXT) **Reader engine** — the TXT reader landed: streams a plain-text
-   book through `Storage::read_at` (never whole in RAM), word-wraps a page
-   per screen, pages by byte offset with a visited-offset back stack, and
-   persists the reading position per book (`/ferris/progress.txt`, restored
-   on open, saved on exit). Opened from both the Library and Recent Books;
-   `.epub` and `.md` are browsable but show a "coming soon" notice for now
-   (only `.txt` renders). Remaining: EPUB (zip + XML streaming parse, section
-   layout cache) and markdown styling — with the C++ `lib/Epub` as the EPUB
-   reference.
+5. ✅(TXT+EPUB) **Reader engine** — the TXT reader landed first: streams a
+   plain-text book through `Storage::read_at` (never whole in RAM), word-wraps
+   a page per screen, pages by byte offset with a visited-offset back stack,
+   and persists the reading position per book (`/ferris/progress.txt`, restored
+   on open, saved on exit). **EPUB now renders through the same paginator**: on
+   first open it is decoded once into a plain-text cache on storage
+   (`/ferris/cache/<hash>.txt`) and the reader pages that cache exactly like a
+   `.txt` — so all the paging/resume logic is reused and subsequent opens are
+   instant. The decode is a bounded streaming pipeline in `ferris-core::book`:
+   a `no_std` ZIP reader (`miniz_oxide` streaming inflate, central-directory
+   driven, entries filtered to content docs), a streaming XHTML→text stripper,
+   and an OPF-spine parser — all fed one bounded chunk at a time so a 140 KB
+   chapter never sits in RAM whole. Sections are decoded in on-disk order (one
+   forward pass — a scattered spine would cost an O(offset) FAT walk per section
+   on the SD card) then reordered into spine order via a scratch file. Opened
+   from both the Library and Recent Books; `.md` is browsable but still shows a
+   "coming soon" notice. The decode allocates fallibly (see the memory note
+   below), so an oversized book declines with a notice rather than OOM-panics.
+   Remaining: markdown styling and per-chapter page breaks.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
@@ -177,5 +187,13 @@ but the same habits apply:
 - Watch generic bloat: prefer concrete types and small trait objects over
   wide monomorphization (the C++ guide's `std::function` warning translates
   to "don't spray `impl Fn` closures through library code").
-- Fallible allocation strategy for large buffers to be defined when the EPUB
-  engine lands (Rust's `try_reserve` replaces `makeUniqueNoThrow`).
+- Fallible allocation is implemented for the EPUB decode (Rust's `try_reserve`
+  in place of the C++ guide's `makeUniqueNoThrow`). The decode peaks at ~44 KB
+  (the `miniz_oxide` streaming-inflate window) plus small chunk buffers; the
+  firmware heap was grown from 128 KB to 256 KB to fit that alongside the
+  framebuffer (128 KB OOM-panicked mid-decode). On top of the headroom, every
+  decode buffer is allocated with `try_reserve`, and the inflate window is
+  *probe*-reserved before the (infallible) `new_boxed` — so a book too large for
+  the free heap surfaces `EpubError::OutOfMemory` and the reader shows a "Book
+  too large to open" notice instead of aborting. `format!`-scale strings are
+  left infallible (bytes, not KB).

@@ -80,11 +80,19 @@ What it does on real hardware:
 - **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz, semantics from CrossPoint
   `HalGPIO.cpp`): BQ27220 / DS3231 / QMI8658 signatures logged at boot,
   battery %/mV/mA readout.
-- **SD card + TXT reader** via embedded-sdmmc over the shared SPI bus. The
+- **SD card + TXT/EPUB reader** via embedded-sdmmc over the shared SPI bus. The
   file browser lists books; opening a `.txt` streams it page-by-page through
   `Storage::read_at` (seek + read, never the whole file in RAM) and saves the
-  reading position per book under `/ferris/`. `.epub` and `.md` are browsable
-  but show a "coming soon" notice until their rendering stages land.
+  reading position per book under `/ferris/`. Opening a `.epub` decodes it once
+  into a plain-text cache (`/ferris/cache/<hash>.txt`) — a bounded streaming
+  zip+XHTML decode in `ferris-core::book` — and then pages that cache exactly
+  like a `.txt`; later opens hit the cache and are instant. `.md` still shows a
+  "coming soon" notice. Two device-specific details make EPUB work here:
+  `SdStorage::read_at` keeps the book's file handle **open** across reads (a
+  fresh handle re-walks the FAT from the start each call — O(offset) — which
+  turned a decode into minutes), and the heap is 256 KB (128 KB OOM-panicked
+  under the ~44 KB inflate window; see `main.rs`). First-open of a large
+  image-heavy EPUB takes several seconds; it is one-time per book.
 
 Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
 pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
