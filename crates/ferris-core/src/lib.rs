@@ -43,6 +43,7 @@ pub mod settings;
 
 mod activities;
 mod book;
+mod refresh;
 mod ui;
 
 /// The document model the reader pages over — the content IR, the [`doc::Document`]
