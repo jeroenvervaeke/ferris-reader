@@ -391,6 +391,39 @@ fn pages_into_a_section_that_is_still_decoding() {
 }
 
 #[test]
+fn background_decode_pauses_while_sleeping_and_resumes_on_wake() {
+    // Asleep, the MCU should park on its event channel: the decode (resumable
+    // by design — the cache marker records progress) must report no pending
+    // work until the wake press.
+    let store = MemoryStorage::new();
+    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("cover", "<p>Cover.</p>"), ("body", &big)]),
+    );
+
+    let mut emu = open_book(store);
+    assert!(emu.has_background_work(), "the body is still decoding");
+    emu.press(Button::Power);
+    assert!(emu.is_sleeping());
+    assert!(
+        !emu.has_background_work(),
+        "decode must pause while sleeping so the shell can park"
+    );
+    assert!(
+        !emu.step_background(),
+        "a background step while asleep is a no-op"
+    );
+    emu.press(Button::Power);
+    assert!(
+        emu.has_background_work(),
+        "the paused decode must resume on wake"
+    );
+    emu.run_background_to_idle();
+    assert!(!emu.has_background_work(), "decode completes after waking");
+}
+
+#[test]
 fn does_not_open_on_a_blank_cover_page() {
     // An image-only cover decodes to an empty section; the reader must skip it
     // and open on real text, not a blank "· Decoding… ·" page.

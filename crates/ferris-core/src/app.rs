@@ -12,7 +12,9 @@
 
 use alloc::vec::Vec;
 
-use ferris_hal::{BatteryReading, DeviceModel, EinkPanel, RefreshMode, Storage};
+use ferris_hal::{
+    BatteryReading, Button, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
+};
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
@@ -51,6 +53,12 @@ pub struct App {
     /// `None` until the first poll arrives (and always on fuel-gauge-less
     /// models, whose shells never send one).
     battery: Option<BatteryReading>,
+    /// True while the device sleeps (Power short-press toggles it). The panel
+    /// holds its last frame at zero power, so sleeping draws nothing: input
+    /// (except the Power wake press) is swallowed, background work pauses,
+    /// and rendering is suppressed. The shell mirrors this flag onto the
+    /// panel typestate (`EinkPanel::deep_sleep` / `SleepingPanel::wake`).
+    sleeping: bool,
 }
 
 impl App {
@@ -73,6 +81,7 @@ impl App {
             overlay: heapless::Vec::new(),
             refresh,
             battery: None,
+            sleeping: false,
         }
     }
 
@@ -106,6 +115,13 @@ impl App {
         self.battery
     }
 
+    /// True while the device sleeps (see the `sleeping` field). Shells read
+    /// this after each event to mirror the state onto the panel typestate.
+    #[must_use]
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
     /// If settings changed since the last call, hand them over for
     /// persistence. Shells call this after each event; writes are
     /// change-guarded by construction because activities only emit
@@ -122,6 +138,15 @@ impl App {
 
     fn top(&self) -> &ActivityState {
         self.overlay.last().unwrap_or(&self.root)
+    }
+
+    /// True while the boot splash is still the root activity. Sleep is
+    /// refused during boot: the splash is dismissed by a one-shot shell tick,
+    /// and sleeping would swallow it — stranding the splash after wake. A
+    /// Power press during boot instead falls through to the splash, which
+    /// treats any press as "skip to Home".
+    fn is_booting(&self) -> bool {
+        matches!(self.root, ActivityState::Boot(_))
     }
 
     fn top_mut(&mut self) -> &mut ActivityState {
@@ -154,9 +179,36 @@ impl App {
     pub fn handle_event(&mut self, event: Event, storage: &mut dyn Storage) {
         // Battery samples are ambient device state, not input: store the latest
         // and stop here — activities never see them, and the indicator repaints
-        // lazily with the next real screen update (see `set_battery`).
+        // lazily with the next real screen update (see `set_battery`). Stored
+        // even while sleeping, so the indicator is current on wake.
         if let Event::Battery(reading) = event {
             self.set_battery(reading);
+            return;
+        }
+        // Sleep/wake is device policy owned here, like the battery intercept:
+        // a Power short-press toggles it and no activity ever sees Power
+        // (Power is not part of the front-button remap either).
+        if self.sleeping {
+            // Asleep, the panel holds its last frame at zero power; everything
+            // but the wake press is swallowed — including Tick, so no timer-
+            // driven behaviour (auto page turn later) can advance a sleeping
+            // device.
+            if event == Event::Input(InputEvent::Press(Button::Power)) {
+                self.sleeping = false;
+                // The shell deep-slept the panel, whose RAM does not survive:
+                // a differential is impossible, and a Full flash also clears
+                // any ghosting accumulated before sleep.
+                self.refresh.request(Some(RefreshMode::Full));
+            }
+            return;
+        }
+        if event == Event::Input(InputEvent::Press(Button::Power)) && !self.is_booting() {
+            self.sleeping = true;
+            // One last paint before the shell deep-sleeps the panel: the
+            // button sheet is replaced by the sleep badge (see `scene`), so
+            // the held frame explains why the buttons do nothing. Fast — only
+            // the sheet strip changes.
+            self.refresh.request(Some(RefreshMode::Fast));
             return;
         }
         // Physical→logical front-button remap, applied once here so every
@@ -234,11 +286,14 @@ impl App {
 
     /// Whether the top activity has resumable background work — the shell polls
     /// this to decide whether to spend idle time on [`run_background`].
+    /// Always false while sleeping: background decoding pauses so the MCU can
+    /// park on its event channel, and resumes on wake (the work is resumable
+    /// by design — see the book cache).
     ///
     /// [`run_background`]: Self::run_background
     #[must_use]
     pub fn has_background_work(&self) -> bool {
-        self.top().has_background_work()
+        !self.sleeping && self.top().has_background_work()
     }
 
     /// Advance the top activity's background work by one bounded slice (the shell
@@ -276,7 +331,14 @@ impl App {
         };
         let mut elements = Vec::new();
         self.top().scene(ctx).layout(body_rect, &mut elements);
-        self.append_button_sheet(&mut elements, dimensions);
+        // Asleep, the sheet's labels would lie (buttons do nothing): the
+        // strip carries the sleep badge instead, over the untouched body —
+        // the reader keeps their page while the badge explains the buttons.
+        if self.sleeping {
+            crate::ui::widgets::sleep_badge(&mut elements, dimensions);
+        } else {
+            self.append_button_sheet(&mut elements, dimensions);
+        }
         // Battery indicator is app chrome in the top margin, like the sheet at
         // the bottom — gated on the same "has chrome" condition so the
         // chrome-less boot splash stays clean.
@@ -310,6 +372,11 @@ impl App {
         fb: &mut FrameBuffer,
         panel: &mut P,
     ) -> Result<Option<RefreshMode>, P::Error> {
+        // Note on sleep: the sleep-entry event queues the badge paint *and*
+        // sets `sleeping`, so rendering is legal while the flag is up — the
+        // shells order the panel typestate around this call (wake before
+        // rendering, deep-sleep after), which is what keeps a frame push on
+        // a slept controller unrepresentable.
         // The policy consumes the pending request before the panel push (a
         // failed push is a transport error the shell must handle — currently
         // log + panic with backtrace during bring-up — not a state to retry

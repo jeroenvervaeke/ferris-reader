@@ -111,8 +111,19 @@ init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
 tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
 rail — they look electrically dead.
 
-Not ported yet: IMU tilt input, grayscale, deep sleep wiring.
+Sleep/wake: a short Power press (physical or `press power` over the serial
+debug channel) paints a full-width "⏾ sleeping" badge in place of the
+button sheet (the body — a reader's page — stays), then deep-sleeps the
+panel: the screen holds that frame at zero power, `[POWER] deep-sleeping
+the panel` logs, and every input except the next Power press is swallowed;
+waking re-inits the controller and repaints with a Full flash. The serial
+debug channel stays live while sleeping (`scene`/`shot` dump the held
+frame).
+
+Not ported yet: IMU tilt input, grayscale, MCU deep sleep.
 
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
-(clean screen, no ghosting), I2C probe 3/3, battery readout, and all seven
-buttons.
+(clean screen, no ghosting), I2C probe 3/3, battery readout, all seven
+buttons, and sleep/wake (sleep badge painted then panel deep sleep on Power
+press, input swallowed while asleep, wake re-init + Full flash back to the
+same screen with the button sheet restored).

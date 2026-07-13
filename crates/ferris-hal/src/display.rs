@@ -53,14 +53,23 @@ impl<'a> PackedFrame<'a> {
 /// display. Implementations: the UC8253 SPI driver in firmware (real awaits
 /// for multi-second busy waits, real SPI errors), the frame recorder in the
 /// emulator (resolves immediately, `Error = Infallible`).
+///
+/// Sleep is a typestate: [`deep_sleep`](EinkPanel::deep_sleep) *consumes*
+/// the panel and returns a [`SleepingPanel`], whose only exit is
+/// [`wake`](SleepingPanel::wake) back to the awake type — so pushing a frame
+/// to a deep-slept controller is unrepresentable, not a runtime error.
 // Plain `async fn` (no Send bound on the returned future) is deliberate,
 // matching embedded-hal-async: both implementors run on single-threaded
 // executors (Embassy thread-mode on device, poll-once in the emulator), so
 // demanding Send would only constrain drivers for no consumer.
 #[allow(async_fn_in_trait)]
-pub trait EinkPanel {
+pub trait EinkPanel: Sized {
     /// Transport/controller error reported by [`EinkPanel::push_frame`].
     type Error;
+
+    /// This panel while deep asleep. The round-trip bound (`Awake = Self`)
+    /// means shells can sleep and wake generically without losing the type.
+    type Sleeping: SleepingPanel<Awake = Self, Error = Self::Error>;
 
     /// The panel's native geometry. Shells construct the framebuffer from
     /// this, so buffer and panel cannot disagree about dimensions.
@@ -73,4 +82,25 @@ pub trait EinkPanel {
         frame: PackedFrame<'_>,
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
+
+    /// Put the controller into its lowest-power state, consuming the awake
+    /// panel. An error means the transport failed mid-sequence and the panel
+    /// state is unknown — shells treat that like any other panel error
+    /// (fatal during bring-up).
+    async fn deep_sleep(self) -> Result<Self::Sleeping, Self::Error>;
+}
+
+/// A deep-slept [`EinkPanel`]. No display operations exist on this type;
+/// [`wake`](SleepingPanel::wake) (typically a hardware reset + re-init) is
+/// the only way back to a usable panel.
+#[allow(async_fn_in_trait)]
+pub trait SleepingPanel: Sized {
+    /// Same error type as the awake panel's transport.
+    type Error;
+    /// The awake panel type this wakes back into.
+    type Awake;
+
+    /// Bring the controller back into service. Display RAM does not survive
+    /// deep sleep, so the woken panel's first refresh is a full sync.
+    async fn wake(self) -> Result<Self::Awake, Self::Error>;
 }

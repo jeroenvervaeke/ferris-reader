@@ -20,7 +20,7 @@ mod power;
 mod storage;
 
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
-pub use display::{EinkPanel, PackedFrame, RefreshMode};
+pub use display::{EinkPanel, PackedFrame, RefreshMode, SleepingPanel};
 pub use input::{Button, InputEvent, TiltDirection};
 pub use power::BatteryReading;
 pub use storage::{DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};

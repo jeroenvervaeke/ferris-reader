@@ -29,7 +29,7 @@ use ferris_core::activity::Event;
 use ferris_core::debug::{self, DebugCommand};
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer};
-use ferris_hal::{EinkPanel, Storage};
+use ferris_hal::{EinkPanel, SleepingPanel, Storage};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
 /// for a human mashing buttons while a refresh is in flight.
@@ -84,6 +84,15 @@ enum LoopAction {
     Background,
 }
 
+/// The panel as the loop owns it: awake or deep asleep. The consuming
+/// typestate (`deep_sleep(self)` / `wake(self)`) makes pushing a frame to a
+/// slept controller unrepresentable; this enum is where the loop parks
+/// whichever type it currently holds.
+enum PanelSlot<P: EinkPanel> {
+    Awake(P),
+    Asleep(P::Sleeping),
+}
+
 /// Main application loop: receive events (buttons *or* serial commands),
 /// update state, repaint, persist.
 ///
@@ -97,11 +106,18 @@ enum LoopAction {
 /// Saved after the repaint so the screen responds before the ~ms-scale SD
 /// write; writes only happen on an actual value change, and a failed save
 /// (no card) is logged — the in-memory settings keep working.
+///
+/// Owns the panel (by value, not `&mut`): sleep/wake is a consuming
+/// typestate, so the loop parks whichever type it holds in a [`PanelSlot`]
+/// and mirrors [`App::is_sleeping`] onto it after every action. While
+/// asleep the loop still serves the event channel and the serial debug
+/// channel (the core swallows everything but the Power wake press, and
+/// `has_background_work` is false, so the executor parks between events).
 pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     mut app: App,
     events: &'static EventChannel,
     fb: &mut FrameBuffer,
-    panel: &mut P,
+    mut panel: P,
     storage: &mut S,
     mut rx: UsbSerialJtagRx<'d, Blocking>,
     tx: UsbSerialJtagTx<'d, Blocking>,
@@ -111,13 +127,14 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     let mut trace = false;
 
     // Initial boot splash paint.
-    app.render_if_needed(fb, panel).await?;
+    app.render_if_needed(fb, &mut panel).await?;
     tx.begin();
     let _ = writeln!(
         tx,
         "[DBG] serial debug ready: press|long <btn>, tilt fwd|back, scene, tree, shot, trace on|off"
     );
     tx.flush();
+    let mut slot = PanelSlot::Awake(panel);
     loop {
         // Race the button channel against a typed serial command — and, while a
         // background decode is pending, against a single executor yield so a
@@ -155,18 +172,46 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             }
             LoopAction::Background => app.run_background(storage),
         }
-        let rendered = app.render_if_needed(fb, panel).await?;
-        if trace {
-            if let Some(mode) = rendered {
+        // Mirror the app's sleep flag onto the panel typestate *around* the
+        // render: wake before it (the queued Full flash lands on a woken
+        // panel), deep-sleep after it (the sleep badge is on glass before
+        // the controller sleeps — the e-ink then holds that frame at zero
+        // power). The [POWER] lines go through DebugTx, not esp-println:
+        // fired right after a command response, a raw esp-println here races
+        // DebugTx on the shared TX FIFO and gets dropped (observed on
+        // hardware) — the DebugTx sink serializes them.
+        slot = match (slot, app.is_sleeping()) {
+            (PanelSlot::Asleep(asleep), false) => {
                 tx.begin();
-                let _ = writeln!(
-                    tx,
-                    "[TRACE] rendered mode={mode:?} activity={}",
-                    app.current_activity()
-                );
+                let _ = writeln!(tx, "[POWER] waking the panel");
                 tx.flush();
+                PanelSlot::Awake(asleep.wake().await?)
+            }
+            (slot, _) => slot,
+        };
+        if let PanelSlot::Awake(panel) = &mut slot {
+            let rendered = app.render_if_needed(fb, panel).await?;
+            if trace {
+                if let Some(mode) = rendered {
+                    tx.begin();
+                    let _ = writeln!(
+                        tx,
+                        "[TRACE] rendered mode={mode:?} activity={}",
+                        app.current_activity()
+                    );
+                    tx.flush();
+                }
             }
         }
+        slot = match (slot, app.is_sleeping()) {
+            (PanelSlot::Awake(awake), true) => {
+                tx.begin();
+                let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
+                tx.flush();
+                PanelSlot::Asleep(awake.deep_sleep().await?)
+            }
+            (slot, _) => slot,
+        };
         if let Some(settings) = app.take_dirty_settings() {
             match settings.save_to(storage) {
                 Ok(()) => println!("[SETTINGS] saved"),

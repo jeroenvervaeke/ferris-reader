@@ -39,7 +39,9 @@ impl Ctx<'_> {
 /// Events the shell delivers to the app. Most flow on to the active activity
 /// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`] is ambient device
 /// state the app stores and the chrome reads, so it stops at [`crate::App`]
-/// and never reaches an activity.
+/// and never reaches an activity. A Power short-press is likewise app-owned
+/// (the sleep/wake toggle) — activities never see it, except the boot splash
+/// where it acts as a plain "skip" press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Input(InputEvent),

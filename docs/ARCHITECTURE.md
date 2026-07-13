@@ -189,8 +189,18 @@ scope, not a checklist to replicate one-to-one.
    into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right
    indicator — chrome like the button sheet, `ferris-hal::BatteryReading`; the
    indicator repaints lazily with the next screen update, never flashing the
-   panel on a poll), sleep/wake (pair with the `deep_sleep -> SleepingPanel`
-   typestate), RTC, IMU tilt input.
+   panel on a poll), sleep/wake (✅ a Power short-press toggles `App`'s sleep
+   flag — device policy intercepted like battery, exempt on the boot splash.
+   Sleep entry paints once: the button sheet is replaced by a full-width
+   "⏾ sleeping" badge over the untouched body (the tabs would lie — buttons
+   do nothing asleep — and a reader keeps their page); the e-ink then holds
+   that frame at zero power while input/ticks are swallowed and background
+   decode pauses. The wake press queues a Full flash. Shells mirror the flag
+   onto a consuming panel typestate — `EinkPanel::deep_sleep(self) ->
+   Sleeping`, `SleepingPanel::wake(self)` — ordered around the render (wake
+   before, sleep after), so pushing a frame to a deep-slept controller is
+   unrepresentable; the UC8253 wake is a hardware reset + re-init, i.e. the
+   cold-boot bring-up. MCU deep sleep is a later step), RTC, IMU tilt input.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate as the C++ project does: reading experience first.
 

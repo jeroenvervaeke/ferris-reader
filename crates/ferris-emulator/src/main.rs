@@ -164,11 +164,12 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
             let json = {
                 let emu = emulator.lock().unwrap();
                 format!(
-                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"refreshes\":{},\"busy_ms\":{}}}",
+                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
                     emu.profile().model.name(),
                     emu.activity(),
                     emu.frames().len(),
-                    emu.display_busy_ms()
+                    emu.display_busy_ms(),
+                    emu.is_sleeping()
                 )
             };
             respond(&mut stream, "200 OK", "application/json", json.as_bytes())

@@ -25,10 +25,11 @@ use ferris_core::activity::{Ctx, Event};
 use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{
-    BatteryReading, Button, EinkPanel, InputEvent, RefreshMode, Storage, TiltDirection,
+    BatteryReading, Button, EinkPanel, InputEvent, RefreshMode, SleepingPanel, Storage,
+    TiltDirection,
 };
 
-pub use panel::{EmulatedPanel, RecordedFrame};
+pub use panel::{EmulatedPanel, RecordedFrame, SleepingEmulatedPanel};
 pub use profile::{DeviceProfile, RefreshTimings};
 pub use storage::{DirStorage, MemoryStorage};
 
@@ -115,12 +116,49 @@ fn expect_ready<F: Future>(fut: F) -> F::Output {
     }
 }
 
+/// The panel as a shell owns it: awake or deep asleep. The same typestate
+/// dance the firmware loop performs, so tests exercise the exact wiring the
+/// device runs (a frame push on a sleeping panel is unrepresentable here
+/// too).
+enum PanelSlot {
+    Awake(EmulatedPanel),
+    Asleep(SleepingEmulatedPanel),
+}
+
+impl PanelSlot {
+    /// Drive the slot to match the app's sleep flag. Consuming and returning
+    /// `self` because the typestate transitions take the panel by value; both
+    /// are infallible and immediately ready on the emulated panel.
+    fn sync(self, sleeping: bool) -> PanelSlot {
+        match (self, sleeping) {
+            (PanelSlot::Awake(panel), true) => {
+                PanelSlot::Asleep(expect_ready(panel.deep_sleep()).unwrap_or_else(|e| match e {}))
+            }
+            (PanelSlot::Asleep(panel), false) => {
+                PanelSlot::Awake(expect_ready(panel.wake()).unwrap_or_else(|e| match e {}))
+            }
+            (slot, _) => slot,
+        }
+    }
+
+    /// The frame recorder inside, whichever state the panel is in.
+    fn recorder(&self) -> &EmulatedPanel {
+        match self {
+            PanelSlot::Awake(panel) => panel,
+            PanelSlot::Asleep(panel) => panel.recorder(),
+        }
+    }
+}
+
 /// Deterministic harness around the real application core.
 pub struct Emulator {
     profile: DeviceProfile,
     app: App,
     fb: FrameBuffer,
-    panel: EmulatedPanel,
+    /// Awake or asleep panel. `None` only transiently inside
+    /// [`Self::sync_panel`] (the consuming transition needs ownership),
+    /// never observable elsewhere.
+    panel: Option<PanelSlot>,
     storage: Box<dyn Storage + Send>,
 }
 
@@ -148,7 +186,7 @@ impl Emulator {
             // The buffer takes its geometry from the panel, so the pair
             // cannot disagree about dimensions.
             fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
-            panel,
+            panel: Some(PanelSlot::Awake(panel)),
             storage,
         };
         // Paint the boot splash, like the shell does on power-on.
@@ -241,12 +279,57 @@ impl Emulator {
                 eprintln!("settings save failed: {e:?}");
             }
         }
+        // Mirror the app's sleep flag onto the panel typestate around the
+        // present — the firmware loop's order: wake *before* presenting (the
+        // queued Full flash lands on a woken panel), deep-sleep *after* (the
+        // sleep badge is on glass before the controller sleeps).
+        if !self.app.is_sleeping() {
+            self.sync_panel();
+        }
         self.present();
+        if self.app.is_sleeping() {
+            self.sync_panel();
+        }
+    }
+
+    /// Drive the panel typestate to match [`App::is_sleeping`].
+    fn sync_panel(&mut self) {
+        // take/put: the consuming transition needs ownership. Infallible —
+        // the slot is only ever None inside this method.
+        let slot = self.panel.take().expect("panel slot occupied");
+        self.panel = Some(slot.sync(self.app.is_sleeping()));
+    }
+
+    /// The frame recorder, whichever sleep state the panel is in. Infallible —
+    /// see [`Self::sync_panel`] for the only transient None.
+    fn recorder(&self) -> &EmulatedPanel {
+        self.panel.as_ref().expect("panel slot occupied").recorder()
     }
 
     fn present(&mut self) {
-        let result = expect_ready(self.app.render_if_needed(&mut self.fb, &mut self.panel));
+        let Some(PanelSlot::Awake(panel)) = self.panel.as_mut() else {
+            // Deep asleep (steady state — entry paints before the slot
+            // sleeps, wake transitions before this runs): swallowed events
+            // request nothing, so there must be nothing to present.
+            debug_assert!(
+                !self.app.needs_render(),
+                "core requested a render while the panel sleeps"
+            );
+            return;
+        };
+        let result = expect_ready(self.app.render_if_needed(&mut self.fb, panel));
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
+    }
+
+    /// True while the emulated device sleeps (Power short-press toggles it).
+    pub fn is_sleeping(&self) -> bool {
+        self.app.is_sleeping()
+    }
+
+    /// How many times the panel has been deep-slept — asserts the shell
+    /// wiring, not just the app flag.
+    pub fn panel_sleeps(&self) -> u32 {
+        self.recorder().sleeps()
     }
 
     /// Name of the activity currently on screen.
@@ -276,18 +359,18 @@ impl Emulator {
 
     /// All frames pushed to the panel so far, oldest first.
     pub fn frames(&self) -> &[RecordedFrame] {
-        self.panel.frames()
+        self.recorder().frames()
     }
 
     /// Refresh mode of the most recent panel update.
     pub fn last_refresh(&self) -> Option<RefreshMode> {
-        self.panel.frames().last().map(|f| f.mode)
+        self.recorder().frames().last().map(|f| f.mode)
     }
 
     /// Total emulated display-busy time in milliseconds, from the profile's
     /// per-mode refresh timings.
     pub fn display_busy_ms(&self) -> u32 {
-        self.panel.busy_ms()
+        self.recorder().busy_ms()
     }
 
     /// Save the current screen as a PNG (logical orientation, 1x scale).
