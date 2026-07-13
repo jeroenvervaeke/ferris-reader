@@ -132,7 +132,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, scene, tree, shot, trace on|off"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, scene, tree, shot, trace on|off"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -352,6 +352,12 @@ fn handle_command<S: Storage>(
         DebugCommand::Trace(on) => {
             *trace = on;
             let _ = writeln!(tx, "[DBG] trace {}", if on { "on" } else { "off" });
+        }
+        // Queues a Full flash; the render after this command repaints the
+        // screen in the new rotation (the loop renders every iteration).
+        DebugCommand::Rotate(rotation) => {
+            app.set_rotation(rotation);
+            let _ = writeln!(tx, "[DBG] rotate {rotation:?}");
         }
     }
 }

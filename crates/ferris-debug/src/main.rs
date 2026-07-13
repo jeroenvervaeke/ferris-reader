@@ -51,7 +51,7 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage: ferris-debug [--port DEV] [--out FILE] [command...]\n\
-                     commands: press|long <btn>, scene, tree, shot, trace on|off"
+                     commands: press|long <btn>, rotate portrait|inverted|cw|ccw, scene, tree, shot, trace on|off"
                 );
                 return;
             }

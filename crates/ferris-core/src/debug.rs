@@ -18,6 +18,7 @@ use core::fmt::{self, Write};
 
 use ferris_hal::{Button, InputEvent};
 
+use crate::framebuffer::Rotation;
 use crate::layout::Widget;
 use crate::render::Element;
 
@@ -41,6 +42,10 @@ pub enum DebugCommand {
     Shot,
     /// Enable/disable per-render trace lines.
     Trace(bool),
+    /// Set the logical screen rotation — the serial stand-in for turning the
+    /// device (`rotate portrait|inverted|cw|ccw`). A future IMU auto-rotate
+    /// would drive the same [`App::set_rotation`](crate::App::set_rotation).
+    Rotate(Rotation),
 }
 
 impl DebugCommand {
@@ -76,6 +81,9 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("trace") {
             return Ok(DebugCommand::Trace(parse_on_off(arg)?));
+        }
+        if verb.eq_ignore_ascii_case("rotate") {
+            return Ok(DebugCommand::Rotate(parse_rotation(arg)?));
         }
         Err("unknown command")
     }
@@ -218,6 +226,17 @@ fn parse_button(arg: Option<&str>) -> Result<Button, &'static str> {
         .ok_or("unknown button")
 }
 
+fn parse_rotation(arg: Option<&str>) -> Result<Rotation, &'static str> {
+    match arg {
+        Some(a) if a.eq_ignore_ascii_case("portrait") => Ok(Rotation::Portrait),
+        Some(a) if a.eq_ignore_ascii_case("inverted") => Ok(Rotation::PortraitInverted),
+        Some(a) if a.eq_ignore_ascii_case("cw") => Ok(Rotation::LandscapeCw),
+        Some(a) if a.eq_ignore_ascii_case("ccw") => Ok(Rotation::LandscapeCcw),
+        Some(_) => Err("rotation must be portrait, inverted, cw, or ccw"),
+        None => Err("missing rotation"),
+    }
+}
+
 fn parse_on_off(arg: Option<&str>) -> Result<bool, &'static str> {
     match arg {
         Some(a) if a.eq_ignore_ascii_case("on") => Ok(true),
@@ -298,6 +317,23 @@ mod tests {
             DebugCommand::parse("long back"),
             Ok(DebugCommand::Inject(InputEvent::LongPress(Button::Back)))
         );
+    }
+
+    #[test]
+    fn parses_rotate_poses_and_rejects_bad_ones() {
+        for (word, rotation) in [
+            ("portrait", Rotation::Portrait),
+            ("inverted", Rotation::PortraitInverted),
+            ("cw", Rotation::LandscapeCw),
+            ("ccw", Rotation::LandscapeCcw),
+        ] {
+            assert_eq!(
+                DebugCommand::parse(&alloc::format!("rotate {word}")),
+                Ok(DebugCommand::Rotate(rotation))
+            );
+        }
+        assert!(DebugCommand::parse("rotate sideways").is_err());
+        assert!(DebugCommand::parse("rotate").is_err());
     }
 
     #[test]
