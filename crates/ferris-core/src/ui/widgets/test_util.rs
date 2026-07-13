@@ -1,0 +1,63 @@
+//! Shared helpers for the widget tests: lay a widget out into the standard
+//! content area and pick apart the resulting elements.
+
+use alloc::borrow::Cow;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use embedded_graphics::pixelcolor::BinaryColor;
+
+use crate::layout::{Rect, Widget};
+use crate::render::Element;
+use crate::ui::METRICS;
+
+pub(super) const W: u32 = 480;
+pub(super) const CONTENT_W: u32 = W - 2 * METRICS.margin as u32;
+
+/// Lay a widget out into the content area and collect its elements.
+pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
+    let mut out = Vec::new();
+    widget.layout(Rect::new(METRICS.margin, 0, CONTENT_W, 200), &mut out);
+    // The row tests only inspect kind/text/color, which are owned or
+    // 'static here, so cloning to 'static is sound for assertions.
+    out.into_iter()
+        .map(|e| match e {
+            Element::Text {
+                text,
+                font,
+                weight,
+                align,
+                x,
+                y,
+                color,
+            } => Element::Text {
+                text: Cow::Owned(text.into_owned()),
+                font,
+                weight,
+                align,
+                x,
+                y,
+                color,
+            },
+            Element::Fill { x, y, w, h, color } => Element::Fill { x, y, w, h, color },
+            Element::FillRounded { x, y, w, h, radius } => {
+                Element::FillRounded { x, y, w, h, radius }
+            }
+            Element::TabOutline { x, y, w, h, radius } => {
+                Element::TabOutline { x, y, w, h, radius }
+            }
+            Element::Image { x, y, w, h, id } => Element::Image { x, y, w, h, id },
+        })
+        .collect()
+}
+
+/// (text, ink) of every `Element::Text`, in order.
+pub(super) fn texts(elements: &[Element<'_>]) -> Vec<(String, BinaryColor)> {
+    elements
+        .iter()
+        .filter_map(|c| match c {
+            Element::Text { text, color, .. } => Some((text.to_string(), *color)),
+            _ => None,
+        })
+        .collect()
+}
