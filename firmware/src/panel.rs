@@ -31,7 +31,7 @@ use esp_hal::gpio::{Input, Level, Output};
 use esp_hal::spi::master::Spi;
 use esp_hal::Blocking;
 use esp_println::println;
-use ferris_hal::{DeviceModel, EinkPanel, PackedFrame, PanelGeometry, RefreshMode};
+use ferris_hal::{DeviceModel, EinkPanel, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
 
 use crate::luts::{self, LutBank};
 
@@ -250,6 +250,14 @@ pub struct Uc8253X3Panel<'d> {
     initial_full_syncs_remaining: u8,
 }
 
+/// A deep-slept [`Uc8253X3Panel`]. Holds only the transport: the controller's
+/// refresh state died with the deep sleep (DTM RAM and LUTs are gone), so no
+/// display operation exists here — [`wake`](SleepingPanel::wake) (hardware
+/// reset + full re-init, i.e. the `new()` bring-up again) is the only exit.
+pub struct SleepingUc8253X3Panel<'d> {
+    bus: EpdBus<'d>,
+}
+
 impl<'d> Uc8253X3Panel<'d> {
     /// Take the control pins and bring the controller up (reset + verbatim
     /// OEM init). The un-initialized driver state is never observable.
@@ -260,24 +268,34 @@ impl<'d> Uc8253X3Panel<'d> {
         rst: Output<'d>,
         busy: Input<'d>,
     ) -> Result<Uc8253X3Panel<'d>, PanelError> {
+        let panel = Self::bring_up(EpdBus {
+            bus,
+            cs,
+            dc,
+            rst,
+            busy,
+        })
+        .await?;
+        println!(
+            "[PANEL] UC8253 initialized ({}x{})",
+            GEOMETRY.width, GEOMETRY.height
+        );
+        Ok(panel)
+    }
+
+    /// Reset + OEM init over an owned transport — shared by cold boot
+    /// ([`new`](Self::new)) and wake-from-deep-sleep, which are the same
+    /// operation to the controller (deep sleep only exits through a hardware
+    /// reset, per the UC8253 datasheet and `Uc8253X3Driver::deepSleep`).
+    async fn bring_up(bus: EpdBus<'d>) -> Result<Uc8253X3Panel<'d>, PanelError> {
         let mut panel = Self {
-            bus: EpdBus {
-                bus,
-                cs,
-                dc,
-                rst,
-                busy,
-            },
+            bus,
             is_screen_on: false,
             red_ram_synced: false,
             initial_full_syncs_remaining: 2,
         };
         panel.bus.reset().await;
         panel.init_controller()?;
-        println!(
-            "[PANEL] UC8253 initialized ({}x{})",
-            GEOMETRY.width, GEOMETRY.height
-        );
         Ok(panel)
     }
 
@@ -478,29 +496,11 @@ impl<'d> Uc8253X3Panel<'d> {
         }
         Ok(())
     }
-
-    /// Uc8253X3Driver::deepSleep — call before device deep sleep. Only a
-    /// hardware reset + re-init wakes the controller afterwards, and its
-    /// DTM RAM is lost, so the sync flag is cleared here: a later `display`
-    /// escalates to a full sync instead of diffing against RAM that no
-    /// longer exists. (A typestate split — `deep_sleep(self) ->
-    /// SleepingPanel` — should land together with the sleep activity.)
-    #[allow(dead_code)] // wired up when the sleep activity lands
-    pub async fn deep_sleep(&mut self) -> PanelResult {
-        if self.is_screen_on {
-            self.bus.cmd(CMD_POWER_OFF)?;
-            self.bus.wait_busy("X3_POF").await?;
-            self.is_screen_on = false;
-        }
-        self.bus.cmd(CMD_DEEP_SLEEP)?;
-        self.bus.data(0xA5)?;
-        self.red_ram_synced = false;
-        Ok(())
-    }
 }
 
-impl EinkPanel for Uc8253X3Panel<'_> {
+impl<'d> EinkPanel for Uc8253X3Panel<'d> {
     type Error = PanelError;
+    type Sleeping = SleepingUc8253X3Panel<'d>;
 
     fn geometry(&self) -> PanelGeometry {
         GEOMETRY
@@ -508,5 +508,32 @@ impl EinkPanel for Uc8253X3Panel<'_> {
 
     async fn push_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
         self.display(frame, mode, PowerAfter::StayOn).await
+    }
+
+    /// Uc8253X3Driver::deepSleep — power the charge pump down, then put the
+    /// controller into deep sleep (the 0xA5 check byte is the datasheet's
+    /// enter-deep-sleep key). Consumes the panel: its refresh bookkeeping
+    /// (DTM plane sync, boot conditioning) would be lies after the
+    /// controller's RAM powers off, so the type drops it rather than
+    /// trusting flags.
+    async fn deep_sleep(mut self) -> Result<SleepingUc8253X3Panel<'d>, PanelError> {
+        if self.is_screen_on {
+            self.bus.cmd(CMD_POWER_OFF)?;
+            self.bus.wait_busy("X3_POF").await?;
+        }
+        self.bus.cmd(CMD_DEEP_SLEEP)?;
+        self.bus.data(0xA5)?;
+        Ok(SleepingUc8253X3Panel { bus: self.bus })
+    }
+}
+
+impl<'d> SleepingPanel for SleepingUc8253X3Panel<'d> {
+    type Error = PanelError;
+    type Awake = Uc8253X3Panel<'d>;
+
+    async fn wake(self) -> Result<Uc8253X3Panel<'d>, PanelError> {
+        let panel = Uc8253X3Panel::bring_up(self.bus).await?;
+        println!("[PANEL] UC8253 woke from deep sleep");
+        Ok(panel)
     }
 }

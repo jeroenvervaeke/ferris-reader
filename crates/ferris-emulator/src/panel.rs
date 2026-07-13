@@ -2,7 +2,7 @@
 //! refresh mode, and accounts emulated display-busy time from the device
 //! profile's timings.
 
-use ferris_hal::{EinkPanel, PackedFrame, PanelGeometry, RefreshMode};
+use ferris_hal::{EinkPanel, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
 
 use crate::profile::DeviceProfile;
 
@@ -18,6 +18,7 @@ pub struct EmulatedPanel {
     profile: DeviceProfile,
     frames: Vec<RecordedFrame>,
     busy_ms: u32,
+    sleeps: u32,
 }
 
 impl EmulatedPanel {
@@ -26,6 +27,7 @@ impl EmulatedPanel {
             profile,
             frames: Vec::new(),
             busy_ms: 0,
+            sleeps: 0,
         }
     }
 
@@ -36,10 +38,32 @@ impl EmulatedPanel {
     pub fn busy_ms(&self) -> u32 {
         self.busy_ms
     }
+
+    /// How many times this panel has been deep-slept — lets tests assert the
+    /// shell wiring actually drove the typestate, not just the app flag.
+    pub fn sleeps(&self) -> u32 {
+        self.sleeps
+    }
+}
+
+/// The emulated panel while deep asleep. Like the hardware type, it exposes
+/// no display operations — only [`wake`](SleepingPanel::wake) — plus
+/// read-only access to the recorder so frame/busy assertions keep working
+/// while the emulated device sleeps.
+pub struct SleepingEmulatedPanel {
+    panel: EmulatedPanel,
+}
+
+impl SleepingEmulatedPanel {
+    /// The recorder inside (read-only: a sleeping panel can't record).
+    pub fn recorder(&self) -> &EmulatedPanel {
+        &self.panel
+    }
 }
 
 impl EinkPanel for EmulatedPanel {
     type Error = std::convert::Infallible;
+    type Sleeping = SleepingEmulatedPanel;
 
     fn geometry(&self) -> PanelGeometry {
         self.profile.geometry()
@@ -63,5 +87,19 @@ impl EinkPanel for EmulatedPanel {
             mode,
         });
         Ok(())
+    }
+
+    async fn deep_sleep(mut self) -> Result<SleepingEmulatedPanel, Self::Error> {
+        self.sleeps += 1;
+        Ok(SleepingEmulatedPanel { panel: self })
+    }
+}
+
+impl SleepingPanel for SleepingEmulatedPanel {
+    type Error = std::convert::Infallible;
+    type Awake = EmulatedPanel;
+
+    async fn wake(self) -> Result<EmulatedPanel, Self::Error> {
+        Ok(self.panel)
     }
 }

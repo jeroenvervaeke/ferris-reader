@@ -36,7 +36,8 @@
     document.getElementById('screen').src = '/frame.png?t=' + Date.now();
     fetch('/status').then(r => r.json()).then(s => {
       document.getElementById('status').textContent =
-        s.activity + ' | ' + s.refreshes + ' refreshes | ' + s.busy_ms + 'ms display-busy';
+        s.activity + ' | ' + s.refreshes + ' refreshes | ' + s.busy_ms + 'ms display-busy' +
+        (s.sleeping ? ' | SLEEPING' : '');
     });
   };
   document.querySelectorAll('button').forEach(el =>
