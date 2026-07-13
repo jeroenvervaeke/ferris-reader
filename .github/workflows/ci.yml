@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# One in-flight run per ref; a new push cancels the old run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Host workspace (crates/): the deterministic core + emulator UI-flow tests.
+  # Toolchain (stable + rustfmt/clippy) comes from rust-toolchain.toml.
+  host:
+    name: host — fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test --all-targets
+
+  # Firmware workspace (firmware/): riscv32imc, no_std/no_main. The riscv
+  # target is pinned in firmware/rust-toolchain.toml (rustup auto-installs it).
+  # clippy is NOT --all-targets here: no_main means the test harness fails to
+  # build (see CLAUDE.md).
+  firmware:
+    name: firmware — clippy, build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+      - name: clippy
+        run: cargo clippy --release -- -D warnings
+      - name: build
+        run: cargo build --release
