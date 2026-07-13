@@ -13,7 +13,9 @@
 //! A page's laid-out contents are a list of [`PageItem`]s — each carries the
 //! font it measured and lays out with, so the reader renders headings, rules and
 //! images alongside body text with the same [`crate::layout`] machinery as every
-//! other screen.
+//! other screen. The per-block packing against the budget lives in [`place`].
+
+mod place;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -22,15 +24,13 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{Block, Document, ImageRef, Position};
-use crate::typography::{text_width, Font, Weight};
+use crate::typography::Font;
+use place::{place_image, place_rule, place_spacer, place_text, Packer};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
 /// is only a runaway backstop.
 const MAX_ITEMS: usize = 64;
-
-/// Height of a horizontal-rule component, in pixels.
-const RULE_HEIGHT: u32 = 12;
 
 /// One laid-out component of the current page, borrowed from the reused page
 /// buffer. The reader lowers each to a [`crate::layout::Widget`].
@@ -267,10 +267,7 @@ impl Pager {
         self.error = None;
         self.next = None;
 
-        let mut pack = Packer {
-            y: 0,
-            budget: self.page_height,
-        };
+        let mut pack = Packer::new(self.page_height);
         let mut at = from.block;
         let mut within = from.within as usize;
         // No blank line before the first block on the page.
@@ -347,171 +344,6 @@ impl Pager {
     }
 }
 
-/// Place the blank spacer that separates a block from the previous paragraph.
-/// `Full` (the page ends before this block) if it does not fit; the spacer is a
-/// zero-length [`Placed::Line`] at the current page-buffer end.
-fn place_spacer(
-    pack: &mut Packer,
-    items: &mut Items,
-    page_len: u32,
-    at: u64,
-    within: usize,
-) -> Placement {
-    let adv = Font::Body.line_advance();
-    if !pack.fits(adv) {
-        return Placement::Full(Position {
-            block: at,
-            within: within as u32,
-        });
-    }
-    let _ = items.push(Placed::Line {
-        start: page_len,
-        len: 0,
-        font: Font::Body,
-    });
-    pack.advance(adv);
-    Placement::Placed
-}
-
-/// Copy a text block's runs into `page` (normalising tabs / stray CRs to spaces,
-/// byte-for-byte so offsets — and thus `within` — are preserved) and wrap it
-/// from `within` into budget-limited display lines. `Full` at the first line
-/// that would overflow (the next page resumes mid-block at that byte offset).
-fn place_text(
-    pack: &mut Packer,
-    page: &mut Vec<u8>,
-    items: &mut Items,
-    block: &Block<'_>,
-    content_width: u32,
-    at: u64,
-    within: usize,
-) -> Placement {
-    let font = block_font(block);
-    let base = page.len();
-    if let Some(text) = block.text() {
-        for run in &text.runs {
-            for &b in run.text.as_bytes() {
-                page.push(if b == b'\t' || b == b'\r' { b' ' } else { b });
-            }
-        }
-    }
-    let block_len = page.len() - base;
-    // `page` is filtered UTF-8 and `within` is a line boundary, so this is valid.
-    let tail = core::str::from_utf8(&page[base + within..]).unwrap_or("");
-
-    let adv = font.line_advance();
-    let mut pos = 0;
-    while pos < tail.len() {
-        if !pack.fits(adv) || items.is_full() {
-            return Placement::Full(Position {
-                block: at,
-                within: (within + pos) as u32,
-            });
-        }
-        let (visible, consumed) = measure_line(&tail[pos..], content_width, font);
-        let _ = items.push(Placed::Line {
-            start: (base + within + pos) as u32,
-            len: visible as u32,
-            font,
-        });
-        pack.advance(adv);
-        pos += consumed;
-    }
-    debug_assert_eq!(within + pos, block_len, "whole block consumed");
-    Placement::Placed
-}
-
-/// Place a whole image, laid out scaled-to-width. `Full` if it does not fit
-/// (the next page starts at this block).
-fn place_image(
-    pack: &mut Packer,
-    items: &mut Items,
-    image: ImageRef,
-    content_width: u32,
-    at: u64,
-) -> Placement {
-    let h =
-        crate::layout::scaled_image_height(image.width as u32, image.height as u32, content_width);
-    if !pack.fits(h) {
-        return Placement::Full(Position {
-            block: at,
-            within: 0,
-        });
-    }
-    let _ = items.push(Placed::Image(image));
-    pack.advance(h);
-    Placement::Placed
-}
-
-/// Place a horizontal rule. `Full` if it does not fit (the next page starts at
-/// this block).
-fn place_rule(pack: &mut Packer, items: &mut Items, at: u64) -> Placement {
-    if !pack.fits(RULE_HEIGHT) {
-        return Placement::Full(Position {
-            block: at,
-            within: 0,
-        });
-    }
-    let _ = items.push(Placed::Rule);
-    pack.advance(RULE_HEIGHT);
-    Placement::Placed
-}
-
-/// The running height cursor for one page: how much vertical space is used and
-/// how much the budget allows. The first component on a page always fits (so an
-/// oversized image or an over-tall line can never stall paging).
-struct Packer {
-    y: u32,
-    budget: u32,
-}
-
-impl Packer {
-    /// Whether a component of height `h` fits the remaining budget. The first
-    /// component (`y == 0`) always fits, guaranteeing forward progress.
-    fn fits(&self, h: u32) -> bool {
-        self.y == 0 || self.y + h <= self.budget
-    }
-
-    fn advance(&mut self, h: u32) {
-        self.y += h;
-    }
-}
-
-/// The role font a block lays out in.
-fn block_font(block: &Block<'_>) -> Font {
-    match block {
-        Block::Heading { .. } => Font::Heading,
-        // Paragraph, list item and quote read as body text for now; distinct
-        // list/quote treatment (markers, indent) is a later stage.
-        _ => Font::Body,
-    }
-}
-
-/// Take one display line off the front of `s`: characters up to `max_width`
-/// pixels in `font`, broken at the last space where possible, else hard-broken
-/// inside an over-long word. A `\n` ends the line and is consumed. Returns the
-/// line's visible byte length and the bytes of `s` consumed (including any
-/// trailing break character). `s` is tab/CR-free.
-fn measure_line(s: &str, max_width: u32, font: Font) -> (usize, usize) {
-    // Last soft break: (visible bytes to keep, bytes to consume through the space).
-    let mut soft: Option<(usize, usize)> = None;
-
-    for (i, ch) in s.char_indices() {
-        if ch == '\n' {
-            return (i, i + 1);
-        }
-        let end = i + ch.len_utf8();
-        if i > 0 && text_width(font, Weight::Regular, &s[..end]) > max_width {
-            // `ch` overflows the line; break before it.
-            return soft.unwrap_or((i, i));
-        }
-        if ch == ' ' {
-            soft = Some((i, end));
-        }
-    }
-    (s.len(), s.len())
-}
-
 /// Push `value` as the newest history entry, dropping the oldest past the cap.
 fn push_bounded(stack: &mut VecDeque<Position>, value: Position) {
     const MAX_BACK: usize = 1024;
@@ -538,6 +370,7 @@ mod tests {
     use super::*;
     use crate::doc::text::TextDocument;
     use crate::test_support::MemStorage;
+    use crate::typography::{text_width, Weight};
 
     /// A page height that holds `rows` body lines exactly — so the tests read as
     /// "this many lines per page" against the new pixel budget.
