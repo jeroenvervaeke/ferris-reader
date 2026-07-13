@@ -25,7 +25,6 @@
     <button data-b="up" title="ArrowUp">Side &uarr;</button>
     <button data-b="down" title="ArrowDown">Side &darr;</button>
     <button data-b="power" title="P">Power</button>
-    __TILT_CONTROLS__
   </div>
   <div id="status"></div>
   <div id="hint" style="font-size:12px;color:#777">shift+click / shift+key = long press</div>
@@ -41,13 +40,12 @@
     });
   };
   document.querySelectorAll('button').forEach(el =>
-    el.addEventListener('click', e => send(el.dataset.b, e.shiftKey && !el.dataset.b.startsWith('tilt'))));
+    el.addEventListener('click', e => send(el.dataset.b, e.shiftKey)));
   const keys = {ArrowLeft:'left', ArrowRight:'right', ArrowUp:'up', ArrowDown:'down',
-               Enter:'confirm', Backspace:'back', Escape:'back', p:'power', P:'power',
-               t:'tilt_backward', g:'tilt_forward'};
+               Enter:'confirm', Backspace:'back', Escape:'back', p:'power', P:'power'};
   window.addEventListener('keydown', e => {
     const k = keys[e.key];
-    if (k) { e.preventDefault(); send(k, e.shiftKey && !k.startsWith('tilt')); }
+    if (k) { e.preventDefault(); send(k, e.shiftKey); }
   });
   setInterval(refresh, 400);
 </script>

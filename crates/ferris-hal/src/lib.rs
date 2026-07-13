@@ -16,11 +16,13 @@
 mod device;
 mod display;
 mod input;
+mod orientation;
 mod power;
 mod storage;
 
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
 pub use display::{EinkPanel, PackedFrame, RefreshMode, SleepingPanel};
-pub use input::{Button, InputEvent, TiltDirection};
+pub use input::{Button, InputEvent};
+pub use orientation::Orientation;
 pub use power::BatteryReading;
 pub use storage::{DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};

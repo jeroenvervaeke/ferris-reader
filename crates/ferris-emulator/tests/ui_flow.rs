@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
-use ferris_hal::{BatteryReading, Button, RefreshMode, TiltDirection};
+use ferris_hal::{BatteryReading, Button, RefreshMode};
 
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -114,25 +114,6 @@ fn every_home_menu_entry_navigates() {
         emu.press(Button::Back);
         assert_eq!(emu.activity(), "home");
     }
-}
-
-#[test]
-fn tilt_is_rejected_on_x4() {
-    let mut emu = Emulator::new(DeviceProfile::x4());
-    emu.finish_boot();
-    assert_eq!(emu.tilt(TiltDirection::Forward), Err(EmulatorError::NoImu));
-}
-
-#[test]
-fn tilt_navigates_the_menu_on_x3() {
-    let mut emu = Emulator::new(DeviceProfile::x3());
-    emu.finish_boot();
-    for _ in 0..3 {
-        emu.tilt(TiltDirection::Forward).expect("X3 has an IMU");
-    }
-    emu.press(Button::Confirm);
-    assert_eq!(emu.activity(), "about");
-    snapshot(&emu, "x3-about");
 }
 
 #[test]

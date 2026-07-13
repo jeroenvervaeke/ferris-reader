@@ -328,13 +328,12 @@ impl Settings {
     }
 
     /// Apply the front-button remap to an input event: physical button in,
-    /// logical role out. Tilt and non-front buttons pass through.
+    /// logical role out. Non-front buttons pass through unchanged.
     #[must_use]
     pub fn map_input(&self, event: InputEvent) -> InputEvent {
         match event {
             InputEvent::Press(b) => InputEvent::Press(self.front_buttons.map(b)),
             InputEvent::LongPress(b) => InputEvent::LongPress(self.front_buttons.map(b)),
-            InputEvent::Tilt(_) => event,
         }
     }
 }

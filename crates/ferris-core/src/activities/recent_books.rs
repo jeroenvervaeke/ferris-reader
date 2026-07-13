@@ -89,9 +89,6 @@ impl Activity for RecentBooksActivity {
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
-            Event::Input(InputEvent::Tilt(direction)) => {
-                self.step(direction == ferris_hal::TiltDirection::Forward)
-            }
             Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(storage),
             Event::Input(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
             Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,

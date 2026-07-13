@@ -5,10 +5,12 @@
 //! emulator exercises in UI-flow tests.
 //!
 //! Hardware wired up: USB-Serial-JTAG logging + panic backtraces, the X3
-//! I2C peripheral probe (fuel gauge / RTC / IMU) and battery readout, the
-//! UC8253 e-ink driver (ported from the freeink-sdk production driver),
-//! the SD card on the shared SPI bus (see `board.rs`), and the ADC-ladder
-//! button input task. IMU tilt input and grayscale are the next phases.
+//! I2C peripheral probe (fuel gauge / RTC / IMU), the BQ27220 battery
+//! readout and a one-shot QMI8658 accelerometer read (no runtime consumer
+//! yet — reserved for a future orientation feature), the UC8253 e-ink
+//! driver (ported from the freeink-sdk production driver), the SD card on
+//! the shared SPI bus (see `board.rs`), and the ADC-ladder button input
+//! task. Grayscale is the next display phase.
 
 #![no_std]
 #![no_main]
@@ -21,6 +23,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 mod board;
 mod hw;
+mod imu;
 mod input;
 mod luts;
 mod panel;
@@ -41,7 +44,7 @@ use esp_hal::time::Rate;
 use esp_println::println;
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
-use ferris_hal::{DeviceModel, EinkPanel};
+use ferris_hal::{DeviceModel, EinkPanel, Orientation};
 
 use crate::runner::EventChannel;
 
@@ -115,10 +118,31 @@ async fn main(spawner: Spawner) {
         println!("[HW] WARNING: probe does not look like an X3 (build is hardcoded for X3)");
     }
 
-    // The probe borrows ended above; hand the I2C bus to the battery task,
-    // which polls the BQ27220 and feeds `Event::Battery` into the app loop
-    // (first read immediate, then every 30s). This build is X3, which has the
-    // fuel gauge; a read failure just logs, like the one-shot boot read did.
+    // One-shot IMU bring-up: init the QMI8658 and read the accelerometer once,
+    // reporting the pose it decodes to. There is no runtime consumer yet — this
+    // is the hardware half of a future orientation feature (e.g. auto-rotate);
+    // it runs here, on the still-borrowed bus, before the battery task takes
+    // ownership. The X3's QMI8658 axes are the canonical device frame (+X top,
+    // +Y left, +Z out of screen — calibrated on hardware), so the raw sample
+    // feeds `Orientation::from_gravity` directly. A missing IMU just logs.
+    match imu::Qmi8658::init(&mut i2c) {
+        Some(imu) => match imu.read(&mut i2c) {
+            Some(a) => println!(
+                "[IMU] QMI8658 ready: accel x={} y={} z={} -> {:?}",
+                a.x,
+                a.y,
+                a.z,
+                Orientation::from_gravity(a.x, a.y, a.z)
+            ),
+            None => println!("[IMU] QMI8658 present but accel read failed"),
+        },
+        None => println!("[IMU] no accelerometer (not an X3?)"),
+    }
+
+    // The probe/IMU borrows ended above; hand the I2C bus to the battery task,
+    // which owns it as the sole runtime I2C user and feeds the app loop
+    // `Event::Battery` from the BQ27220 (first read immediate, then every 30s).
+    // This build is X3, which has the fuel gauge; a read failure just logs.
     spawner.spawn(runner::battery_task(i2c, &EVENTS).expect("battery task pool"));
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------

@@ -1,8 +1,7 @@
 //! Reader flows, driven through the real application core: opening a book from
 //! the library, paging forward and back, resuming at the saved place across a
 //! "reboot", the end-of-book state, empty books, EPUB (decoded incrementally in
-//! the background to a block cache) and the Markdown notice — plus X3 tilt
-//! paging.
+//! the background to a block cache) and the Markdown notice.
 //!
 //! Pages are compared by their rendered pixels (`gray_frame`): the reader has
 //! no state accessor, so "the page changed" / "we came back to the same page"
@@ -12,7 +11,7 @@ use std::path::PathBuf;
 
 use ferris_core::state_paths::PROGRESS_PATH;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
-use ferris_hal::{Button, TiltDirection};
+use ferris_hal::Button;
 
 /// Build a minimal, valid EPUB in memory (STORE/uncompressed entries): a
 /// container pointing at an OPF whose spine lists one XHTML document per
@@ -682,23 +681,4 @@ fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
         store.file(PROGRESS_PATH).is_none(),
         "markdown must not write a saved position"
     );
-}
-
-#[test]
-fn x3_tilt_pages_the_reader() {
-    let store = MemoryStorage::new();
-    store.seed("/book.txt", multi_page_book().as_bytes());
-    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store));
-    emu.finish_boot();
-    emu.press(Button::Confirm); // Library
-    emu.press(Button::Confirm); // book -> reader
-    assert_eq!(emu.activity(), "reader");
-
-    let page0 = frame(&emu);
-    snapshot(&emu, "x3-reader-page0");
-    emu.tilt(TiltDirection::Forward).expect("x3 has an imu");
-    let page1 = frame(&emu);
-    assert_ne!(page0, page1, "tilt forward turns the page");
-    emu.tilt(TiltDirection::Backward).expect("x3 has an imu");
-    assert_eq!(frame(&emu), page0, "tilt backward returns to the page");
 }

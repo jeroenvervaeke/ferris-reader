@@ -26,7 +26,6 @@ use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{
     BatteryReading, Button, EinkPanel, InputEvent, RefreshMode, SleepingPanel, Storage,
-    TiltDirection,
 };
 
 pub use panel::{EmulatedPanel, RecordedFrame, SleepingEmulatedPanel};
@@ -34,12 +33,10 @@ pub use profile::{DeviceProfile, RefreshTimings};
 pub use storage::{DirStorage, MemoryStorage};
 
 /// Errors the emulator can report. The emulator is strict about device
-/// capabilities: injecting a tilt on an IMU-less X4 is a test bug, not a
+/// capabilities: feeding a fuel-gauge reading to an X4 is a test bug, not a
 /// no-op.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EmulatorError {
-    /// The device profile has no IMU (X4) so tilt input cannot exist.
-    NoImu,
     /// The device profile has no fuel gauge (X4) so battery input cannot exist.
     NoFuelGauge,
 }
@@ -47,7 +44,6 @@ pub enum EmulatorError {
 impl fmt::Display for EmulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EmulatorError::NoImu => write!(f, "device profile has no IMU; tilt input impossible"),
             EmulatorError::NoFuelGauge => {
                 write!(
                     f,
@@ -221,15 +217,6 @@ impl Emulator {
     /// Long-press a button.
     pub fn long_press(&mut self, button: Button) {
         self.dispatch(InputEvent::LongPress(button).into());
-    }
-
-    /// Tilt gesture — only valid on IMU-equipped models (X3).
-    pub fn tilt(&mut self, direction: TiltDirection) -> Result<(), EmulatorError> {
-        if !self.profile.model.caps().imu {
-            return Err(EmulatorError::NoImu);
-        }
-        self.dispatch(InputEvent::Tilt(direction).into());
-        Ok(())
     }
 
     /// Feed a fuel-gauge reading — only valid on models with a fuel gauge (X3),

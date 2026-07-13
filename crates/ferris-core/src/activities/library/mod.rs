@@ -95,10 +95,6 @@ impl Activity for LibraryActivity {
             Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
                 stay_if(self.browser.page(rows_per_page(model), false))
             }
-            Event::Input(InputEvent::Tilt(direction)) => stay_if(
-                self.browser
-                    .move_selection(direction == ferris_hal::TiltDirection::Forward),
-            ),
             Event::Input(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
             Event::Input(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
                 Ascend::Moved => Outcome::Stay(RenderRequest::Fast),

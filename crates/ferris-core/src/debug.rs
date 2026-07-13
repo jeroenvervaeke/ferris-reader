@@ -16,7 +16,7 @@
 
 use core::fmt::{self, Write};
 
-use ferris_hal::{Button, InputEvent, TiltDirection};
+use ferris_hal::{Button, InputEvent};
 
 use crate::layout::Widget;
 use crate::render::Element;
@@ -27,8 +27,8 @@ use crate::render::Element;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugCommand {
     /// Inject an input event, exactly as the ADC-ladder task would
-    /// (`press`/`long <button>`, `tilt fwd|back`). Delivered as a *physical*
-    /// press, so the app's front-button remap applies just like real input.
+    /// (`press`/`long <button>`). Delivered as a *physical* press, so the
+    /// app's front-button remap applies just like real input.
     Inject(InputEvent),
     /// Dump the current on-screen scene as structured text (the lowered,
     /// positioned draw primitives).
@@ -73,9 +73,6 @@ impl DebugCommand {
             return Ok(DebugCommand::Inject(InputEvent::LongPress(parse_button(
                 arg,
             )?)));
-        }
-        if verb.eq_ignore_ascii_case("tilt") {
-            return Ok(DebugCommand::Inject(InputEvent::Tilt(parse_tilt(arg)?)));
         }
         if verb.eq_ignore_ascii_case("trace") {
             return Ok(DebugCommand::Trace(parse_on_off(arg)?));
@@ -221,19 +218,6 @@ fn parse_button(arg: Option<&str>) -> Result<Button, &'static str> {
         .ok_or("unknown button")
 }
 
-fn parse_tilt(arg: Option<&str>) -> Result<TiltDirection, &'static str> {
-    match arg {
-        Some(a) if a.eq_ignore_ascii_case("fwd") || a.eq_ignore_ascii_case("forward") => {
-            Ok(TiltDirection::Forward)
-        }
-        Some(a) if a.eq_ignore_ascii_case("back") || a.eq_ignore_ascii_case("backward") => {
-            Ok(TiltDirection::Backward)
-        }
-        Some(_) => Err("tilt direction must be fwd or back"),
-        None => Err("missing tilt direction"),
-    }
-}
-
 fn parse_on_off(arg: Option<&str>) -> Result<bool, &'static str> {
     match arg {
         Some(a) if a.eq_ignore_ascii_case("on") => Ok(true),
@@ -313,24 +297,6 @@ mod tests {
         assert_eq!(
             DebugCommand::parse("long back"),
             Ok(DebugCommand::Inject(InputEvent::LongPress(Button::Back)))
-        );
-    }
-
-    #[test]
-    fn parses_tilt_directions_and_aliases() {
-        for word in ["fwd", "forward", "FORWARD"] {
-            assert_eq!(
-                DebugCommand::parse(&alloc::format!("tilt {word}")),
-                Ok(DebugCommand::Inject(InputEvent::Tilt(
-                    TiltDirection::Forward
-                )))
-            );
-        }
-        assert_eq!(
-            DebugCommand::parse("tilt back"),
-            Ok(DebugCommand::Inject(InputEvent::Tilt(
-                TiltDirection::Backward
-            )))
         );
     }
 

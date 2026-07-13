@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use embedded_graphics::pixelcolor::BinaryColor;
-use ferris_hal::{Button, InputEvent, TiltDirection};
+use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::{MainAlign, Widget};
@@ -114,15 +114,6 @@ impl Activity for HomeActivity {
                 self.select(self.selected.next())
             }
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
-                self.select(self.selected.prev())
-            }
-            // Tilt is only producible on IMU-equipped devices: the emulator
-            // rejects it on an X4 profile and the firmware only spawns an
-            // IMU task when the model has one, so no per-event guard here.
-            Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
-                self.select(self.selected.next())
-            }
-            Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => {
                 self.select(self.selected.prev())
             }
             Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),

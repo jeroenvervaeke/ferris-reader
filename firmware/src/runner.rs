@@ -35,7 +35,7 @@ use ferris_hal::{EinkPanel, SleepingPanel, Storage};
 /// for a human mashing buttons while a refresh is in flight.
 pub const EVENT_QUEUE_DEPTH: usize = 16;
 
-/// How often the battery task samples the BQ27220. State of charge drifts
+/// How often the sensor task samples the BQ27220. State of charge drifts
 /// slowly, so a lazy 30s poll keeps I2C traffic and event churn minimal.
 const BATTERY_POLL: Duration = Duration::from_secs(30);
 
@@ -47,9 +47,10 @@ pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPT
 /// on the shared channel — a producer task like the input driver, so `run_app`
 /// stays untouched. The first read is immediate (the indicator populates near
 /// boot), then one every [`BATTERY_POLL`]. Owns the I2C bus: it is the only
-/// runtime I2C user for now (RTC/IMU are later phases; they'll share it then).
-/// The read is blocking but tiny (a few registers), negligible against the
-/// multi-second panel refreshes the executor juggles.
+/// runtime I2C user (the IMU is read once at boot for future orientation
+/// features; there is no runtime accelerometer consumer yet). The read is
+/// blocking but tiny (a few registers), negligible against the multi-second
+/// panel refreshes the executor juggles.
 #[embassy_executor::task]
 pub async fn battery_task(mut i2c: I2c<'static, Blocking>, events: &'static EventChannel) {
     loop {
@@ -131,7 +132,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, tilt fwd|back, scene, tree, shot, trace on|off"
+        "[DBG] serial debug ready: press|long <btn>, scene, tree, shot, trace on|off"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
