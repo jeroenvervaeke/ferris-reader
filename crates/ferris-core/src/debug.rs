@@ -401,6 +401,7 @@ mod tests {
                 y: 1,
                 w: 2,
                 h: 3,
+                color: BinaryColor::On,
             },
             Element::Text {
                 text: Cow::Borrowed("Hi"),

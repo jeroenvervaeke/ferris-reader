@@ -114,13 +114,12 @@ async fn main(spawner: Spawner) {
     if pass1.score() < 2 || pass2.score() < 2 {
         println!("[HW] WARNING: probe does not look like an X3 (build is hardcoded for X3)");
     }
-    match probe::read_battery(&mut i2c) {
-        Some(bat) => println!(
-            "[BAT] BQ27220: {}% {}mV {}mA",
-            bat.soc_percent, bat.voltage_mv, bat.current_ma
-        ),
-        None => println!("[BAT] BQ27220 read failed"),
-    }
+
+    // The probe borrows ended above; hand the I2C bus to the battery task,
+    // which polls the BQ27220 and feeds `Event::Battery` into the app loop
+    // (first read immediate, then every 30s). This build is X3, which has the
+    // fuel gauge; a read failure just logs, like the one-shot boot read did.
+    spawner.spawn(runner::battery_task(i2c, &EVENTS).expect("battery task pool"));
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------
     // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3

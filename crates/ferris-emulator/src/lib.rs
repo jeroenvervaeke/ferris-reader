@@ -22,8 +22,11 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use ferris_core::activity::{Ctx, Event};
+use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
-use ferris_hal::{Button, EinkPanel, InputEvent, RefreshMode, Storage, TiltDirection};
+use ferris_hal::{
+    BatteryReading, Button, EinkPanel, InputEvent, RefreshMode, Storage, TiltDirection,
+};
 
 pub use panel::{EmulatedPanel, RecordedFrame};
 pub use profile::{DeviceProfile, RefreshTimings};
@@ -36,12 +39,20 @@ pub use storage::{DirStorage, MemoryStorage};
 pub enum EmulatorError {
     /// The device profile has no IMU (X4) so tilt input cannot exist.
     NoImu,
+    /// The device profile has no fuel gauge (X4) so battery input cannot exist.
+    NoFuelGauge,
 }
 
 impl fmt::Display for EmulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EmulatorError::NoImu => write!(f, "device profile has no IMU; tilt input impossible"),
+            EmulatorError::NoFuelGauge => {
+                write!(
+                    f,
+                    "device profile has no fuel gauge; battery input impossible"
+                )
+            }
         }
     }
 }
@@ -183,6 +194,18 @@ impl Emulator {
         Ok(())
     }
 
+    /// Feed a fuel-gauge reading — only valid on models with a fuel gauge (X3),
+    /// mirroring how the firmware BQ27220 task pushes `Event::Battery`. Stores
+    /// the reading without repainting (the indicator refreshes on the next real
+    /// screen update), so it does not push a frame.
+    pub fn set_battery(&mut self, reading: BatteryReading) -> Result<(), EmulatorError> {
+        if !self.profile.model.caps().fuel_gauge {
+            return Err(EmulatorError::NoFuelGauge);
+        }
+        self.dispatch(Event::Battery(reading));
+        Ok(())
+    }
+
     /// Whether the current screen has resumable background work pending (an EPUB
     /// still decoding in the background).
     pub fn has_background_work(&self) -> bool {
@@ -275,5 +298,13 @@ impl Emulator {
     /// The screen as the reader sees it — for encoders and pixel diffing.
     pub fn gray_frame(&self) -> GrayFrame {
         GrayFrame::from_framebuffer(&self.fb)
+    }
+
+    /// The current scene as structured elements (activity body + chrome) — lets
+    /// tests assert on layout (e.g. the battery indicator) instead of scraping
+    /// pixels. Same data the serial `scene` debug command dumps on device.
+    pub fn scene(&self) -> Vec<Element<'_>> {
+        let (width, height) = self.fb.size();
+        self.app.scene(Dimensions { width, height })
     }
 }

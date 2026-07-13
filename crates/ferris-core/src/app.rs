@@ -12,7 +12,7 @@
 
 use alloc::vec::Vec;
 
-use ferris_hal::{DeviceModel, EinkPanel, RefreshMode, Storage};
+use ferris_hal::{BatteryReading, DeviceModel, EinkPanel, RefreshMode, Storage};
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
@@ -47,6 +47,10 @@ pub struct App {
     /// Coalesces refresh requests and escalates Fast streaks to a ghost-clearing
     /// Full flash. Independent of the stack — see [`RefreshPolicy`].
     refresh: RefreshPolicy,
+    /// Latest fuel-gauge sample from the shell, drawn as the battery indicator.
+    /// `None` until the first poll arrives (and always on fuel-gauge-less
+    /// models, whose shells never send one).
+    battery: Option<BatteryReading>,
 }
 
 impl App {
@@ -68,6 +72,7 @@ impl App {
             root: ActivityState::create(ActivityKind::Boot, model, &settings, storage),
             overlay: heapless::Vec::new(),
             refresh,
+            battery: None,
         }
     }
 
@@ -81,6 +86,24 @@ impl App {
     #[must_use]
     pub fn settings(&self) -> Settings {
         self.settings
+    }
+
+    /// Store the latest fuel-gauge sample for the battery indicator.
+    ///
+    /// Deliberately does *not* request a repaint: the indicator refreshes with
+    /// the next real screen update (page turn, navigation). An e-reader must
+    /// never flash the panel just because the state of charge ticked, and the
+    /// value drifts slowly enough that being one screen stale is invisible.
+    /// Shells feed this on a poll timer (the firmware BQ27220 task) or on
+    /// [`Event::Battery`] via [`handle_event`](Self::handle_event).
+    pub fn set_battery(&mut self, reading: BatteryReading) {
+        self.battery = Some(reading);
+    }
+
+    /// The last fuel-gauge sample, if any has arrived.
+    #[must_use]
+    pub fn battery(&self) -> Option<BatteryReading> {
+        self.battery
     }
 
     /// If settings changed since the last call, hand them over for
@@ -129,6 +152,13 @@ impl App {
     /// the user-visible file store, passed through to activities that
     /// browse or persist there.
     pub fn handle_event(&mut self, event: Event, storage: &mut dyn Storage) {
+        // Battery samples are ambient device state, not input: store the latest
+        // and stop here — activities never see them, and the indicator repaints
+        // lazily with the next real screen update (see `set_battery`).
+        if let Event::Battery(reading) = event {
+            self.set_battery(reading);
+            return;
+        }
         // Physical→logical front-button remap, applied once here so every
         // activity only ever sees logical roles (the C++ firmware does the
         // same translation centrally in `MappedInputManager`) — except for
@@ -247,6 +277,14 @@ impl App {
         let mut elements = Vec::new();
         self.top().scene(ctx).layout(body_rect, &mut elements);
         self.append_button_sheet(&mut elements, dimensions);
+        // Battery indicator is app chrome in the top margin, like the sheet at
+        // the bottom — gated on the same "has chrome" condition so the
+        // chrome-less boot splash stays clean.
+        if let Some(reading) = self.battery {
+            if self.top().button_labels() != crate::activity::ButtonLabels::NONE {
+                crate::ui::widgets::battery_indicator(&mut elements, reading, dimensions);
+            }
+        }
         elements
     }
 

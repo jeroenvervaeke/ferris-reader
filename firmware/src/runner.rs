@@ -21,6 +21,7 @@ use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
+use esp_hal::i2c::master::I2c;
 use esp_hal::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Blocking;
 use esp_println::println;
@@ -34,9 +35,37 @@ use ferris_hal::{EinkPanel, Storage};
 /// for a human mashing buttons while a refresh is in flight.
 pub const EVENT_QUEUE_DEPTH: usize = 16;
 
+/// How often the battery task samples the BQ27220. State of charge drifts
+/// slowly, so a lazy 30s poll keeps I2C traffic and event churn minimal.
+const BATTERY_POLL: Duration = Duration::from_secs(30);
+
 /// The input event channel type shared between the input driver (producer)
 /// and [`run_app`] (consumer).
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
+
+/// Poll the BQ27220 fuel gauge and feed readings to the app as `Event::Battery`
+/// on the shared channel — a producer task like the input driver, so `run_app`
+/// stays untouched. The first read is immediate (the indicator populates near
+/// boot), then one every [`BATTERY_POLL`]. Owns the I2C bus: it is the only
+/// runtime I2C user for now (RTC/IMU are later phases; they'll share it then).
+/// The read is blocking but tiny (a few registers), negligible against the
+/// multi-second panel refreshes the executor juggles.
+#[embassy_executor::task]
+pub async fn battery_task(mut i2c: I2c<'static, Blocking>, events: &'static EventChannel) {
+    loop {
+        match crate::probe::read_battery(&mut i2c) {
+            Some(reading) => {
+                println!(
+                    "[BAT] BQ27220: {}% {}mV {}mA",
+                    reading.percent, reading.millivolts, reading.milliamps
+                );
+                events.send(Event::Battery(reading)).await;
+            }
+            None => println!("[BAT] BQ27220 read failed"),
+        }
+        Timer::after(BATTERY_POLL).await;
+    }
+}
 
 /// How often the loop drains the serial RX FIFO while waiting. Debug commands
 /// are typed by a human or a script, never latency-critical, so a lazy poll

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
-use ferris_hal::{Button, TiltDirection};
+use ferris_hal::{BatteryReading, Button, TiltDirection};
 
 const BOOT_SPLASH: Duration = Duration::from_millis(800);
 
@@ -73,6 +73,18 @@ fn main() {
     let storage = Box::new(DirStorage::new(sd_root));
 
     let emulator = Arc::new(Mutex::new(Emulator::with_storage(device, storage)));
+
+    // Seed a plausible battery so the indicator shows in the demo, on models
+    // that have a fuel gauge (X3). Static — there is no live control here; the
+    // device reads the real BQ27220. ponytail: add a level control if the demo
+    // ever needs to show the indicator at other charge levels.
+    if device.model.caps().fuel_gauge {
+        let _ = emulator.lock().unwrap().set_battery(BatteryReading {
+            percent: 76,
+            millivolts: 3900,
+            milliamps: -120,
+        });
+    }
 
     // The shell owns time: complete the boot splash after a real delay.
     {

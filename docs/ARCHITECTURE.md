@@ -185,8 +185,11 @@ scope, not a checklist to replicate one-to-one.
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
-7. **Device services** — battery (BQ27220 readout: ✅ logged at boot; UI
-   pending), sleep/wake (pair with the `deep_sleep -> SleepingPanel`
+7. **Device services** — battery (✅ BQ27220 readout polled by a firmware task
+   into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right
+   indicator — chrome like the button sheet, `ferris-hal::BatteryReading`; the
+   indicator repaints lazily with the next screen update, never flashing the
+   panel on a poll), sleep/wake (pair with the `deep_sleep -> SleepingPanel`
    typestate), RTC, IMU tilt input.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate as the C++ project does: reading experience first.

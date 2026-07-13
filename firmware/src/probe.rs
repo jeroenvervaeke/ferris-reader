@@ -7,6 +7,7 @@
 
 use esp_hal::i2c::master::I2c;
 use esp_hal::Blocking;
+use ferris_hal::BatteryReading;
 
 use crate::hw;
 
@@ -78,18 +79,15 @@ pub fn run_probe_pass(i2c: &mut I2c<'_, Blocking>) -> ProbeResult {
     }
 }
 
-/// Battery snapshot from the BQ27220 (X3 only).
-#[derive(Debug, Clone, Copy)]
-pub struct BatteryStatus {
-    pub soc_percent: u16,
-    pub voltage_mv: u16,
-    pub current_ma: i16,
-}
-
-pub fn read_battery(i2c: &mut I2c<'_, Blocking>) -> Option<BatteryStatus> {
-    Some(BatteryStatus {
-        soc_percent: read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_SOC_REG)?,
-        voltage_mv: read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_VOLT_REG)?,
-        current_ma: read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_CUR_REG)? as i16,
+/// Read a battery sample from the BQ27220 (X3 only). State of charge is
+/// clamped to `0..=100` for the fixed-width `percent` the app renders.
+pub fn read_battery(i2c: &mut I2c<'_, Blocking>) -> Option<BatteryReading> {
+    let soc = read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_SOC_REG)?;
+    let mv = read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_VOLT_REG)?;
+    let ma = read_reg16_le(i2c, hw::I2C_ADDR_BQ27220, hw::BQ27220_CUR_REG)? as i16;
+    Some(BatteryReading {
+        percent: soc.min(100) as u8,
+        millivolts: mv,
+        milliamps: ma,
     })
 }

@@ -52,8 +52,17 @@ pub struct RenderCtx {
 /// there is no explicit clear element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Element<'a> {
-    /// Filled black rectangle (rules, scrollbars, the home highlight).
-    Fill { x: i32, y: i32, w: u32, h: u32 },
+    /// Filled rectangle. `color` is `On` (black ink) for the common case —
+    /// rules, scrollbars, the home highlight — and `Off` (white paper) to knock
+    /// a shape back out of an already-inked region, e.g. the white charging bolt
+    /// over the battery's solid fill.
+    Fill {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        color: BinaryColor,
+    },
     /// Filled black rounded rectangle — the list-row selection highlight.
     FillRounded {
         x: i32,
@@ -105,9 +114,9 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
     fb.clear_white();
     for element in elements {
         match element {
-            Element::Fill { x, y, w, h } => {
+            Element::Fill { x, y, w, h, color } => {
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
-                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                    .into_styled(PrimitiveStyle::with_fill(*color))
                     .draw(fb);
             }
             Element::FillRounded { x, y, w, h, radius } => {
@@ -281,6 +290,7 @@ mod tests {
                 y: 20,
                 w: 4,
                 h: 3,
+                color: BinaryColor::On,
             }],
             &mut fb,
         );
