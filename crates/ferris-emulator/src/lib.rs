@@ -219,6 +219,20 @@ impl Emulator {
         self.dispatch(InputEvent::LongPress(button).into());
     }
 
+    /// Rotate the logical screen — the emulator's stand-in for physically
+    /// turning the device (a future firmware would drive this from the IMU).
+    /// A change repaints in the new orientation, so the served preview and
+    /// its aspect ratio follow.
+    pub fn set_rotation(&mut self, rotation: Rotation) {
+        self.app.set_rotation(rotation);
+        self.present();
+    }
+
+    /// The current logical screen rotation.
+    pub fn rotation(&self) -> Rotation {
+        self.app.rotation()
+    }
+
     /// Feed a fuel-gauge reading — only valid on models with a fuel gauge (X3),
     /// mirroring how the firmware BQ27220 task pushes `Event::Battery`. Stores
     /// the reading without repainting (the indicator refreshes on the next real

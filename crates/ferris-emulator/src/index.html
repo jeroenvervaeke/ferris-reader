@@ -26,6 +26,12 @@
     <button data-b="down" title="ArrowDown">Side &darr;</button>
     <button data-b="power" title="P">Power</button>
   </div>
+  <div class="row" title="Rotate the screen (stand-in for turning the device)">
+    <button data-b="rot_portrait">Portrait</button>
+    <button data-b="rot_landscape_ccw">Landscape &#8634;</button>
+    <button data-b="rot_landscape_cw">Landscape &#8635;</button>
+    <button data-b="rot_portrait_inv">Portrait 180&deg;</button>
+  </div>
   <div id="status"></div>
   <div id="hint" style="font-size:12px;color:#777">shift+click / shift+key = long press</div>
 <script>
@@ -35,8 +41,8 @@
     document.getElementById('screen').src = '/frame.png?t=' + Date.now();
     fetch('/status').then(r => r.json()).then(s => {
       document.getElementById('status').textContent =
-        s.activity + ' | ' + s.refreshes + ' refreshes | ' + s.busy_ms + 'ms display-busy' +
-        (s.sleeping ? ' | SLEEPING' : '');
+        s.activity + ' | ' + s.rotation + ' | ' + s.refreshes + ' refreshes | ' +
+        s.busy_ms + 'ms display-busy' + (s.sleeping ? ' | SLEEPING' : '');
     });
   };
   document.querySelectorAll('button').forEach(el =>

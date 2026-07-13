@@ -16,6 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
 use ferris_hal::{BatteryReading, Button};
 
@@ -164,9 +165,10 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
             let json = {
                 let emu = emulator.lock().unwrap();
                 format!(
-                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
+                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"rotation\":\"{:?}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
                     emu.profile().model.name(),
                     emu.activity(),
+                    emu.rotation(),
                     emu.frames().len(),
                     emu.display_busy_ms(),
                     emu.is_sleeping()
@@ -196,6 +198,18 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
 }
 
 fn apply_input(emu: &mut Emulator, key: &str) -> bool {
+    // "rot_<pose>" rotates the screen — the stand-in for turning the device.
+    if let Some(pose) = key.strip_prefix("rot_") {
+        let rotation = match pose {
+            "portrait" => Rotation::Portrait,
+            "portrait_inv" => Rotation::PortraitInverted,
+            "landscape_cw" => Rotation::LandscapeCw,
+            "landscape_ccw" => Rotation::LandscapeCcw,
+            _ => return false,
+        };
+        emu.set_rotation(rotation);
+        return true;
+    }
     // "long_<name>" injects a long-press of the same button.
     let (name, long) = match key.strip_prefix("long_") {
         Some(rest) => (rest, true),
