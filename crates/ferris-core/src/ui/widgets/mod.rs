@@ -1,0 +1,29 @@
+//! The widget vocabulary: the shared building blocks every screen composes —
+//! screen frame, header, list row, notes/footers, and the button-sheet. Every
+//! dimension comes from [`METRICS`](crate::ui::METRICS); look and geometry
+//! follow the CrossPoint Lyra theme (`LyraTheme` in the reference firmware).
+//!
+//! These build [`Widget`](crate::layout::Widget)s (a screen is a tree of them,
+//! laid out by [`crate::layout`]) rather than drawing — so a screen stays
+//! testable data. The exceptions are the chrome widgets ([`sheet`],
+//! [`sleep_badge`], [`battery_indicator`]): they are app-level chrome at
+//! absolute screen positions (not flow content), so they append
+//! [`Element`](crate::render::Element)s directly, and the app composes them
+//! over the laid-out body.
+
+mod battery;
+mod frame;
+mod list_row;
+mod sheet;
+mod sleep_badge;
+mod text;
+
+pub use battery::battery_indicator;
+pub use frame::{centered_screen, header, margin, screen};
+pub use list_row::list_row;
+pub use sheet::sheet;
+pub use sleep_badge::sleep_badge;
+pub use text::{colored, footer_hint, note, path_footer, text};
+
+#[cfg(test)]
+mod test_util;
