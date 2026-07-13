@@ -200,7 +200,17 @@ scope, not a checklist to replicate one-to-one.
    Sleeping`, `SleepingPanel::wake(self)` — ordered around the render (wake
    before, sleep after), so pushing a frame to a deep-slept controller is
    unrepresentable; the UC8253 wake is a hardware reset + re-init, i.e. the
-   cold-boot bring-up. MCU deep sleep is a later step), RTC, IMU tilt input.
+   cold-boot bring-up. MCU deep sleep is a later step). Tilt page-turn
+   gestures were prototyped (a `firmware/src/imu.rs` QMI8658 driver feeding a
+   host-tested tilt classifier) and **removed** as gimmicky — orientation
+   alone can't tell a deliberate tilt from setting the device down flat, so a
+   resting position misfired. The **IMU driver survives**: `imu.rs` reads the
+   X3 accelerometer (verified on hardware — a clean 1g at rest), read once at
+   boot with no runtime consumer yet. Its axes were calibrated on hardware
+   into the canonical device frame (+X top, +Y left, +Z out of screen), and
+   `ferris_hal::Orientation::from_gravity` decodes a sample into a pose
+   (portrait / inverted / landscape-left/right / face-up/down) — the
+   foundation a future auto-rotate builds on. Still open: RTC.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate as the C++ project does: reading experience first.
 

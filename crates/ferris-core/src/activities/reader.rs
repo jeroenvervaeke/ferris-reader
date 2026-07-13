@@ -2,7 +2,7 @@
 //!
 //! This activity is a thin controller now. It resolves what to read (a `.txt`
 //! directly, or an EPUB via its decoded block cache — see [`crate::book`]),
-//! restores and persists the reading position, turns button/tilt input into
+//! restores and persists the reading position, turns button input into
 //! page moves, and draws the current page. All the layout work — streaming the
 //! book, wrapping it, and tracking the resumable position and back-stack —
 //! lives in the format-agnostic [`Pager`], which pages any [`Document`].
@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 
-use ferris_hal::{Button, DeviceModel, InputEvent, Storage, TiltDirection};
+use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::{Builder, Prepared};
@@ -168,8 +168,7 @@ impl Activity for ReaderActivity {
         };
 
         let turned = match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right))
-            | Event::Input(InputEvent::Tilt(TiltDirection::Forward)) => {
+            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
@@ -177,8 +176,7 @@ impl Activity for ReaderActivity {
                 }
                 pager.advance_if_complete(storage, decoding)
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left))
-            | Event::Input(InputEvent::Tilt(TiltDirection::Backward)) => pager.prev_page(storage),
+            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
             _ if back_pressed => return self.exit(storage),
             _ => return Outcome::Stay(RenderRequest::None),
         };

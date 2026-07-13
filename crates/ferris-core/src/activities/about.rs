@@ -44,7 +44,7 @@ impl Activity for AboutActivity {
         ];
 
         let features = [
-            ("IMU (tilt page turn)", caps.imu),
+            ("IMU (accelerometer)", caps.imu),
             ("BQ27220 fuel gauge", caps.fuel_gauge),
             ("External RTC", caps.rtc),
         ];

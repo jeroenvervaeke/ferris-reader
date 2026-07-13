@@ -16,8 +16,9 @@
 
 use core::fmt::{self, Write};
 
-use ferris_hal::{Button, InputEvent, TiltDirection};
+use ferris_hal::{Button, InputEvent};
 
+use crate::framebuffer::Rotation;
 use crate::layout::Widget;
 use crate::render::Element;
 
@@ -27,8 +28,8 @@ use crate::render::Element;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugCommand {
     /// Inject an input event, exactly as the ADC-ladder task would
-    /// (`press`/`long <button>`, `tilt fwd|back`). Delivered as a *physical*
-    /// press, so the app's front-button remap applies just like real input.
+    /// (`press`/`long <button>`). Delivered as a *physical* press, so the
+    /// app's front-button remap applies just like real input.
     Inject(InputEvent),
     /// Dump the current on-screen scene as structured text (the lowered,
     /// positioned draw primitives).
@@ -41,6 +42,10 @@ pub enum DebugCommand {
     Shot,
     /// Enable/disable per-render trace lines.
     Trace(bool),
+    /// Set the logical screen rotation — the serial stand-in for turning the
+    /// device (`rotate portrait|inverted|cw|ccw`). A future IMU auto-rotate
+    /// would drive the same [`App::set_rotation`](crate::App::set_rotation).
+    Rotate(Rotation),
 }
 
 impl DebugCommand {
@@ -74,11 +79,11 @@ impl DebugCommand {
                 arg,
             )?)));
         }
-        if verb.eq_ignore_ascii_case("tilt") {
-            return Ok(DebugCommand::Inject(InputEvent::Tilt(parse_tilt(arg)?)));
-        }
         if verb.eq_ignore_ascii_case("trace") {
             return Ok(DebugCommand::Trace(parse_on_off(arg)?));
+        }
+        if verb.eq_ignore_ascii_case("rotate") {
+            return Ok(DebugCommand::Rotate(parse_rotation(arg)?));
         }
         Err("unknown command")
     }
@@ -221,16 +226,14 @@ fn parse_button(arg: Option<&str>) -> Result<Button, &'static str> {
         .ok_or("unknown button")
 }
 
-fn parse_tilt(arg: Option<&str>) -> Result<TiltDirection, &'static str> {
+fn parse_rotation(arg: Option<&str>) -> Result<Rotation, &'static str> {
     match arg {
-        Some(a) if a.eq_ignore_ascii_case("fwd") || a.eq_ignore_ascii_case("forward") => {
-            Ok(TiltDirection::Forward)
-        }
-        Some(a) if a.eq_ignore_ascii_case("back") || a.eq_ignore_ascii_case("backward") => {
-            Ok(TiltDirection::Backward)
-        }
-        Some(_) => Err("tilt direction must be fwd or back"),
-        None => Err("missing tilt direction"),
+        Some(a) if a.eq_ignore_ascii_case("portrait") => Ok(Rotation::Portrait),
+        Some(a) if a.eq_ignore_ascii_case("inverted") => Ok(Rotation::PortraitInverted),
+        Some(a) if a.eq_ignore_ascii_case("cw") => Ok(Rotation::LandscapeCw),
+        Some(a) if a.eq_ignore_ascii_case("ccw") => Ok(Rotation::LandscapeCcw),
+        Some(_) => Err("rotation must be portrait, inverted, cw, or ccw"),
+        None => Err("missing rotation"),
     }
 }
 
@@ -317,21 +320,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_tilt_directions_and_aliases() {
-        for word in ["fwd", "forward", "FORWARD"] {
+    fn parses_rotate_poses_and_rejects_bad_ones() {
+        for (word, rotation) in [
+            ("portrait", Rotation::Portrait),
+            ("inverted", Rotation::PortraitInverted),
+            ("cw", Rotation::LandscapeCw),
+            ("ccw", Rotation::LandscapeCcw),
+        ] {
             assert_eq!(
-                DebugCommand::parse(&alloc::format!("tilt {word}")),
-                Ok(DebugCommand::Inject(InputEvent::Tilt(
-                    TiltDirection::Forward
-                )))
+                DebugCommand::parse(&alloc::format!("rotate {word}")),
+                Ok(DebugCommand::Rotate(rotation))
             );
         }
-        assert_eq!(
-            DebugCommand::parse("tilt back"),
-            Ok(DebugCommand::Inject(InputEvent::Tilt(
-                TiltDirection::Backward
-            )))
-        );
+        assert!(DebugCommand::parse("rotate sideways").is_err());
+        assert!(DebugCommand::parse("rotate").is_err());
     }
 
     #[test]

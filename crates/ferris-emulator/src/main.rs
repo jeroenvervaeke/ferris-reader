@@ -16,8 +16,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
-use ferris_hal::{BatteryReading, Button, TiltDirection};
+use ferris_hal::{BatteryReading, Button};
 
 const BOOT_SPLASH: Duration = Duration::from_millis(800);
 
@@ -164,9 +165,10 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
             let json = {
                 let emu = emulator.lock().unwrap();
                 format!(
-                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
+                    "{{\"device\":\"{}\",\"activity\":\"{}\",\"rotation\":\"{:?}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
                     emu.profile().model.name(),
                     emu.activity(),
+                    emu.rotation(),
                     emu.frames().len(),
                     emu.display_busy_ms(),
                     emu.is_sleeping()
@@ -196,6 +198,18 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
 }
 
 fn apply_input(emu: &mut Emulator, key: &str) -> bool {
+    // "rot_<pose>" rotates the screen — the stand-in for turning the device.
+    if let Some(pose) = key.strip_prefix("rot_") {
+        let rotation = match pose {
+            "portrait" => Rotation::Portrait,
+            "portrait_inv" => Rotation::PortraitInverted,
+            "landscape_cw" => Rotation::LandscapeCw,
+            "landscape_ccw" => Rotation::LandscapeCcw,
+            _ => return false,
+        };
+        emu.set_rotation(rotation);
+        return true;
+    }
     // "long_<name>" injects a long-press of the same button.
     let (name, long) = match key.strip_prefix("long_") {
         Some(rest) => (rest, true),
@@ -211,19 +225,13 @@ fn apply_input(emu: &mut Emulator, key: &str) -> bool {
         "power" => Some(Button::Power),
         _ => None,
     };
-    if let Some(button) = button {
-        if long {
-            emu.long_press(button);
-        } else {
-            emu.press(button);
-        }
-        return true;
+    let Some(button) = button else { return false };
+    if long {
+        emu.long_press(button);
+    } else {
+        emu.press(button);
     }
-    match key {
-        "tilt_forward" => emu.tilt(TiltDirection::Forward).is_ok(),
-        "tilt_backward" => emu.tilt(TiltDirection::Backward).is_ok(),
-        _ => false,
-    }
+    true
 }
 
 fn respond(
@@ -241,15 +249,7 @@ fn respond(
 }
 
 fn index_html(emu: &Emulator) -> String {
-    let tilt_controls = if emu.profile().model.caps().imu {
-        r#"<button data-b="tilt_backward" title="Tilt back (T)">&#8630; tilt</button>
-           <button data-b="tilt_forward" title="Tilt forward (G)">tilt &#8631;</button>"#
-    } else {
-        ""
-    };
     // The page is a plain HTML asset (syntax-highlightable, no brace
-    // escaping) with two placeholder tokens substituted at serve time.
-    include_str!("index.html")
-        .replace("__DEVICE__", emu.profile().model.name())
-        .replace("__TILT_CONTROLS__", tilt_controls)
+    // escaping) with one placeholder token substituted at serve time.
+    include_str!("index.html").replace("__DEVICE__", emu.profile().model.name())
 }

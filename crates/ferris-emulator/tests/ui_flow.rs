@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use ferris_core::render::Element;
+use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
-use ferris_hal::{BatteryReading, Button, RefreshMode, TiltDirection};
+use ferris_hal::{BatteryReading, Button, RefreshMode};
 
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -114,25 +115,6 @@ fn every_home_menu_entry_navigates() {
         emu.press(Button::Back);
         assert_eq!(emu.activity(), "home");
     }
-}
-
-#[test]
-fn tilt_is_rejected_on_x4() {
-    let mut emu = Emulator::new(DeviceProfile::x4());
-    emu.finish_boot();
-    assert_eq!(emu.tilt(TiltDirection::Forward), Err(EmulatorError::NoImu));
-}
-
-#[test]
-fn tilt_navigates_the_menu_on_x3() {
-    let mut emu = Emulator::new(DeviceProfile::x3());
-    emu.finish_boot();
-    for _ in 0..3 {
-        emu.tilt(TiltDirection::Forward).expect("X3 has an IMU");
-    }
-    emu.press(Button::Confirm);
-    assert_eq!(emu.activity(), "about");
-    snapshot(&emu, "x3-about");
 }
 
 #[test]
@@ -245,5 +227,49 @@ fn full_flow_x3_boot_to_about_and_back_home() {
             count(RefreshMode::Fast)
         ),
         (1, 0, 4)
+    );
+}
+
+#[test]
+fn rotating_to_landscape_swaps_dimensions_and_repaints() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    let (pw, ph) = emu.screen_size();
+    assert!(ph > pw, "portrait is taller than wide");
+    let before = emu.frames().len();
+
+    emu.set_rotation(Rotation::LandscapeCcw);
+    assert_eq!(emu.rotation(), Rotation::LandscapeCcw);
+    let (lw, lh) = emu.screen_size();
+    assert_eq!((lw, lh), (ph, pw), "landscape swaps the logical dimensions");
+    assert!(lw > lh, "landscape is wider than tall");
+    assert!(
+        emu.frames().len() > before,
+        "a rotation change repaints (Full flash)"
+    );
+    assert!(
+        emu.ink_coverage() > 0.0,
+        "the screen still renders content after rotating"
+    );
+    snapshot(&emu, "x4-home-landscape");
+
+    emu.set_rotation(Rotation::Portrait);
+    assert_eq!(
+        emu.screen_size(),
+        (pw, ph),
+        "rotating back restores portrait"
+    );
+}
+
+#[test]
+fn rotating_to_the_current_orientation_does_not_repaint() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    let before = emu.frames().len();
+    emu.set_rotation(Rotation::Portrait); // already portrait
+    assert_eq!(
+        emu.frames().len(),
+        before,
+        "a no-op rotation must not flash the panel"
     );
 }

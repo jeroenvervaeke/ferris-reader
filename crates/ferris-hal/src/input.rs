@@ -1,5 +1,5 @@
-//! Input event types: the [`Button`]s, [`TiltDirection`], and [`InputEvent`]
-//! the application core consumes. The concrete tracker that turns raw sampled
+//! Input event types: the [`Button`]s and [`InputEvent`]s the application
+//! core consumes. The concrete tracker that turns raw sampled
 //! button state into these events lives in the `ferris-input` crate — kept
 //! host-testable and out of this plain-type/trait boundary crate.
 
@@ -51,19 +51,9 @@ const _: () = {
     assert!(Button::ALL.len() <= 8);
 };
 
-/// Tilt gesture direction reported by the IMU (X3 only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TiltDirection {
-    Forward,
-    Backward,
-}
-
 /// A single input event delivered to the application core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     Press(Button),
     LongPress(Button),
-    /// IMU tilt gesture. Only ever produced on devices where
-    /// [`DeviceCapabilities::imu`](crate::DeviceCapabilities::imu) is true.
-    Tilt(TiltDirection),
 }

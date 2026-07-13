@@ -18,7 +18,7 @@ use ferris_hal::{
 
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome};
-use crate::framebuffer::FrameBuffer;
+use crate::framebuffer::{FrameBuffer, Rotation};
 use crate::layout::Rect;
 use crate::refresh::RefreshPolicy;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
@@ -59,6 +59,12 @@ pub struct App {
     /// and rendering is suppressed. The shell mirrors this flag onto the
     /// panel typestate (`EinkPanel::deep_sleep` / `SleepingPanel::wake`).
     sleeping: bool,
+    /// Logical screen rotation, applied to the framebuffer each render. The
+    /// app owns it (not the shell) so one path serves both a manual control
+    /// — the emulator's rotate buttons — and a future IMU-driven auto-rotate,
+    /// which would map [`ferris_hal::Orientation`] to a `Rotation` and call
+    /// [`set_rotation`](Self::set_rotation).
+    rotation: Rotation,
 }
 
 impl App {
@@ -82,6 +88,7 @@ impl App {
             refresh,
             battery: None,
             sleeping: false,
+            rotation: Rotation::default(),
         }
     }
 
@@ -120,6 +127,27 @@ impl App {
     #[must_use]
     pub fn is_sleeping(&self) -> bool {
         self.sleeping
+    }
+
+    /// The current logical screen rotation.
+    #[must_use]
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// Set the logical screen rotation. A change queues a Full flash so the
+    /// whole screen repaints in the new orientation (no-op if unchanged).
+    /// While asleep it only stores the value — the panel holds its frame at
+    /// zero power, and the wake press already queues the Full flash that
+    /// paints it in the new rotation.
+    pub fn set_rotation(&mut self, rotation: Rotation) {
+        if rotation == self.rotation {
+            return;
+        }
+        self.rotation = rotation;
+        if !self.sleeping {
+            self.refresh.request(Some(RefreshMode::Full));
+        }
     }
 
     /// If settings changed since the last call, hand them over for
@@ -384,6 +412,10 @@ impl App {
         let Some(mode) = self.refresh.take(self.settings.refresh_frequency.updates()) else {
             return Ok(None);
         };
+        // Apply the app-owned rotation before laying out: `fb.size()` then
+        // reports the logical dimensions for this orientation, so the scene
+        // lays out to fit (a rotation change queued this Full flash).
+        fb.set_rotation(self.rotation);
         // The whole frame is one element list: the activity's own scene, then
         // the button-sheet chrome on top. `execute` is the only place it
         // touches pixels.

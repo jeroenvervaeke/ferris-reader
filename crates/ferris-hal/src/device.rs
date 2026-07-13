@@ -6,7 +6,7 @@
 /// [`DeviceCapabilities`] and [`PanelGeometry`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceModel {
-    /// Xteink X3: UC8253 792x528 panel, IMU (tilt page turn), BQ27220 fuel
+    /// Xteink X3: UC8253 792x528 panel, IMU (accelerometer), BQ27220 fuel
     /// gauge, external RTC.
     X3,
     /// Xteink X4: SSD1677 800x480 panel, the baseline device.
