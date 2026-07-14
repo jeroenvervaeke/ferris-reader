@@ -23,11 +23,11 @@ impl Activity for BootActivity {
         match event {
             // First tick or any key skips straight to Home.
             Event::Tick | Event::Input(_) => Outcome::Replace(ActivityKind::Home),
-            // The app intercepts battery samples before any activity, so this
-            // is unreachable in practice — but a background poll must never
-            // dismiss the splash, so it stays put rather than falling through
-            // to the wake-and-go-home arm above.
-            Event::Battery(_) => Outcome::Stay(RenderRequest::None),
+            // The app intercepts battery and clock samples before any activity,
+            // so these are unreachable in practice — but a background poll must
+            // never dismiss the splash, so it stays put rather than falling
+            // through to the wake-and-go-home arm above.
+            Event::Battery(_) | Event::Clock(_) => Outcome::Stay(RenderRequest::None),
         }
     }
 

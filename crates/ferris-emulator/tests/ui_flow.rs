@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
-use ferris_hal::{BatteryReading, Button, RefreshMode};
+use ferris_hal::{BatteryReading, Button, Clock, RefreshMode};
 
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -169,6 +169,166 @@ fn battery_reading_does_not_repaint() {
         before,
         "a battery poll updates state silently; it must not flash the panel"
     );
+}
+
+fn clk(hour: u8, minute: u8) -> Clock {
+    Clock::new(hour, minute).expect("valid time")
+}
+
+/// The clock indicator's text: the first `HH:MM` label on screen.
+fn clock_text(emu: &Emulator) -> Option<String> {
+    emu.scene().iter().find_map(|e| match e {
+        Element::Text { text, .. } if text.len() == 5 && text.as_bytes().get(2) == Some(&b':') => {
+            Some(text.to_string())
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn clock_is_rejected_on_x4() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    assert_eq!(emu.set_clock(clk(10, 30)), Err(EmulatorError::NoRtc));
+}
+
+#[test]
+fn clock_indicator_appears_on_x3_but_not_the_boot_splash() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.set_clock(clk(10, 30)).expect("X3 has an RTC");
+    assert_eq!(
+        clock_text(&emu),
+        None,
+        "the chrome-less boot splash shows no clock indicator"
+    );
+    emu.finish_boot();
+    assert_eq!(
+        clock_text(&emu),
+        Some("10:30".to_string()),
+        "home carries chrome, so the clock shows once boot completes"
+    );
+    snapshot(&emu, "x3-home-clock");
+}
+
+#[test]
+fn clock_minute_rollover_repaints_with_an_incidental_fast() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    emu.set_clock(clk(10, 30)).unwrap();
+    // A repeated same-minute reading (from the sub-minute poll) stores silently.
+    let before = emu.frames().len();
+    emu.set_clock(clk(10, 30)).unwrap();
+    assert_eq!(
+        emu.frames().len(),
+        before,
+        "the same minute must not flash the panel"
+    );
+    // The next minute repaints — a plain Fast, never escalated to a Full flash
+    // by the clock tick alone.
+    emu.set_clock(clk(10, 31)).unwrap();
+    assert_eq!(
+        emu.frames().len(),
+        before + 1,
+        "a minute rollover presents exactly one frame"
+    );
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Fast),
+        "an incidental clock repaint is a Fast, not a full-screen flash"
+    );
+    assert_eq!(clock_text(&emu), Some("10:31".to_string()));
+}
+
+/// Whether any text element on screen is exactly `needle`.
+fn scene_has_text(emu: &Emulator, needle: &str) -> bool {
+    emu.scene()
+        .iter()
+        .any(|e| matches!(e, Element::Text { text, .. } if text.as_ref() == needle))
+}
+
+/// Navigate Home → Settings (menu order: Library, Recent Books, Settings, About).
+fn open_settings(emu: &mut Emulator) {
+    emu.press(Button::Down);
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "settings");
+}
+
+#[test]
+fn set_clock_row_is_absent_without_an_rtc() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    open_settings(&mut emu);
+    assert!(
+        !scene_has_text(&emu, "Set clock"),
+        "the X4 has no RTC, so Settings shows no clock row"
+    );
+}
+
+#[test]
+fn setting_the_clock_from_settings_updates_the_indicator() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    // A prior poll seeds the picker (and the Settings row) with 10:30 AM.
+    emu.set_clock(clk(10, 30)).unwrap();
+    open_settings(&mut emu);
+    assert!(
+        scene_has_text(&emu, "Set clock"),
+        "the X3 shows the clock row"
+    );
+
+    // Settings rows: Front buttons, Full refresh, Disable cache, Set clock.
+    for _ in 0..3 {
+        emu.press(Button::Down);
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "set-clock");
+
+    // Seeded from 10:30. `+` (Down) steps the hour up to 11, then `-` (Up)
+    // drops the minute to 29.
+    emu.press(Button::Down); // + : hour 10 -> 11
+    emu.press(Button::Confirm); // advance to the minute field
+    emu.press(Button::Up); // - : minute 30 -> 29
+    snapshot(&emu, "x3-set-clock");
+    emu.press(Button::Confirm); // commit
+
+    assert_eq!(
+        emu.activity(),
+        "settings",
+        "committing pops back to Settings"
+    );
+    assert_eq!(
+        emu.clock(),
+        Clock::new(11, 29),
+        "the indicator now shows the set time (24-hour)"
+    );
+    assert!(
+        emu.clock_overridden(),
+        "a manual set freezes the host-time auto-updates"
+    );
+    // The revealed Settings row shows the new time, not its opening snapshot.
+    assert!(
+        !scene_has_text(&emu, "10:30"),
+        "the 'Set clock' row refreshed off its stale 10:30 snapshot"
+    );
+}
+
+#[test]
+fn cancelling_the_clock_setter_leaves_the_time_unchanged() {
+    let mut emu = Emulator::new(DeviceProfile::x3());
+    emu.finish_boot();
+    emu.set_clock(clk(9, 15)).unwrap();
+    open_settings(&mut emu);
+    for _ in 0..3 {
+        emu.press(Button::Down);
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "set-clock");
+    emu.press(Button::Up); // change the draft...
+    emu.press(Button::Back); // ...then cancel
+    assert_eq!(emu.activity(), "settings");
+    assert_eq!(emu.clock(), Clock::new(9, 15), "cancel keeps the old time");
+    assert!(!emu.clock_overridden(), "cancel does not count as a set");
 }
 
 #[test]

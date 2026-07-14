@@ -5,12 +5,13 @@
 //! emulator exercises in UI-flow tests.
 //!
 //! Hardware wired up: USB-Serial-JTAG logging + panic backtraces, the X3
-//! I2C peripheral probe (fuel gauge / RTC / IMU), the BQ27220 battery
-//! readout and a one-shot QMI8658 accelerometer read (no runtime consumer
-//! yet — reserved for a future orientation feature), the UC8253 e-ink
-//! driver (ported from the freeink-sdk production driver), the SD card on
-//! the shared SPI bus (see `board.rs`), and the ADC-ladder button input
-//! task. Grayscale is the next display phase.
+//! I2C peripheral probe (fuel gauge / RTC / IMU), the BQ27220 battery and
+//! DS3231 RTC readouts (polled together by the sensor task into the battery
+//! and clock indicators) and a one-shot QMI8658 accelerometer read (no
+//! runtime consumer yet — reserved for a future orientation feature), the
+//! UC8253 e-ink driver (ported from the freeink-sdk production driver), the
+//! SD card on the shared SPI bus (see `board.rs`), and the ADC-ladder button
+//! input task. Grayscale is the next display phase.
 
 #![no_std]
 #![no_main]
@@ -46,13 +47,17 @@ use ferris_core::activity::{Ctx, Event};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{DeviceModel, EinkPanel, Orientation};
 
-use crate::runner::EventChannel;
+use crate::runner::{ClockSetSignal, EventChannel};
 
 // Pull in the panic handler (prints a backtrace over the same serial).
 use esp_backtrace as _;
 
 /// Input events flow from the input/tick tasks into the app loop through here.
 static EVENTS: EventChannel = EventChannel::new();
+
+/// A time set in Settings flows from the app loop to the sensor task (which owns
+/// the I2C bus) to be written to the RTC.
+static CLOCK_SET: ClockSetSignal = ClockSetSignal::new();
 
 #[embassy_executor::task]
 async fn boot_ticker() {
@@ -139,11 +144,12 @@ async fn main(spawner: Spawner) {
         None => println!("[IMU] no accelerometer (not an X3?)"),
     }
 
-    // The probe/IMU borrows ended above; hand the I2C bus to the battery task,
+    // The probe/IMU borrows ended above; hand the I2C bus to the sensor task,
     // which owns it as the sole runtime I2C user and feeds the app loop
-    // `Event::Battery` from the BQ27220 (first read immediate, then every 30s).
-    // This build is X3, which has the fuel gauge; a read failure just logs.
-    spawner.spawn(runner::battery_task(i2c, &EVENTS).expect("battery task pool"));
+    // `Event::Battery` from the BQ27220 and `Event::Clock` from the DS3231 RTC
+    // (first read immediate, then every 20s). This build is X3, which has both;
+    // a per-chip read failure just logs.
+    spawner.spawn(runner::sensor_task(i2c, &EVENTS, &CLOCK_SET).expect("sensor task pool"));
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------
     // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3
@@ -242,6 +248,7 @@ async fn main(spawner: Spawner) {
     match runner::run_app(
         app,
         &EVENTS,
+        &CLOCK_SET,
         &mut fb,
         // By value: the sleep/wake typestate consumes and re-creates the
         // panel, so the loop owns it (see `runner::PanelSlot`).

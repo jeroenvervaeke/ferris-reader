@@ -1,0 +1,86 @@
+//! The clock indicator: the wall-clock time as `HH:MM` (24-hour) pinned to the
+//! top-left corner, mirroring the battery indicator opposite it.
+
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+
+use embedded_graphics::pixelcolor::BinaryColor;
+use ferris_hal::Clock;
+
+use crate::render::{Dimensions, Element};
+use crate::typography::{Align, Font, Weight};
+
+/// The clock indicator: the current time as `HH:MM` small print in the top-left
+/// margin band, the left-hand counterpart to [`battery_indicator`](super::battery_indicator)
+/// on the right.
+///
+/// App chrome like [`sheet`](super::sheet): appended by `App` over the laid-out
+/// body at an absolute screen position, so it emits [`Element`]s directly rather
+/// than flowing through layout. Drawn only on screens that already carry chrome
+/// (the boot splash has none).
+pub fn clock_indicator(elements: &mut Vec<Element<'_>>, clock: Clock, dims: Dimensions) {
+    // Inset and baseline match the battery indicator so the two read as one
+    // margin band. The battery pins the percent label at `TOP + BODY_H/2 + 3`
+    // (7 + 6 + 3); the clock shares that baseline.
+    const INSET: i32 = 8;
+    const BASELINE: i32 = 16;
+
+    // A logical width guard is pointless here (the corner is always clear), but
+    // silences the unused `dims` on a purely left-anchored element.
+    let _ = dims;
+
+    elements.push(Element::Text {
+        text: Cow::Owned(alloc::format!("{:02}:{:02}", clock.hour(), clock.minute())),
+        font: Font::Small,
+        weight: Weight::Regular,
+        align: Align::Left,
+        x: INSET,
+        y: BASELINE,
+        color: BinaryColor::On,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::widgets::test_util::texts;
+    use alloc::vec::Vec;
+
+    const DIMS: Dimensions = Dimensions {
+        width: 480,
+        height: 800,
+    };
+
+    #[test]
+    fn clock_indicator_renders_zero_padded_24h_time() {
+        let mut out = Vec::new();
+        clock_indicator(&mut out, Clock::new(9, 5).unwrap(), DIMS);
+        assert_eq!(
+            texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            ["09:05"],
+            "single-digit hour and minute are both zero-padded"
+        );
+    }
+
+    #[test]
+    fn clock_indicator_renders_afternoon_as_24h() {
+        let mut out = Vec::new();
+        clock_indicator(&mut out, Clock::new(23, 59).unwrap(), DIMS);
+        assert_eq!(
+            texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            ["23:59"],
+            "the indicator is 24-hour, not 11:59 PM"
+        );
+    }
+
+    #[test]
+    fn clock_indicator_is_left_anchored() {
+        let mut out = Vec::new();
+        clock_indicator(&mut out, Clock::new(12, 0).unwrap(), DIMS);
+        let Element::Text { align, x, .. } = out.first().expect("one text element") else {
+            panic!("expected a text element");
+        };
+        assert_eq!(*align, Align::Left, "clock sits on the left");
+        assert!(*x < DIMS.width as i32 / 2, "anchored in the left margin");
+    }
+}

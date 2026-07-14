@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
-use crate::render::{Dimensions, Element};
+use crate::render::{Dimensions, Element, RoundedCorners};
 use crate::typography::{Align, Font, Weight};
 use crate::ui::METRICS;
 
@@ -44,6 +44,7 @@ pub fn sheet<'a>(
             w: METRICS.sheet_tab_width,
             h: height + 1,
             radius: METRICS.corner_radius,
+            corners: RoundedCorners::Top,
         });
         if let Some(label) = label {
             elements.push(Element::Text {

@@ -16,7 +16,7 @@
 
 use core::fmt::{self, Write};
 
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, Clock, InputEvent};
 
 use crate::framebuffer::Rotation;
 use crate::layout::Widget;
@@ -46,6 +46,11 @@ pub enum DebugCommand {
     /// device (`rotate portrait|inverted|cw|ccw`). A future IMU auto-rotate
     /// would drive the same [`App::set_rotation`](crate::App::set_rotation).
     Rotate(Rotation),
+    /// Inject a wall-clock reading (`time HH:MM`), exactly as the DS3231 sensor
+    /// poll would deliver `Event::Clock` — the stand-in for the real RTC, so the
+    /// clock indicator and its minute-rollover repaint can be driven without
+    /// waiting on (or being able to set) the on-board chip.
+    Clock(Clock),
 }
 
 impl DebugCommand {
@@ -84,6 +89,9 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("rotate") {
             return Ok(DebugCommand::Rotate(parse_rotation(arg)?));
+        }
+        if verb.eq_ignore_ascii_case("time") {
+            return Ok(DebugCommand::Clock(parse_time(arg)?));
         }
         Err("unknown command")
     }
@@ -237,6 +245,18 @@ fn parse_rotation(arg: Option<&str>) -> Result<Rotation, &'static str> {
     }
 }
 
+fn parse_time(arg: Option<&str>) -> Result<Clock, &'static str> {
+    let Some(text) = arg else {
+        return Err("missing time (HH:MM)");
+    };
+    let Some((hour, minute)) = text.split_once(':') else {
+        return Err("time must be HH:MM");
+    };
+    let hour = hour.parse().map_err(|_| "hour must be a number")?;
+    let minute = minute.parse().map_err(|_| "minute must be a number")?;
+    Clock::new(hour, minute).ok_or("time out of range")
+}
+
 fn parse_on_off(arg: Option<&str>) -> Result<bool, &'static str> {
     match arg {
         Some(a) if a.eq_ignore_ascii_case("on") => Ok(true),
@@ -353,6 +373,29 @@ mod tests {
             DebugCommand::parse("trace off"),
             Ok(DebugCommand::Trace(false))
         );
+    }
+
+    #[test]
+    fn parses_time_and_rejects_bad_ones() {
+        assert_eq!(
+            DebugCommand::parse("time 14:37"),
+            Ok(DebugCommand::Clock(Clock::new(14, 37).unwrap()))
+        );
+        assert_eq!(
+            DebugCommand::parse("time 00:00"),
+            Ok(DebugCommand::Clock(Clock::new(0, 0).unwrap()))
+        );
+        assert!(
+            DebugCommand::parse("time 24:00").is_err(),
+            "hour out of range"
+        );
+        assert!(
+            DebugCommand::parse("time 12:60").is_err(),
+            "minute out of range"
+        );
+        assert!(DebugCommand::parse("time 1230").is_err(), "missing colon");
+        assert!(DebugCommand::parse("time ab:cd").is_err(), "non-numeric");
+        assert!(DebugCommand::parse("time").is_err(), "missing argument");
     }
 
     #[test]

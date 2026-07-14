@@ -8,7 +8,7 @@
 use alloc::string::String;
 
 use ferris_hal::{
-    BatteryReading, DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage,
+    BatteryReading, Clock, DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage,
 };
 
 use crate::layout::Widget;
@@ -37,11 +37,11 @@ impl Ctx<'_> {
 }
 
 /// Events the shell delivers to the app. Most flow on to the active activity
-/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`] is ambient device
-/// state the app stores and the chrome reads, so it stops at [`crate::App`]
-/// and never reaches an activity. A Power short-press is likewise app-owned
-/// (the sleep/wake toggle) — activities never see it, except the boot splash
-/// where it acts as a plain "skip" press.
+/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`] and [`Event::Clock`]
+/// are ambient device state the app stores and the chrome reads, so they stop
+/// at [`crate::App`] and never reach an activity. A Power short-press is
+/// likewise app-owned (the sleep/wake toggle) — activities never see it, except
+/// the boot splash where it acts as a plain "skip" press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Input(InputEvent),
@@ -53,6 +53,11 @@ pub enum Event {
     /// emulator). The app stores it for the battery indicator; it does not
     /// repaint on its own (see [`crate::App::set_battery`]).
     Battery(BatteryReading),
+    /// Latest wall-clock reading, polled by the shell (firmware DS3231 task /
+    /// emulator host clock). The app stores it for the clock indicator and,
+    /// unlike battery, repaints on a minute rollover — an *incidental* refresh
+    /// that does not flash the whole panel (see [`crate::App::set_clock`]).
+    Clock(Clock),
 }
 
 impl From<InputEvent> for Event {
@@ -81,6 +86,8 @@ pub enum ActivityKind {
     /// `ButtonRemapActivity`).
     ButtonRemap,
     About,
+    /// The wall-clock setter (RTC-capable models only), reached from Settings.
+    SetClock,
     /// The TXT reader, opened on the book at this absolute path.
     Reader {
         path: String,
@@ -112,6 +119,10 @@ pub enum Outcome {
     /// Commit new settings and pop back to the parent in one step — how the
     /// remap wizard finishes (the C++ one saves and `finish()`es together).
     UpdateSettingsAndPop(Settings),
+    /// Set the wall clock and pop back to the parent — how the clock setter
+    /// finishes. The app updates the indicator immediately and hands the value
+    /// to the shell to write to the RTC (see [`crate::App::take_clock_write`]).
+    SetClockAndPop(Clock),
 }
 
 /// Result of one bounded slice of background work (see
@@ -171,6 +182,24 @@ impl ButtonLabels {
     };
 }
 
+/// Labels for the on-screen side-button tabs — the `-`/`+` affordances the app
+/// draws flush against the left and right screen edges, level with the physical
+/// side (Up/Down) buttons. A screen opts in by returning non-`None` sides from
+/// [`Activity::side_buttons`]; each side is independently optional, and the text
+/// is whatever the screen wants. All-`None` (the default) draws nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SideButtons {
+    pub left: Option<&'static str>,
+    pub right: Option<&'static str>,
+}
+
+impl SideButtons {
+    pub const NONE: SideButtons = SideButtons {
+        left: None,
+        right: None,
+    };
+}
+
 /// One screen of UI.
 pub trait Activity {
     /// Stable name, used by tests and debug overlays.
@@ -192,6 +221,13 @@ pub trait Activity {
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {
         ButtonLabels::NONE
+    }
+
+    /// Side-button tab labels for this screen (the `-`/`+` edge affordances).
+    /// Default: none — the app draws side buttons only for screens that opt in
+    /// (the clock setter).
+    fn side_buttons(&self) -> SideButtons {
+        SideButtons::NONE
     }
 
     /// True for screens that must see *raw physical* buttons (the remap

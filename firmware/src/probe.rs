@@ -7,7 +7,7 @@
 
 use esp_hal::i2c::master::I2c;
 use esp_hal::Blocking;
-use ferris_hal::BatteryReading;
+use ferris_hal::{BatteryReading, Clock};
 
 use crate::hw;
 
@@ -28,6 +28,10 @@ fn read_reg8(i2c: &mut I2c<'_, Blocking>, addr: u8, reg: u8) -> Option<u8> {
     let mut buf = [0u8; 1];
     i2c.write_read(addr, &[reg], &mut buf).ok()?;
     Some(buf[0])
+}
+
+fn write_reg8(i2c: &mut I2c<'_, Blocking>, addr: u8, reg: u8, value: u8) -> bool {
+    i2c.write(addr, &[reg, value]).is_ok()
 }
 
 fn read_reg16_le(i2c: &mut I2c<'_, Blocking>, addr: u8, reg: u8) -> Option<u16> {
@@ -90,4 +94,45 @@ pub fn read_battery(i2c: &mut I2c<'_, Blocking>) -> Option<BatteryReading> {
         millivolts: mv,
         milliamps: ma,
     })
+}
+
+/// Read the wall-clock time from the DS3231 (X3 only) as `HH:MM`. The BCD/12-24h
+/// decode lives in `ferris_hal::Clock` (host-tested); a garbage read on a
+/// missing/floating chip decodes to `None` rather than a bogus time. Seconds are
+/// not read — the indicator only shows minute resolution.
+pub fn read_clock(i2c: &mut I2c<'_, Blocking>) -> Option<Clock> {
+    let minute_reg = read_reg8(i2c, hw::I2C_ADDR_DS3231, hw::DS3231_MIN_REG)?;
+    let hour_reg = read_reg8(i2c, hw::I2C_ADDR_DS3231, hw::DS3231_HOUR_REG)?;
+    Clock::from_ds3231_registers(minute_reg, hour_reg)
+}
+
+/// Set the DS3231's time (X3 only). Writes seconds=0, the encoded minute and
+/// 24-hour hour registers, ensures the oscillator is enabled (clears control
+/// EOSC), and clears the oscillator-stop flag so a subsequently-read time is
+/// treated as valid — recovering a chip frozen after a power loss. Returns
+/// `false` if any I2C transaction fails. The encode lives in `ferris_hal::Clock`
+/// (host-tested), symmetric with `read_clock`.
+pub fn write_clock(i2c: &mut I2c<'_, Blocking>, clock: Clock) -> bool {
+    let (minute_reg, hour_reg) = clock.to_ds3231_registers();
+    let addr = hw::I2C_ADDR_DS3231;
+
+    // Ensure the oscillator runs: clear EOSC (bit 7) of the control register.
+    let Some(control) = read_reg8(i2c, addr, hw::DS3231_CONTROL_REG) else {
+        return false;
+    };
+    if !write_reg8(i2c, addr, hw::DS3231_CONTROL_REG, control & !0x80) {
+        return false;
+    }
+    // Write the time (seconds zeroed to the top of the minute).
+    if !write_reg8(i2c, addr, hw::DS3231_SEC_REG, 0)
+        || !write_reg8(i2c, addr, hw::DS3231_MIN_REG, minute_reg)
+        || !write_reg8(i2c, addr, hw::DS3231_HOUR_REG, hour_reg)
+    {
+        return false;
+    }
+    // Clear OSF (bit 7) of the status register: the time is now valid.
+    let Some(status) = read_reg8(i2c, addr, hw::DS3231_STATUS_REG) else {
+        return false;
+    };
+    write_reg8(i2c, addr, hw::DS3231_STATUS_REG, status & !0x80)
 }

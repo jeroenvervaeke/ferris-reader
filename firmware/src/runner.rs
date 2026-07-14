@@ -20,6 +20,7 @@ use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::i2c::master::I2c;
 use esp_hal::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
@@ -29,30 +30,46 @@ use ferris_core::activity::Event;
 use ferris_core::debug::{self, DebugCommand};
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer};
-use ferris_hal::{EinkPanel, SleepingPanel, Storage};
+use ferris_hal::{Clock, EinkPanel, SleepingPanel, Storage};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
 /// for a human mashing buttons while a refresh is in flight.
 pub const EVENT_QUEUE_DEPTH: usize = 16;
 
-/// How often the sensor task samples the BQ27220. State of charge drifts
-/// slowly, so a lazy 30s poll keeps I2C traffic and event churn minimal.
-const BATTERY_POLL: Duration = Duration::from_secs(30);
+/// How often the sensor task samples the I2C peripherals (BQ27220 fuel gauge +
+/// DS3231 RTC). Sub-minute so the clock indicator's minute is never more than
+/// this stale (the core only repaints on a minute rollover); the battery's
+/// state of charge drifts far slower than this but re-reading it is nearly free.
+/// ponytail: a fixed 20s poll can lag the true minute boundary by up to 20s;
+/// align to the boundary (sleep `60 - seconds`) if that ever matters.
+const SENSOR_POLL: Duration = Duration::from_secs(20);
 
 /// The input event channel type shared between the input driver (producer)
 /// and [`run_app`] (consumer).
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
 
-/// Poll the BQ27220 fuel gauge and feed readings to the app as `Event::Battery`
-/// on the shared channel — a producer task like the input driver, so `run_app`
-/// stays untouched. The first read is immediate (the indicator populates near
-/// boot), then one every [`BATTERY_POLL`]. Owns the I2C bus: it is the only
-/// runtime I2C user (the IMU is read once at boot for future orientation
-/// features; there is no runtime accelerometer consumer yet). The read is
-/// blocking but tiny (a few registers), negligible against the multi-second
-/// panel refreshes the executor juggles.
+/// Carries a user-set time from [`run_app`] to [`sensor_task`], which owns the
+/// I2C bus and so is the only task that can write the RTC. A `Signal` (not a
+/// channel) is right: only the latest set matters, and setting the clock is
+/// rare, so a coalescing one-slot signal never backs up.
+pub type ClockSetSignal = Signal<CriticalSectionRawMutex, Clock>;
+
+/// Poll the X3's I2C peripherals and feed the app ambient device state on the
+/// shared channel — a producer task like the input driver, so `run_app` stays
+/// untouched. Each pass reads the BQ27220 fuel gauge (`Event::Battery`) and the
+/// DS3231 RTC (`Event::Clock`); the first pass is immediate (both indicators
+/// populate near boot), then one every [`SENSOR_POLL`]. Owns the I2C bus: it is
+/// the only runtime I2C user (the IMU is read once at boot for future
+/// orientation features; there is no runtime accelerometer consumer yet). The
+/// reads are blocking but tiny (a few registers each), negligible against the
+/// multi-second panel refreshes the executor juggles. A per-chip read failure
+/// just logs and leaves that indicator on its last value.
 #[embassy_executor::task]
-pub async fn battery_task(mut i2c: I2c<'static, Blocking>, events: &'static EventChannel) {
+pub async fn sensor_task(
+    mut i2c: I2c<'static, Blocking>,
+    events: &'static EventChannel,
+    clock_set: &'static ClockSetSignal,
+) {
     loop {
         match crate::probe::read_battery(&mut i2c) {
             Some(reading) => {
@@ -64,7 +81,26 @@ pub async fn battery_task(mut i2c: I2c<'static, Blocking>, events: &'static Even
             }
             None => println!("[BAT] BQ27220 read failed"),
         }
-        Timer::after(BATTERY_POLL).await;
+        match crate::probe::read_clock(&mut i2c) {
+            Some(clock) => {
+                println!("[RTC] DS3231: {:02}:{:02}", clock.hour(), clock.minute());
+                events.send(Event::Clock(clock)).await;
+            }
+            None => println!("[RTC] DS3231 read failed"),
+        }
+        // Wait out the poll interval, but wake early to service a set request
+        // (the user set the clock in Settings). After writing, the loop falls
+        // through and re-reads, so the indicator picks up the new time at once.
+        match select(Timer::after(SENSOR_POLL), clock_set.wait()).await {
+            Either::First(()) => {}
+            Either::Second(clock) => {
+                if crate::probe::write_clock(&mut i2c, clock) {
+                    println!("[RTC] set to {:02}:{:02}", clock.hour(), clock.minute());
+                } else {
+                    println!("[RTC] set failed");
+                }
+            }
+        }
     }
 }
 
@@ -114,9 +150,11 @@ enum PanelSlot<P: EinkPanel> {
 /// asleep the loop still serves the event channel and the serial debug
 /// channel (the core swallows everything but the Power wake press, and
 /// `has_background_work` is false, so the executor parks between events).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     mut app: App,
     events: &'static EventChannel,
+    clock_set: &'static ClockSetSignal,
     fb: &mut FrameBuffer,
     mut panel: P,
     storage: &mut S,
@@ -132,7 +170,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, scene, tree, shot, trace on|off"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, scene, tree, shot, trace on|off"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -172,6 +210,11 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 tx.flush();
             }
             LoopAction::Background => app.run_background(storage),
+        }
+        // A set-clock commit (from Settings) hands the time to the sensor task,
+        // the only owner of the I2C bus, to write to the RTC.
+        if let Some(clock) = app.take_clock_write() {
+            clock_set.signal(clock);
         }
         // Mirror the app's sleep flag onto the panel typestate *around* the
         // render: wake before it (the queued Full flash lands on a woken
@@ -358,6 +401,12 @@ fn handle_command<S: Storage>(
         DebugCommand::Rotate(rotation) => {
             app.set_rotation(rotation);
             let _ = writeln!(tx, "[DBG] rotate {rotation:?}");
+        }
+        // Delivered exactly like a DS3231 poll would, so the clock indicator and
+        // its minute-rollover repaint are testable without the real chip.
+        DebugCommand::Clock(clock) => {
+            app.handle_event(Event::Clock(clock), storage);
+            let _ = writeln!(tx, "[DBG] time {:02}:{:02}", clock.hour(), clock.minute());
         }
     }
 }

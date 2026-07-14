@@ -6,22 +6,26 @@
 //! These build [`Widget`](crate::layout::Widget)s (a screen is a tree of them,
 //! laid out by [`crate::layout`]) rather than drawing — so a screen stays
 //! testable data. The exceptions are the chrome widgets ([`sheet`],
-//! [`sleep_badge`], [`battery_indicator`]): they are app-level chrome at
-//! absolute screen positions (not flow content), so they append
-//! [`Element`](crate::render::Element)s directly, and the app composes them
-//! over the laid-out body.
+//! [`sleep_badge`], [`battery_indicator`], [`clock_indicator`]): they are
+//! app-level chrome at absolute screen positions (not flow content), so they
+//! append [`Element`](crate::render::Element)s directly, and the app composes
+//! them over the laid-out body.
 
 mod battery;
+mod clock;
 mod frame;
 mod list_row;
 mod sheet;
+mod side_buttons;
 mod sleep_badge;
 mod text;
 
 pub use battery::battery_indicator;
+pub use clock::clock_indicator;
 pub use frame::{centered_screen, header, margin, screen};
 pub use list_row::list_row;
 pub use sheet::sheet;
+pub use side_buttons::{side_button_center_y, side_buttons};
 pub use sleep_badge::sleep_badge;
 pub use text::{colored, footer_hint, note, path_footer, text};
 

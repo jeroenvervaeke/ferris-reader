@@ -39,9 +39,14 @@ pub const BQ27220_SOC_REG: u8 = 0x2C; // StateOfCharge (%)
 pub const BQ27220_CUR_REG: u8 = 0x0C; // Current (signed mA)
 pub const BQ27220_VOLT_REG: u8 = 0x08; // Voltage (mV)
 
-/// Analog DS3231 RTC.
+/// Analog DS3231 RTC. Time registers are BCD; the hour register also carries a
+/// 12/24-hour mode bit (see `probe::read_clock`).
 pub const I2C_ADDR_DS3231: u8 = 0x68;
 pub const DS3231_SEC_REG: u8 = 0x00; // Seconds (BCD)
+pub const DS3231_MIN_REG: u8 = 0x01; // Minutes (BCD)
+pub const DS3231_HOUR_REG: u8 = 0x02; // Hours (BCD + 12/24h mode bit)
+pub const DS3231_CONTROL_REG: u8 = 0x0E; // Control (bit7 EOSC: 0 = oscillator on)
+pub const DS3231_STATUS_REG: u8 = 0x0F; // Status (bit7 OSF: oscillator-stop flag)
 
 /// QST QMI8658 IMU.
 pub const I2C_ADDR_QMI8658: u8 = 0x6B;

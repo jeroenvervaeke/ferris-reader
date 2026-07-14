@@ -25,7 +25,7 @@ use ferris_core::activity::{Ctx, Event};
 use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{
-    BatteryReading, Button, EinkPanel, InputEvent, RefreshMode, SleepingPanel, Storage,
+    BatteryReading, Button, Clock, EinkPanel, InputEvent, RefreshMode, SleepingPanel, Storage,
 };
 
 pub use panel::{EmulatedPanel, RecordedFrame, SleepingEmulatedPanel};
@@ -39,6 +39,8 @@ pub use storage::{DirStorage, MemoryStorage};
 pub enum EmulatorError {
     /// The device profile has no fuel gauge (X4) so battery input cannot exist.
     NoFuelGauge,
+    /// The device profile has no RTC (X4) so a clock reading cannot exist.
+    NoRtc,
 }
 
 impl fmt::Display for EmulatorError {
@@ -49,6 +51,9 @@ impl fmt::Display for EmulatorError {
                     f,
                     "device profile has no fuel gauge; battery input impossible"
                 )
+            }
+            EmulatorError::NoRtc => {
+                write!(f, "device profile has no RTC; clock input impossible")
             }
         }
     }
@@ -156,6 +161,11 @@ pub struct Emulator {
     /// never observable elsewhere.
     panel: Option<PanelSlot>,
     storage: Box<dyn Storage + Send>,
+    /// True once the user has set the clock in Settings. The interactive
+    /// front-end's host-time thread stops pushing readings after this, so a
+    /// manually-set time sticks (there is no writable chip to persist it to,
+    /// unlike the firmware DS3231).
+    clock_overridden: bool,
 }
 
 impl Emulator {
@@ -184,6 +194,7 @@ impl Emulator {
             fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
             panel: Some(PanelSlot::Awake(panel)),
             storage,
+            clock_overridden: false,
         };
         // Paint the boot splash, like the shell does on power-on.
         emu.present();
@@ -245,6 +256,30 @@ impl Emulator {
         Ok(())
     }
 
+    /// Feed a wall-clock reading — only valid on models with an RTC (X3),
+    /// mirroring how the firmware DS3231 task pushes `Event::Clock`. Unlike a
+    /// battery reading, a minute rollover repaints the clock indicator (an
+    /// incidental Fast that does not flash the whole panel), so a same-minute
+    /// reading stores silently while a new minute presents a frame.
+    pub fn set_clock(&mut self, clock: Clock) -> Result<(), EmulatorError> {
+        if !self.profile.model.caps().rtc {
+            return Err(EmulatorError::NoRtc);
+        }
+        self.dispatch(Event::Clock(clock));
+        Ok(())
+    }
+
+    /// The app's current wall-clock reading (what the indicator shows), if any.
+    pub fn clock(&self) -> Option<Clock> {
+        self.app.clock()
+    }
+
+    /// Whether the user has set the clock in Settings this session — the
+    /// front-end uses it to stop overwriting a manually-set time with host time.
+    pub fn clock_overridden(&self) -> bool {
+        self.clock_overridden
+    }
+
     /// Whether the current screen has resumable background work pending (an EPUB
     /// still decoding in the background).
     pub fn has_background_work(&self) -> bool {
@@ -279,6 +314,12 @@ impl Emulator {
             if let Err(e) = settings.save_to(&mut *self.storage) {
                 eprintln!("settings save failed: {e:?}");
             }
+        }
+        // A set-clock commit: the firmware writes it to the DS3231; the emulator
+        // has no chip, so it just records the override (the app already updated
+        // the indicator) to freeze the host-time thread on the set value.
+        if self.app.take_clock_write().is_some() {
+            self.clock_overridden = true;
         }
         // Mirror the app's sleep flag onto the panel typestate around the
         // present — the firmware loop's order: wake *before* presenting (the

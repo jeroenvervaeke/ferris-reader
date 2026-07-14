@@ -210,7 +210,20 @@ scope, not a checklist to replicate one-to-one.
    into the canonical device frame (+X top, +Y left, +Z out of screen), and
    `ferris_hal::Orientation::from_gravity` decodes a sample into a pose
    (portrait / inverted / landscape-left/right / face-up/down) — the
-   foundation a future auto-rotate builds on. Still open: RTC.
+   foundation a future auto-rotate builds on. RTC (✅ DS3231 read by the same
+   firmware sensor task as the battery, fed into `App` via `Event::Clock`, and
+   drawn as a top-left `HH:MM` clock indicator — the left-hand mirror of the
+   battery indicator). Unlike battery, a minute rollover repaints, but as an
+   *incidental* Fast exempt from the ghost-clearing escalation, so a
+   once-a-minute tick redraws only the clock corner and never flashes the
+   panel; the BCD/12-24h decode lives host-tested in `ferris_hal::Clock`
+   (`from_ds3231_registers`), like `Orientation::from_gravity`. ✅ **Settable**
+   too: Settings → "Set clock" (RTC models only) opens a boxed `HH:MM` + AM/PM
+   picker (side Up/Down adjust the field, Confirm steps hour→minute→commit,
+   Left/Right pick AM/PM); the committed 24h time flows core→shell via
+   `App::take_clock_write`, and the sensor task (sole I2C owner, woken by an
+   embassy `Signal`) writes the DS3231 — zeroing seconds, clearing EOSC/OSF so a
+   chip frozen after power loss restarts. An unset chip reads `00:00` until set.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate as the C++ project does: reading experience first.
 
