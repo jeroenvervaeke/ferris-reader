@@ -6,7 +6,7 @@
 //!
 //! Order matters: the display initializes first and its CS ends
 //! deselected (high), so the panel can't drive shared MISO during the SD
-//! probe — the same trick as the C++ `SDCardManager::begin()`. The SD
+//! probe. The SD
 //! acquire runs with the bus dropped to 400kHz (SD spec init range), then
 //! the bus returns to 16MHz for both devices (SD SPI mode allows 25MHz;
 //! the display driver's default is 16).

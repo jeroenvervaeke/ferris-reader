@@ -1,5 +1,5 @@
-//! Built-in activities. Grows toward the CrossPoint activity surface
-//! (library browser, reader, settings, network flows) as the project grows.
+//! Built-in activities (library browser, reader, settings, and network flows
+//! to come), added as the project grows.
 //!
 //! Activities are dispatched through the closed [`ActivityState`] enum
 //! instead of `Box<dyn Activity>`: navigation is then allocation-free with a

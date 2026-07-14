@@ -79,9 +79,8 @@ What it does on real hardware:
   or erased → defaults), written by the app loop only when a setting
   actually changes. The Settings screen (front button layout, full-refresh
   frequency) is reachable from the home menu.
-- **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz, semantics from CrossPoint
-  `HalGPIO.cpp`): BQ27220 / DS3231 / QMI8658 signatures logged at boot,
-  battery %/mV/mA readout.
+- **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz): BQ27220 / DS3231 /
+  QMI8658 signatures logged at boot, battery %/mV/mA readout.
 - **SD card + TXT/EPUB reader** via embedded-sdmmc over the shared SPI bus. The
   file browser lists books; opening a `.txt` streams it page-by-page through
   `Storage::read_at` (seek + read, never the whole file in RAM) and saves the

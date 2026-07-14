@@ -13,12 +13,11 @@ use ferris_hal::{DirEntry, Storage, StorageError};
 /// File extensions the browser shows (case-insensitive), matching the
 /// formats the reader roadmap targets. Only `.txt` renders today; `.epub`
 /// and `.md` are listed but open to a "coming soon" notice until their
-/// stages land. CrossPoint's extra `.xtc`/`.bmp` formats have no planned
-/// viewer here.
+/// stages land.
 pub(super) const BOOK_EXTENSIONS: [&str; 3] = ["epub", "txt", "md"];
 
-/// Listing cap per directory, same value as CrossPoint's `listFiles`
-/// (`maxFiles = 200`). Beyond it a directory is marked truncated.
+/// Listing cap per directory (200 entries). Beyond it a directory is marked
+/// truncated.
 const MAX_DIR_ENTRIES: usize = 200;
 
 /// One visible entry of the current directory.
@@ -111,9 +110,9 @@ impl FileBrowser {
         true
     }
 
-    /// Jump to the first entry of the next/previous page, wrapping
-    /// (CrossPoint's held-button continuous page scroll). `page_size` is
-    /// how many rows the screen shows. Returns whether anything moved.
+    /// Jump to the first entry of the next/previous page, wrapping (the
+    /// held-button continuous page scroll). `page_size` is how many rows the
+    /// screen shows. Returns whether anything moved.
     pub(super) fn page(&mut self, page_size: usize, forward: bool) -> bool {
         let len = self.entries.len();
         if len == 0 {
@@ -190,8 +189,8 @@ impl FileBrowser {
 
     /// (Re)list the current directory: filter to visible entries, cap at
     /// [`MAX_DIR_ENTRIES`], directories first then case-insensitive by name
-    /// (CrossPoint's `sortFileList` order; ASCII-insensitive with byte
-    /// order as a stable tiebreak for non-ASCII names).
+    /// (ASCII-insensitive with byte order as a stable tiebreak for non-ASCII
+    /// names).
     fn load(&mut self, storage: &mut dyn Storage) {
         self.selected = 0;
         let at_root = self.path == "/";
@@ -233,7 +232,7 @@ fn child_path(dir: &str, name: &str) -> String {
     path
 }
 
-/// Entry filter, CrossPoint semantics: dotfiles and the Windows metadata
+/// Entry filter: dotfiles and the Windows metadata
 /// directory never show; the ferris state directory hides at the root
 /// (case-insensitive — FAT reports it as its uppercase short name); files
 /// must carry a book extension; directories otherwise always show.

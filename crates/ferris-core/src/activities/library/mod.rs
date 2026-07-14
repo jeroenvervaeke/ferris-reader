@@ -1,6 +1,6 @@
 //! Library file browser screen: the *view* over a [`FileBrowser`].
 //!
-//! Mirrors the CrossPoint `FileBrowserActivity` UX: wrap-around selection,
+//! File browser UX: wrap-around selection,
 //! long-press Next/Prev jumps a page, Confirm descends into directories,
 //! Back climbs one level (re-selecting the directory you came out of; at
 //! the root it leaves the browser), long-press Back jumps to the root.

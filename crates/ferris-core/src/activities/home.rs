@@ -174,8 +174,7 @@ impl Activity for HomeActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        // CrossPoint home: Back position stays a stub, the rest guide
-        // navigation.
+        // Home menu: Back position stays a stub, the rest guide navigation.
         ButtonLabels {
             back: None,
             confirm: Some("Select"),

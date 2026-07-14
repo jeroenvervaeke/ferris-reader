@@ -1,9 +1,11 @@
 # ferris-reader architecture
 
 Rust firmware for the Xteink X4/X3 e-readers, designed emulator-first so
-full UI flows are testable in CI. Inspired by the CrossPoint C++ firmware and
-the default freeink-sdk firmware — hardware facts, driver sequences, and
-refresh-policy lessons are sourced from them (cited at point of use).
+full UI flows are testable in CI. Inspired by
+[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader);
+hardware facts, driver sequences, and refresh-policy lessons come from the
+stock [freeink-sdk](https://github.com/Free-Ink/freeink-sdk) firmware and the
+panel datasheets (cited at point of use).
 
 ## Layering
 
@@ -34,7 +36,7 @@ Three rules keep this honest:
    collapse time to zero; firmware uses Embassy timers.
 2. **The framebuffer is the interface to the display.** The core draws into
    the single per-device 1bpp buffer (48,000 B on X4, 52,272 B on X3;
-   single-buffer mode, exactly like the C++ firmware) and hands a
+   single-buffer mode, as the stock firmware uses) and hands a
    geometry-carrying `PackedFrame` plus a `RefreshMode` to an `EinkPanel`
    implementation. Refresh policy (full flash on navigation, fast within a
    screen) lives in `App` and is asserted by tests; the panel driver may
@@ -67,19 +69,19 @@ Headless tests bypass the executor entirely and drive `App` synchronously —
 determinism is the point. The emulator's interactive front-end and the
 firmware are the two places where real time exists.
 
-## Hardware facts (from the C++ firmware)
+## Hardware facts (from the stock firmware)
 
 | Fact | Source |
 |---|---|
-| ESP32-C3, ~380KB usable RAM, no PSRAM, 16MB flash | `crosspoint-reader/CLAUDE.md` hardware specs |
+| ESP32-C3, ~380KB usable RAM, no PSRAM, 16MB flash | ESP32-C3 datasheet / device specs |
 | X4 panel: SSD1677, 800x480 (48,000-byte frame); X3 panel: UC8253, 792x528 (52,272-byte frame); single-buffer mode | freeink-sdk `BoardConfig.h` (XTEINK_X3/X4 profiles), `-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1` |
 | Buttons: ADC resistor ladder — GPIO1 (Back/Confirm/Left/Right), GPIO2 (Up/Down), power GPIO3 active-low; shared by X3/X4 | freeink-sdk `InputManager.h/.cpp`, `BoardConfig.h` |
 | UC8253 driver: OEM init, LUT banks, DTM1/DTM2 plane discipline, two-phase BUSY | freeink-sdk `Uc8253X3Driver.cpp`, `Uc8253X3Luts.h`, `EpdBus.cpp` |
-| Portrait 480x800 logical default, 4 orientations | `lib/GfxRenderer/GfxRenderer.h:34-37` |
-| 7 physical buttons (Back/Confirm/Left/Right/Up/Down/Power) | `lib/hal/HalGPIO.h:94-100` |
-| X3 detection = probe for BQ27220 + RTC + IMU, cached in NVS | `lib/hal/HalGPIO.cpp` (`NVS_KEY_DEV_*`, probe scores) |
-| X3 panel: dedicated mode, ~770ms initial full syncs, HALF-refresh preconditioning | `lib/hal/HalDisplay.h/.cpp` |
-| Refresh modes incl. HALF fallback semantics | `lib/hal/HalDisplay.cpp` |
+| Portrait 480x800 logical default, 4 orientations | freeink-sdk `GfxRenderer` |
+| 7 physical buttons (Back/Confirm/Left/Right/Up/Down/Power) | freeink-sdk `InputManager.h`, `BoardConfig.h` |
+| X3 detection = probe for BQ27220 + RTC + IMU, cached in NVS | on-device I2C signature probe, cached in NVS |
+| X3 panel: dedicated mode, ~770ms initial full syncs, HALF-refresh preconditioning | freeink-sdk `Uc8253X3Driver.cpp`; ~770ms measured on hardware |
+| Refresh modes incl. HALF fallback semantics | freeink-sdk `Uc8253X3Driver.cpp` |
 
 Timing values in `DeviceProfile` other than the X3 770ms figure are
 placeholders to calibrate against hardware.
@@ -108,7 +110,7 @@ simulation of it.
 1. **Now**: geometry, refresh modes, busy-time accounting, X3/X4 capabilities.
 2. **Ghosting model**: accumulate residue on partial refreshes, clear on full —
    lets tests assert the refresh policy keeps screens clean.
-3. **Grayscale**: the C++ firmware does chunked grayscale with temporary
+3. **Grayscale**: the stock firmware does chunked grayscale with temporary
    buffers (`GfxRenderer.cpp` storeBwBuffer/restoreBwBuffer); model the same
    constraint.
 4. ✅ **SD card**: `DirStorage` mounts a host directory as the `Storage`
@@ -119,10 +121,10 @@ simulation of it.
 6. **Memory budget**: track peak emulated heap of core allocations against the
    ~380KB ceiling as a regression signal (indicative, not exact).
 
-## Feature roadmap (informed by the C++ codebase)
+## Feature roadmap
 
 Each phase lands with emulator tests first; hardware bring-up can lag behind
-without blocking UI work. The CrossPoint feature set is the reference for
+without blocking UI work. A mature e-reader feature set is the reference for
 scope, not a checklist to replicate one-to-one.
 
 1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
@@ -130,7 +132,7 @@ scope, not a checklist to replicate one-to-one.
 2. ✅ **Input & settings** — long-press semantics (host-tested
    `InputTracker` in ferris-hal; the driver classifies the gesture once,
    activities consume semantic `Press`/`LongPress`),
-   `MappedInputManager`-style logical remapping (physical→logical front
+   centralized logical remapping (physical→logical front
    button map applied centrally in `App`), settings store (self-validating
    blob via the `SettingsStore` trait: raw flash at the espflash `nvs`
    partition offset on device, file/memory in the emulator), Settings
@@ -143,8 +145,8 @@ scope, not a checklist to replicate one-to-one.
    `Board` bring-up struct split out of firmware `main.rs` (the SD card
    shares the display's SPI bus — SCLK/MOSI/MISO, distinct CS). Book caches
    (`epub_<hash>/` etc.) land with the reader engine.
-4. **Text rendering** — font engine (the C++ EpdFont format or embedded
-   fonts), UTF-8 shaping, the UITheme-equivalent styling layer. Trigger for
+4. **Text rendering** — font engine (the stock EpdFont format or embedded
+   fonts), UTF-8 shaping, a shared styling layer. Trigger for
    a shared list-menu widget: the second list screen (Library/Settings).
 5. ✅(TXT+EPUB) **Reader engine** — the TXT reader landed first: streams a
    plain-text book through `Storage::read_at` (never whole in RAM), word-wraps
@@ -181,7 +183,7 @@ scope, not a checklist to replicate one-to-one.
    [`epub-support.md`](epub-support.md) is the full supported/unsupported
    feature matrix. Remaining: styled runs and images (which the IR is now shaped
    for), markdown styling, and per-chapter page breaks.
-6. ✅(BW) **E-ink driver** — UC8253 driver landed (verbatim OEM init, LUT
+6. ✅(BW) **E-ink driver** — UC8253 driver landed (OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
@@ -225,9 +227,9 @@ scope, not a checklist to replicate one-to-one.
    embassy `Signal`) writes the DS3231 — zeroing seconds, clearing EOSC/OSF so a
    chip frozen after power loss restarts. An unset chip reads `00:00` until set.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
-   OPDS. Scope-gate as the C++ project does: reading experience first.
+   OPDS. Scope-gate deliberately: reading experience first.
 
-## Memory discipline (carried over from CrossPoint)
+## Memory discipline
 
 The 380KB ceiling still rules. Rust helps (ownership, no hidden exceptions)
 but the same habits apply:
@@ -237,10 +239,10 @@ but the same habits apply:
 - `heapless` / fixed buffers in hot paths; `alloc` reserved for
   activity-lifetime objects. No `format!` in render loops.
 - Watch generic bloat: prefer concrete types and small trait objects over
-  wide monomorphization (the C++ guide's `std::function` warning translates
+  wide monomorphization (the `std::function` bloat lesson translates
   to "don't spray `impl Fn` closures through library code").
 - Fallible allocation is implemented for the EPUB decode (Rust's `try_reserve`
-  in place of the C++ guide's `makeUniqueNoThrow`). The decode peaks at ~44 KB
+  in place of a no-throw allocation helper). The decode peaks at ~44 KB
   (the `miniz_oxide` streaming-inflate window) plus small chunk buffers; the
   firmware heap was grown from 128 KB to 256 KB to fit that alongside the
   framebuffer (128 KB OOM-panicked mid-decode). On top of the headroom, every

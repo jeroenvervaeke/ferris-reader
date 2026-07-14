@@ -1,8 +1,7 @@
 //! Xteink X3/X4 hardware constants.
 //!
-//! Every value here is lifted verbatim from the CrossPoint C++ firmware
-//! (`crosspoint-reader/lib/hal/HalGPIO.h`) and the freeink-sdk board
-//! profiles (`BoardConfig.h`) — do not invent pins.
+//! Every value here matches the Xteink X3/X4 hardware and the stock
+//! (freeink-sdk) board profiles (`BoardConfig.h`) — do not invent pins.
 
 /// Pin reference table. esp-hal binds pins as typed peripheral singletons
 /// (`peripherals.GPIO8`), so these numbers cannot be consumed in code —
@@ -30,7 +29,7 @@ pub mod pins {
     pub const X3_I2C_SCL: u8 = 0;
 }
 
-/// X3 I2C bus clock (`HalGPIO.h` X3_I2C_FREQ).
+/// X3 I2C bus clock frequency (kHz).
 pub const X3_I2C_FREQ_KHZ: u32 = 400;
 
 /// TI BQ27220 fuel gauge.

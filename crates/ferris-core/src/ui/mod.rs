@@ -1,8 +1,7 @@
 //! The UI theme: one metric set and one widget vocabulary for every
 //! screen, so spacing and typography cannot drift between activities —
-//! the single-source-of-truth half of CrossPoint's `UITheme` (metrics from
-//! its Lyra theme). Swappable theme *implementations* are deliberately
-//! absent until a second theme exists.
+//! the single source of truth for the app's look. Swappable theme
+//! *implementations* are deliberately absent until a second theme exists.
 //!
 //! - [`METRICS`] — every shared dimension.
 //! - [`widgets`] — header, list row, footer hint, button-sheet.
@@ -26,11 +25,11 @@ pub struct Metrics {
     /// Where the first list row sits under the header — used to size how many
     /// rows a browsing screen shows per page.
     pub list_top: i32,
-    /// Row pitch (CrossPoint Lyra `listRowHeight`).
+    /// Row pitch for list rows.
     pub row_height: i32,
-    /// Corner radius for row highlights and sheet tabs (Lyra).
+    /// Corner radius for row highlights and sheet tabs.
     pub corner_radius: u32,
-    /// Full button-sheet tab height (Lyra `buttonHintsHeight`); the app reserves
+    /// Full button-sheet tab height; the app reserves
     /// this bottom strip so screens never overlap it.
     pub sheet_height: u32,
     /// Stub tab height for unlabeled sheet positions.

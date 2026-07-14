@@ -6,10 +6,9 @@
 //! in pure Rust on the host. `ferris-core` only ever sees this boundary,
 //! which is what makes headless UI-flow testing possible.
 //!
-//! Mirrors the C++ CrossPoint HAL layering (`lib/hal/HalGPIO.h`,
-//! `lib/hal/HalDisplay.h`, `lib/hal/HalStorage.h`) but as traits instead of
-//! singletons. One module per boundary — device, input, display, and storage
-//! — re-exported flat so callers write `ferris_hal::DeviceModel`.
+//! Split by hardware boundary — device, input, display, and storage — as
+//! traits rather than singletons, one module per boundary, re-exported flat
+//! so callers write `ferris_hal::DeviceModel`.
 
 #![no_std]
 

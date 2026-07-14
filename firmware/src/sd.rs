@@ -1,9 +1,8 @@
 //! SD card storage: `ferris_hal::Storage` over embedded-sdmmc's FAT
 //! volume, on the SPI bus shared with the display.
 //!
-//! Mirrors the role of CrossPoint's `HalStorage`/`SDCardManager` (SdFat
-//! over the shared bus). Long file names are read via
-//! `iterate_dir_lfn`; embedded-sdmmc addresses entries by their FAT short
+//! Long file names are read via `iterate_dir_lfn`; embedded-sdmmc addresses
+//! entries by their FAT short
 //! name, so every path component is resolved by listing its parent and
 //! matching the long name (exactly what the card stores) or the short
 //! name (case-insensitively). Creating entries only works with 8.3-clean
@@ -13,8 +12,7 @@
 //! No card at boot (or a dead card later) surfaces as
 //! [`StorageError::NotAvailable`] per operation; embedded-sdmmc re-tries
 //! the card acquire on the next operation, but only at the bus's full
-//! speed, so hot-inserting a card generally needs a reboot — the same
-//! rule as the C++ firmware's boot-time-only `Storage.begin()`.
+//! speed, so hot-inserting a card generally needs a reboot.
 
 use core::fmt::Write as _;
 

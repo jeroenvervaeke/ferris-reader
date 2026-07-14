@@ -1,7 +1,7 @@
 //! The widget vocabulary: the shared building blocks every screen composes —
 //! screen frame, header, list row, notes/footers, and the button-sheet. Every
 //! dimension comes from [`METRICS`](crate::ui::METRICS); look and geometry
-//! follow the CrossPoint Lyra theme (`LyraTheme` in the reference firmware).
+//! follow the app's UI theme.
 //!
 //! These build [`Widget`](crate::layout::Widget)s (a screen is a tree of them,
 //! laid out by [`crate::layout`]) rather than drawing — so a screen stays

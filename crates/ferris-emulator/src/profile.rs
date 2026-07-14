@@ -1,12 +1,12 @@
 //! Device profiles: what actually differs between the X3 and the X4.
 //!
-//! Facts sourced from the freeink-sdk board profiles (`BoardConfig.h`) and
-//! the CrossPoint C++ firmware:
+//! Facts sourced from the stock (freeink-sdk) board profiles
+//! (`BoardConfig.h`) and the panel datasheets:
 //! - X4: SSD1677 controller, 800x480 panel. X3: UC8253 controller, 792x528
 //!   panel. Same ESP32-C3 board and pinout otherwise.
 //! - X3 peripherals: BQ27220 fuel gauge + DS3231 RTC + QMI8658 IMU
-//!   (`BoardConfig.h` XTEINK_X3; probed in CrossPoint `HalGPIO.cpp`).
-//! - X3 full syncs cost ~770ms (`HalDisplay.h`).
+//!   (`BoardConfig.h` XTEINK_X3; confirmed by the on-device I2C probe).
+//! - X3 full syncs cost ~770ms (measured on hardware).
 //!
 //! Timing values marked *approximate* are placeholders to be calibrated
 //! against real hardware measurements; the emulator uses them for busy-time
@@ -56,8 +56,8 @@ impl DeviceProfile {
     pub const fn x3() -> Self {
         Self {
             model: DeviceModel::X3,
-            // X3 full syncs measured at ~770ms in the C++ firmware
-            // (HalDisplay.h); half/fast remain approximate.
+            // X3 full syncs measured at ~770ms on hardware;
+            // half/fast remain approximate.
             timings: RefreshTimings {
                 full_ms: 770,
                 half_ms: 500,

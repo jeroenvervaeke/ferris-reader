@@ -4,9 +4,9 @@
 //! and cache modules — each imports its path from here.
 
 /// Directory on the storage medium holding every ferris state file
-/// (settings, recent books, reading progress, book caches) — the role of
-/// CrossPoint's `.crosspoint/`. Living on the card means user state survives
-/// reflashing and travels with the card. Not dot-prefixed like CrossPoint's: a
+/// (settings, recent books, reading progress, book caches). Living on the
+/// card means user state survives reflashing and travels with the card. Not
+/// dot-prefixed: a
 /// leading dot is an invalid FAT 8.3 short name and the device FAT layer
 /// (embedded-sdmmc) cannot create long-file-name entries, so the name must be
 /// 8.3-clean. The library browser hides it by name instead.
