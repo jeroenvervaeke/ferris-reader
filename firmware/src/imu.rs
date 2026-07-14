@@ -73,7 +73,8 @@ impl Qmi8658 {
     /// dropped sample, the caller just polls again.
     pub fn read(&self, i2c: &mut I2c<'_, Blocking>) -> Option<Accel> {
         let mut buf = [0u8; 6];
-        i2c.write_read(self.addr, &[REG_ACC_XOUT_L], &mut buf).ok()?;
+        i2c.write_read(self.addr, &[REG_ACC_XOUT_L], &mut buf)
+            .ok()?;
         Some(Accel {
             x: i16::from_le_bytes([buf[0], buf[1]]),
             y: i16::from_le_bytes([buf[2], buf[3]]),
