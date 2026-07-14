@@ -7,9 +7,7 @@
 
 use alloc::string::String;
 
-use ferris_hal::{
-    BatteryReading, Clock, DeviceCapabilities, DeviceModel, InputEvent, RefreshMode, Storage,
-};
+use ferris_hal::{BatteryReading, Clock, DeviceCapabilities, DeviceModel, InputEvent, Storage};
 
 use crate::layout::Widget;
 use crate::render::RenderCtx;
@@ -55,8 +53,8 @@ pub enum Event {
     Battery(BatteryReading),
     /// Latest wall-clock reading, polled by the shell (firmware DS3231 task /
     /// emulator host clock). The app stores it for the clock indicator and,
-    /// unlike battery, repaints on a minute rollover — an *incidental* refresh
-    /// that does not flash the whole panel (see [`crate::App::set_clock`]).
+    /// unlike battery, repaints on a minute rollover — a *quiet* refresh that
+    /// presents but doesn't feed the escalation (see [`crate::App::set_clock`]).
     Clock(Clock),
 }
 
@@ -95,9 +93,10 @@ pub enum ActivityKind {
 }
 
 /// Result of handling an event: either stay (with an optional screen
-/// update), or navigate. Navigation always repaints with a full flash to
-/// clear ghosting — that policy is structural here, not something each
-/// activity re-decides.
+/// update), or navigate. Navigation always repaints with a *counting* Fast
+/// (see [`RenderRequest::Navigate`]) — cheap per step, but feeding the
+/// ghost-clearing streak so the periodic full flash still fires. That policy
+/// is structural here, not something each activity re-decides.
 ///
 /// Not `Copy` because [`Outcome::Push`] can carry an owned book path (see
 /// [`ActivityKind`]); it is moved through `App::handle_event`, never copied.
@@ -143,21 +142,18 @@ pub struct Background {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderRequest {
     None,
-    /// Fast differential update within a screen.
+    /// A quiet, in-place Fast update (a cursor/highlight move, a value cycle).
+    /// Presents a Fast differential but does **not** count toward the
+    /// ghost-clearing streak (see [`RefreshPolicy`](crate::refresh)) — a run of
+    /// cursor moves never triggers a full-screen flash.
     Fast,
+    /// A content navigation *within* one activity that swaps most of the screen
+    /// — a reader page turn, a Library directory change. Presents a Fast but
+    /// **counts** toward the streak, exactly like an activity change: it accrues
+    /// real ghosting, so it earns its share of the periodic full flash.
+    Navigate,
     /// Full flash (e.g. a screen decides it accumulated too much ghosting).
     Full,
-}
-
-impl RenderRequest {
-    #[must_use]
-    pub fn mode(self) -> Option<RefreshMode> {
-        match self {
-            RenderRequest::None => None,
-            RenderRequest::Fast => Some(RefreshMode::Fast),
-            RenderRequest::Full => Some(RefreshMode::Full),
-        }
-    }
 }
 
 /// Labels for the bottom button-sheet, per *logical role* (the C++

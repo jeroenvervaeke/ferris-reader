@@ -49,10 +49,11 @@ impl LibraryActivity {
     /// Confirm: descend into a directory, or open the chosen book.
     fn open_selected(&mut self, storage: &mut dyn Storage) -> Outcome {
         match self.browser.open_selected(storage) {
-            // Fast, not Full: a directory change swaps the whole list, but
-            // paying a ~2.7s full flash on every descent makes browsing
-            // crawl. The every-N refresh streak clears any ghosting.
-            Some(Opened::Directory) => Outcome::Stay(RenderRequest::Fast),
+            // Navigate, not Full: a directory change swaps the whole list, but
+            // paying a ~2.7s full flash on every descent makes browsing crawl.
+            // It counts toward the every-N streak (like a page turn) so its
+            // ghosting still clears; cursor moves within the folder stay quiet.
+            Some(Opened::Directory) => Outcome::Stay(RenderRequest::Navigate),
             Some(Opened::Book(path)) => {
                 // Record the pick as most-recent (failures tolerated — nothing
                 // for this screen to show), then open it in the reader.
@@ -97,7 +98,9 @@ impl Activity for LibraryActivity {
             }
             Event::Input(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
             Event::Input(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
-                Ascend::Moved => Outcome::Stay(RenderRequest::Fast),
+                // Ascending swaps the whole list like a descent — a Navigate
+                // (counts); leaving the root pops out of the Library entirely.
+                Ascend::Moved => Outcome::Stay(RenderRequest::Navigate),
                 Ascend::LeftRoot => Outcome::Pop,
             },
             Event::Input(InputEvent::LongPress(Button::Back)) => {

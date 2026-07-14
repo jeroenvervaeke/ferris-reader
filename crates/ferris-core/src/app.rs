@@ -17,7 +17,7 @@ use ferris_hal::{
 };
 
 use crate::activities::ActivityState;
-use crate::activity::{ActivityKind, Ctx, Event, Outcome};
+use crate::activity::{ActivityKind, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::{FrameBuffer, Rotation};
 use crate::layout::Rect;
 use crate::refresh::RefreshPolicy;
@@ -136,7 +136,7 @@ impl App {
     ///
     /// Unlike [`set_battery`](Self::set_battery), a *minute rollover* requests a
     /// repaint: a stale minute is visibly wrong in a way a stale battery percent
-    /// is not. That repaint is *incidental* — a Fast that redraws only the
+    /// is not. That repaint is *quiet* — a Fast that redraws only the
     /// `HH:MM` corner and is exempt from the ghost-clearing escalation (see
     /// [`RefreshPolicy`](crate::refresh)), so a once-a-minute clock tick never
     /// flashes the whole panel. Suppressed while asleep: the panel holds its
@@ -147,7 +147,7 @@ impl App {
             self.clock.map(|c| (c.hour(), c.minute())) != Some((clock.hour(), clock.minute()));
         self.clock = Some(clock);
         if minute_rolled && !self.sleeping {
-            self.refresh.request_incidental();
+            self.refresh.request_quiet();
         }
     }
 
@@ -259,7 +259,7 @@ impl App {
         }
         // Wall-clock readings are ambient like battery, and also stop here.
         // `set_clock` decides whether the minute changed (and requests an
-        // incidental repaint if so); stored even while sleeping so the clock is
+        // quiet repaint if so); stored even while sleeping so the clock is
         // current on wake.
         if let Event::Clock(clock) = event {
             self.set_clock(clock);
@@ -286,9 +286,9 @@ impl App {
             self.sleeping = true;
             // One last paint before the shell deep-sleeps the panel: the
             // button sheet is replaced by the sleep badge (see `scene`), so
-            // the held frame explains why the buttons do nothing. Fast — only
-            // the sheet strip changes.
-            self.refresh.request(Some(RefreshMode::Fast));
+            // the held frame explains why the buttons do nothing. Quiet — only
+            // the sheet strip changes, and sleeping isn't a navigation.
+            self.refresh.request_quiet();
             return;
         }
         // Physical→logical front-button remap, applied once here so every
@@ -309,7 +309,16 @@ impl App {
             storage: &mut *storage,
         };
         match self.top_mut().on_event(ctx, event) {
-            Outcome::Stay(request) => self.refresh.request(request.mode()),
+            // A screen's own update: a quiet in-place Fast (cursor move, value
+            // cycle) that presents but doesn't count, a `Navigate` Fast (reader
+            // page turn, Library directory change) that counts like an activity
+            // change, or a full flash. See [`RenderRequest`].
+            Outcome::Stay(request) => match request {
+                RenderRequest::None => {}
+                RenderRequest::Fast => self.refresh.request_quiet(),
+                RenderRequest::Navigate => self.refresh.request(Some(RefreshMode::Fast)),
+                RenderRequest::Full => self.refresh.request(Some(RefreshMode::Full)),
+            },
             Outcome::Push(kind) => {
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
@@ -345,7 +354,9 @@ impl App {
             Outcome::UpdateSettings(settings) => {
                 self.settings = settings;
                 self.settings_dirty = true;
-                self.refresh.request(Some(RefreshMode::Fast));
+                // A value cycle stays on the same screen, changing one row —
+                // quiet, so toggling settings never drives a full flash.
+                self.refresh.request_quiet();
             }
             Outcome::UpdateSettingsAndPop(settings) => {
                 self.settings = settings;
@@ -359,7 +370,7 @@ impl App {
             }
             Outcome::SetClockAndPop(clock) => {
                 // Update the indicator immediately (a real change repaints via
-                // `set_clock`'s incidental Fast) and hand the value to the shell
+                // `set_clock`'s quiet Fast) and hand the value to the shell
                 // to write to the RTC; then return to the parent (Settings).
                 self.set_clock(clock);
                 self.clock_write_pending = Some(clock);
