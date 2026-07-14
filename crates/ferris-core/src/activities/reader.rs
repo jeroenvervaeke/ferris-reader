@@ -438,7 +438,10 @@ mod tests {
 
     #[test]
     fn display_name_strips_directory_and_extension() {
-        assert_eq!(display_name("/Books/War and Peace.txt"), "War and Peace");
+        assert_eq!(
+            display_name("/Books/The Silent Meadow.txt"),
+            "The Silent Meadow"
+        );
         assert_eq!(display_name("/notes"), "notes");
         assert_eq!(display_name("plain.md"), "plain");
     }

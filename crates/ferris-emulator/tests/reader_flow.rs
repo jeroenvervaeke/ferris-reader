@@ -104,9 +104,10 @@ fn snapshot(emu: &Emulator, name: &str) {
 /// A book of real prose (word wrapping is only exercised by lines longer than
 /// the screen). Long enough to span several pages, each visually distinct.
 fn multi_page_book() -> String {
-    let paragraph = "It was the best of times, it was the worst of times, it was the age of \
-        wisdom, it was the age of foolishness, it was the epoch of belief, it was the epoch of \
-        incredulity, it was the season of Light, it was the season of Darkness. ";
+    let paragraph = "The lantern swayed against the low grey sky as the road wound down toward \
+        the harbour, past shuttered houses and the long line of empty market stalls, while the \
+        wind carried the smell of salt and coal smoke over the rooftops and the last of the \
+        daylight slipped quietly away behind the hills. ";
     (0..40)
         .map(|i| format!("Chapter {i}. {paragraph}\n\n"))
         .collect()
