@@ -200,11 +200,11 @@ mod tests {
     fn paths_with_spaces_survive_a_roundtrip() {
         let mut storage = MemStorage::default();
         let mut progress = Progress::default();
-        progress.set("/My Books/War and Peace.txt", at(123456));
+        progress.set("/My Books/The Silent Meadow.txt", at(123456));
         progress.save(&mut storage).expect("save");
         let loaded = Progress::load(&mut storage);
         assert_eq!(
-            loaded.position_for("/My Books/War and Peace.txt"),
+            loaded.position_for("/My Books/The Silent Meadow.txt"),
             Some(at(123456))
         );
     }

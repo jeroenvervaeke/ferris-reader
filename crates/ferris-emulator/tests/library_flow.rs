@@ -324,17 +324,17 @@ fn dir_storage_browses_and_persists_on_the_host_filesystem() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-e2e");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("Novels")).expect("seed dirs");
-    std::fs::write(root.join("Novels/war-and-peace.epub"), b"content").expect("seed book");
+    std::fs::write(root.join("Novels/the-silent-meadow.epub"), b"content").expect("seed book");
 
     let mut emu =
         Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root.clone())));
     emu.finish_boot();
     emu.press(Button::Confirm); // Library
     emu.press(Button::Confirm); // [Novels]
-    emu.press(Button::Confirm); // war-and-peace.epub -> reader
+    emu.press(Button::Confirm); // the-silent-meadow.epub -> reader
     assert_eq!(emu.activity(), "reader");
     let recents = std::fs::read_to_string(root.join("ferris/recent.txt")).expect("recents file");
-    assert_eq!(recents, "/Novels/war-and-peace.epub\n");
+    assert_eq!(recents, "/Novels/the-silent-meadow.epub\n");
 
     // A settings change persists into the same mounted directory.
     emu.press(Button::Back); // reader -> /Novels
