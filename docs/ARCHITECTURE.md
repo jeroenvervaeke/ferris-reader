@@ -197,10 +197,21 @@ scope, not a checklist to replicate one-to-one.
    styling enriches the IR + paginator, not the activity. A book position is a
    resumable `(block, within)` cursor persisted in `progress.txt`.
 
-   EPUB support is still text-only — no images, styling, tables, or navigation;
-   [`epub-support.md`](epub-support.md) is the full supported/unsupported
-   feature matrix. Remaining: styled runs and images (which the IR is now shaped
-   for), markdown styling, and per-chapter page breaks.
+   **Inline styled runs** now render: the XHTML pass decodes emphasis
+   (`<b>`/`<strong>` → bold, `<i>`/`<em>` → italic, `<code>` → code) into the
+   IR's per-run `InlineStyle`, the block cache stores it (one run per span), and
+   the paginator carries the style boundaries over its page buffer so a wrapped
+   line splits into styled segments with no extra copy. On the current u8g2 face
+   set (regular + bold only) every emphasis draws **bold** — the one "stands out"
+   weight the panel has — while the true style survives in the cache for a later
+   italic face. The tag→structure and tag→style extractors live in separate
+   modules (`book::epub::xhtml::{structure, inline}`) so parsing text shape and
+   text styling stay apart. Emphasis via CSS classes (no semantic tag) is not
+   picked up — there is no stylesheet parser.
+
+   Still remaining for EPUB: images, tables, navigation/TOC, markdown styling,
+   and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
+   supported/unsupported feature matrix.
 6. ✅(BW) **E-ink driver** — UC8253 driver landed (OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a

@@ -129,27 +129,32 @@ tests and exercised on real hardware:
 
 ### EPUB support
 
-The reader decodes an EPUB once into reflowable text and pages it like a
-`.txt`, so the structural core every ebook shares works well and everything
-presentational is out of scope for now. Full matrix:
-[docs/epub-support.md](docs/epub-support.md).
+The reader decodes an EPUB once into a structured block cache — paragraphs,
+headings, rules, and styled inline runs — and pages it, so the structural core
+every ebook shares works well while the rest of presentation stays out of scope
+for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
 
 - **Supported** — OCF ZIP container (`DEFLATE`/`STORE`), `container.xml` → OPF,
-  spine reading order across all content documents, XHTML → text (paragraphs
-  and line breaks), character entities, and correct dropping of
+  spine reading order across all content documents, XHTML → structured blocks
+  (paragraphs, line breaks), **inline emphasis** (`<b>`/`<i>`/`<em>`/`<strong>`/
+  `<code>`) rendered as styled runs, character entities, and correct dropping of
   `<head>`/`<style>`/`<script>`. Plus reader behaviours: reflowable word-wrap,
   per-book resume, page-history back navigation, an instant-reopen decode
   cache, and a fallible decode that declines an over-large book instead of
   crashing.
-- **Degraded** — headings, lists, blockquotes/`<pre>`, and tables keep their
-  text but lose styling and structure (tables are flattened, not columnar).
-- **Not supported** — CSS and all styling, inline bold/italic, images (cover
-  and inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
-  internal links, OPF metadata (the on-screen title comes from the file name),
+- **Degraded** — headings render in a distinct bold face but at one size for all
+  levels; italic and `<code>` render as bold (the device face set has only
+  regular + bold, so italic falls back to bold — the true style is kept in the
+  cache for a future italic face); lists, blockquotes/`<pre>`, and tables keep
+  their text but lose structure (tables are flattened, not columnar). Emphasis
+  applied via a CSS class rather than a semantic tag is not detected.
+- **Not supported** — CSS and all stylesheet styling, images (cover and inline),
+  embedded fonts, MathML/SVG, columnar tables, TOC/navigation and internal
+  links, OPF metadata (the on-screen title comes from the file name),
   fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (cover then inline images, a navigable TOC, OPF metadata, inline
-emphasis), grayscale rendering, and IMU-driven auto-rotate are the next
+Richer EPUB (cover then inline images, a navigable TOC, OPF metadata, a true
+italic face), grayscale rendering, and IMU-driven auto-rotate are the next
 milestones — see the [roadmap](docs/ARCHITECTURE.md).
 
 ## License
