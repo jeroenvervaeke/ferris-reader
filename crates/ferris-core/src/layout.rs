@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 
 use crate::render::Element;
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{text_width, Align, Font, Weight};
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
 /// into. `x`/`y` are signed so an inset can legally reach past a parent edge
@@ -74,6 +74,15 @@ pub enum Widget<'a> {
         weight: Weight,
         align: Align,
         color: BinaryColor,
+    },
+    /// A single reading line of horizontally-flowed styled segments — inline
+    /// emphasis within body/heading text. Every segment shares the row's `font`
+    /// and baseline; each carries its own weight. Left-aligned, black ink,
+    /// measured at `font.line_advance()`. (Uniformly-plain lines use
+    /// [`Widget::Text`] instead — this is only for mixed or emphasised lines.)
+    Line {
+        font: Font,
+        segments: Vec<Segment<'a>>,
     },
     /// A full-width horizontal rule of the given thickness, at the top of its
     /// rect (the header underline).
@@ -118,6 +127,14 @@ pub enum Widget<'a> {
     },
 }
 
+/// One styled piece of a [`Widget::Line`]: a run of text and the weight it draws
+/// in. Borrowed (`Cow`) so a run copies no text — the same zero-copy the pager
+/// keeps end to end.
+pub struct Segment<'a> {
+    pub text: Cow<'a, str>,
+    pub weight: Weight,
+}
+
 impl<'a> Widget<'a> {
     /// Desired height, in pixels, to render this widget at content width
     /// `width`. Overlays ([`Widget::Highlight`], [`Widget::Absolute`]) report 0:
@@ -126,6 +143,7 @@ impl<'a> Widget<'a> {
     pub fn measure(&self, width: u32) -> u32 {
         match self {
             Widget::Text { font, .. } => font.line_advance(),
+            Widget::Line { font, .. } => font.line_advance(),
             Widget::Rule { weight } => *weight,
             Widget::Image { w, h, .. } => scaled_image_height(*w, *h, width),
             Widget::Spacer { height } => *height,
@@ -169,6 +187,24 @@ impl<'a> Widget<'a> {
                 y: anchor_y(rect, *font),
                 color: *color,
             }),
+            Widget::Line { font, segments } => {
+                // Flow segments left-to-right from the rect's left edge, advancing
+                // x by each measured width so styling can change mid-line.
+                let y = anchor_y(rect, *font);
+                let mut x = rect.x;
+                for segment in segments {
+                    out.push(Element::Text {
+                        text: segment.text.clone(),
+                        font: *font,
+                        weight: segment.weight,
+                        align: Align::Left,
+                        x,
+                        y,
+                        color: BinaryColor::On,
+                    });
+                    x += text_width(*font, segment.weight, &segment.text) as i32;
+                }
+            }
             Widget::Rule { weight } => out.push(Element::Fill {
                 x: rect.x,
                 y: rect.y,
@@ -481,6 +517,47 @@ mod tests {
         w.layout(Rect::new(0, 0, 10, 10), &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(w.measure(10), 0);
+    }
+
+    #[test]
+    fn line_flows_styled_segments_left_to_right() {
+        let w = Widget::Line {
+            font: Font::Body,
+            segments: vec![
+                Segment {
+                    text: Cow::Borrowed("plain "),
+                    weight: Weight::Regular,
+                },
+                Segment {
+                    text: Cow::Borrowed("bold"),
+                    weight: Weight::Bold,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        w.layout(Rect::new(10, 0, 400, Font::Body.line_advance()), &mut out);
+        match out.as_slice() {
+            [Element::Text {
+                x: x0,
+                weight: w0,
+                align: a0,
+                ..
+            }, Element::Text {
+                x: x1, weight: w1, ..
+            }] => {
+                // First segment sits at the left edge in its weight; the second is
+                // advanced by exactly the first's measured width, in bold.
+                assert_eq!((*x0, *w0, *a0), (10, Weight::Regular, Align::Left));
+                assert_eq!(*w1, Weight::Bold);
+                assert_eq!(
+                    *x1,
+                    10 + text_width(Font::Body, Weight::Regular, "plain ") as i32
+                );
+            }
+            other => panic!("expected two Text elements, got {other:?}"),
+        }
+        // The row claims exactly one line of its font's height.
+        assert_eq!(w.measure(400), Font::Body.line_advance());
     }
 
     #[test]

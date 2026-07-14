@@ -140,6 +140,13 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             w,
             "Text h={h} {font:?} {weight:?} {align:?} {color:?} {text:?}"
         ),
+        Widget::Line { font, segments } => {
+            write!(w, "Line h={h} {font:?} segments={}", segments.len())?;
+            for segment in segments {
+                write!(w, " {:?}:{:?}", segment.weight, segment.text)?;
+            }
+            writeln!(w)
+        }
         Widget::Rule { weight } => writeln!(w, "Rule h={h} weight={weight}"),
         Widget::Image { id, w: iw, h: ih } => writeln!(w, "Image h={h} id={id} src={iw}x{ih}"),
         Widget::Spacer { height } => writeln!(w, "Spacer h={height}"),

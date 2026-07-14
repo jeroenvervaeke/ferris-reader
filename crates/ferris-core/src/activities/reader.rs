@@ -21,11 +21,11 @@ use crate::book::{Builder, Prepared};
 use crate::doc::paginate::{PageItem, Pager};
 use crate::doc::structured::SectionedDocument;
 use crate::doc::text::TextDocument;
-use crate::doc::Document;
-use crate::layout::{MainAlign, Widget};
+use crate::doc::{Document, InlineStyle};
+use crate::layout::{MainAlign, Segment, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
-use crate::typography::{Align, Font};
+use crate::typography::{Align, Font, Weight};
 use crate::ui::{widgets, METRICS};
 
 /// Height of the title strip (the centered book name plus the gap under it),
@@ -221,7 +221,7 @@ impl Activity for ReaderActivity {
                     });
                 }
                 Some(PageItem::Line { text, font }) => {
-                    children.push(widgets::text(Cow::Borrowed(text), font, Align::Left));
+                    children.push(reading_line(pager, i, text, font));
                 }
                 Some(PageItem::Image(image)) => children.push(Widget::Image {
                     id: image.id,
@@ -297,6 +297,37 @@ impl Activity for ReaderActivity {
             repaint,
             more: self.build.is_some(),
         }
+    }
+}
+
+/// Build the widget for one display line, borrowing the pager's page buffer.
+/// A wholly-plain line (the common case) stays a single [`Widget::Text`] with no
+/// per-segment allocation; a line carrying inline emphasis becomes a
+/// [`Widget::Line`] of styled segments.
+fn reading_line<'a>(pager: &'a Pager, index: usize, text: &'a str, font: Font) -> Widget<'a> {
+    let spans = pager.line_spans(index);
+    if spans.iter().all(|span| span.style == InlineStyle::PLAIN) {
+        return widgets::text(Cow::Borrowed(text), font, Align::Left);
+    }
+    let segments = spans
+        .iter()
+        .map(|span| Segment {
+            text: Cow::Borrowed(span.text),
+            weight: emphasis_weight(span.style),
+        })
+        .collect();
+    Widget::Line { font, segments }
+}
+
+/// Map an inline style to the weight the panel can draw. The u8g2 face set has
+/// only regular and bold, so every kind of emphasis (bold *and* italic) renders
+/// as bold — the one "this stands out" weight available; `code` and plain text
+/// stay regular. The true style survives in the cache for a future italic face.
+fn emphasis_weight(style: InlineStyle) -> Weight {
+    if style.has(InlineStyle::BOLD) || style.has(InlineStyle::ITALIC) {
+        Weight::Bold
+    } else {
+        Weight::Regular
     }
 }
 
@@ -410,6 +441,20 @@ mod tests {
         assert_eq!(display_name("/Books/War and Peace.txt"), "War and Peace");
         assert_eq!(display_name("/notes"), "notes");
         assert_eq!(display_name("plain.md"), "plain");
+    }
+
+    #[test]
+    fn emphasis_maps_bold_and_italic_to_bold_and_leaves_the_rest_regular() {
+        // The panel has only a bold face, so both bold and italic become bold;
+        // code and plain text stay regular.
+        assert_eq!(emphasis_weight(InlineStyle::BOLD), Weight::Bold);
+        assert_eq!(emphasis_weight(InlineStyle::ITALIC), Weight::Bold);
+        assert_eq!(
+            emphasis_weight(InlineStyle::BOLD.with(InlineStyle::ITALIC)),
+            Weight::Bold
+        );
+        assert_eq!(emphasis_weight(InlineStyle::CODE), Weight::Regular);
+        assert_eq!(emphasis_weight(InlineStyle::PLAIN), Weight::Regular);
     }
 
     #[test]

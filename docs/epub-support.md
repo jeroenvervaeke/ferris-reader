@@ -2,11 +2,12 @@
 
 What ferris-reader's EPUB reader does and does not do today, measured against the
 EPUB specification. The reader's model is deliberately narrow: **decode an EPUB
-once into plain text and page it like a `.txt`** (see
-[`ARCHITECTURE.md`](ARCHITECTURE.md) → Reader engine, and the `ferris-core::book`
-module). That makes the structural plumbing (container → package → spine → XHTML)
-work well and leaves everything presentational (CSS, images, fonts, layout) out
-of scope for now.
+once into a structured block cache — paragraphs, headings, rules, and styled
+inline runs — and page it** (see [`ARCHITECTURE.md`](ARCHITECTURE.md) → Reader
+engine, and the `ferris-core::book` module). That makes the structural plumbing
+(container → package → spine → XHTML) work well and keeps the little structure
+the reader renders — block kinds plus bold/italic emphasis — while leaving the
+rest of presentation (CSS, images, fonts, layout) out of scope for now.
 
 EPUB layers, for reference: an EPUB is a ZIP **OCF container** holding a **package
 document (OPF)** — metadata, a manifest of resources, and a spine (reading order)
@@ -53,10 +54,10 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| XHTML → plain text extraction | ✅ | Streaming stripper (`book/epub/xhtml.rs`). |
+| XHTML → structured blocks | ✅ | Streaming pass into paragraph / heading / rule blocks with styled inline runs (`book/epub/xhtml/`: a lexer plus separate block-structure and inline-style extractors). |
 | Reading order across all spine documents | ✅ | |
 | Paragraphs, line breaks (`<p>`, `<br>`, `<div>`) | ✅ | Rendered as paragraph / line breaks. |
-| Headings (`<h1>`–`<h6>`) | ◐ | Kept as text on their own line; **no** larger/bold heading styling. |
+| Headings (`<h1>`–`<h6>`) | ◐ | Rendered on their own line in a larger **bold heading face**, distinct from body text. All levels `h1`–`h6` share one size — the heading *level* is not yet distinguished. |
 | Lists (`<ul>`/`<ol>`/`<li>`) | ◐ | Each item on its own line; **no** bullets or numbers. |
 | Blockquotes, `<pre>` | ◐ | Kept as text; no indentation / monospacing. |
 | Tables (`<table>`/`<tr>`/`<td>`) | ◐ | **Flattened.** Rows break to new lines, but cells are inline and run together — columns and alignment are lost. |
@@ -70,8 +71,8 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| CSS (any: fonts, sizes, colors, margins, layout) | ❌ | All CSS is dropped. Everything renders in one body font. |
-| Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`) | ❌ | Stripped — bold/italic are not distinguished. |
+| CSS (any: fonts, sizes, colors, margins, layout) | ❌ | All CSS is dropped. What styling there is comes from the semantic tags themselves (heading face, bold/italic emphasis), never from a stylesheet. |
+| Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`/`<code>`) | ◐ | Decoded into styled runs and rendered. The u8g2 face set has only regular + bold, so bold *and* italic both draw **bold** (the true style is kept in the cache for a future italic face); `code` stays regular. Emphasis applied via **CSS class instead of a semantic tag** is not detected — there is no stylesheet parser. |
 | Embedded fonts (`@font-face`, WOFF/OTF) | ❌ | Not used. |
 | Text alignment / indentation / drop caps | ❌ | Left-aligned body text only. |
 | Right-to-left, bidirectional, vertical writing, page-progression-direction | ❌ | Rendered left-to-right. |
@@ -97,7 +98,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Reflowable word-wrap pagination | ✅ | One screen per page, wrapped to the device width. |
 | Reading position persistence + resume | ✅ | Per book, in `/ferris/progress.txt`. |
 | Back-navigation (page history) | ✅ | |
-| Decoded-text cache (instant re-open) | ✅ | `/ferris/cache/<hash>.txt`; the expensive decode runs once. |
+| Decoded block cache (instant re-open) | ✅ | One `.fbk` file per spine section under `/ferris/cache/<hash>/` (plus a `.don` marker); the expensive decode runs once, incrementally and resumably. Stamped with a format version, so a format change rebuilds the cache. |
 | Fallible decode (declines a too-large book instead of crashing) | ✅ | Shows "Book too large to open". |
 | Chapters start on a new page | ❌ | Spine sections are separated by a blank line only. |
 
@@ -105,17 +106,19 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 Structurally the reader handles the **common EPUB 2 / EPUB 3 core** that virtually
 every ebook shares — OCF ZIP → `container.xml` → OPF spine → XHTML reading order —
-and extracts clean, reflowable, resumable **text**. It does **not** do
-presentation or rich media: no CSS/fonts/styling, no images (cover or inline), no
-tables (beyond flattening), no MathML, no SVG, no navigation/TOC, no fixed layout,
-no audio/scripting, and no DRM. For a prose novel that is close to complete; for
-an illustrated, tabular, or mathematical title (or a fixed-layout one) a lot of
-content is currently missing.
+and extracts clean, reflowable, resumable **text** with inline emphasis (bold,
+via styled runs; see the styling table). It does **not** do the rest of
+presentation or rich media: no CSS beyond semantic emphasis tags, no custom
+fonts, no images (cover or inline), no tables (beyond flattening), no MathML, no
+SVG, no navigation/TOC, no fixed layout, no audio/scripting, and no DRM. For a
+prose novel that is close to complete; for an illustrated, tabular, or
+mathematical title (or a fixed-layout one) a lot of content is currently missing.
 
 Likely next steps, roughly in value order: cover image, then inline images
 (needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache), a
 navigable table of contents from the nav/NCX document, OPF metadata for the
-title/author, table column layout, and inline bold/italic.
+title/author, table column layout, and a true italic face (emphasis currently
+renders as bold).
 
 ### Sources
 

@@ -9,7 +9,9 @@
 
 use std::path::PathBuf;
 
+use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
+use ferris_core::typography::Weight;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::Button;
 
@@ -681,4 +683,53 @@ fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
         store.file(PROGRESS_PATH).is_none(),
         "markdown must not write a saved position"
     );
+}
+
+#[test]
+fn epub_inline_emphasis_renders_as_bold_runs() {
+    // An `<b>` (and `<em>`) run must reach the panel as bold text, while the
+    // words around it stay regular — the whole point of the styled-run pipeline,
+    // observed on the real scene the reader draws.
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[(
+            "Ch1",
+            "<p>normal <b>emphatic</b> and <em>slanted</em> done</p>",
+        )]),
+    );
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+
+    let scene = emu.scene();
+    let bold: Vec<String> = scene
+        .iter()
+        .filter_map(|e| match e {
+            Element::Text {
+                text,
+                weight: Weight::Bold,
+                ..
+            } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    // Both the `<b>` and the `<em>` run render bold (the only emphasis weight the
+    // panel's face set has); neither carries its surrounding plain words.
+    assert!(
+        bold.iter().any(|t| t == "emphatic"),
+        "the <b> run is bold on its own: {bold:?}"
+    );
+    assert!(
+        bold.iter().any(|t| t == "slanted"),
+        "the <em> run degrades to bold: {bold:?}"
+    );
+    // A regular word from the same line is drawn at regular weight.
+    assert!(
+        scene.iter().any(|e| matches!(
+            e,
+            Element::Text { text, weight: Weight::Regular, .. } if text.contains("normal")
+        )),
+        "surrounding text stays regular weight"
+    );
+    snapshot(&emu, "x4-reader-epub-inline-emphasis");
 }
