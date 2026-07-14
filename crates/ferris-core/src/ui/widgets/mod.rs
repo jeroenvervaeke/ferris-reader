@@ -16,6 +16,7 @@ mod clock;
 mod frame;
 mod list_row;
 mod sheet;
+mod side_buttons;
 mod sleep_badge;
 mod text;
 
@@ -24,6 +25,7 @@ pub use clock::clock_indicator;
 pub use frame::{centered_screen, header, margin, screen};
 pub use list_row::list_row;
 pub use sheet::sheet;
+pub use side_buttons::{side_button_center_y, side_buttons};
 pub use sleep_badge::sleep_badge;
 pub use text::{colored, footer_hint, note, path_footer, text};
 

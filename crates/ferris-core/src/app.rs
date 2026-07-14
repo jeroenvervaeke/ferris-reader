@@ -432,6 +432,12 @@ impl App {
             crate::ui::widgets::sleep_badge(&mut elements, dimensions);
         } else {
             self.append_button_sheet(&mut elements, dimensions);
+            // Side-button tabs are app chrome like the sheet: the activity
+            // declares labels, the app places them at the fixed edge position.
+            let sides = self.top().side_buttons();
+            if sides != crate::activity::SideButtons::NONE {
+                crate::ui::widgets::side_buttons(&mut elements, sides, dimensions);
+            }
         }
         // Clock (top-left) and battery (top-right) indicators are app chrome in
         // the top margin, like the sheet at the bottom — both gated on the same

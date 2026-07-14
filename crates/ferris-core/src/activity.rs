@@ -182,6 +182,24 @@ impl ButtonLabels {
     };
 }
 
+/// Labels for the on-screen side-button tabs — the `-`/`+` affordances the app
+/// draws flush against the left and right screen edges, level with the physical
+/// side (Up/Down) buttons. A screen opts in by returning non-`None` sides from
+/// [`Activity::side_buttons`]; each side is independently optional, and the text
+/// is whatever the screen wants. All-`None` (the default) draws nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SideButtons {
+    pub left: Option<&'static str>,
+    pub right: Option<&'static str>,
+}
+
+impl SideButtons {
+    pub const NONE: SideButtons = SideButtons {
+        left: None,
+        right: None,
+    };
+}
+
 /// One screen of UI.
 pub trait Activity {
     /// Stable name, used by tests and debug overlays.
@@ -203,6 +221,13 @@ pub trait Activity {
     /// Button-sheet labels for this screen, by logical role.
     fn button_labels(&self) -> ButtonLabels {
         ButtonLabels::NONE
+    }
+
+    /// Side-button tab labels for this screen (the `-`/`+` edge affordances).
+    /// Default: none — the app draws side buttons only for screens that opt in
+    /// (the clock setter).
+    fn side_buttons(&self) -> SideButtons {
+        SideButtons::NONE
     }
 
     /// True for screens that must see *raw physical* buttons (the remap

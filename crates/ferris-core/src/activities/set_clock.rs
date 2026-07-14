@@ -20,11 +20,11 @@ use alloc::borrow::Cow;
 use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::{Button, Clock, InputEvent};
 
-use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons};
 use crate::layout::Widget;
 use crate::render::{Dimensions, Element, RenderCtx, RoundedCorners};
 use crate::typography::{Align, Font, Weight};
-use crate::ui::METRICS;
+use crate::ui::{widgets, METRICS};
 
 /// Which field the Up/Down buttons currently adjust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +140,15 @@ impl Activity for SetClockActivity {
             right: Some(right),
         }
     }
+
+    /// The `-`/`+` step buttons on the screen edges (drawn by the app). `-` on
+    /// the left, `+` on the right.
+    fn side_buttons(&self) -> SideButtons {
+        SideButtons {
+            left: Some("-"),
+            right: Some("+"),
+        }
+    }
 }
 
 impl SetClockActivity {
@@ -176,13 +185,9 @@ impl SetClockActivity {
             METRICS.header_rule_weight,
         ));
 
-        // The `-`/`+` buttons hang one bottom-button height below the title rule
-        // (plus a 2px nudge to line up with the physical side buttons); the time
-        // sits centered between them, so the whole cluster shares this vertical
-        // center (button top + half the button length).
-        let button_gap = METRICS.sheet_height as i32; // = the bottom buttons' height
-        let button_top = rule_y + button_gap + 4;
-        let cy = button_top + SIDE_BTN_LEN / 2;
+        // Center the time on the app-drawn side buttons (declared via
+        // `side_buttons`), so the digits sit between the `-`/`+` tabs.
+        let cy = widgets::side_button_center_y();
 
         // HH : MM centered horizontally; the active field is filled.
         let group_w = DIGIT_W + GAP + COLON_W + GAP + DIGIT_W;
@@ -218,63 +223,8 @@ impl SetClockActivity {
             Font::Title,
         );
 
-        // `-` / `+` hugging the side edges, their rounded caps facing inward —
-        // the bottom-sheet tab rotated onto the sides. `-` on the left, `+` on
-        // the right; `+` steps up, `-` steps down (see `on_event`).
-        side_button(&mut out, w, cy, Side::Left, "-");
-        side_button(&mut out, w, cy, Side::Right, "+");
-
         out
     }
-}
-
-/// Which edge a [`side_button`] hugs.
-#[derive(Clone, Copy)]
-enum Side {
-    Left,
-    Right,
-}
-
-/// Vertical length of the `-`/`+` side buttons (shared so the layout can center
-/// the time on them). Sized to match the physical side buttons.
-const SIDE_BTN_LEN: i32 = 152;
-
-/// A vertical `-`/`+` step button flush against a side edge, its rounded cap
-/// facing inward (the bottom-sheet tab rotated 90°). The flat outer side is
-/// drawn one pixel past the screen edge so no line shows there, matching how the
-/// sheet tabs rise from the bottom. `cy` is its vertical center.
-fn side_button(
-    out: &mut alloc::vec::Vec<Element<'static>>,
-    screen_w: i32,
-    cy: i32,
-    side: Side,
-    label: &str,
-) {
-    const DEPTH: i32 = 44; // how far it protrudes from the edge
-    let y = cy - SIDE_BTN_LEN / 2;
-    let (x, corners, symbol_cx) = match side {
-        // Flush left: extend 1px off the left edge, round the right (inner) side.
-        Side::Left => (-1, RoundedCorners::Right, DEPTH / 2),
-        // Flush right: extend 1px off the right edge, round the left (inner) side.
-        Side::Right => (screen_w - DEPTH, RoundedCorners::Left, screen_w - DEPTH / 2),
-    };
-    out.push(Element::TabOutline {
-        x,
-        y,
-        w: (DEPTH + 1) as u32,
-        h: SIDE_BTN_LEN as u32,
-        radius: METRICS.corner_radius,
-        corners,
-    });
-    out.push(text(
-        Cow::Owned(label.into()),
-        Font::Body,
-        Weight::Bold,
-        Align::Center,
-        symbol_cx,
-        cy,
-        true,
-    ));
 }
 
 /// One boxed value: filled black with white text when `active`, else a thin

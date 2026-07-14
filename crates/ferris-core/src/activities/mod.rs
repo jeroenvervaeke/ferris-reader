@@ -135,6 +135,10 @@ impl ActivityState {
         self.as_dyn().button_labels()
     }
 
+    pub fn side_buttons(&self) -> crate::activity::SideButtons {
+        self.as_dyn().side_buttons()
+    }
+
     pub fn uses_physical_buttons(&self) -> bool {
         self.as_dyn().uses_physical_buttons()
     }

@@ -37,6 +37,13 @@ pub struct Metrics {
     pub sheet_stub_height: u32,
     /// Sheet tab width.
     pub sheet_tab_width: u32,
+    /// Top edge of the side-button tabs (the `-`/`+` step buttons on the screen
+    /// edges). Tuned on hardware to line up with the physical side buttons.
+    pub side_button_top: u32,
+    /// Vertical length of a side-button tab.
+    pub side_button_len: u32,
+    /// How far a side-button tab protrudes from the screen edge.
+    pub side_button_depth: u32,
 }
 
 pub const METRICS: Metrics = Metrics {
@@ -49,4 +56,7 @@ pub const METRICS: Metrics = Metrics {
     sheet_height: 40,
     sheet_stub_height: 15,
     sheet_tab_width: 80,
+    side_button_top: 112,
+    side_button_len: 152,
+    side_button_depth: 44,
 };
