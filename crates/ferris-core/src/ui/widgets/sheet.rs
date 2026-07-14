@@ -61,7 +61,7 @@ pub fn sheet<'a>(
 }
 
 /// Sheet tab x positions in portrait, in physical front-button order
-/// (Back, Confirm, Left, Right) — Lyra's per-device tables.
+/// (Back, Confirm, Left, Right) — per-device tables.
 fn sheet_tab_positions(model: DeviceModel) -> [i32; 4] {
     match model {
         DeviceModel::X3 => [65, 157, 291, 383],

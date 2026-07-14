@@ -1,6 +1,6 @@
 //! Settings screen: the closed list of user-configurable options.
 //!
-//! CrossPoint-style compact list: one line per setting, name left, current
+//! Compact list: one line per setting, name left, current
 //! value right, thin rounded highlight on the selected row. Up/Down (and
 //! Left/Right) move the selection; Confirm acts on the row — opening the
 //! remap wizard for "Front buttons", cycling the value in place for plain

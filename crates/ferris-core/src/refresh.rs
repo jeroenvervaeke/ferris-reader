@@ -12,8 +12,8 @@ use ferris_hal::RefreshMode;
 /// Two rules:
 /// - Stronger pending refreshes are never downgraded: Full > Half > Fast.
 /// - Fast differential updates accumulate ghosting, so the Nth consecutive
-///   *presented, counting* Fast is escalated to a Full flash (the C++ firmware's
-///   `REFRESH_FREQUENCY` setting). Counted on presented frames, not requests,
+///   *presented, counting* Fast is escalated to a Full flash (the
+///   refresh-frequency setting). Counted on presented frames, not requests,
 ///   so coalesced requests don't inflate the streak.
 ///
 /// Not every Fast counts. A repaint is either *counting* ([`request`](Self::request))

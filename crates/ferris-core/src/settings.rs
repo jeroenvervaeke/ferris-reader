@@ -1,7 +1,7 @@
 //! User settings: the schema, the physical→logical button remap, and the
 //! persistence encoding.
 //!
-//! Mirrors the role of the C++ `CrossPointSettings` but only carries what
+//! Holds only what
 //! the current feature set can act on — new fields arrive with the features
 //! that consume them (a stored setting nothing reads is dead weight and a
 //! forward-compat hazard). Persistence is a small self-validating blob:
@@ -64,8 +64,7 @@ impl FrontButtonMap {
     }
 
     /// Map a *physical* button to its *logical* role. Side buttons and
-    /// Power are never remapped (same rule as the C++ `MappedInputManager`:
-    /// only the four front buttons are configurable).
+    /// Power are never remapped: only the four front buttons are configurable.
     #[must_use]
     pub fn map(self, physical: Button) -> Button {
         match physical {
@@ -92,8 +91,7 @@ impl FrontButtonMap {
 }
 
 /// How many consecutive fast (differential) updates may run before the app
-/// forces a ghost-clearing scrub. Same option values as the C++ firmware's
-/// `REFRESH_FREQUENCY` (`CrossPointSettings.h`); default every 15, as there.
+/// forces a ghost-clearing scrub. Default every 15 updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum RefreshFrequency {
@@ -200,9 +198,8 @@ fn role_from_byte(byte: u8) -> Option<Button> {
     FRONT_POSITIONS.get(byte as usize).copied()
 }
 
-/// The four preset layouts v1 could store, as roles-in-physical-order
-/// (semantics from the C++ legacy-layout migration in
-/// `CrossPointSettings.cpp`). Kept only to migrate v1 blobs.
+/// The four preset layouts v1 could store, as roles-in-physical-order.
+/// Kept only to migrate v1 blobs.
 fn v1_preset_roles(preset: u8) -> Option<[Button; 4]> {
     use Button::{Back, Confirm, Left, Right};
     match preset {
@@ -463,7 +460,7 @@ mod tests {
     #[test]
     fn map_matches_cpp_migration_table() {
         use Button::{Back, Confirm, Left, Right, Up};
-        // CrossPointSettings.cpp LEFT_RIGHT_BACK_CONFIRM migration:
+        // LEFT_RIGHT_BACK_CONFIRM legacy layout migration:
         // logical Left <- physical BACK, logical Right <- physical CONFIRM,
         // logical Back <- physical LEFT, logical Confirm <- physical RIGHT.
         let map = swapped();

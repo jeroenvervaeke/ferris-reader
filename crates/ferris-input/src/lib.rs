@@ -19,10 +19,9 @@
 //!   that is the price of distinguishing the two gestures at all, and it is
 //!   well under any e-ink refresh.
 //!
-//! The C++ firmware instead polls `getHeldTime()` with per-feature
-//! thresholds (400/700/1000ms in `ReaderUtils.h`); in ferris's event model
-//! the driver classifies the gesture once and activities consume semantic
-//! `Press`/`LongPress` events.
+//! Rather than polling a held-time with per-feature thresholds, ferris's
+//! event model classifies the gesture once in the driver, and activities
+//! consume semantic `Press`/`LongPress` events.
 
 #![no_std]
 

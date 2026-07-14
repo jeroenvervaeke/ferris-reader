@@ -1,8 +1,8 @@
 //! Recently opened books: a bounded most-recent-first list of book paths,
 //! persisted on storage.
 //!
-//! Mirrors CrossPoint's `RecentBooksStore` (max 10, move-to-front, prune
-//! entries whose file vanished) but carries only paths: title/author/cover
+//! A bounded most-recent-first store (max 10, move-to-front, prune entries
+//! whose file vanished); carries only paths: title/author/cover
 //! metadata arrives with the reader engine that can extract it, and the
 //! display name until then is the file name. Persisted as plain text —
 //! one path per line — because paths are the whole payload and a torn
@@ -15,7 +15,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::state_paths::{FERRIS_DIR, RECENT_PATH};
 
-/// List bound, same as CrossPoint's `MAX_RECENT_BOOKS`.
+/// List bound: how many recent books are remembered.
 pub const MAX_RECENT_BOOKS: usize = 10;
 
 /// Read cap for the recents file: 10 paths comfortably fit; anything

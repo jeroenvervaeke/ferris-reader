@@ -391,7 +391,7 @@ fn about_screen_differs_between_x3_and_x4() {
 
 #[test]
 fn display_busy_time_uses_profile_timings() {
-    // X3 full syncs cost ~770ms (HalDisplay.h in the C++ firmware); the
+    // X3 full syncs cost ~770ms (measured on hardware); the
     // home transition is now a Fast differential (250ms in the profile).
     let mut emu = Emulator::new(DeviceProfile::x3());
     assert_eq!(emu.display_busy_ms(), 770, "boot splash = one full refresh");

@@ -31,8 +31,7 @@ pub fn footer_hint(message: &str) -> Widget<'static> {
 }
 
 /// A file path as centered small print, left-truncated with `...` so the deepest
-/// path segment stays visible (CrossPoint's ellipsized path line). `content_w`
-/// is the width it lays out into.
+/// path segment stays visible. `content_w` is the width it lays out into.
 #[must_use]
 pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
     let mut line = String::from(path);

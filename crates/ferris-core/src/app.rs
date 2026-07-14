@@ -25,8 +25,8 @@ use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
 use crate::ui::METRICS;
 
-/// Deepest legal activity nesting (root + overlays). The C++ firmware's
-/// deepest real flow is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
+/// Deepest legal activity nesting (root + overlays). The deepest real flow
+/// is ~4 (home -> reader -> menu -> sub-dialog); 8 leaves
 /// headroom and turns a runaway push loop into a visible dropped navigation
 /// instead of memory growth.
 pub const MAX_STACK_DEPTH: usize = 8;
@@ -292,9 +292,8 @@ impl App {
             return;
         }
         // Physical→logical front-button remap, applied once here so every
-        // activity only ever sees logical roles (the C++ firmware does the
-        // same translation centrally in `MappedInputManager`) — except for
-        // screens that opt into raw physical input (the remap wizard must
+        // activity only ever sees logical roles — except for screens that
+        // opt into raw physical input (the remap wizard must
         // never be steered by the mapping it is editing).
         let event = match event {
             Event::Input(input) if !self.top().uses_physical_buttons() => {

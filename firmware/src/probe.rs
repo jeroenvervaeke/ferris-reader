@@ -1,9 +1,8 @@
 //! X3 peripheral probe + battery readout over I2C.
 //!
-//! Direct port of the X3 fingerprint logic in
-//! `crosspoint-reader/lib/hal/HalGPIO.cpp` (`X3GPIO` namespace): each chip is
-//! identified not just by ACKing its address but by a signature check on a
-//! real register read, so a floating bus can't produce false positives.
+//! X3 fingerprint logic: each chip is identified not just by ACKing its
+//! address but by a signature check on a real register read, so a floating
+//! bus can't produce false positives.
 
 use esp_hal::i2c::master::I2c;
 use esp_hal::Blocking;

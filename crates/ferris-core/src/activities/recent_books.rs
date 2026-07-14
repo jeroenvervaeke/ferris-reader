@@ -1,8 +1,7 @@
 //! Recent Books screen: the persisted most-recent-first list as rows.
 //!
-//! Mirrors CrossPoint's `RecentBooksActivity`: the list is pruned (files
-//! that vanished drop out) and re-saved on entry; long-press Confirm
-//! removes the selected entry. Confirm re-records the selection as most
+//! The persisted list is pruned (files that vanished drop out) and re-saved
+//! on entry; long-press Confirm removes the selected entry. Confirm re-records the selection as most
 //! recent and opens it in the reader. Rows show the file name without
 //! extension; the selected entry's full path runs along the footer.
 
@@ -24,8 +23,8 @@ pub struct RecentBooksActivity {
 }
 
 impl RecentBooksActivity {
-    /// Load the persisted list, prune-and-save (CrossPoint prunes on
-    /// entry so stale rows never render).
+    /// Load the persisted list, prune-and-save (pruning on entry so stale
+    /// rows never render).
     pub fn new(storage: &mut dyn Storage) -> Self {
         let recents = RecentBooks::load(storage);
         // Pruning may have shrunk the list; persisting here keeps the file
@@ -62,8 +61,7 @@ impl RecentBooksActivity {
         Outcome::Push(ActivityKind::Reader { path })
     }
 
-    /// Long-press Confirm: remove the selected entry (CrossPoint's
-    /// remove-from-list action).
+    /// Long-press Confirm: remove the selected entry from the list.
     fn remove_selected(&mut self, storage: &mut dyn Storage) -> Outcome {
         if self.recents.paths().is_empty() {
             return Outcome::Stay(RenderRequest::None);

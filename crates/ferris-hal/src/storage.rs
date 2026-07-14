@@ -31,11 +31,11 @@ pub struct DirEntry<'a> {
 ///
 /// Paths are absolute, `/`-separated, rooted at the medium ("/" is the SD
 /// root); no trailing slashes. This is where books live and where all
-/// ferris state files (settings, recent books — the `.ferris/` layout,
-/// mirroring CrossPoint's `.crosspoint/`) are kept, so user data survives
-/// reflashing the firmware and travels with the card.
+/// ferris state files (settings, recent books — the `/ferris` layout) are
+/// kept, so user data survives reflashing the firmware and travels with the
+/// card.
 ///
-/// Sync on purpose, like the C++ firmware's FatFS calls: individual
+/// Sync on purpose: individual
 /// operations are milliseconds-scale, and the input task keeps queueing
 /// events while the app loop blocks. [`read_at`](Storage::read_at) is the
 /// streaming (seek-and-read) primitive the reader engine pages books through.

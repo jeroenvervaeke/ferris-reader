@@ -85,8 +85,8 @@ impl PanelGeometry {
 
 /// Peripheral capabilities that differ between device models.
 ///
-/// Derived from the C++ device fingerprint probe
-/// (`crosspoint-reader/lib/hal/HalGPIO.cpp`, X3 probe scores bq/rtc/imu).
+/// Determined by the X3 device fingerprint probe, which scores the BQ27220
+/// fuel gauge, DS3231 RTC, and QMI8658 IMU on the I2C bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCapabilities {
     /// Accelerometer present (X3 tilt page-turn).

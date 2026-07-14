@@ -1,9 +1,8 @@
 //! The activity model: one screen = one activity, arranged in a stack.
 //!
-//! Same lifecycle idea as the C++ firmware (`src/activities/`, onEnter /
-//! loop / onExit) but as a pure state machine: activities receive [`Event`]s
-//! and answer with an [`Outcome`]. No activity ever touches hardware or
-//! time directly.
+//! A classic enter / update / exit lifecycle, but as a pure state machine:
+//! activities receive [`Event`]s and answer with an [`Outcome`]. No activity
+//! ever touches hardware or time directly.
 
 use alloc::string::String;
 
@@ -74,8 +73,7 @@ impl From<InputEvent> for Event {
 pub enum ActivityKind {
     Boot,
     Home,
-    /// The file browser over the storage medium (the C++
-    /// `FileBrowserActivity`).
+    /// The file browser over the storage medium.
     Library,
     /// The recently-opened-books list.
     RecentBooks,
@@ -156,8 +154,8 @@ pub enum RenderRequest {
     Full,
 }
 
-/// Labels for the bottom button-sheet, per *logical role* (the C++
-/// `MappedInputManager::mapLabels` idea). The app places each label on the
+/// Labels for the bottom button-sheet, per *logical role*. The app places
+/// each label on the
 /// physical button currently holding that role, so the sheet always tells
 /// the truth under any remap. `None` renders as a short unlabeled stub tab;
 /// all-`None` (the boot splash) draws no sheet at all.

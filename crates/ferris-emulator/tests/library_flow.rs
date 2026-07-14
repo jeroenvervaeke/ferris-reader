@@ -84,7 +84,7 @@ fn browser_lists_dirs_first_then_files_case_insensitively() {
     assert_eq!(recents_in(&store), ["/Books/nested.epub"]);
 
     // Back out of /Books to the root, re-selecting the directory we came out
-    // of (CrossPoint behavior): one Down then lands on alpha.txt.
+    // of: one Down then lands on alpha.txt.
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "library");
     emu.press(Button::Down);

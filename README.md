@@ -3,8 +3,9 @@
 Open-source Rust firmware for the ESP32-C3-based Xteink **X4** and **X3**
 e-readers, built on [Embassy](https://embassy.dev/), with a first-class
 emulator so the entire UI can be exercised in tests without hardware.
-Inspired by [CrossPoint Reader](https://github.com/jeroenvervaeke/crosspoint-reader)
-and the default (freeink-sdk) firmware, whose hardware knowledge it builds on.
+Inspired by [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader),
+and built on the hardware knowledge of the stock
+[freeink-sdk](https://github.com/Free-Ink/freeink-sdk) firmware.
 
 ## The one architectural rule
 
@@ -88,16 +89,69 @@ modeled in `DeviceProfile` (facts from the freeink-sdk `BoardConfig.h`):
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, the
 feature roadmap, and the emulator fidelity roadmap.
 
-## Status
+## Features
 
-Working vertical slice: boot → home menu → library/recent → **read a TXT
-book** (streamed page-by-page, position saved per book), plus settings and
-about, navigable on both X3 and X4 profiles. The firmware carries a real
-UC8253 e-ink driver, ADC-ladder button input, and SD-card storage ported
-from the freeink-sdk production sources ([firmware/README.md](firmware/README.md)
-has the file map and expected serial output). The EPUB engine, grayscale,
-and IMU tilt input are next — see the roadmap.
+Working today on **both the X3 and X4** — every UI flow is covered by emulator
+tests and exercised on real hardware:
+
+- **Reading** — TXT and EPUB, streamed page-by-page so a book never sits in
+  RAM whole, word-wrapped one page per screen with a visited-offset back
+  stack. Reading position is saved per book and restored on open. EPUB opens
+  fast: the first page shows at once while the rest of the book keeps decoding
+  in the background as you read, into a bounded, resumable on-card cache — so
+  reopening is instant.
+- **Concurrent & responsive** — an [Embassy](https://embassy.dev/) async
+  runtime runs input, the battery/RTC sensor poll, and the render loop as
+  independent tasks. Input keeps registering during the multi-second e-ink
+  refreshes, and EPUB decoding runs as bounded background slices between
+  events, so the UI never blocks on I/O or a slow panel.
+- **Library** — file browser with one-level-ahead directory prefetch (so
+  descending is instant), wrap-around selection, held-button page jumps, and a
+  directories-first, case-insensitive sort. Markdown is browsable with a
+  "coming soon" notice.
+- **Recent books** — bounded most-recent-first list, pruned of files that
+  vanished; long-press to drop an entry.
+- **Settings** — compact list UI with an in-place front-button remap wizard and
+  a configurable refresh-frequency policy (every Nth fast update escalates to a
+  ghost-clearing scrub).
+- **E-ink** — a real UC8253 driver (OEM init, LUT banks, DTM plane discipline)
+  with a refresh policy that flashes on navigation and stays fast within a
+  screen ([firmware/README.md](firmware/README.md) has the driver file map and
+  expected serial output).
+- **Device services (X3)** — battery indicator (BQ27220), a top-left `HH:MM`
+  clock backed by the DS3231 RTC and settable from Settings, and sleep/wake on
+  a Power short-press that holds the last frame at zero power. The QMI8658 IMU
+  is read at boot and decoded into a device orientation.
+- **Emulator** — runs the *real* application on your desktop: browser
+  front-end (live screen, clickable buttons, keyboard + tilt), PNG screen
+  snapshots, and headless UI-flow tests that assert refresh economics, not just
+  final screens.
+
+### EPUB support
+
+The reader decodes an EPUB once into reflowable text and pages it like a
+`.txt`, so the structural core every ebook shares works well and everything
+presentational is out of scope for now. Full matrix:
+[docs/epub-support.md](docs/epub-support.md).
+
+- **Supported** — OCF ZIP container (`DEFLATE`/`STORE`), `container.xml` → OPF,
+  spine reading order across all content documents, XHTML → text (paragraphs
+  and line breaks), character entities, and correct dropping of
+  `<head>`/`<style>`/`<script>`. Plus reader behaviours: reflowable word-wrap,
+  per-book resume, page-history back navigation, an instant-reopen decode
+  cache, and a fallible decode that declines an over-large book instead of
+  crashing.
+- **Degraded** — headings, lists, blockquotes/`<pre>`, and tables keep their
+  text but lose styling and structure (tables are flattened, not columnar).
+- **Not supported** — CSS and all styling, inline bold/italic, images (cover
+  and inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
+  internal links, OPF metadata (the on-screen title comes from the file name),
+  fixed-layout EPUB, audio/video, scripting, and DRM.
+
+Richer EPUB (cover then inline images, a navigable TOC, OPF metadata, inline
+emphasis), grayscale rendering, and IMU-driven auto-rotate are the next
+milestones — see the [roadmap](docs/ARCHITECTURE.md).
 
 ## License
 
-MIT, same as CrossPoint Reader.
+MIT.

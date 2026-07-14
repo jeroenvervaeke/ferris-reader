@@ -15,7 +15,7 @@ use embedded_graphics::primitives::Rectangle;
 use ferris_hal::{PackedFrame, PanelGeometry};
 
 /// Logical screen rotation. The panel is natively landscape; portrait is the
-/// default reading orientation, as in the C++ firmware (`GfxRenderer.h`).
+/// default reading orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Rotation {
     #[default]

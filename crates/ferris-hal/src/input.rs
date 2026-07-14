@@ -3,10 +3,9 @@
 //! button state into these events lives in the `ferris-input` crate — kept
 //! host-testable and out of this plain-type/trait boundary crate.
 
-/// Physical buttons, mirroring `HalGPIO::BTN_*` in the C++ firmware.
-/// Logical remapping (Back/Confirm swap, page-turn side swap) is an
-/// application-core concern layered on top, exactly like C++
-/// `MappedInputManager`.
+/// Physical buttons — the seven keys on the device. Logical remapping
+/// (Back/Confirm swap, page-turn side swap) is an application-core concern
+/// layered on top.
 ///
 /// The discriminants are the `InputManager` BTN_* indices; bitmask-based
 /// input code derives bit positions from them (`1 << button as u8`).

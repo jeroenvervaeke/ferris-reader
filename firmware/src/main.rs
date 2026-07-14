@@ -92,7 +92,7 @@ async fn main(spawner: Spawner) {
     );
 
     // ---- X3 I2C bus: fingerprint probe + battery ------------------------
-    // Pins and probe semantics from crosspoint-reader lib/hal/HalGPIO.h/.cpp.
+    // Pins and probe semantics per the Xteink X3 hardware (see hw.rs / probe.rs).
     let i2c_config =
         esp_hal::i2c::master::Config::default().with_frequency(Rate::from_khz(hw::X3_I2C_FREQ_KHZ));
     let mut i2c = I2c::new(peripherals.I2C0, i2c_config)
@@ -179,7 +179,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
 
     // ---- Shared SPI bus: UC8253 display + SD card --------------------------
-    // Pins from the shared Xteink pin map (HalGPIO.h / BoardConfig.h);
+    // Pins from the shared Xteink pin map (freeink-sdk BoardConfig.h);
     // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz). The two
     // devices share SCLK/MOSI/MISO and differ only by CS; board::init owns
     // that story.
@@ -214,7 +214,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
 
     // ---- Settings ----------------------------------------------------------
-    // Settings live on the SD card (like CrossPoint's settings.json).
+    // Settings live on the SD card.
     // Absent or corrupt (first boot, no card) -> defaults.
     let settings = Settings::load_from(&mut board.storage).unwrap_or_default();
     println!("[SETTINGS] loaded: {settings:?}");
