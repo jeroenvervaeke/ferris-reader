@@ -6,10 +6,10 @@
 
 use alloc::vec::Vec;
 
-use crate::doc::{Block, ImageRef, Position};
+use crate::doc::{Block, ImageRef, InlineStyle, Position};
 use crate::typography::{text_width, Font, Weight};
 
-use super::{Items, Placed, Placement};
+use super::{Items, Placed, Placement, StyleMark};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
@@ -67,21 +67,31 @@ pub fn place_spacer(
 
 /// Copy a text block's runs into `page` (normalising tabs / stray CRs to spaces,
 /// byte-for-byte so offsets — and thus `within` — are preserved) and wrap it
-/// from `within` into budget-limited display lines. `Full` at the first line
-/// that would overflow (the next page resumes mid-block at that byte offset).
+/// from `within` into budget-limited display lines. Each run's inline style is
+/// recorded into `marks` at its page offset so a wrapped line can later be split
+/// back into styled spans (see [`super::Pager::line_spans`]) without copying its
+/// text. `Full` at the first line that would overflow (the next page resumes
+/// mid-block at that byte offset).
+///
+/// ponytail: line wrapping measures at [`Weight::Regular`]; a bold run is a few
+/// percent wider, so a heavily-emphasised line can overhang the content width by
+/// a handful of pixels (into the page margin, never off-screen). Measure per span
+/// if that ever reads wrong on glass.
 pub fn place_text(
     pack: &mut Packer,
     page: &mut Vec<u8>,
     items: &mut Items,
+    marks: &mut Vec<StyleMark>,
     block: &Block<'_>,
     content_width: u32,
-    at: u64,
-    within: usize,
+    from: Position,
 ) -> Placement {
+    let within = from.within as usize;
     let font = block_font(block);
     let base = page.len();
     if let Some(text) = block.text() {
         for run in &text.runs {
+            push_mark(marks, page.len() as u32, run.style);
             for &b in run.text.as_bytes() {
                 page.push(if b == b'\t' || b == b'\r' { b' ' } else { b });
             }
@@ -96,7 +106,7 @@ pub fn place_text(
     while pos < tail.len() {
         if !pack.fits(adv) || items.is_full() {
             return Placement::Full(Position {
-                block: at,
+                block: from.block,
                 within: (within + pos) as u32,
             });
         }
@@ -147,6 +157,16 @@ pub fn place_rule(pack: &mut Packer, items: &mut Items, at: u64) -> Placement {
     let _ = items.push(Placed::Rule);
     pack.advance(RULE_HEIGHT);
     Placement::Placed
+}
+
+/// Record a style boundary at page offset `at`, coalescing: no boundary is added
+/// when the style is unchanged, so the mark list stays a minimal run description
+/// over the page buffer.
+fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
+    if marks.last().map(|m| m.style) == Some(style) {
+        return;
+    }
+    marks.push(StyleMark { at, style });
 }
 
 /// The role font a block lays out in.

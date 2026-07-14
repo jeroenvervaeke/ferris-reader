@@ -30,9 +30,10 @@
 //!
 //! The record set is deliberately extensible: unknown kinds decode as
 //! end-of-document (so a misaligned/corrupt offset degrades safely rather than
-//! yielding garbage), and the multi-run text payload already carries per-run
-//! styling the builder does not yet emit — both are forward room for later
-//! passes (list markers, styled runs, decoded images) without a format break.
+//! yielding garbage). The multi-run text payload carries per-run styling — the
+//! XHTML pass now emits it (bold/italic/code inline runs; see
+//! [`crate::book::epub::xhtml`]) — leaving room for later passes (list markers,
+//! decoded images) without a format break.
 //!
 //! [`block_at`]: Document::block_at
 
@@ -67,22 +68,30 @@ impl StructuredDocument {
 /// Append a paragraph record. `continues` is set when this record is the
 /// non-final piece of a block too long for one record (its text flows into the
 /// next), so the reader draws no paragraph break between them.
+///
+/// `marks` are inline-style boundaries over `text`: each `(offset, style)` means
+/// "from this byte offset onward the run style is `style`", so the payload is
+/// written as one run per span (see [`write_text_block`]). Pass `&[]` for
+/// uniformly plain text.
 pub fn write_paragraph(
     out: &mut Vec<u8>,
     text: &str,
+    marks: &[(u32, InlineStyle)],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_PARAGRAPH, 0, text, continues)
+    write_text_block(out, KIND_PARAGRAPH, 0, text, marks, continues)
 }
 
-/// Append a heading record at `level` (1–6, as in `<h1>`…`<h6>`).
+/// Append a heading record at `level` (1–6, as in `<h1>`…`<h6>`). `marks` carry
+/// inline styling exactly as for [`write_paragraph`].
 pub fn write_heading(
     out: &mut Vec<u8>,
     level: u8,
     text: &str,
+    marks: &[(u32, InlineStyle)],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_HEADING, level, text, continues)
+    write_text_block(out, KIND_HEADING, level, text, marks, continues)
 }
 
 /// Append a horizontal-rule record (no text, never a continuation).
@@ -252,24 +261,72 @@ fn write_text_block(
     kind: u8,
     level: u8,
     text: &str,
+    marks: &[(u32, InlineStyle)],
     continues: bool,
 ) -> Result<(), TryReserveError> {
     debug_assert!(text.len() <= MAX_BLOCK_TEXT, "record text exceeds the cap");
+    let runs = run_bounds(text, marks);
     let has_level = kind == KIND_HEADING;
-    let need = 2 + usize::from(has_level) + 1 + (1 + 2 + text.len());
+    let payload: usize = runs
+        .iter()
+        .map(|&(start, end, _)| 1 + 2 + (end - start))
+        .sum();
+    let need = 2 + usize::from(has_level) + 1 + payload;
     out.try_reserve(need)?;
     out.push(kind);
     out.push(if continues { FLAG_CONTINUES } else { 0 });
     if has_level {
         out.push(level);
     }
-    // One PLAIN run for now; the payload is a run *sequence* so styled runs are
-    // a later addition, not a format change.
-    out.push(1);
-    out.push(InlineStyle::PLAIN.bits());
-    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
+    out.push(runs.len() as u8);
+    for &(start, end, style) in &runs {
+        out.push(style.bits());
+        out.extend_from_slice(&((end - start) as u16).to_le_bytes());
+        out.extend_from_slice(&text.as_bytes()[start..end]);
+    }
     Ok(())
+}
+
+/// Turn inline-style `marks` into concrete run boundaries `(start, end, style)`
+/// covering all of `text`. Any prefix before the first mark is [`PLAIN`], and
+/// the runs are clamped to [`MAX_RUNS`] by merging the overflow into the last one
+/// — a bound that only bites on pathological markup (>32 style changes inside one
+/// 4 KB record), where losing fine styling on the tail is the graceful failure.
+///
+/// [`PLAIN`]: InlineStyle::PLAIN
+fn run_bounds(
+    text: &str,
+    marks: &[(u32, InlineStyle)],
+) -> heapless::Vec<(usize, usize, InlineStyle), MAX_RUNS> {
+    let mut runs: heapless::Vec<(usize, usize, InlineStyle), MAX_RUNS> = heapless::Vec::new();
+    let len = text.len();
+    let mut push = |start: usize, end: usize, style: InlineStyle| {
+        if start >= end {
+            return;
+        }
+        // Full: extend the last run to keep coverage contiguous, dropping the
+        // overflowing run's own style (see the doc comment).
+        if let (true, Some(last)) = (runs.is_full(), runs.last_mut()) {
+            last.1 = end;
+        } else {
+            let _ = runs.push((start, end, style));
+        }
+    };
+
+    let mut start = 0usize;
+    let mut style = InlineStyle::PLAIN;
+    for &(at, next_style) in marks {
+        let at = (at as usize).min(len);
+        push(start, at, style);
+        start = at;
+        style = next_style;
+    }
+    push(start, len, style);
+    // An empty block still writes one (empty) PLAIN run so `run_count` is never 0.
+    if runs.is_empty() {
+        let _ = runs.push((0, 0, InlineStyle::PLAIN));
+    }
+    runs
 }
 
 /// Decode the record at the front of `buf`: the block (borrowing `buf`), the
@@ -396,10 +453,10 @@ mod tests {
     #[test]
     fn roundtrips_paragraph_heading_and_rule_in_order() {
         let mut out = Vec::new();
-        write_heading(&mut out, 1, "Chapter One", false).unwrap();
-        write_paragraph(&mut out, "First body.", false).unwrap();
+        write_heading(&mut out, 1, "Chapter One", &[], false).unwrap();
+        write_paragraph(&mut out, "First body.", &[], false).unwrap();
         write_rule(&mut out).unwrap();
-        write_paragraph(&mut out, "After the rule.", false).unwrap();
+        write_paragraph(&mut out, "After the rule.", &[], false).unwrap();
 
         let got = decode_all(&out);
         assert_eq!(
@@ -432,8 +489,8 @@ mod tests {
     #[test]
     fn continues_flag_becomes_ends_paragraph_false() {
         let mut out = Vec::new();
-        write_paragraph(&mut out, "A long paragraph split", true).unwrap();
-        write_paragraph(&mut out, "across two records.", false).unwrap();
+        write_paragraph(&mut out, "A long paragraph split", &[], true).unwrap();
+        write_paragraph(&mut out, "across two records.", &[], false).unwrap();
 
         let got = decode_all(&out);
         assert_eq!(got.len(), 2);
@@ -447,7 +504,7 @@ mod tests {
     #[test]
     fn heading_level_is_preserved() {
         let mut out = Vec::new();
-        write_heading(&mut out, 2, "Subsection", false).unwrap();
+        write_heading(&mut out, 2, "Subsection", &[], false).unwrap();
         assert_eq!(decode_all(&out)[0].kind, "h2");
     }
 
@@ -464,16 +521,15 @@ mod tests {
     fn a_truncated_record_reads_as_end_of_document() {
         // A record header claiming a longer payload than the bytes present.
         let mut out = Vec::new();
-        write_paragraph(&mut out, "hello", false).unwrap();
+        write_paragraph(&mut out, "hello", &[], false).unwrap();
         out.truncate(out.len() - 2); // chop the tail of the run text
         assert!(decode_all(&out).is_empty());
     }
 
     #[test]
     fn decodes_a_hand_written_multi_run_block() {
-        // The builder emits single PLAIN runs today, but the format carries a run
-        // sequence: a two-run styled paragraph must decode both runs, so styling
-        // is a later addition and not a format break.
+        // A two-run styled paragraph must decode both runs — the round trip the
+        // decoder performs for every styled block the XHTML pass now emits.
         let mut out = Vec::new();
         out.push(KIND_PARAGRAPH);
         out.push(0); // flags
@@ -484,18 +540,99 @@ mod tests {
             out.extend_from_slice(text.as_bytes());
         }
 
+        assert_eq!(
+            styled_runs(&out),
+            std::vec![
+                ("plain ".to_string(), InlineStyle::PLAIN),
+                ("bold".to_string(), InlineStyle::BOLD),
+            ]
+        );
+    }
+
+    /// Decode the first block of `bytes` into `(text, style)` runs.
+    fn styled_runs(bytes: &[u8]) -> Vec<(std::string::String, InlineStyle)> {
         let mut storage = MemStorage::default();
-        storage.seed("/c.fbk", &out);
+        storage.seed("/c.fbk", bytes);
         let mut doc = StructuredDocument::new("/c.fbk".to_string());
         let mut buf = std::vec![0u8; 8192];
         let read = doc.block_at(0, &mut storage, &mut buf).unwrap().unwrap();
-        let Block::Paragraph(text) = read.block else {
-            panic!("expected a paragraph");
-        };
-        assert_eq!(text.runs.len(), 2);
-        assert_eq!(text.runs[0].text, "plain ");
-        assert_eq!(text.runs[0].style, InlineStyle::PLAIN);
-        assert_eq!(text.runs[1].text, "bold");
-        assert_eq!(text.runs[1].style, InlineStyle::BOLD);
+        let text = read.block.text().expect("a text block");
+        text.runs
+            .iter()
+            .map(|r| (r.text.to_string(), r.style))
+            .collect()
+    }
+
+    #[test]
+    fn write_paragraph_splits_text_into_runs_at_the_marks() {
+        // "plain BOLD plain" — marks at the emphasis boundaries.
+        let text = "a bold c";
+        let marks = [
+            (0, InlineStyle::PLAIN),
+            (2, InlineStyle::BOLD),
+            (6, InlineStyle::PLAIN),
+        ];
+        let mut out = Vec::new();
+        write_paragraph(&mut out, text, &marks, false).unwrap();
+        assert_eq!(
+            styled_runs(&out),
+            std::vec![
+                ("a ".to_string(), InlineStyle::PLAIN),
+                ("bold".to_string(), InlineStyle::BOLD),
+                (" c".to_string(), InlineStyle::PLAIN),
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_not_starting_at_zero_get_a_leading_plain_run() {
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "hi there", &[(3, InlineStyle::ITALIC)], false).unwrap();
+        assert_eq!(
+            styled_runs(&out),
+            std::vec![
+                ("hi ".to_string(), InlineStyle::PLAIN),
+                ("there".to_string(), InlineStyle::ITALIC),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_marks_is_one_plain_run() {
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "just plain", &[], false).unwrap();
+        assert_eq!(
+            styled_runs(&out),
+            std::vec![("just plain".to_string(), InlineStyle::PLAIN)]
+        );
+    }
+
+    #[test]
+    fn more_style_changes_than_max_runs_merge_into_the_last_run() {
+        // One style flip per character far exceeds MAX_RUNS; the record must still
+        // be decodable (run_count <= MAX_RUNS) with the overflow merged, not
+        // rejected as corrupt.
+        let text: std::string::String = "x".repeat(MAX_RUNS * 2);
+        let marks: Vec<(u32, InlineStyle)> = (0..text.len())
+            .map(|i| {
+                let style = if i % 2 == 0 {
+                    InlineStyle::BOLD
+                } else {
+                    InlineStyle::PLAIN
+                };
+                (i as u32, style)
+            })
+            .collect();
+        let mut out = Vec::new();
+        write_paragraph(&mut out, &text, &marks, false).unwrap();
+        let runs = styled_runs(&out);
+        assert!(
+            runs.len() <= MAX_RUNS,
+            "run count is clamped: {}",
+            runs.len()
+        );
+        // No text is lost to the clamp: the runs still concatenate to the source.
+        let joined: std::string::String = runs.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(joined, text);
     }
 }

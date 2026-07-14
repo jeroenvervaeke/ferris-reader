@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
-use super::{Block, Document, ImageRef, Position};
+use super::{Block, Document, ImageRef, InlineStyle, Position, MAX_RUNS};
 use crate::typography::Font;
 use place::{place_image, place_rule, place_spacer, place_text, Packer};
 
@@ -36,12 +36,30 @@ const MAX_ITEMS: usize = 64;
 /// buffer. The reader lowers each to a [`crate::layout::Widget`].
 pub enum PageItem<'a> {
     /// A wrapped line of text in its role font; an empty string is a blank
-    /// spacer between paragraphs.
+    /// spacer between paragraphs. The whole line's text is contiguous here; its
+    /// inline styling is read separately via [`Pager::line_spans`], so a
+    /// text-only consumer can ignore styling.
     Line { text: &'a str, font: Font },
     /// A whole image, laid out scaled-to-width by the layout pass.
     Image(ImageRef),
     /// A horizontal rule.
     Rule,
+}
+
+/// One styled span of a display line: a contiguous slice of the line's text and
+/// the inline style it carries. Borrowed from the page buffer — no copy.
+pub struct Span<'a> {
+    pub text: &'a str,
+    pub style: InlineStyle,
+}
+
+/// An inline-style boundary over the page buffer: the run style from byte offset
+/// `at` until the next mark. Built as text is placed, read back to split a
+/// wrapped line into [`Span`]s.
+#[derive(Clone, Copy)]
+pub(super) struct StyleMark {
+    pub at: u32,
+    pub style: InlineStyle,
 }
 
 /// A laid-out page of a book, plus the cursor and history to move through it.
@@ -58,6 +76,10 @@ pub struct Pager {
     /// The current page's text, filtered (`\t`/`\r` → space) and reused every
     /// page — line spans index into this.
     page: Vec<u8>,
+    /// Inline-style boundaries over [`page`](Self::page), reused every page — how
+    /// [`line_spans`](Self::line_spans) recovers a line's styled spans without
+    /// copying its text.
+    marks: Vec<StyleMark>,
     /// One-block read scratch, reused.
     scratch: Vec<u8>,
     /// The current page's laid-out components, reused every page.
@@ -110,6 +132,7 @@ impl Pager {
             content_width,
             page_height,
             page: Vec::new(),
+            marks: Vec::new(),
             scratch: alloc::vec![0u8; SCRATCH_BYTES],
             items: heapless::Vec::new(),
             position: Position::default(),
@@ -208,6 +231,53 @@ impl Pager {
         }
     }
 
+    /// The styled spans of the `index`-th component, in reading order — the line's
+    /// contiguous text split at inline-style boundaries. One span for a plain
+    /// line, empty for a blank spacer or a non-text item. Each span's text
+    /// borrows the page buffer (no copy). The cap matches [`MAX_RUNS`]: a line's
+    /// spans come from one block record, whose runs the builder already bounds
+    /// there.
+    #[must_use]
+    pub fn line_spans(&self, index: usize) -> heapless::Vec<Span<'_>, MAX_RUNS> {
+        let mut spans = heapless::Vec::new();
+        let Some(&Placed::Line { start, len, .. }) = self.items.get(index) else {
+            return spans;
+        };
+        if len == 0 {
+            return spans; // blank spacer
+        }
+        let (lo, hi) = (start, start + len);
+        for (i, mark) in self.marks.iter().enumerate() {
+            let region_end = self
+                .marks
+                .get(i + 1)
+                .map_or(self.page.len() as u32, |next| next.at);
+            let (a, b) = (mark.at.max(lo), region_end.min(hi));
+            if a >= b {
+                continue; // this run does not overlap the line
+            }
+            // `a`/`b` are line and run boundaries — both char boundaries — so the
+            // slice is valid UTF-8; skip defensively if a corrupt offset isn't.
+            let Some(text) = self
+                .page
+                .get(a as usize..b as usize)
+                .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
+            if spans
+                .push(Span {
+                    text,
+                    style: mark.style,
+                })
+                .is_err()
+            {
+                break; // more spans than a record's runs: cannot happen, stay total
+            }
+        }
+        spans
+    }
+
     /// Advance to the next page; a no-op on the last page.
     pub fn next_page(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(next) = self.next else {
@@ -263,6 +333,7 @@ impl Pager {
     fn layout(&mut self, storage: &mut dyn Storage, from: Position) {
         self.position = from;
         self.page.clear();
+        self.marks.clear();
         self.items.clear();
         self.error = None;
         self.next = None;
@@ -320,10 +391,13 @@ impl Pager {
                     &mut pack,
                     &mut self.page,
                     &mut self.items,
+                    &mut self.marks,
                     block,
                     self.content_width,
-                    at,
-                    within,
+                    Position {
+                        block: at,
+                        within: within as u32,
+                    },
                 ),
                 Block::Image(image) => {
                     place_image(&mut pack, &mut self.items, *image, self.content_width, at)
@@ -582,5 +656,91 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["heading", "rule", "image", "body"]);
         assert!(p.at_end(), "the whole mixed document fits one page");
+    }
+
+    /// A pager over a single styled paragraph, built straight from a cache record
+    /// so the style marks flow through the real decode + placement path.
+    fn styled_pager(
+        text: &str,
+        marks: &[(u32, InlineStyle)],
+        width: u32,
+        rows: u32,
+    ) -> (Pager, MemStorage) {
+        use crate::doc::structured::{write_paragraph, StructuredDocument};
+        let mut records = std::vec::Vec::new();
+        write_paragraph(&mut records, text, marks, false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/b.fbk".to_string()));
+        let pager = Pager::open(doc, width, budget(rows), &mut storage);
+        (pager, storage)
+    }
+
+    /// The `(text, style)` spans of display line `index`.
+    fn spans_of(p: &Pager, index: usize) -> std::vec::Vec<(String, InlineStyle)> {
+        p.line_spans(index)
+            .iter()
+            .map(|s| (s.text.to_string(), s.style))
+            .collect()
+    }
+
+    #[test]
+    fn line_spans_split_a_line_at_its_style_boundaries() {
+        // "aaa " plain, "bbb" bold, " ccc" plain — one wide line.
+        let marks = [
+            (0, InlineStyle::PLAIN),
+            (4, InlineStyle::BOLD),
+            (7, InlineStyle::PLAIN),
+        ];
+        let (p, _) = styled_pager("aaa bbb ccc", &marks, 100_000, 10);
+        assert_eq!(
+            spans_of(&p, 0),
+            std::vec![
+                ("aaa ".to_string(), InlineStyle::PLAIN),
+                ("bbb".to_string(), InlineStyle::BOLD),
+                (" ccc".to_string(), InlineStyle::PLAIN),
+            ]
+        );
+    }
+
+    #[test]
+    fn line_spans_clip_a_run_that_straddles_a_wrap() {
+        // Narrow enough to wrap "aaa bbb ccc" after "bbb"; the bold run ends on
+        // the first line and the plain tail opens the second.
+        let marks = [
+            (0, InlineStyle::PLAIN),
+            (4, InlineStyle::BOLD),
+            (7, InlineStyle::PLAIN),
+        ];
+        let (p, _) = styled_pager("aaa bbb ccc", &marks, 120, 10);
+        assert!(p.item_count() >= 2, "must wrap onto a second line");
+        assert_eq!(
+            spans_of(&p, 0),
+            std::vec![
+                ("aaa ".to_string(), InlineStyle::PLAIN),
+                ("bbb".to_string(), InlineStyle::BOLD),
+            ]
+        );
+        assert_eq!(
+            spans_of(&p, 1),
+            std::vec![("ccc".to_string(), InlineStyle::PLAIN)]
+        );
+    }
+
+    #[test]
+    fn line_spans_of_a_plain_line_is_one_plain_span() {
+        let (p, _) = pager(b"hello world", 100_000, 10);
+        assert_eq!(
+            spans_of(&p, 0),
+            std::vec![("hello world".to_string(), InlineStyle::PLAIN)]
+        );
+    }
+
+    #[test]
+    fn line_spans_of_a_blank_spacer_is_empty() {
+        let (p, _) = pager(b"one\n\ntwo", 100_000, 10);
+        // Item 1 is the blank spacer between the two paragraphs.
+        assert_eq!(p.line(1), Some(""), "the middle item is the spacer");
+        assert!(p.line_spans(1).is_empty());
     }
 }

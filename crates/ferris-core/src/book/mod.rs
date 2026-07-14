@@ -265,8 +265,9 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// The cache-format version, recorded in each cache's marker. Bump on any
 /// incompatible change to the on-disk block format or the cache layout, so old
 /// caches miss and rebuild. (v1 was a single flat `.fbk`; v2 is per-section
-/// files under `<CACHE_DIR>/<key>/`.)
-const CACHE_FORMAT: u8 = 2;
+/// files under `<CACHE_DIR>/<key>/`; v3 emits styled inline runs — a v2 cache is
+/// all-plain and must rebuild to show emphasis.)
+const CACHE_FORMAT: u8 = 3;
 
 /// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
 /// three small integers.
@@ -528,14 +529,15 @@ mod tests {
         storage.seed(&marker, b"1");
 
         let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
-        // Rebuilt from scratch: builder present, marker re-stamped at v2.
+        // Rebuilt from scratch: builder present, marker re-stamped at the current
+        // format.
         assert!(prepared.build.is_some());
         drain(&mut prepared, &mut storage);
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
         let restamped = storage.files.get(&marker).expect("marker");
         assert!(
-            restamped.starts_with(b"2 "),
-            "marker re-stamped at v2: {restamped:?}"
+            restamped.starts_with(b"3 "),
+            "marker re-stamped at v3: {restamped:?}"
         );
     }
 
