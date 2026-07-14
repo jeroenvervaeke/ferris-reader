@@ -16,7 +16,7 @@
 
 use core::fmt::{self, Write};
 
-use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -113,12 +113,26 @@ const SERIAL_POLL: Duration = Duration::from_millis(20);
 /// truncated and simply fails to parse.
 const CMD_MAX: usize = 64;
 
+/// How long input must go quiet before the loop presents the coalesced frame.
+/// A reset-on-each-change debounce: every state change re-arms the deadline to
+/// `now + RENDER_DEBOUNCE`, so a run of rapid presses repaints *once*, only
+/// after the last one settles — no intermediate frames mid-scroll. A lone press
+/// waits just this long before its flash; a continuous mash shows nothing until
+/// it pauses (that is the point — the panel isn't wasted redrawing states you
+/// scroll straight past). Kept short so a deliberate single tap still feels
+/// prompt against the panel's own multi-second refresh. Only *physical* input
+/// is debounced: sleep/wake and scripted serial commands present immediately
+/// (see the loop).
+const RENDER_DEBOUNCE: Duration = Duration::from_millis(300);
+
 /// What one iteration of the main loop resolved to: an input event, a serial
-/// command, or an idle-time background decode slice.
+/// command, an idle-time background decode slice, or the render-debounce
+/// deadline firing (present the coalesced frame now).
 enum LoopAction {
     Event(Event),
     Command(Result<DebugCommand, &'static str>),
     Background,
+    Render,
 }
 
 /// The panel as the loop owns it: awake or deep asleep. The consuming
@@ -132,6 +146,14 @@ enum PanelSlot<P: EinkPanel> {
 
 /// Main application loop: receive events (buttons *or* serial commands),
 /// update state, repaint, persist.
+///
+/// Input and repaint are decoupled: every event updates `App` state at once,
+/// but the *repaint* is debounced ([`RENDER_DEBOUNCE`]) so a burst of physical
+/// presses coalesces into a single panel flash on the final state instead of
+/// walking the multi-second e-ink refresh through every intermediate frame.
+/// Sleep/wake transitions and scripted serial commands bypass the debounce and
+/// present immediately (a mode change must show at once; tooling expects a
+/// `shot` right after a `press` to capture the new frame).
 ///
 /// Runs until the panel reports a transport error — the shell decides what
 /// recovery means (currently: log + panic with backtrace during bring-up).
@@ -174,93 +196,163 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
+    // `Some(t)` means a repaint is owed [`RENDER_DEBOUNCE`] after instant `t`
+    // (the *most recent* un-presented change); `None` means the screen is up to
+    // date. Re-armed to `now` on every change, so the repaint fires only once
+    // input has been quiet for the debounce interval — a burst coalesces into
+    // one frame with no intermediate renders while it is still moving.
+    let mut last_change: Option<Instant> = None;
     loop {
-        // Race the button channel against a typed serial command — and, while a
-        // background decode is pending, against a single executor yield so a
-        // bounded decode slice runs whenever no input is waiting. `yield_now`
-        // (not a ready future) keeps input/commands strictly higher priority:
-        // `select3` polls them first, and the yield only wins after the other
+        // Snapshot the two state-dependent wake sources as plain `Copy` locals
+        // so the select futures below borrow neither `app` nor `last_change`.
+        let deadline = last_change.map(|since| since + RENDER_DEBOUNCE);
+        let has_background = app.has_background_work();
+        // Four racing wake sources, highest priority first:
+        //  1. an input event (button or sensor sample) off the channel,
+        //  2. a typed serial debug command,
+        //  3. the render-debounce deadline — present the coalesced frame,
+        //  4. a bounded background decode slice, only while work is pending.
+        // Branches 3 and 4 collapse to a never-ready `pending()` future when
+        // inactive, so the select simply ignores them. `yield_now` (not a ready
+        // future) keeps decoding strictly below input: it only wins after the
         // producer tasks have had a turn, so decoding never starves input.
         // During a multi-second panel refresh below we are not in this select,
-        // so commands buffer in the JTAG FIFO and are drained next time around —
-        // fine at debug cadence.
-        let action = if app.has_background_work() {
-            match select3(
-                events.receive(),
-                next_command(&mut rx, &mut line),
-                yield_now(),
-            )
-            .await
-            {
-                Either3::First(event) => LoopAction::Event(event),
-                Either3::Second(command) => LoopAction::Command(command),
-                Either3::Third(()) => LoopAction::Background,
-            }
-        } else {
-            match select(events.receive(), next_command(&mut rx, &mut line)).await {
-                Either::First(event) => LoopAction::Event(event),
-                Either::Second(command) => LoopAction::Command(command),
+        // so events buffer in the channel and commands in the JTAG FIFO and are
+        // drained next time around — fine at both cadences.
+        let render_due = async {
+            match deadline {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending::<()>().await,
             }
         };
+        let background = async {
+            if has_background {
+                yield_now().await
+            } else {
+                core::future::pending::<()>().await
+            }
+        };
+        let action = match select4(
+            events.receive(),
+            next_command(&mut rx, &mut line),
+            render_due,
+            background,
+        )
+        .await
+        {
+            Either4::First(event) => LoopAction::Event(event),
+            Either4::Second(command) => LoopAction::Command(command),
+            Either4::Third(()) => LoopAction::Render,
+            Either4::Fourth(()) => LoopAction::Background,
+        };
+
+        let was_sleeping = app.is_sleeping();
+        // The debounce deadline is the one wake source that presents on its own;
+        // an input event only (re-)arms it. A serial command and a sleep/wake
+        // transition force a present below.
+        let is_command = matches!(action, LoopAction::Command(_));
+        let mut present = matches!(action, LoopAction::Render);
         match action {
-            LoopAction::Event(event) => app.handle_event(event, storage),
+            LoopAction::Event(event) => {
+                app.handle_event(event, storage);
+                // Drain any presses that piled up in the channel while the last
+                // repaint was in flight and fold them into this same debounce,
+                // so the burst lands as one frame. State updates here
+                // immediately; only the *repaint* waits for the deadline.
+                // `try_receive` is non-blocking, so this stops the instant the
+                // channel is empty.
+                while let Ok(event) = events.try_receive() {
+                    app.handle_event(event, storage);
+                }
+            }
             LoopAction::Command(command) => {
                 tx.begin();
                 handle_command(command, &mut app, fb, &mut tx, storage, &mut trace);
                 tx.flush();
             }
             LoopAction::Background => app.run_background(storage),
+            LoopAction::Render => {}
         }
         // A set-clock commit (from Settings) hands the time to the sensor task,
-        // the only owner of the I2C bus, to write to the RTC.
+        // the only owner of the I2C bus, to write to the RTC. Handled every
+        // iteration (not gated on presenting) so the write is prompt.
         if let Some(clock) = app.take_clock_write() {
             clock_set.signal(clock);
         }
-        // Mirror the app's sleep flag onto the panel typestate *around* the
-        // render: wake before it (the queued Full flash lands on a woken
-        // panel), deep-sleep after it (the sleep badge is on glass before
-        // the controller sleeps — the e-ink then holds that frame at zero
-        // power). The [POWER] lines go through DebugTx, not esp-println:
-        // fired right after a command response, a raw esp-println here races
-        // DebugTx on the shared TX FIFO and gets dropped (observed on
-        // hardware) — the DebugTx sink serializes them.
-        slot = match (slot, app.is_sleeping()) {
-            (PanelSlot::Asleep(asleep), false) => {
-                tx.begin();
-                let _ = writeln!(tx, "[POWER] waking the panel");
-                tx.flush();
-                PanelSlot::Awake(asleep.wake().await?)
-            }
-            (slot, _) => slot,
-        };
-        if let PanelSlot::Awake(panel) = &mut slot {
-            let rendered = app.render_if_needed(fb, panel).await?;
-            if trace {
-                if let Some(mode) = rendered {
+        // Scripted serial commands are deliberate, one-per-iteration injections
+        // that tooling (and the AI serial driver) expects reflected at once — a
+        // `shot` right after a `press` must capture the new frame — so a command
+        // that changed state presents immediately rather than waiting out the
+        // debounce (which exists to coalesce *physical* button bursts).
+        if is_command && app.needs_render() {
+            present = true;
+        }
+        // Sleep/wake is a mode change the user must see at once, so it bypasses
+        // the debounce. Presenting in the same iteration also keeps a wake's
+        // queued Full flash from being stranded on a still-asleep controller:
+        // the wake below runs before the frame, the deep-sleep after it.
+        if app.is_sleeping() != was_sleeping {
+            present = true;
+        }
+        if present {
+            // Mirror the app's sleep flag onto the panel typestate *around* the
+            // render: wake before it (the queued Full flash lands on a woken
+            // panel), deep-sleep after it (the sleep badge is on glass before
+            // the controller sleeps — the e-ink then holds that frame at zero
+            // power). The [POWER] lines go through DebugTx, not esp-println:
+            // fired right after a command response, a raw esp-println here races
+            // DebugTx on the shared TX FIFO and gets dropped (observed on
+            // hardware) — the DebugTx sink serializes them.
+            slot = match (slot, app.is_sleeping()) {
+                (PanelSlot::Asleep(asleep), false) => {
                     tx.begin();
-                    let _ = writeln!(
-                        tx,
-                        "[TRACE] rendered mode={mode:?} activity={}",
-                        app.current_activity()
-                    );
+                    let _ = writeln!(tx, "[POWER] waking the panel");
                     tx.flush();
+                    PanelSlot::Awake(asleep.wake().await?)
+                }
+                (slot, _) => slot,
+            };
+            if let PanelSlot::Awake(panel) = &mut slot {
+                let rendered = app.render_if_needed(fb, panel).await?;
+                if trace {
+                    if let Some(mode) = rendered {
+                        tx.begin();
+                        let _ = writeln!(
+                            tx,
+                            "[TRACE] rendered mode={mode:?} activity={}",
+                            app.current_activity()
+                        );
+                        tx.flush();
+                    }
                 }
             }
-        }
-        slot = match (slot, app.is_sleeping()) {
-            (PanelSlot::Awake(awake), true) => {
-                tx.begin();
-                let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
-                tx.flush();
-                PanelSlot::Asleep(awake.deep_sleep().await?)
+            slot = match (slot, app.is_sleeping()) {
+                (PanelSlot::Awake(awake), true) => {
+                    tx.begin();
+                    let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
+                    tx.flush();
+                    PanelSlot::Asleep(awake.deep_sleep().await?)
+                }
+                (slot, _) => slot,
+            };
+            // Persist after the repaint so the screen responds before the
+            // ~ms-scale SD write. Debouncing coalesces rapid edits, so the final
+            // settings are saved once.
+            if let Some(settings) = app.take_dirty_settings() {
+                match settings.save_to(storage) {
+                    Ok(()) => println!("[SETTINGS] saved"),
+                    Err(e) => println!("[SETTINGS] save failed: {e:?}"),
+                }
             }
-            (slot, _) => slot,
-        };
-        if let Some(settings) = app.take_dirty_settings() {
-            match settings.save_to(storage) {
-                Ok(()) => println!("[SETTINGS] saved"),
-                Err(e) => println!("[SETTINGS] save failed: {e:?}"),
-            }
+            // Presented: the screen is current until the next change.
+            last_change = None;
+        } else if app.needs_render() {
+            // An un-presented change: (re-)arm the debounce to now. Re-arming on
+            // *every* change — not just the first — is what makes this a
+            // reset-on-each-press debounce: the repaint waits until input has
+            // been quiet for a full interval, so a burst never renders an
+            // intermediate frame while it is still moving.
+            last_change = Some(Instant::now());
         }
     }
 }

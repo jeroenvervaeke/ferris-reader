@@ -311,27 +311,36 @@ fn sheet_labels_follow_the_remap() {
     snapshot(&remapped, "x4-home-sheet-remapped");
 }
 
-/// Drive the home menu until the refresh-frequency escalation fires, so the
-/// consecutive-Fast streak is a known 0 for the assertions that follow.
-/// (`finish_boot` is itself a Fast navigation now, so the streak isn't 0
-/// out of the gate.)
+/// One activity navigation: into a child screen from Home (a Push), or back out
+/// of it (a Pop). Both count toward the ghost-clearing streak now that cursor
+/// moves are quiet, so navigations are what drive the escalation.
+fn navigate_once(emu: &mut Emulator) {
+    if emu.activity() == "home" {
+        emu.press(Button::Confirm); // Home -> Library (Push)
+    } else {
+        emu.press(Button::Back); // child -> Home (Pop)
+    }
+}
+
+/// Drive navigations until the refresh-frequency escalation fires, leaving the
+/// counting streak freshly reset to 0 for the assertions that follow.
 fn drain_to_full(emu: &mut Emulator) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         if emu.last_refresh() == Some(RefreshMode::Full) {
             return;
         }
-        emu.press(Button::Down);
+        navigate_once(emu);
     }
     panic!("never hit the every-N full refresh");
 }
 
 #[test]
-fn nth_consecutive_fast_update_escalates_to_full() {
-    // Refresh frequency 5: every 5th consecutive Fast refresh (in-screen
-    // moves and navigations alike) escalates to a FULL flash, then the
-    // streak restarts. Full and not a Half scrub: on the X3 the scrub does
-    // not clear the residue FAST updates build up (hardware-observed), and
-    // the setting is literally "Full refresh".
+fn nth_consecutive_navigation_escalates_to_full() {
+    // Refresh frequency 5: every 5th consecutive *counting* refresh escalates
+    // to a FULL flash, then the streak restarts. Navigations (activity changes,
+    // and page turns / directory changes elsewhere) count; the escalation is
+    // Full, not a Half scrub, because on the X3 only Full clears the residue
+    // the FAST turbo waveform builds up (hardware-observed).
     let mut emu = boot_with(Settings {
         refresh_frequency: RefreshFrequency::Every5,
         ..Settings::default()
@@ -341,50 +350,42 @@ fn nth_consecutive_fast_update_escalates_to_full() {
 
     for round in 0..2 {
         for i in 0..4 {
-            emu.press(Button::Down);
+            navigate_once(&mut emu);
             assert_eq!(
                 emu.last_refresh(),
                 Some(RefreshMode::Fast),
-                "round {round}, move {i} should stay fast"
+                "round {round}, navigation {i} should stay fast"
             );
         }
-        emu.press(Button::Down);
+        navigate_once(&mut emu);
         assert_eq!(
             emu.last_refresh(),
             Some(RefreshMode::Full),
-            "round {round}: 5th consecutive fast must full-flash"
+            "round {round}: 5th consecutive navigation must full-flash"
         );
     }
 }
 
 #[test]
-fn navigation_counts_toward_the_fast_streak() {
-    // Navigation is a Fast differential now (not a Half scrub), so it
-    // accrues to the same consecutive-Fast streak as in-screen moves — the
-    // every-N full refresh then also clears ghosting across screen changes.
+fn cursor_moves_never_escalate() {
+    // Highlight moves within a menu are quiet: however many you make, each
+    // presents a Fast and none advances the ghost-clearing streak, so the
+    // full flash never fires from scrolling alone. (This is the whole point of
+    // the quiet tier — scrolling shouldn't burn the refresh budget.)
     let mut emu = boot_with(Settings {
         refresh_frequency: RefreshFrequency::Every5,
         ..Settings::default()
     });
-    emu.finish_boot();
-    drain_to_full(&mut emu);
-
-    // 3 in-screen moves, then a push + a pop: the pop is the 5th consecutive
-    // Fast and escalates to Full — proving the two navigations counted.
-    emu.press(Button::Down); // 1
-    emu.press(Button::Down); // 2
-    emu.press(Button::Down); // 3
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
-    emu.press(Button::Confirm); // 4: push a child activity
-    assert_ne!(emu.activity(), "home", "Confirm must have navigated");
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
-    emu.press(Button::Back); // 5: pop back to home
-    assert_eq!(emu.activity(), "home");
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "the pop is the 5th consecutive Fast and must full-flash"
-    );
+    emu.finish_boot(); // on Home; Down wraps within the menu, always repainting
+    for i in 0..20 {
+        emu.press(Button::Down);
+        assert_eq!(emu.activity(), "home", "still scrolling the home menu");
+        assert_eq!(
+            emu.last_refresh(),
+            Some(RefreshMode::Fast),
+            "cursor move {i} must stay fast and never escalate"
+        );
+    }
 }
 
 #[test]

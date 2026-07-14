@@ -225,6 +225,18 @@ impl Emulator {
         self.dispatch(InputEvent::Press(button).into());
     }
 
+    /// Press-and-release a run of buttons delivered as ONE buffered burst — the
+    /// presses arrive while the panel is mid-repaint, so the firmware drains
+    /// them all from the input channel and handles them before a single render
+    /// (see `run_app`'s `LoopAction::Event` drain loop). It coalesces to one
+    /// presented frame, landing on the same state as the same presses one at a
+    /// time. Use to test rapid-input behaviour deterministically — the headless
+    /// harness otherwise presents after every single event and so can't model a
+    /// burst without this.
+    pub fn press_burst(&mut self, buttons: &[Button]) {
+        self.dispatch_burst(buttons.iter().map(|&b| InputEvent::Press(b).into()));
+    }
+
     /// Long-press a button.
     pub fn long_press(&mut self, button: Button) {
         self.dispatch(InputEvent::LongPress(button).into());
@@ -258,8 +270,8 @@ impl Emulator {
 
     /// Feed a wall-clock reading — only valid on models with an RTC (X3),
     /// mirroring how the firmware DS3231 task pushes `Event::Clock`. Unlike a
-    /// battery reading, a minute rollover repaints the clock indicator (an
-    /// incidental Fast that does not flash the whole panel), so a same-minute
+    /// battery reading, a minute rollover repaints the clock indicator (a
+    /// quiet Fast that does not flash the whole panel), so a same-minute
     /// reading stores silently while a new minute presents a frame.
     pub fn set_clock(&mut self, clock: Clock) -> Result<(), EmulatorError> {
         if !self.profile.model.caps().rtc {
@@ -308,8 +320,30 @@ impl Emulator {
 
     fn dispatch(&mut self, event: Event) {
         self.app.handle_event(event, &mut *self.storage);
-        // Persist committed settings changes, exactly like the firmware
-        // shell does after each event.
+        self.settle();
+    }
+
+    /// Handle a run of events as ONE buffered burst, then present once — the
+    /// firmware `run_app` behaviour when presses pile in the input channel
+    /// during a repaint and it drains them all before a single render. The
+    /// settle tail (persist / clock-write / sleep mirror) runs once for the
+    /// whole batch, exactly as the loop runs it once per iteration, and both
+    /// side channels coalesce (dirty-settings and clock-write are last-write-
+    /// wins), so the batch persists the same final state a single render would.
+    fn dispatch_burst(&mut self, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            self.app.handle_event(event, &mut *self.storage);
+        }
+        self.settle();
+    }
+
+    /// The once-per-iteration tail the firmware loop runs after handling input
+    /// (after draining the burst): persist any committed settings, record a
+    /// set-clock write, and mirror the sleep flag onto the panel typestate
+    /// around a single present.
+    fn settle(&mut self) {
+        // Persist committed settings changes, exactly like the firmware shell
+        // does at the end of a loop iteration.
         if let Some(settings) = self.app.take_dirty_settings() {
             if let Err(e) = settings.save_to(&mut *self.storage) {
                 eprintln!("settings save failed: {e:?}");

@@ -180,9 +180,12 @@ impl Activity for ReaderActivity {
             _ if back_pressed => return self.exit(storage),
             _ => return Outcome::Stay(RenderRequest::None),
         };
-        // A move at the first/last page changes nothing, so don't repaint.
+        // A move at the first/last page changes nothing, so don't repaint. A
+        // real turn swaps the whole page — a Navigate, so page turns are what
+        // drive the ghost-clearing streak (the refresh-frequency cadence is
+        // "every N page turns"), while cursor-style updates elsewhere stay quiet.
         Outcome::Stay(if turned {
-            RenderRequest::Fast
+            RenderRequest::Navigate
         } else {
             RenderRequest::None
         })

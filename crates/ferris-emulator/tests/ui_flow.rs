@@ -70,6 +70,45 @@ fn menu_moves_use_partial_refresh_within_activity() {
 }
 
 #[test]
+fn a_buffered_press_burst_coalesces_to_one_frame() {
+    // Presses that pile in the input channel while the panel is mid-repaint are
+    // drained and handled together, then presented ONCE — the firmware
+    // run_app's drain-before-render. Three separate presses paint three frames;
+    // the same three delivered as one buffered burst paint one, and both land
+    // on the same screen (Home menu Down wraps, so 3 moves == same selection).
+    let mut separate = Emulator::new(DeviceProfile::x4());
+    separate.finish_boot();
+    let before = separate.frames().len();
+    separate.press(Button::Down);
+    separate.press(Button::Down);
+    separate.press(Button::Down);
+    assert_eq!(
+        separate.frames().len() - before,
+        3,
+        "three separate presses present three frames"
+    );
+
+    let mut burst = Emulator::new(DeviceProfile::x4());
+    burst.finish_boot();
+    let before = burst.frames().len();
+    burst.press_burst(&[Button::Down, Button::Down, Button::Down]);
+    assert_eq!(
+        burst.frames().len() - before,
+        1,
+        "a coalesced burst of three presses presents a single frame"
+    );
+
+    // Same destination: coalescing skips only the intermediate frames, never
+    // changes where the input lands.
+    assert_eq!(burst.activity(), separate.activity());
+    assert_eq!(
+        burst.gray_frame().pixels,
+        separate.gray_frame().pixels,
+        "the coalesced final frame is pixel-identical to per-press handling"
+    );
+}
+
+#[test]
 fn navigating_to_about_and_back() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     emu.finish_boot();
