@@ -12,7 +12,7 @@ use core::fmt::Write;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use ferris_hal::{Button, InputEvent};
+use ferris_hal::{Button, Clock, DeviceModel, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::Widget;
@@ -20,26 +20,24 @@ use crate::render::RenderCtx;
 use crate::settings::{cycle, RefreshFrequency, Settings};
 use crate::ui::{widgets, METRICS};
 
-/// The rows of the settings list: a closed set, like the home menu.
+/// The rows of the settings list. "Set clock" is present only on RTC-capable
+/// models, so the applicable set is built per device (see
+/// [`SettingsActivity::items`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
     FrontButtons,
     RefreshFrequency,
     DisableCache,
+    SetClock,
 }
 
 impl Item {
-    const ALL: [Item; 3] = [
-        Item::FrontButtons,
-        Item::RefreshFrequency,
-        Item::DisableCache,
-    ];
-
     fn label(self) -> &'static str {
         match self {
             Item::FrontButtons => "Front buttons",
             Item::RefreshFrequency => "Full refresh",
             Item::DisableCache => "Disable cache",
+            Item::SetClock => "Set clock",
         }
     }
 }
@@ -61,21 +59,48 @@ fn role_short(role: Button) -> &'static str {
 /// the wizard re-syncs the copy through `on_settings_changed`.
 pub struct SettingsActivity {
     settings: Settings,
+    /// The device model — fixes which rows apply (the clock row needs an RTC).
+    model: DeviceModel,
+    /// The current time when this screen opened, shown on the "Set clock" row
+    /// and used to seed the picker. A hint: stale by up to a minute is fine.
+    clock: Option<Clock>,
     selected: Item,
 }
 
 impl SettingsActivity {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, model: DeviceModel, clock: Option<Clock>) -> Self {
         Self {
             settings,
+            model,
+            clock,
             selected: Item::FrontButtons,
         }
+    }
+
+    /// The rows that apply to this device, in display order. "Set clock" is
+    /// omitted on models without an RTC (the X4).
+    fn items(&self) -> heapless::Vec<Item, 4> {
+        let mut items = heapless::Vec::new();
+        let _ = items.push(Item::FrontButtons);
+        let _ = items.push(Item::RefreshFrequency);
+        let _ = items.push(Item::DisableCache);
+        if self.model.caps().rtc {
+            let _ = items.push(Item::SetClock);
+        }
+        items
     }
 
     /// Called by the app when a child activity (the wizard) committed new
     /// settings, so the summary row shows them when this screen repaints.
     pub fn on_settings_changed(&mut self, settings: Settings) {
         self.settings = settings;
+    }
+
+    /// Called by the app when the clock setter committed a new time, so the
+    /// "Set clock" row shows it (not the stale snapshot from when this screen
+    /// opened) once the setter pops back.
+    pub fn on_clock_changed(&mut self, clock: Clock) {
+        self.clock = Some(clock);
     }
 
     fn value_text(&self, item: Item) -> heapless::String<24> {
@@ -100,6 +125,14 @@ impl SettingsActivity {
                     "Off"
                 });
             }
+            Item::SetClock => match self.clock {
+                Some(clock) => {
+                    let _ = write!(value, "{:02}:{:02}", clock.hour(), clock.minute());
+                }
+                None => {
+                    let _ = value.push_str("--:--");
+                }
+            },
         }
         value
     }
@@ -125,6 +158,7 @@ impl SettingsActivity {
                 self.settings.disable_cache = !self.settings.disable_cache;
                 Outcome::UpdateSettings(self.settings)
             }
+            Item::SetClock => Outcome::Push(ActivityKind::SetClock),
         }
     }
 }
@@ -137,10 +171,10 @@ impl Activity for SettingsActivity {
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
-                self.select(cycle(&Item::ALL, self.selected, true))
+                self.select(cycle(&self.items(), self.selected, true))
             }
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
-                self.select(cycle(&Item::ALL, self.selected, false))
+                self.select(cycle(&self.items(), self.selected, false))
             }
             Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(),
             Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
@@ -150,7 +184,8 @@ impl Activity for SettingsActivity {
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-        let rows: Vec<Widget<'_>> = Item::ALL
+        let rows: Vec<Widget<'_>> = self
+            .items()
             .iter()
             .map(|item| {
                 widgets::list_row(
@@ -171,6 +206,7 @@ impl Activity for SettingsActivity {
                 Item::FrontButtons => "Remap",
                 Item::RefreshFrequency => "Change",
                 Item::DisableCache => "Toggle",
+                Item::SetClock => "Set",
             }),
             left: Some("Up"),
             right: Some("Down"),

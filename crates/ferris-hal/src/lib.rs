@@ -13,6 +13,7 @@
 
 #![no_std]
 
+mod clock;
 mod device;
 mod display;
 mod input;
@@ -20,6 +21,7 @@ mod orientation;
 mod power;
 mod storage;
 
+pub use clock::Clock;
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
 pub use display::{EinkPanel, PackedFrame, RefreshMode, SleepingPanel};
 pub use input::{Button, InputEvent};

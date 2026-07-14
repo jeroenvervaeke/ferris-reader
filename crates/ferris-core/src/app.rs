@@ -13,7 +13,7 @@
 use alloc::vec::Vec;
 
 use ferris_hal::{
-    BatteryReading, Button, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
+    BatteryReading, Button, Clock, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
 };
 
 use crate::activities::ActivityState;
@@ -53,6 +53,14 @@ pub struct App {
     /// `None` until the first poll arrives (and always on fuel-gauge-less
     /// models, whose shells never send one).
     battery: Option<BatteryReading>,
+    /// Latest wall-clock reading from the shell, drawn as the clock indicator.
+    /// `None` until the first poll arrives (and always on clock-less models,
+    /// whose shells never send one).
+    clock: Option<Clock>,
+    /// A time the user set via the clock setter, waiting for the shell to write
+    /// it to the RTC. Collected by [`take_clock_write`](Self::take_clock_write),
+    /// mirroring the settings-persistence handshake.
+    clock_write_pending: Option<Clock>,
     /// True while the device sleeps (Power short-press toggles it). The panel
     /// holds its last frame at zero power, so sleeping draws nothing: input
     /// (except the Power wake press) is swallowed, background work pauses,
@@ -83,10 +91,12 @@ impl App {
             model,
             settings,
             settings_dirty: false,
-            root: ActivityState::create(ActivityKind::Boot, model, &settings, storage),
+            root: ActivityState::create(ActivityKind::Boot, model, &settings, None, storage),
             overlay: heapless::Vec::new(),
             refresh,
             battery: None,
+            clock: None,
+            clock_write_pending: None,
             sleeping: false,
             rotation: Rotation::default(),
         }
@@ -120,6 +130,40 @@ impl App {
     #[must_use]
     pub fn battery(&self) -> Option<BatteryReading> {
         self.battery
+    }
+
+    /// Store the latest wall-clock reading for the clock indicator.
+    ///
+    /// Unlike [`set_battery`](Self::set_battery), a *minute rollover* requests a
+    /// repaint: a stale minute is visibly wrong in a way a stale battery percent
+    /// is not. That repaint is *incidental* — a Fast that redraws only the
+    /// `HH:MM` corner and is exempt from the ghost-clearing escalation (see
+    /// [`RefreshPolicy`](crate::refresh)), so a once-a-minute clock tick never
+    /// flashes the whole panel. Suppressed while asleep: the panel holds its
+    /// last frame at zero power, and the wake press already queues a Full flash.
+    /// Same-minute readings (from a sub-minute poll) store silently.
+    pub fn set_clock(&mut self, clock: Clock) {
+        let minute_rolled =
+            self.clock.map(|c| (c.hour(), c.minute())) != Some((clock.hour(), clock.minute()));
+        self.clock = Some(clock);
+        if minute_rolled && !self.sleeping {
+            self.refresh.request_incidental();
+        }
+    }
+
+    /// The last wall-clock reading, if any has arrived.
+    #[must_use]
+    pub fn clock(&self) -> Option<Clock> {
+        self.clock
+    }
+
+    /// If the user set the clock since the last call, hand the time over for the
+    /// shell to write to the RTC. Shells call this after each event, like
+    /// [`take_dirty_settings`](Self::take_dirty_settings); the write only happens
+    /// on an actual set, never on a poll.
+    #[must_use]
+    pub fn take_clock_write(&mut self) -> Option<Clock> {
+        self.clock_write_pending.take()
     }
 
     /// True while the device sleeps (see the `sleeping` field). Shells read
@@ -213,6 +257,14 @@ impl App {
             self.set_battery(reading);
             return;
         }
+        // Wall-clock readings are ambient like battery, and also stop here.
+        // `set_clock` decides whether the minute changed (and requests an
+        // incidental repaint if so); stored even while sleeping so the clock is
+        // current on wake.
+        if let Event::Clock(clock) = event {
+            self.set_clock(clock);
+            return;
+        }
         // Sleep/wake is device policy owned here, like the battery intercept:
         // a Power short-press toggles it and no activity ever sees Power
         // (Power is not part of the front-button remap either).
@@ -267,6 +319,7 @@ impl App {
                     kind,
                     self.model,
                     &self.settings,
+                    self.clock,
                     storage,
                 ));
                 debug_assert!(
@@ -285,7 +338,8 @@ impl App {
                 }
             }
             Outcome::Replace(kind) => {
-                *self.top_mut() = ActivityState::create(kind, self.model, &self.settings, storage);
+                *self.top_mut() =
+                    ActivityState::create(kind, self.model, &self.settings, self.clock, storage);
                 self.refresh.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {
@@ -302,6 +356,18 @@ impl App {
                     self.top_mut().on_settings_changed(settings);
                 }
                 self.refresh.request(Some(RefreshMode::Fast));
+            }
+            Outcome::SetClockAndPop(clock) => {
+                // Update the indicator immediately (a real change repaints via
+                // `set_clock`'s incidental Fast) and hand the value to the shell
+                // to write to the RTC; then return to the parent (Settings).
+                self.set_clock(clock);
+                self.clock_write_pending = Some(clock);
+                if self.overlay.pop().is_some() {
+                    // Refresh the revealed Settings screen's "Set clock" row.
+                    self.top_mut().on_clock_changed(clock);
+                    self.refresh.request(Some(RefreshMode::Fast));
+                }
             }
         }
     }
@@ -367,11 +433,14 @@ impl App {
         } else {
             self.append_button_sheet(&mut elements, dimensions);
         }
-        // Battery indicator is app chrome in the top margin, like the sheet at
-        // the bottom — gated on the same "has chrome" condition so the
-        // chrome-less boot splash stays clean.
-        if let Some(reading) = self.battery {
-            if self.top().button_labels() != crate::activity::ButtonLabels::NONE {
+        // Clock (top-left) and battery (top-right) indicators are app chrome in
+        // the top margin, like the sheet at the bottom — both gated on the same
+        // "has chrome" condition so the chrome-less boot splash stays clean.
+        if self.top().button_labels() != crate::activity::ButtonLabels::NONE {
+            if let Some(clock) = self.clock {
+                crate::ui::widgets::clock_indicator(&mut elements, clock, dimensions);
+            }
+            if let Some(reading) = self.battery {
                 crate::ui::widgets::battery_indicator(&mut elements, reading, dimensions);
             }
         }

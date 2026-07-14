@@ -19,7 +19,8 @@ use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
-    CornerRadiiBuilder, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle,
+    CornerRadii, CornerRadiiBuilder, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle,
+    RoundedRectangle,
 };
 use embedded_graphics::text::{Alignment, Text};
 use ferris_hal::DeviceModel;
@@ -47,6 +48,18 @@ pub struct RenderCtx {
     pub dimensions: Dimensions,
 }
 
+/// Which two corners of a [`Element::TabOutline`] are rounded — the side its
+/// rounded cap faces (the opposite, flat side sits flush on a screen edge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundedCorners {
+    Top,
+    Left,
+    Right,
+    /// All four corners — a plain rounded rectangle (the clock setter's inactive
+    /// digit box, matching the filled active one).
+    All,
+}
+
 /// One element of a screen layout, positioned in logical (rotation-aware)
 /// pixels. The screen is cleared to white paper before any element draws, so
 /// there is no explicit clear element.
@@ -71,15 +84,18 @@ pub enum Element<'a> {
         h: u32,
         radius: u32,
     },
-    /// White-filled, black-outlined rectangle with only the *top* corners
-    /// rounded: a button-sheet tab rising out of the bottom edge. Drawn one
-    /// pixel taller than its strip so the square bottom lands off-panel.
+    /// White-filled, black-outlined rectangle with one *side's* corners rounded
+    /// (`corners`): a tab rising out of a screen edge, its flat side drawn one
+    /// pixel past that edge so no line shows. `Top` is the button sheet (rises
+    /// from the bottom); `Left`/`Right` are the clock setter's `-`/`+` buttons
+    /// (rise from the side edges, rounded cap facing inward).
     TabOutline {
         x: i32,
         y: i32,
         w: u32,
         h: u32,
         radius: u32,
+        corners: RoundedCorners,
     },
     /// Text anchored at `(x, y)`. For the u8g2 roles `y` is the vertical
     /// *center*; for [`Font::Mono`] it is the text baseline (matching how
@@ -128,9 +144,14 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                 .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
                 .draw(fb);
             }
-            Element::TabOutline { x, y, w, h, radius } => {
-                let r = Size::new(*radius, *radius);
-                let corners = CornerRadiiBuilder::new().top_left(r).top_right(r).build();
+            Element::TabOutline {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                corners,
+            } => {
                 let style = PrimitiveStyleBuilder::new()
                     .fill_color(BinaryColor::Off)
                     .stroke_color(BinaryColor::On)
@@ -138,7 +159,7 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                     .build();
                 let _ = RoundedRectangle::new(
                     Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
-                    corners,
+                    rounded_side(*radius, *corners),
                 )
                 .into_styled(style)
                 .draw(fb);
@@ -191,6 +212,19 @@ fn draw_text(
         Align::Center => draw_centered(&renderer, text, x, y, color, fb),
         Align::Right => draw_right(&renderer, text, x, y, color, fb),
     }
+}
+
+/// Corner radii that round only one side of a tab (see [`RoundedCorners`]).
+fn rounded_side(radius: u32, corners: RoundedCorners) -> CornerRadii {
+    let r = Size::new(radius, radius);
+    let builder = CornerRadiiBuilder::new();
+    match corners {
+        RoundedCorners::Top => builder.top_left(r).top_right(r),
+        RoundedCorners::Left => builder.top_left(r).bottom_left(r),
+        RoundedCorners::Right => builder.top_right(r).bottom_right(r),
+        RoundedCorners::All => builder.all(r),
+    }
+    .build()
 }
 
 fn mono_align(align: Align) -> Alignment {

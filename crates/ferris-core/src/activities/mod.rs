@@ -15,11 +15,12 @@ mod library;
 mod reader;
 mod recent_books;
 mod remap;
+mod set_clock;
 mod settings;
 
 use alloc::boxed::Box;
 
-use ferris_hal::{DeviceModel, Storage};
+use ferris_hal::{Clock, DeviceModel, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome};
 use crate::layout::Widget;
@@ -33,6 +34,7 @@ pub use library::LibraryActivity;
 pub use reader::ReaderActivity;
 pub use recent_books::RecentBooksActivity;
 pub use remap::ButtonRemapActivity;
+pub use set_clock::SetClockActivity;
 pub use settings::SettingsActivity;
 
 /// A live activity on the stack. One variant per [`ActivityKind`]. The
@@ -48,6 +50,7 @@ pub enum ActivityState {
     Settings(SettingsActivity),
     ButtonRemap(ButtonRemapActivity),
     About(AboutActivity),
+    SetClock(SetClockActivity),
     Reader(Box<ReaderActivity>),
 }
 
@@ -61,6 +64,7 @@ impl ActivityState {
         kind: ActivityKind,
         model: DeviceModel,
         settings: &Settings,
+        clock: Option<Clock>,
         storage: &mut dyn Storage,
     ) -> Self {
         match kind {
@@ -70,11 +74,14 @@ impl ActivityState {
             ActivityKind::RecentBooks => {
                 ActivityState::RecentBooks(RecentBooksActivity::new(storage))
             }
-            ActivityKind::Settings => ActivityState::Settings(SettingsActivity::new(*settings)),
+            ActivityKind::Settings => {
+                ActivityState::Settings(SettingsActivity::new(*settings, model, clock))
+            }
             ActivityKind::ButtonRemap => {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }
             ActivityKind::About => ActivityState::About(AboutActivity),
+            ActivityKind::SetClock => ActivityState::SetClock(SetClockActivity::new(clock)),
             ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
                 path,
                 model,
@@ -93,6 +100,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::SetClock(a) => a,
             ActivityState::Reader(a) => a.as_ref(),
         }
     }
@@ -106,6 +114,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::SetClock(a) => a,
             ActivityState::Reader(a) => a.as_mut(),
         }
     }
@@ -143,6 +152,14 @@ impl ActivityState {
     pub fn on_settings_changed(&mut self, settings: Settings) {
         if let ActivityState::Settings(a) = self {
             a.on_settings_changed(settings);
+        }
+    }
+
+    /// Propagate a clock set by the setter, so the revealed Settings screen's
+    /// "Set clock" row shows the new time rather than its opening snapshot.
+    pub fn on_clock_changed(&mut self, clock: Clock) {
+        if let ActivityState::Settings(a) = self {
+            a.on_clock_changed(clock);
         }
     }
 }

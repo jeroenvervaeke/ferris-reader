@@ -38,7 +38,8 @@ What it does on real hardware:
   | Command | Effect |
   |---|---|
   | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
-  | `tilt fwd\|back` | inject an IMU tilt gesture |
+  | `rotate <pose>` | set the screen rotation (`pose` ∈ portrait/inverted/cw/ccw) |
+  | `time HH:MM` | inject a wall-clock reading, as the DS3231 sensor poll would (drives the clock indicator) |
   | `scene` | dump the current screen as a structured `[SCENE]` element list (positioned draw primitives) |
   | `tree` | dump the active screen's `[TREE]` widget tree *before* layout (nesting, spacing, per-node measure) |
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |

@@ -14,13 +14,19 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
-use ferris_hal::{BatteryReading, Button};
+use ferris_hal::{BatteryReading, Button, Clock};
 
 const BOOT_SPLASH: Duration = Duration::from_millis(800);
+
+/// How often the emulator refreshes the clock indicator from the host clock.
+/// Sub-minute so the displayed minute is never more than this stale (the core
+/// only repaints on an actual minute rollover), mirroring the firmware's
+/// DS3231 poll.
+const CLOCK_POLL: Duration = Duration::from_secs(10);
 
 fn main() {
     let mut device = DeviceProfile::x4();
@@ -93,6 +99,25 @@ fn main() {
         std::thread::spawn(move || {
             std::thread::sleep(BOOT_SPLASH);
             emulator.lock().unwrap().finish_boot();
+        });
+    }
+
+    // Drive the clock indicator from the host clock, on models with an RTC (X3),
+    // the way the firmware DS3231 task feeds `Event::Clock`. ponytail: this is
+    // UTC — deriving local time would need a timezone dependency; add one if the
+    // demo needs wall-clock local time rather than a live ticking clock.
+    if device.model.caps().rtc {
+        let emulator = Arc::clone(&emulator);
+        std::thread::spawn(move || loop {
+            if let Some(clock) = host_utc_clock() {
+                let mut emu = emulator.lock().unwrap();
+                // Once the user sets the clock in Settings, stop overwriting it
+                // (no writable chip here, so the set value only lives in-app).
+                if !emu.clock_overridden() {
+                    let _ = emu.set_clock(clock);
+                }
+            }
+            std::thread::sleep(CLOCK_POLL);
         });
     }
 
@@ -195,6 +220,17 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
         }
         _ => respond(&mut stream, "404 Not Found", "text/plain", b"not found"),
     }
+}
+
+/// The host wall clock as a [`Clock`], in UTC. Derives hour-of-day and
+/// minute-of-hour straight from the Unix timestamp — no calendar, no timezone,
+/// no dependency — which is all the `HH:MM` indicator needs. `None` only if the
+/// host clock is before the epoch (unreachable in practice).
+fn host_utc_clock() -> Option<Clock> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let hour = (secs / 3600 % 24) as u8;
+    let minute = (secs / 60 % 60) as u8;
+    Clock::new(hour, minute)
 }
 
 fn apply_input(emu: &mut Emulator, key: &str) -> bool {

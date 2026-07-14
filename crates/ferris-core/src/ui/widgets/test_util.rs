@@ -43,9 +43,21 @@ pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
             Element::FillRounded { x, y, w, h, radius } => {
                 Element::FillRounded { x, y, w, h, radius }
             }
-            Element::TabOutline { x, y, w, h, radius } => {
-                Element::TabOutline { x, y, w, h, radius }
-            }
+            Element::TabOutline {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                corners,
+            } => Element::TabOutline {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                corners,
+            },
             Element::Image { x, y, w, h, id } => Element::Image { x, y, w, h, id },
         })
         .collect()
