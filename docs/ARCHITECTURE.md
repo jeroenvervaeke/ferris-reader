@@ -9,24 +9,35 @@ panel datasheets (cited at point of use).
 
 ## Layering
 
+Arrows read "depends on"; the two shells implement `ferris-hal` and drive the
+same deterministic `ferris-core`.
+
+```mermaid
+graph TD
+    FW["firmware · ESP32-C3<br/>Embassy via esp-rtos<br/>esp-hal SPI/GPIO/I2C · real time"]
+    EMU["ferris-emulator · host<br/>EmulatedPanel records frames + refresh modes<br/>DeviceProfile models X3/X4 · web front-end · UI-flow tests"]
+    DEBUG["ferris-debug · host CLI<br/>serial debug channel"]
+    INPUT["ferris-input<br/>button debounce + press/long-press<br/>host-tested, firmware-only"]
+    CORE["ferris-core · no_std + alloc<br/>activities · App state machine · 1bpp framebuffer<br/>doc IR · paginator · typography · EPUB decode · settings<br/>deterministic — events in → frames out, no hardware, no time"]
+    HAL["ferris-hal<br/>trait + plain-type boundary<br/>EinkPanel · Storage · DeviceModel"]
+
+    FW --> CORE
+    FW --> INPUT
+    FW --> HAL
+    EMU --> CORE
+    EMU --> HAL
+    DEBUG --> EMU
+    DEBUG -. drives over serial .-> FW
+    CORE --> HAL
+    INPUT --> HAL
 ```
-┌───────────────────────────────────────────────────────────────┐
-│  ferris-core (no_std + alloc)                                 │
-│  activities · App state machine · 1bpp framebuffer ·          │
-│  (later: EPUB engine, layout cache, settings, i18n)           │
-│  Deterministic: events in → frames out. No hardware, no time. │
-└──────────────────────────┬────────────────────────────────────┘
-                           │ ferris-hal traits (EinkPanel, …)
-        ┌──────────────────┴──────────────────┐
-        │                                     │
-┌───────▼─────────────────┐    ┌──────────────▼───────────────────┐
-│ firmware/ (ESP32-C3)    │    │ crates/ferris-emulator (host)    │
-│ Embassy via esp-rtos    │    │ EmulatedPanel records frames &   │
-│ esp-hal SPI/GPIO/I2C    │    │ refresh modes; DeviceProfile     │
-│ drivers, real time      │    │ models X3/X4; web front-end;     │
-│                         │    │ headless UI-flow tests            │
-└─────────────────────────┘    └──────────────────────────────────┘
-```
+
+The two edge crates in detail: `ferris-input` is host-testable button debounce
+and press/long-press classification, fed raw GPIO samples plus a millisecond
+timestamp by the firmware — the emulator injects semantic events directly and
+skips it. `ferris-debug` is the host CLI for the on-device serial debug channel
+— inject presses, dump the scene as data, capture framebuffer PNGs (see
+`firmware/README.md`).
 
 Three rules keep this honest:
 
@@ -130,7 +141,7 @@ scope, not a checklist to replicate one-to-one.
 1. ✅ **Foundation** — HAL traits, framebuffer/orientations, activity stack,
    X3/X4 profiles, flow-test harness, firmware shell.
 2. ✅ **Input & settings** — long-press semantics (host-tested
-   `InputTracker` in ferris-hal; the driver classifies the gesture once,
+   `InputTracker` in the `ferris-input` crate; the driver classifies the gesture once,
    activities consume semantic `Press`/`LongPress`),
    centralized logical remapping (physical→logical front
    button map applied centrally in `App`), settings store (self-validating
@@ -145,27 +156,34 @@ scope, not a checklist to replicate one-to-one.
    `Board` bring-up struct split out of firmware `main.rs` (the SD card
    shares the display's SPI bus — SCLK/MOSI/MISO, distinct CS). Book caches
    (`epub_<hash>/` etc.) land with the reader engine.
-4. **Text rendering** — font engine (the stock EpdFont format or embedded
-   fonts), UTF-8 shaping, a shared styling layer. Trigger for
-   a shared list-menu widget: the second list screen (Library/Settings).
+4. ✅ **Text rendering** — font engine + UTF-8 shaping and a shared styling
+   layer (`ferris-core::typography`: `Font`/`Weight`/`Align`/`text_width`),
+   plus the shared list-row widget (`ui::widgets::list_row`) that the second
+   list screen (Library/Settings) triggered.
 5. ✅(TXT+EPUB) **Reader engine** — the TXT reader landed first: streams a
    plain-text book through `Storage::read_at` (never whole in RAM), word-wraps
    a page per screen, pages by byte offset with a visited-offset back stack,
    and persists the reading position per book (`/ferris/progress.txt`, restored
-   on open, saved on exit). **EPUB now renders through the same paginator**: on
-   first open it is decoded once into a plain-text cache on storage
-   (`/ferris/cache/<hash>.txt`) and the reader pages that cache exactly like a
-   `.txt` — so all the paging/resume logic is reused and subsequent opens are
-   instant. The decode is a bounded streaming pipeline in `ferris-core::book`:
-   a `no_std` ZIP reader (`miniz_oxide` streaming inflate, central-directory
-   driven, entries filtered to content docs), a streaming XHTML→text stripper,
-   and an OPF-spine parser — all fed one bounded chunk at a time so a 140 KB
-   chapter never sits in RAM whole. Sections are decoded in on-disk order (one
-   forward pass — a scattered spine would cost an O(offset) FAT walk per section
-   on the SD card) then reordered into spine order via a scratch file. Opened
-   from both the Library and Recent Books; `.md` is browsable but still shows a
-   "coming soon" notice. The decode allocates fallibly (see the memory note
-   below), so an oversized book declines with a notice rather than OOM-panics.
+   on open, saved on exit). **EPUB now renders through the same `Document` /
+   `Pager` stack**: on first open it is decoded into a structured *block* cache
+   on storage — one file per spine section (`/ferris/cache/<hash>/N.fbk`), built
+   in spine order — which the reader pages through a
+   `doc::structured::SectionedDocument`. The decode is **incremental and
+   resumable**: `open_epub` decodes only the first section (a page's worth) and
+   hands back a `Builder` the reader steps in the background while reading, so
+   the first page appears without waiting for the whole book. A completion
+   marker (`/ferris/cache/<hash>.don`, holding `"<CACHE_FORMAT> <done> <total>"`)
+   records how many sections are cached, so closing mid-decode simply stops and
+   the next open resumes; a marker whose `CACHE_FORMAT` stamp differs from the
+   running firmware rebuilds the book from scratch. Subsequent opens are instant.
+   The decode itself is a bounded streaming pipeline in `ferris-core::book`: a
+   `no_std` ZIP reader (`miniz_oxide` streaming inflate, central-directory
+   driven, entries filtered to content docs), a streaming XHTML→blocks pass, and
+   an OPF-spine parser — all fed one bounded chunk at a time so a 140 KB chapter
+   never sits in RAM whole. Opened from both the Library and Recent Books; `.md`
+   is browsable but still shows a "coming soon" notice. The decode allocates
+   fallibly (see the memory note below), so an oversized book declines with a
+   notice rather than OOM-panics.
 
    The reader is **layered** so it can grow past plain text (`ferris-core::doc`):
    a **content IR** — a borrowed stream of styled `Block`s (`Paragraph` today,
@@ -187,7 +205,7 @@ scope, not a checklist to replicate one-to-one.
    banks, DTM plane discipline, busy-timeout errors); grayscale banks and
    the windowed preconditioning path remain. Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
-7. **Device services** — battery (✅ BQ27220 readout polled by a firmware task
+7. ✅ **Device services** — battery (✅ BQ27220 readout polled by a firmware task
    into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right
    indicator — chrome like the button sheet, `ferris-hal::BatteryReading`; the
    indicator repaints lazily with the next screen update, never flashing the
