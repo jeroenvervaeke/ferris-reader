@@ -25,7 +25,7 @@ use ferris_hal::{Storage, StorageError};
 
 use super::{Block, Document, ImageRef, InlineStyle, Position, MAX_RUNS};
 use crate::typography::Font;
-use place::{place_image, place_rule, place_spacer, place_text, Packer};
+use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
@@ -72,6 +72,11 @@ pub struct Pager {
     /// The pixel height one page may fill — the budget components are packed
     /// against.
     page_height: u32,
+    /// The reading face body text lays out in ([`Font::Reading`] at the user's
+    /// size, or [`Font::Body`] for plain-text/tests); headings scale from it via
+    /// [`Font::reading_heading`]. Fixed for a pager's life — a size change reopens
+    /// the reader, which the block-anchored [`Position`] survives.
+    body_font: Font,
 
     /// The current page's text, filtered (`\t`/`\r` → space) and reused every
     /// page — line spans index into this.
@@ -120,17 +125,20 @@ const SCRATCH_BYTES: usize = 8192;
 
 impl Pager {
     /// Open `doc` at the start and lay out the first page. `page_height` is the
-    /// pixel height available for page content.
+    /// pixel height available for page content; `body_font` is the reading face
+    /// body text pages in.
     pub fn open(
         doc: Box<dyn Document + Send>,
         content_width: u32,
         page_height: u32,
+        body_font: Font,
         storage: &mut dyn Storage,
     ) -> Self {
         let mut pager = Self {
             doc,
             content_width,
             page_height,
+            body_font,
             page: Vec::new(),
             marks: Vec::new(),
             scratch: alloc::vec![0u8; SCRATCH_BYTES],
@@ -169,6 +177,50 @@ impl Pager {
         }
     }
 
+    /// Resume via a precomputed page-map: if `target` is one of the map's page
+    /// starts, seed the Prev back-stack from the starts that precede it and lay
+    /// `target` out. Unlike [`resume`], which re-lays every page from the start to
+    /// rebuild that history — `O(pages)` of SD reads, seconds on a book read far
+    /// in — this consumes the starts the persisted map already holds, so the only
+    /// layout is `target` itself.
+    ///
+    /// `starts` must be this book's page starts, in reading order, at this
+    /// geometry and font (the map loader validates the geometry/font). Crucially,
+    /// the fast path is taken **only when `target` is an exact page start in the
+    /// map**: a saved position can drift off the map's boundaries — e.g. a page
+    /// break forced by the decode frontier while the book was still decoding lands
+    /// *between* the fully-decoded book's boundaries — and seeding history from a
+    /// `target` the map doesn't contain desyncs Prev. Any such mismatch (and a
+    /// shrunk/edited cache) falls back to the correct-but-slower [`resume`].
+    ///
+    /// [`resume`]: Self::resume
+    pub fn resume_from_starts(
+        &mut self,
+        storage: &mut dyn Storage,
+        target: Position,
+        starts: &[Position],
+    ) {
+        let key = |p: &Position| (p.block, p.within);
+        let Ok(idx) = starts.binary_search_by(|s| key(s).cmp(&key(&target))) else {
+            // `target` is not a page start in this map: re-paginate from scratch,
+            // which snaps to the real page containing it and rebuilds a correct
+            // history. (The map is canonical for the fully-decoded book; a saved
+            // position that isn't in it predates that pagination.)
+            self.resume(storage, target);
+            return;
+        };
+        self.back.clear();
+        for &start in starts.get(..idx).unwrap_or(&[]) {
+            push_bounded(&mut self.back, start);
+        }
+        self.layout(storage, target);
+        // A cache the header check couldn't tell had shrunk/changed: recover with
+        // the plain resume, which cannot be wrong.
+        if self.error.is_none() && self.items.is_empty() && target != Position::default() {
+            self.resume(storage, target);
+        }
+    }
+
     /// Re-lay-out the current page against a cache that has grown — a background
     /// decode appended more sections since the last layout. Appends only add
     /// content *after* the current page start, so `position` and the back-stack
@@ -181,6 +233,20 @@ impl Pager {
         let before_at_end = self.next.is_none();
         self.layout(storage, self.position);
         self.items.len() != before_items || self.next.is_none() != before_at_end
+    }
+
+    /// Jump directly to the page starting at `target` — a single layout, no
+    /// history replay. The Prev back-stack is cleared and rebuilt lazily on the
+    /// first [`prev_page`], so a deep jump costs `O(1)` SD reads instead of the
+    /// `O(pages)` a [`resume`] would. Used to land on a saved place the moment its
+    /// content decodes (the reader's restore-across-a-rebuild path) without
+    /// re-paginating the book. `target` must be a real page start.
+    ///
+    /// [`resume`]: Self::resume
+    /// [`prev_page`]: Self::prev_page
+    pub fn seek(&mut self, storage: &mut dyn Storage, target: Position) {
+        self.back.clear();
+        self.layout(storage, target);
     }
 
     /// The current page's start (persist this to resume here later).
@@ -318,11 +384,39 @@ impl Pager {
 
     /// Go back to the previous page; a no-op on the first page.
     pub fn prev_page(&mut self, storage: &mut dyn Storage) -> bool {
+        // After a [`seek`](Self::seek) the history is empty; the first Prev rebuilds
+        // it from the start of the book to here (deferred so the jump stayed O(1)),
+        // unless we are already at the first page.
+        if self.back.is_empty() && self.position != Position::default() {
+            self.rebuild_back(storage);
+        }
         let Some(previous) = self.back.pop_back() else {
             return false;
         };
         self.layout(storage, previous);
         true
+    }
+
+    /// Rebuild the Prev back-stack: replay page boundaries from the start of the
+    /// book up to the current page, recording each page start, then re-lay the
+    /// current page (the replay overwrote it). `O(pages-to-here)` of SD reads, paid
+    /// once when Prev is first pressed after a [`seek`](Self::seek).
+    fn rebuild_back(&mut self, storage: &mut dyn Storage) {
+        let current = self.position;
+        self.back.clear();
+        let mut start = Position::default();
+        while before(start, current) {
+            self.layout(storage, start);
+            match self.next {
+                Some(next) if !after(next, current) => {
+                    push_bounded(&mut self.back, start);
+                    start = next;
+                }
+                // End of book, or the page at `start` already contains `current`.
+                _ => break,
+            }
+        }
+        self.layout(storage, current);
     }
 
     /// Lay out the page starting at `from`: stream blocks in, delegate each to a
@@ -339,6 +433,10 @@ impl Pager {
         self.next = None;
 
         let mut pack = Packer::new(self.page_height);
+        let metrics = Metrics {
+            content_width: self.content_width,
+            body: self.body_font,
+        };
         let mut at = from.block;
         let mut within = from.within as usize;
         // No blank line before the first block on the page.
@@ -376,6 +474,7 @@ impl Pager {
                     &mut pack,
                     &mut self.items,
                     self.page.len() as u32,
+                    metrics,
                     at,
                     within,
                 ) {
@@ -393,15 +492,13 @@ impl Pager {
                     &mut self.items,
                     &mut self.marks,
                     block,
-                    self.content_width,
+                    metrics,
                     Position {
                         block: at,
                         within: within as u32,
                     },
                 ),
-                Block::Image(image) => {
-                    place_image(&mut pack, &mut self.items, *image, self.content_width, at)
-                }
+                Block::Image(image) => place_image(&mut pack, &mut self.items, *image, metrics, at),
                 Block::Rule => place_rule(&mut pack, &mut self.items, at),
                 _ => Placement::Placed,
             };
@@ -456,7 +553,7 @@ mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/b.txt", text);
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
-        let pager = Pager::open(doc, width, budget(rows), &mut storage);
+        let pager = Pager::open(doc, width, budget(rows), Font::Body, &mut storage);
         (pager, storage)
     }
 
@@ -572,12 +669,148 @@ mod tests {
 
         // Fresh pager, resume at the saved position.
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
-        let mut q = Pager::open(doc, 200, budget(6), &mut s);
+        let mut q = Pager::open(doc, 200, budget(6), Font::Body, &mut s);
         q.resume(&mut s, saved);
         assert_eq!(page(&q), expected, "resume lands on the saved page");
         // And back-navigation works after a resume.
         assert!(q.prev_page(&mut s));
         assert!(q.prev_page(&mut s));
+        assert!(!q.prev_page(&mut s), "reached the first page");
+    }
+
+    /// Every page start of the `/b.txt` a `pager(..)` seeded, in reading order —
+    /// the data a persisted page-map holds. Built the honest way, by paging
+    /// forward to the end.
+    fn all_starts(width: u32, rows: u32, storage: &mut MemStorage) -> Vec<Position> {
+        let doc = Box::new(TextDocument::new("/b.txt".to_string()));
+        let mut p = Pager::open(doc, width, budget(rows), Font::Body, storage);
+        let mut starts = std::vec![p.position()];
+        while p.next_page(storage) {
+            starts.push(p.position());
+        }
+        starts
+    }
+
+    #[test]
+    fn resume_from_starts_matches_plain_resume_and_back_works() {
+        let body: String = (0..40)
+            .map(|i| {
+                std::format!("Paragraph {i} with enough words to fill several lines here.\n\n")
+            })
+            .collect();
+        let (mut p, mut s) = pager(body.as_bytes(), 200, 6);
+        p.next_page(&mut s);
+        p.next_page(&mut s);
+        p.next_page(&mut s);
+        let saved = p.position();
+        let expected = page(&p);
+
+        let starts = all_starts(200, 6, &mut s);
+
+        // A map-driven resume lands on exactly the page a plain resume would, and
+        // its seeded back-stack steps back through every prior page to the first.
+        let doc = Box::new(TextDocument::new("/b.txt".to_string()));
+        let mut q = Pager::open(doc, 200, budget(6), Font::Body, &mut s);
+        q.resume_from_starts(&mut s, saved, &starts);
+        assert_eq!(page(&q), expected, "mapped resume lands on the saved page");
+        assert!(q.prev_page(&mut s));
+        assert!(q.prev_page(&mut s));
+        assert!(q.prev_page(&mut s));
+        assert!(!q.prev_page(&mut s), "stepped back to the first page");
+    }
+
+    #[test]
+    fn resume_from_starts_on_the_first_page_leaves_no_history() {
+        let (mut p, mut s) = pager(b"short book, one page", 500, 10);
+        let starts = std::vec![Position::default()];
+        p.resume_from_starts(&mut s, Position::default(), &starts);
+        assert!(!p.prev_page(&mut s), "first page has nothing behind it");
+    }
+
+    #[test]
+    fn resume_from_starts_falls_back_when_target_is_off_the_map() {
+        // Regression: a saved position can fall *between* the map's page starts
+        // (e.g. a page break forced by the decode frontier before the book was
+        // fully decoded). Trusting the map there desynced Prev; the resume must
+        // instead re-paginate and behave exactly like a plain resume.
+        let body: String = (0..40)
+            .map(|i| std::format!("Paragraph {i} with enough words to fill several lines.\n\n"))
+            .collect();
+        let (_p, mut s) = pager(body.as_bytes(), 200, 6);
+        let starts = all_starts(200, 6, &mut s);
+        assert!(starts.len() > 5, "need several pages for the test");
+        // A byte past the 4th page start, not itself a page boundary.
+        let anchor = starts[3];
+        let off_map = Position {
+            block: anchor.block,
+            within: anchor.within + 2,
+        };
+        assert!(
+            !starts.contains(&off_map),
+            "the crafted target must be off the map"
+        );
+
+        let mut mapped = Pager::open(
+            Box::new(TextDocument::new("/b.txt".to_string())),
+            200,
+            budget(6),
+            Font::Body,
+            &mut s,
+        );
+        mapped.resume_from_starts(&mut s, off_map, &starts);
+        let mut plain = Pager::open(
+            Box::new(TextDocument::new("/b.txt".to_string())),
+            200,
+            budget(6),
+            Font::Body,
+            &mut s,
+        );
+        plain.resume(&mut s, off_map);
+
+        assert_eq!(
+            mapped.position(),
+            plain.position(),
+            "off-map resume snaps to the same page a plain resume would"
+        );
+        assert_eq!(page(&mapped), page(&plain));
+        // And Prev retraces identically to the plain path, not off into the void.
+        assert_eq!(mapped.prev_page(&mut s), plain.prev_page(&mut s));
+        assert_eq!(page(&mapped), page(&plain), "Prev lands on the same page");
+    }
+
+    #[test]
+    fn seek_lands_directly_and_prev_rebuilds_history() {
+        let body: String = (0..40)
+            .map(|i| std::format!("Paragraph {i} with enough words to fill several lines.\n\n"))
+            .collect();
+        let (_p, mut s) = pager(body.as_bytes(), 200, 6);
+        let starts = all_starts(200, 6, &mut s);
+        assert!(starts.len() > 5, "need several pages for the test");
+
+        // Capture the true page contents by walking forward.
+        let doc = Box::new(TextDocument::new("/b.txt".to_string()));
+        let mut walk = Pager::open(doc, 200, budget(6), Font::Body, &mut s);
+        let mut pages = std::vec![page(&walk)];
+        while walk.next_page(&mut s) {
+            pages.push(page(&walk));
+        }
+
+        // A fresh pager: seek straight to the 4th page with no history.
+        let doc = Box::new(TextDocument::new("/b.txt".to_string()));
+        let mut q = Pager::open(doc, 200, budget(6), Font::Body, &mut s);
+        q.seek(&mut s, starts[3]);
+        assert_eq!(page(&q), pages[3], "seek lands directly on the target page");
+
+        // The first Prev rebuilds the history lazily; Prev then retraces every
+        // earlier page back to the first.
+        for expected in (0..3).rev() {
+            assert!(q.prev_page(&mut s));
+            assert_eq!(
+                page(&q),
+                pages[expected],
+                "Prev retraces page {expected} after a seek"
+            );
+        }
         assert!(!q.prev_page(&mut s), "reached the first page");
     }
 
@@ -637,7 +870,13 @@ mod tests {
     #[test]
     fn packs_headings_rules_and_images_with_their_own_kinds() {
         let mut storage = MemStorage::default();
-        let mut p = Pager::open(Box::new(MixedDoc), 400, budget(20), &mut storage);
+        let mut p = Pager::open(
+            Box::new(MixedDoc),
+            400,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
         p.resume(&mut storage, Position::default());
 
         let kinds: std::vec::Vec<&str> = (0..p.item_count())
@@ -672,7 +911,7 @@ mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/b.fbk", &records);
         let doc = Box::new(StructuredDocument::new("/b.fbk".to_string()));
-        let pager = Pager::open(doc, width, budget(rows), &mut storage);
+        let pager = Pager::open(doc, width, budget(rows), Font::Body, &mut storage);
         (pager, storage)
     }
 

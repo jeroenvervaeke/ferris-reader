@@ -252,6 +252,13 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         // transition force a present below.
         let is_command = matches!(action, LoopAction::Command(_));
         let mut present = matches!(action, LoopAction::Render);
+        let perf_label: &str = match &action {
+            LoopAction::Event(_) => "event",
+            LoopAction::Command(_) => "command",
+            LoopAction::Background => "bg",
+            LoopAction::Render => "render",
+        };
+        let perf_t0 = Instant::now();
         match action {
             LoopAction::Event(event) => {
                 app.handle_event(event, storage);
@@ -272,6 +279,13 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             }
             LoopAction::Background => app.run_background(storage),
             LoopAction::Render => {}
+        }
+        let perf_ms = perf_t0.elapsed().as_millis();
+        if perf_ms > 40 {
+            println!(
+                "[DBG] perf {perf_label} {perf_ms}ms bg={}",
+                app.has_background_work()
+            );
         }
         // A set-clock commit (from Settings) hands the time to the sensor task,
         // the only owner of the I2C bus, to write to the RTC. Handled every
@@ -474,15 +488,16 @@ fn handle_command<S: Storage>(
             let _ = debug::write_tree(tx, &tree, width);
         }
         DebugCommand::Shot => {
-            let frame = fb.packed();
-            let geometry = frame.geometry();
-            let _ = debug::write_shot(
-                tx,
-                frame.bits(),
-                geometry.width,
-                geometry.height,
-                geometry.stride(),
-            );
+            if let Some(frame) = fb.packed() {
+                let geometry = frame.geometry();
+                let _ = debug::write_shot(
+                    tx,
+                    frame.bits(),
+                    geometry.width,
+                    geometry.height,
+                    geometry.stride(),
+                );
+            }
         }
         DebugCommand::Trace(on) => {
             *trace = on;

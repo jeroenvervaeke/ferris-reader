@@ -28,6 +28,22 @@
 //!   [`app::App::take_dirty_settings`] reports a change).
 
 #![no_std]
+// This crate is deterministic logic over untrusted input (EPUB bytes, persisted
+// state) — a panic here crashes the device. Forbid the panic-prone escape
+// hatches: `unwrap`/`expect` (use `?`/`let-else`/fallbacks) and raw
+// indexing/slicing (use `.get(..)`/iterators, so out-of-bounds is impossible by
+// construction, not by hand-checked reasoning). `forbid` bans even a local
+// `#[allow]`. Hardware crates (`ferris-hal`) and the shells keep them for real
+// invariants; tests are exempt (`not(test)`), where `unwrap` reads clearly.
+#![cfg_attr(
+    not(test),
+    forbid(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+    )
+)]
 
 extern crate alloc;
 

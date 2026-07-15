@@ -90,13 +90,13 @@ impl FrameBuffer {
         self.bits.fill(0);
     }
 
-    /// The packed native-orientation bits as a geometry-carrying frame,
-    /// ready for [`ferris_hal::EinkPanel::push_frame`].
-    pub fn packed(&self) -> PackedFrame<'_> {
-        // Constructor fact: `new` allocates exactly geometry.frame_bytes()
-        // and the buffer is never resized.
+    /// The packed native-orientation bits as a geometry-carrying frame, ready
+    /// for [`ferris_hal::EinkPanel::push_frame`]. `None` only if the buffer were
+    /// not exactly `frame_bytes` long — impossible here (`new`/`from_packed`
+    /// guarantee it, and the buffer is never resized), but returned as `Option`
+    /// so the guarantee is the type's, not a panicking `expect`'s.
+    pub fn packed(&self) -> Option<PackedFrame<'_>> {
         PackedFrame::new(&self.bits, self.geometry)
-            .expect("FrameBuffer allocates exactly frame_bytes")
     }
 
     /// Map logical coordinates to native panel coordinates.
@@ -110,32 +110,45 @@ impl FrameBuffer {
         }
     }
 
-    /// Set a pixel in logical coordinates. Out-of-bounds is silently ignored
-    /// (clipping), matching typical embedded renderer behaviour.
-    pub fn set_pixel(&mut self, x: u32, y: u32, black: bool) {
+    /// The byte index and bit mask for a logical pixel, or `None` when it lies
+    /// outside the screen. The single bounds-proven address both accessors go
+    /// through, so neither has to index the buffer directly — the `.get`/
+    /// `.get_mut` on the returned index is what makes an out-of-bounds write
+    /// impossible *by construction*, not by hand-checked reasoning.
+    fn bit_address(&self, x: u32, y: u32) -> Option<(usize, u8)> {
         let (w, h) = self.size();
         if x >= w || y >= h {
-            return;
+            return None;
         }
         let (nx, ny) = self.to_native(x, y);
         let idx = ny as usize * self.geometry.stride() + (nx as usize / 8);
-        let mask = 0x80u8 >> (nx % 8);
+        Some((idx, 0x80u8 >> (nx % 8)))
+    }
+
+    /// Set a pixel in logical coordinates. Out-of-bounds is silently ignored
+    /// (clipping), matching typical embedded renderer behaviour.
+    pub fn set_pixel(&mut self, x: u32, y: u32, black: bool) {
+        let Some((idx, mask)) = self.bit_address(x, y) else {
+            return;
+        };
+        // `.get_mut` keeps the write in bounds even if the geometry maths were
+        // ever wrong: an impossible out-of-range index is a no-op, never a panic.
+        let Some(byte) = self.bits.get_mut(idx) else {
+            return;
+        };
         if black {
-            self.bits[idx] |= mask;
+            *byte |= mask;
         } else {
-            self.bits[idx] &= !mask;
+            *byte &= !mask;
         }
     }
 
     /// Read a pixel in logical coordinates (true = black ink).
     pub fn pixel(&self, x: u32, y: u32) -> bool {
-        let (w, h) = self.size();
-        if x >= w || y >= h {
+        let Some((idx, mask)) = self.bit_address(x, y) else {
             return false;
-        }
-        let (nx, ny) = self.to_native(x, y);
-        let idx = ny as usize * self.geometry.stride() + (nx as usize / 8);
-        (self.bits[idx] & (0x80u8 >> (nx % 8))) != 0
+        };
+        self.bits.get(idx).is_some_and(|byte| byte & mask != 0)
     }
 }
 
@@ -222,7 +235,7 @@ mod tests {
 
         let mut fb = FrameBuffer::new(geometry, Rotation::Portrait);
         fb.set_pixel(5, 9, true);
-        let bits = fb.packed().bits().to_vec();
+        let bits = fb.packed().expect("frame_bytes length").bits().to_vec();
         let restored = FrameBuffer::from_packed(geometry, Rotation::Portrait, bits)
             .expect("exact frame_bytes length");
         assert_eq!(restored.size(), fb.size());

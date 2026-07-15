@@ -41,7 +41,9 @@ impl RecentBooks {
         // call — a 4KB stack frame here would eat into that headroom.
         let mut buf = alloc::vec![0u8; RECENT_FILE_MAX_BYTES];
         let n = storage.read_file(RECENT_PATH, &mut buf).unwrap_or(0);
-        let text = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        // `n` is the byte count read into `buf`, so `n <= buf.len()` and the
+        // `&[]` fallback is unreachable.
+        let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("");
         let mut paths: Vec<String> = text
             .lines()
             .map(str::trim)

@@ -96,8 +96,8 @@ impl ButtonRemapActivity {
             // Slots are all Some once step reaches ROLES.len(); the
             // unwrap_or keeps this total without a panic path.
             let physical = physical.unwrap_or(*role);
-            if let Some(i) = position_index(physical) {
-                roles[i] = *role;
+            if let Some(slot) = position_index(physical).and_then(|i| roles.get_mut(i)) {
+                *slot = *role;
             }
         }
         let mut settings = self.settings;

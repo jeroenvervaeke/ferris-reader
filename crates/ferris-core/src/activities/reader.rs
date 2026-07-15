@@ -17,15 +17,16 @@ use alloc::vec;
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, Prepared};
 use crate::doc::paginate::{PageItem, Pager};
 use crate::doc::structured::SectionedDocument;
 use crate::doc::text::TextDocument;
-use crate::doc::{Document, InlineStyle};
+use crate::doc::{Document, InlineStyle, Position};
 use crate::layout::{MainAlign, Segment, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, ReadSize, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
 /// Height of the title strip (the centered book name plus the gap under it),
@@ -66,6 +67,53 @@ pub struct ReaderActivity {
     /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
     /// when the reader is popped, which stops decoding.
     build: Option<Builder>,
+    /// The page-map build, run in the background after decode finishes when no
+    /// valid map is cached yet. It records every page start and persists them, so
+    /// the next open resumes a deeply-read book at once (see [`crate::book::pagemap`]).
+    /// `None` for a `.txt`, a notice, while decoding, or once a map exists.
+    map_build: Option<MapBuilder>,
+    /// The EPUB cache location and reading parameters the page-map keys off, kept
+    /// so a build can be started and persisted. `None` for a `.txt` or a notice
+    /// (no cache directory to hold a map).
+    map_ctx: Option<MapCtx>,
+    /// A valid page-map is already cached for how the book is being read, so no
+    /// background build is needed this session.
+    have_map: bool,
+    /// The saved reading place the reader has not been able to reach yet — set
+    /// when a book is opened mid-decode (a fresh install or a `CACHE_FORMAT` bump
+    /// re-decodes every book) and the place is past the decoded edge. The reader
+    /// shows the first available page meanwhile and advances to this place the
+    /// moment its content decodes; until then the place is *not* overwritten on
+    /// exit, so an interrupted restore never loses the bookmark. `None` once
+    /// reached, or when the user navigates away first.
+    pending_resume: Option<Position>,
+}
+
+/// Where a book's page-map lives and the parameters it is valid for. Page
+/// boundaries depend on the content, the wrap width, the page-height budget and
+/// the reading font, so all four pin the cached map.
+struct MapCtx {
+    cache_dir: String,
+    marker: String,
+    content_width: u32,
+    page_height: u32,
+    font_size: ReadSize,
+}
+
+impl MapCtx {
+    /// The validation key stamped into (and checked against) the map file.
+    fn key(&self) -> MapKey {
+        MapKey {
+            content_width: self.content_width as u16,
+            page_height: self.page_height as u16,
+            font_size: self.font_size.index(),
+        }
+    }
+
+    /// The reading body face the map's pagination must match the reader's.
+    fn body_font(&self) -> Font {
+        Font::Reading(self.font_size)
+    }
 }
 
 impl ReaderActivity {
@@ -82,13 +130,20 @@ impl ReaderActivity {
         path: String,
         model: DeviceModel,
         disable_cache: bool,
+        font_size: ReadSize,
         storage: &mut dyn Storage,
     ) -> Self {
         let title = display_name(&path).to_string();
         let (content, notice) = resolve_content(&path, disable_cache, storage);
+        // The book reads in the Luxi serif face at the chosen size; headings
+        // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
+        let body_font = Font::Reading(font_size);
+        let (content_width, page_height) = geometry(model, body_font);
         let mut build = None;
+        let mut map_ctx = None;
+        let mut have_map = false;
+        let mut saved_pos = None;
         let mut pager = content.map(|content| {
-            let (content_width, page_height) = geometry(model);
             let doc: Box<dyn Document + Send> = match content {
                 Content::Text(p) => Box::new(TextDocument::new(p)),
                 Content::Epub(prepared) => {
@@ -98,12 +153,50 @@ impl ReaderActivity {
                         build: remaining,
                     } = *prepared;
                     build = remaining;
+                    // The page-map is a card-cache artifact: with the cache
+                    // disabled (the decoder-iteration debug toggle) the book is
+                    // re-decoded every open and the map is never loaded, so
+                    // building it would be pure wasted background work — skip it.
+                    if !disable_cache {
+                        map_ctx = Some(MapCtx {
+                            cache_dir: cache_dir.clone(),
+                            marker: marker.clone(),
+                            content_width,
+                            page_height,
+                            font_size,
+                        });
+                    }
                     Box::new(SectionedDocument::new(cache_dir, marker, storage))
                 }
             };
-            let mut pager = Pager::open(doc, content_width, page_height, storage);
-            if let Some(saved) = Progress::load(storage).position_for(&path) {
-                pager.resume(storage, saved);
+            let mut pager = Pager::open(doc, content_width, page_height, body_font, storage);
+            // Restore the saved place *without* blocking the open. A page-map (from
+            // a prior session, valid only once the book is fully decoded) seeds the
+            // Prev history in memory and lands on the place — `O(1)`. With no map,
+            // seek straight to the place instead of re-paginating the whole way
+            // there: the re-pagination is `O(pages)` of SD reads and runs before the
+            // first render, so a deep place froze the open with no feedback. Seek is
+            // `O(1)` when the place is decoded; when it is not yet (a fresh decode,
+            // place past the edge), stay on the first page and let the background
+            // restore reach it (see [`try_resume_pending`], with a progress hint).
+            //
+            // [`try_resume_pending`]: Self::try_resume_pending
+            let map = map_ctx
+                .as_ref()
+                .filter(|_| build.is_none())
+                .and_then(|ctx| PageMap::load(&ctx.cache_dir, &ctx.marker, ctx.key(), storage));
+            have_map = map.is_some();
+            saved_pos = Progress::load(storage).position_for(&path);
+            if let Some(saved) = saved_pos {
+                match &map {
+                    Some(map) => pager.resume_from_starts(storage, saved, map.starts()),
+                    None => {
+                        pager.seek(storage, saved);
+                        if pager.item_count() == 0 && saved != Position::default() {
+                            pager.seek(storage, Position::default());
+                        }
+                    }
+                }
             }
             pager
         });
@@ -124,22 +217,91 @@ impl ReaderActivity {
                 pager.refresh_tail(storage);
             }
         }
-        Self {
+        // A saved place past the decoded edge of a still-decoding book: the reader
+        // couldn't land on it (it fell back to the first page). Remember it so the
+        // background decode slides onto it as its content arrives, and so exit
+        // doesn't overwrite it in the meantime.
+        let pending_resume = saved_pos.filter(|&saved| {
+            saved != Position::default()
+                && build.is_some()
+                && pager.as_ref().is_some_and(|p| p.position() != saved)
+        });
+        let mut activity = Self {
             path,
             title,
             notice,
             pager,
             build,
+            map_build: None,
+            map_ctx,
+            have_map,
+            pending_resume,
+        };
+        // If the book is already fully decoded and lacks a valid map, start the
+        // background build now (nothing else will trigger it — the decode phase
+        // that normally does is already finished).
+        activity.ensure_map_build(storage);
+        activity
+    }
+
+    /// Start the background page-map build when it is both possible and needed:
+    /// there is a cache directory (EPUB), decoding has finished, and no valid map
+    /// is cached yet. A no-op otherwise, so it is safe to call on open and again
+    /// when decoding completes.
+    fn ensure_map_build(&mut self, storage: &mut dyn Storage) {
+        if self.have_map || self.build.is_some() || self.map_build.is_some() {
+            return;
+        }
+        let Some(ctx) = &self.map_ctx else {
+            return; // a .txt or a notice: no cache directory to hold a map
+        };
+        self.map_build = MapBuilder::new(
+            ctx.cache_dir.clone(),
+            ctx.marker.clone(),
+            ctx.content_width,
+            ctx.page_height,
+            ctx.body_font(),
+            storage,
+        );
+    }
+
+    /// While a restore is pending, try to land on the saved place now that more of
+    /// the book has decoded. A [`Pager::seek`] to the place succeeds — and clears
+    /// the pending place — once its content is reachable (a non-empty page);
+    /// otherwise the reader is put back on the page it was showing. `O(1)`: one
+    /// layout, no re-pagination. Returns whether the visible page changed.
+    ///
+    /// [`Pager::seek`]: crate::doc::paginate::Pager::seek
+    fn try_resume_pending(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(target) = self.pending_resume else {
+            return false;
+        };
+        let Some(pager) = &mut self.pager else {
+            return false;
+        };
+        let showing = pager.position();
+        pager.seek(storage, target);
+        if pager.item_count() > 0 {
+            self.pending_resume = None; // reached the saved place
+            true
+        } else {
+            pager.seek(storage, showing); // not decoded far enough yet — keep showing
+            false
         }
     }
 
     /// Commit the current place and leave the book. A book showing a notice has
-    /// no place worth saving.
+    /// no place worth saving; and while a restore is still pending (the saved
+    /// place hasn't decoded yet) the reader is parked on the first page, *not*
+    /// where the user was reading — so persisting now would overwrite the real
+    /// bookmark. Leave it untouched: the next open resumes from it again.
     fn exit(&mut self, storage: &mut dyn Storage) -> Outcome {
-        if let Some(pager) = &self.pager {
-            let mut progress = Progress::load(storage);
-            progress.set(&self.path, pager.position());
-            let _ = progress.save(storage);
+        if self.pending_resume.is_none() {
+            if let Some(pager) = &self.pager {
+                let mut progress = Progress::load(storage);
+                progress.set(&self.path, pager.position());
+                let _ = progress.save(storage);
+            }
         }
         Outcome::Pop
     }
@@ -180,6 +342,12 @@ impl Activity for ReaderActivity {
             _ if back_pressed => return self.exit(storage),
             _ => return Outcome::Stay(RenderRequest::None),
         };
+        // A page the user actually turned to is their choice: cancel any pending
+        // auto-restore so the background decode doesn't later yank them off it, and
+        // let exit persist where they are.
+        if turned {
+            self.pending_resume = None;
+        }
         // A move at the first/last page changes nothing, so don't repaint. A
         // real turn swaps the whole page — a Navigate, so page turns are what
         // drive the ghost-clearing streak (the refresh-frequency cadence is
@@ -206,7 +374,12 @@ impl Activity for ReaderActivity {
             children.push(widgets::note(message));
             return body(children);
         }
-        let pager = self.pager.as_ref().expect("no notice implies a pager");
+        let Some(pager) = self.pager.as_ref() else {
+            // `notice.is_none()` implies a pager; fall back to a notice rather
+            // than panic if that invariant is ever broken.
+            children.push(widgets::note("Can't read book"));
+            return body(children);
+        };
         if pager.errored() {
             children.push(widgets::note("Can't read book"));
             return body(children);
@@ -233,20 +406,31 @@ impl Activity for ReaderActivity {
             }
         }
 
-        // A quiet marker under the last line: the true end of the book, or the
-        // decoded edge while more sections are still streaming in.
-        if pager.at_end() {
-            let marker = if self.build.is_some() {
-                "· Decoding… ·"
-            } else {
-                "· End ·"
-            };
+        // A quiet marker under the page. While decoding toward a saved place the
+        // reader hasn't reached (the page shown is the start, not where they were),
+        // say so — this shows even mid-book, not just at the frontier. Otherwise:
+        // the decoded edge with a progress percent while sections stream in, or the
+        // true end of the book.
+        let marker: Option<Cow<'_, str>> = match &self.build {
+            Some(build) => {
+                let (done, total) = build.progress();
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                if self.pending_resume.is_some() {
+                    Some(Cow::Owned(alloc::format!(
+                        "· Restoring your place — {pct}% ·"
+                    )))
+                } else if pager.at_end() {
+                    Some(Cow::Owned(alloc::format!("· Decoding {pct}% ·")))
+                } else {
+                    None
+                }
+            }
+            None if pager.at_end() => Some(Cow::Borrowed("· End ·")),
+            None => None,
+        };
+        if let Some(marker) = marker {
             children.push(Widget::Spacer { height: 8 });
-            children.push(widgets::text(
-                Cow::Borrowed(marker),
-                Font::Small,
-                Align::Center,
-            ));
+            children.push(widgets::text(marker, Font::Small, Align::Center));
         }
         body(children)
     }
@@ -261,42 +445,85 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        self.build.is_some()
+        self.build.is_some() || self.map_build.is_some()
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
-        let Some(builder) = &mut self.build else {
-            return Background::default();
-        };
-        let step = match builder.step(storage) {
-            Ok(step) => step,
-            Err(_) => {
-                // Decode failed mid-book (e.g. the card was pulled): stop, but
-                // keep the already-cached prefix readable.
-                self.build = None;
-                return Background::default();
-            }
-        };
-        // Decode *silently*: the frontier grows in the cache, but the page is not
-        // repainted as it fills, so it never visibly streams in on the e-ink
-        // panel (and rapid repaints can't hold up input). New content is picked
-        // up on the next page turn instead. The one exception is completion:
-        // refresh the last page once so its final paragraph fills out and the
-        // "· Decoding… ·" marker flips to "· End ·".
-        let mut repaint = false;
-        if step.finished {
-            self.build = None;
-            if let Some(pager) = &mut self.pager {
-                if pager.at_end() {
-                    pager.refresh_tail(storage);
-                    repaint = true;
+        // Phase 1 — decode the EPUB into its block cache. When it finishes, start
+        // the page-map build (nothing else triggers it once decoding is done).
+        if let Some(builder) = &mut self.build {
+            let step = match builder.step(storage) {
+                Ok(step) => step,
+                Err(_) => {
+                    // Decode failed mid-book (e.g. the card was pulled): stop, but
+                    // keep the already-cached prefix readable.
+                    self.build = None;
+                    return Background::default();
                 }
+            };
+            // Decode *silently*: the frontier grows in the cache, but the page is
+            // not repainted as it fills, so it never visibly streams in on the
+            // e-ink panel (and rapid repaints can't hold up input). New content is
+            // picked up on the next page turn instead.
+            let mut repaint = false;
+            // Restore-across-a-decode: the moment the saved place's content is
+            // reachable, slide onto it. Only attempted when new content actually
+            // appeared, and it re-lays a single page (see `try_resume_pending`).
+            if step.revealed || step.finished {
+                repaint |= self.try_resume_pending(storage);
             }
+            if step.finished {
+                self.build = None;
+                // Decode is complete: the restore is resolved either way (it
+                // landed on the place above, or the place is gone). If nothing was
+                // pending, refresh the last page once so it fills out and the
+                // "· Decoding… ·" marker flips to "· End ·".
+                let refresh_tail = self.pending_resume.is_none();
+                self.pending_resume = None;
+                if refresh_tail {
+                    if let Some(pager) = &mut self.pager {
+                        if pager.at_end() {
+                            pager.refresh_tail(storage);
+                            repaint = true;
+                        }
+                    }
+                }
+                self.ensure_map_build(storage);
+            }
+            return Background {
+                repaint,
+                more: self.build.is_some() || self.map_build.is_some(),
+            };
         }
-        Background {
-            repaint,
-            more: self.build.is_some(),
+
+        // Phase 2 — build and persist the page-map. Invisible (no repaint): it only
+        // accelerates the *next* open, so the live session is untouched.
+        if self.map_build.is_some() {
+            let done = self.map_build.as_mut().is_none_or(|b| b.step(storage));
+            if done {
+                if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
+                    if builder.is_complete() {
+                        // Best-effort: a storage failure just leaves no map, so the
+                        // next open falls back to the (correct, slower) plain resume.
+                        let _ = pagemap::save(
+                            &ctx.cache_dir,
+                            &ctx.marker,
+                            ctx.key(),
+                            builder.starts(),
+                            storage,
+                        );
+                        self.have_map = true;
+                    }
+                }
+                self.map_build = None;
+            }
+            return Background {
+                repaint: false,
+                more: self.map_build.is_some(),
+            };
         }
+
+        Background::default()
     }
 }
 
@@ -314,20 +541,31 @@ fn reading_line<'a>(pager: &'a Pager, index: usize, text: &'a str, font: Font) -
         .map(|span| Segment {
             text: Cow::Borrowed(span.text),
             weight: emphasis_weight(span.style),
+            slant: emphasis_slant(span.style),
         })
         .collect();
     Widget::Line { font, segments }
 }
 
-/// Map an inline style to the weight the panel can draw. The u8g2 face set has
-/// only regular and bold, so every kind of emphasis (bold *and* italic) renders
-/// as bold — the one "this stands out" weight available; `code` and plain text
-/// stay regular. The true style survives in the cache for a future italic face.
+/// Map an inline style to the draw weight: bold emphasis draws bold, everything
+/// else (italic, code, plain) keeps its weight regular — italic is a separate
+/// axis now ([`emphasis_slant`]), so bold and italic no longer collapse.
 fn emphasis_weight(style: InlineStyle) -> Weight {
-    if style.has(InlineStyle::BOLD) || style.has(InlineStyle::ITALIC) {
+    if style.has(InlineStyle::BOLD) {
         Weight::Bold
     } else {
         Weight::Regular
+    }
+}
+
+/// Map an inline style to the draw slant: italic emphasis draws italic (the
+/// reading face has a true italic), on any role that has one; the UI roles
+/// ignore it. `code` and plain text stay upright.
+fn emphasis_slant(style: InlineStyle) -> Slant {
+    if style.has(InlineStyle::ITALIC) {
+        Slant::Italic
+    } else {
+        Slant::Regular
     }
 }
 
@@ -344,8 +582,9 @@ fn body(children: alloc::vec::Vec<Widget<'_>>) -> Widget<'_> {
 /// Wrap width and page-height budget for a device, in portrait. The panel is
 /// natively landscape, so the logical (portrait) width is its native height. The
 /// budget leaves room for the title strip, the bottom gap, and the end marker so
-/// content never collides with the button sheet.
-fn geometry(model: DeviceModel) -> (u32, u32) {
+/// content never collides with the button sheet. `body_font` is the reading face
+/// the page is measured against, so the budget floor tracks the chosen size.
+fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
     let g = model.geometry();
     let screen_w = g.height; // portrait width
     let screen_h = g.width; // portrait height
@@ -355,7 +594,7 @@ fn geometry(model: DeviceModel) -> (u32, u32) {
     let reserved = METRICS.content_top + METRICS.sheet_height + TITLE_STRIP + BOTTOM_GAP + END_ROOM;
     let page_height = screen_h
         .saturating_sub(reserved)
-        .max(Font::Body.line_advance());
+        .max(body_font.line_advance());
     (content_width, page_height)
 }
 
@@ -422,12 +661,13 @@ mod tests {
 
     #[test]
     fn geometry_gives_a_sane_page_on_both_devices() {
+        let body_font = Font::Reading(ReadSize::default());
         for model in [DeviceModel::X3, DeviceModel::X4] {
-            let (width, page_height) = geometry(model);
+            let (width, page_height) = geometry(model, body_font);
             assert!(width > 200, "content width too small: {width}");
             // The budget must hold a screenful of body lines, but not the whole
             // panel (the sheet, title strip and margins are reserved).
-            let rows = page_height / Font::Body.line_advance();
+            let rows = page_height / body_font.line_advance();
             assert!((10..40).contains(&rows), "unexpected rows-per-page: {rows}");
             assert!(
                 page_height < model.geometry().width,
@@ -447,17 +687,30 @@ mod tests {
     }
 
     #[test]
-    fn emphasis_maps_bold_and_italic_to_bold_and_leaves_the_rest_regular() {
-        // The panel has only a bold face, so both bold and italic become bold;
-        // code and plain text stay regular.
+    fn emphasis_weight_is_bold_only_for_bold_spans() {
+        // Weight and slant are separate axes now: only bold emphasis draws bold.
         assert_eq!(emphasis_weight(InlineStyle::BOLD), Weight::Bold);
-        assert_eq!(emphasis_weight(InlineStyle::ITALIC), Weight::Bold);
         assert_eq!(
             emphasis_weight(InlineStyle::BOLD.with(InlineStyle::ITALIC)),
             Weight::Bold
         );
+        assert_eq!(emphasis_weight(InlineStyle::ITALIC), Weight::Regular);
         assert_eq!(emphasis_weight(InlineStyle::CODE), Weight::Regular);
         assert_eq!(emphasis_weight(InlineStyle::PLAIN), Weight::Regular);
+    }
+
+    #[test]
+    fn emphasis_slant_is_italic_only_for_italic_spans() {
+        // The reading face has a true italic, so italic emphasis draws italic —
+        // combined with bold for a bold-italic span.
+        assert_eq!(emphasis_slant(InlineStyle::ITALIC), Slant::Italic);
+        assert_eq!(
+            emphasis_slant(InlineStyle::BOLD.with(InlineStyle::ITALIC)),
+            Slant::Italic
+        );
+        assert_eq!(emphasis_slant(InlineStyle::BOLD), Slant::Regular);
+        assert_eq!(emphasis_slant(InlineStyle::CODE), Slant::Regular);
+        assert_eq!(emphasis_slant(InlineStyle::PLAIN), Slant::Regular);
     }
 
     #[test]

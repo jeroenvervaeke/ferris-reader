@@ -28,7 +28,7 @@ use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
 use crate::framebuffer::FrameBuffer;
-use crate::typography::{font_renderer, Align, Font, Weight};
+use crate::typography::{font_renderer, Align, Font, Slant, Weight};
 
 /// Logical screen size in pixels. A named pair so width and height can't be
 /// silently swapped the way a bare `(u32, u32)` invites at a call site.
@@ -100,11 +100,13 @@ pub enum Element<'a> {
     /// Text anchored at `(x, y)`. For the u8g2 roles `y` is the vertical
     /// *center*; for [`Font::Mono`] it is the text baseline (matching how
     /// `embedded_graphics` and `u8g2-fonts` respectively anchor) — the same
-    /// meaning the direct draw helpers already gave each.
+    /// meaning the direct draw helpers already gave each. `slant` only affects
+    /// the reading roles, which have italic faces; UI text draws upright.
     Text {
         text: Cow<'a, str>,
         font: Font,
         weight: Weight,
+        slant: Slant,
         align: Align,
         x: i32,
         y: i32,
@@ -168,11 +170,12 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                 text,
                 font,
                 weight,
+                slant,
                 align,
                 x,
                 y,
                 color,
-            } => draw_text(fb, text, *font, *weight, *align, *x, *y, *color),
+            } => draw_text(fb, text, *font, *weight, *slant, *align, *x, *y, *color),
             Element::Image { x, y, w, h, .. } => {
                 // Placeholder until the image pipeline lands: an outlined box of
                 // the laid-out size, so pages that reserve image space read
@@ -196,6 +199,7 @@ fn draw_text(
     text: &str,
     font: Font,
     weight: Weight,
+    slant: Slant,
     align: Align,
     x: i32,
     y: i32,
@@ -206,7 +210,7 @@ fn draw_text(
         let _ = Text::with_alignment(text, Point::new(x, y), style, mono_align(align)).draw(fb);
         return;
     }
-    let renderer = font_renderer(font, weight);
+    let renderer = font_renderer(font, weight, slant);
     match align {
         Align::Left => draw_left(&renderer, text, x, y, color, fb),
         Align::Center => draw_centered(&renderer, text, x, y, color, fb),
@@ -343,6 +347,7 @@ mod tests {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
                 weight: Weight::Regular,
+                slant: Slant::Regular,
                 align: Align::Left,
                 x: 20,
                 y: 40,
@@ -351,6 +356,70 @@ mod tests {
             &mut fb,
         );
         assert!(black_pixels(&fb) > 0, "glyphs put ink on the page");
+    }
+
+    #[test]
+    fn reading_face_covers_latin1_accented_text() {
+        use crate::typography::ReadSize;
+        // The reading face (`_tf` Luxi) must render accented Western-European
+        // letters, which the entity decoder and UTF-8 text both produce.
+        // (General Punctuation — em dash, curly quotes — is absent from every
+        // u8g2 face, a separate pre-existing limitation, so it isn't asserted
+        // here.) Rendering each and asserting ink proves the coverage on the
+        // host, standing in for the on-glass check.
+        for ch in ['é', 'ñ', 'ü', 'ç', 'à', 'ö'] {
+            let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+            let mut buf = [0u8; 4];
+            execute(
+                &[Element::Text {
+                    text: Cow::Owned(ch.encode_utf8(&mut buf).into()),
+                    font: Font::Reading(ReadSize::Large),
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align: Align::Left,
+                    x: 40,
+                    y: 60,
+                    color: BinaryColor::On,
+                }],
+                &mut fb,
+            );
+            assert!(
+                black_pixels(&fb) > 0,
+                "reading face is missing accented glyph U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn reading_italic_face_renders_distinctly_from_upright() {
+        use crate::typography::ReadSize;
+        // The italic Luxi face must actually draw a different shape than upright
+        // (a real italic, not a fallback to the regular face) — assert the inked
+        // pixels differ for the same word.
+        let ink = |slant| {
+            let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+            execute(
+                &[Element::Text {
+                    text: Cow::Borrowed("emphasis"),
+                    font: Font::Reading(ReadSize::Large),
+                    weight: Weight::Regular,
+                    slant,
+                    align: Align::Left,
+                    x: 40,
+                    y: 60,
+                    color: BinaryColor::On,
+                }],
+                &mut fb,
+            );
+            black_pixels(&fb)
+        };
+        assert!(ink(Slant::Regular) > 0 && ink(Slant::Italic) > 0);
+        assert_ne!(
+            ink(Slant::Regular),
+            ink(Slant::Italic),
+            "italic must draw a distinct face, not fall back to upright"
+        );
     }
 
     #[test]

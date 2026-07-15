@@ -11,6 +11,7 @@
 use ferris_hal::{Button, InputEvent, Storage, StorageError, SETTINGS_MAX_BYTES};
 
 use crate::state_paths::{FERRIS_DIR, SETTINGS_PATH};
+use crate::typography::ReadSize;
 
 /// The four physical front-button positions, in hardware order. Used to
 /// index [`FrontButtonMap`] and to place button-sheet tabs.
@@ -49,10 +50,12 @@ impl FrontButtonMap {
                 Button::Right => 3,
                 Button::Up | Button::Down | Button::Power => return None,
             };
-            if seen[index] {
+            // `index` is 0..=3 by the match above, so this slot always exists.
+            let slot = seen.get_mut(index)?;
+            if *slot {
                 return None;
             }
-            seen[index] = true;
+            *slot = true;
         }
         Some(Self(roles))
     }
@@ -147,7 +150,8 @@ pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -
         (false, 0) => last,
         (false, i) => i - 1,
     };
-    all[next]
+    // `next` is in range for any non-empty `all`; fall back to the current value.
+    all.get(next).copied().unwrap_or(current)
 }
 
 /// All persisted user settings. Small and `Copy`: activities that edit
@@ -162,6 +166,10 @@ pub struct Settings {
     /// block format takes effect without bumping `CACHE_FORMAT` or clearing the
     /// card. Off by default; costs a full re-decode per open.
     pub disable_cache: bool,
+    /// Reading text size for the book surface (the Luxi serif face). Applies on
+    /// the next book open — pagination re-flows, but the block-anchored reading
+    /// position is size-independent, so the reader lands on the same place.
+    pub font_size: ReadSize,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -173,8 +181,9 @@ const MAGIC: [u8; 2] = *b"FR";
 const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
-/// Current payload: 4 role bytes + refresh frequency + disable-cache flag.
-const PAYLOAD_LEN: usize = 6;
+/// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
+/// font-size index.
+const PAYLOAD_LEN: usize = 7;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -196,6 +205,13 @@ fn crc8(bytes: &[u8]) -> u8 {
 /// Decode one role byte (a `Button` discriminant) — front roles only.
 fn role_from_byte(byte: u8) -> Option<Button> {
     FRONT_POSITIONS.get(byte as usize).copied()
+}
+
+/// The persisted index of a reading size — its position in [`ReadSize::ALL`],
+/// the same order [`Settings::decode`] reads back. A missing size (can't happen:
+/// `ALL` is exhaustive) stores as the first.
+fn read_size_index(size: ReadSize) -> u8 {
+    ReadSize::ALL.iter().position(|&s| s == size).unwrap_or(0) as u8
 }
 
 /// The four preset layouts v1 could store, as roles-in-physical-order.
@@ -227,6 +243,7 @@ impl Settings {
             roles[3] as u8,
             self.refresh_frequency as u8,
             self.disable_cache as u8,
+            read_size_index(self.font_size),
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -249,22 +266,26 @@ impl Settings {
     /// survives a value it never knew).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Settings> {
-        if bytes.len() < HEADER_LEN + 1 || bytes[..2] != MAGIC {
+        if bytes.len() < HEADER_LEN + 1 || bytes.get(..2) != Some(MAGIC.as_slice()) {
             return None;
         }
-        let version = bytes[2];
+        let version = *bytes.get(2)?;
         if version == 0 || version > VERSION {
             return None;
         }
-        let payload_len = bytes[3] as usize;
+        let payload_len = *bytes.get(3)? as usize;
         let total = HEADER_LEN + payload_len + 1;
         if bytes.len() < total {
             return None;
         }
-        if crc8(&bytes[..total - 1]) != bytes[total - 1] {
+        // `total >= HEADER_LEN + 1` and `bytes.len() >= total`, so the crc byte at
+        // `total - 1` and the body before it are both in range.
+        let (crc_body, rest) = bytes.split_at_checked(total - 1)?;
+        let &crc_byte = rest.first()?;
+        if crc8(crc_body) != crc_byte {
             return None;
         }
-        let payload = &bytes[HEADER_LEN..total - 1];
+        let payload = crc_body.get(HEADER_LEN..)?;
 
         let mut settings = Settings::default();
         let refresh_byte = match version {
@@ -278,12 +299,12 @@ impl Settings {
             }
             _ => {
                 // v2 payload: [role0..role3, refresh].
-                if payload.len() >= 4 {
+                if let Some(&[r0, r1, r2, r3]) = payload.get(..4) {
                     let roles = [
-                        role_from_byte(payload[0]),
-                        role_from_byte(payload[1]),
-                        role_from_byte(payload[2]),
-                        role_from_byte(payload[3]),
+                        role_from_byte(r0),
+                        role_from_byte(r1),
+                        role_from_byte(r2),
+                        role_from_byte(r3),
                     ];
                     if let [Some(a), Some(b), Some(c), Some(d)] = roles {
                         settings.front_buttons =
@@ -303,6 +324,13 @@ impl Settings {
         if let Some(&raw) = payload.get(5) {
             settings.disable_cache = raw != 0;
         }
+        // font_size appends after disable_cache; an older/shorter blob leaves the
+        // default, and an out-of-range index falls back to it too.
+        if let Some(&raw) = payload.get(6) {
+            if let Some(&size) = ReadSize::ALL.get(raw as usize) {
+                settings.font_size = size;
+            }
+        }
         Some(settings)
     }
 
@@ -313,7 +341,7 @@ impl Settings {
     pub fn load_from(storage: &mut dyn Storage) -> Option<Settings> {
         let mut buf = [0u8; SETTINGS_MAX_BYTES];
         let n = storage.read_file(SETTINGS_PATH, &mut buf).ok()?;
-        Settings::decode(&buf[..n])
+        buf.get(..n).and_then(Settings::decode)
     }
 
     /// Persist the blob to storage, creating [`FERRIS_DIR`] if needed.
@@ -355,12 +383,15 @@ mod tests {
         for map in [FrontButtonMap::default(), swapped()] {
             for &freq in &RefreshFrequency::ALL {
                 for disable_cache in [false, true] {
-                    let settings = Settings {
-                        front_buttons: map,
-                        refresh_frequency: freq,
-                        disable_cache,
-                    };
-                    assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                    for &font_size in &ReadSize::ALL {
+                        let settings = Settings {
+                            front_buttons: map,
+                            refresh_frequency: freq,
+                            disable_cache,
+                            font_size,
+                        };
+                        assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                    }
                 }
             }
         }
@@ -433,20 +464,27 @@ mod tests {
         assert_eq!(settings.front_buttons, swapped());
         assert_eq!(settings.refresh_frequency, RefreshFrequency::default());
         assert!(!settings.disable_cache, "missing flag defaults off");
+        assert_eq!(
+            settings.font_size,
+            ReadSize::default(),
+            "missing size defaults"
+        );
     }
 
     #[test]
     fn future_longer_payload_still_decodes_known_fields() {
         let roles = FrontButtonMap::default().roles();
-        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 7];
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 8];
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
         blob.push(1); // disable_cache = on
+        blob.push(read_size_index(ReadSize::ExtraLarge)); // font size
         blob.push(9); // a trailing field this firmware doesn't know
         blob.push(crc8(&blob));
         let settings = Settings::decode(&blob).expect("valid longer blob");
         assert_eq!(settings.refresh_frequency, RefreshFrequency::Every30);
         assert!(settings.disable_cache);
+        assert_eq!(settings.font_size, ReadSize::ExtraLarge);
     }
 
     #[test]
@@ -491,6 +529,7 @@ mod tests {
             front_buttons: swapped(),
             refresh_frequency: RefreshFrequency::Every5,
             disable_cache: true,
+            font_size: ReadSize::Small,
         }
     }
 

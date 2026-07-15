@@ -40,6 +40,13 @@ impl MemoryStorage {
         self.inner.lock().unwrap().files.get(path).cloned()
     }
 
+    /// Every stored file path, for tests asserting a cache artifact exists whose
+    /// exact name (e.g. a content-hashed cache directory) isn't known up front.
+    #[must_use]
+    pub fn paths(&self) -> Vec<String> {
+        self.inner.lock().unwrap().files.keys().cloned().collect()
+    }
+
     /// Delete a file, for prune/vanished-book tests.
     pub fn delete(&self, path: &str) {
         self.inner.lock().unwrap().files.remove(path);

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_core::typography::Weight;
+use ferris_core::typography::{Slant, Weight};
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::Button;
 
@@ -360,6 +360,149 @@ fn opens_an_epub_and_pages_its_decoded_text() {
     );
 }
 
+/// EPUB reading content spanning many pages across a few spine sections — enough
+/// that a page-map, and a mapped resume, are worth exercising.
+fn multi_page_epub() -> Vec<u8> {
+    let para = "The lantern swayed against the low grey sky as the road wound down toward the \
+        harbour, past shuttered houses and the long line of empty market stalls, while the wind \
+        carried the smell of salt and coal smoke over the rooftops. ";
+    let bodies: Vec<String> = (0..3)
+        .map(|n| {
+            (0..8)
+                .map(|i| format!("<p>Chapter {n}, paragraph {i}. {para}</p>"))
+                .collect::<String>()
+        })
+        .collect();
+    epub_bytes(&[("s0", &bodies[0]), ("s1", &bodies[1]), ("s2", &bodies[2])])
+}
+
+#[test]
+fn epub_resume_uses_a_persisted_page_map() {
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+
+    // First session: decode the whole book, then let the background page-map build
+    // finish, and read a few pages in before leaving.
+    let (saved_page, earlier_pages) = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        assert!(
+            !emu.has_background_work(),
+            "the decode and the page-map build both complete"
+        );
+        assert!(
+            store.paths().iter().any(|p| p.ends_with("/pages.idx")),
+            "the background build persists a page-map next to the block cache"
+        );
+
+        let mut seen = vec![frame(&emu)]; // page 0
+        for _ in 0..4 {
+            emu.press(Button::Down);
+            seen.push(frame(&emu)); // pages 1..=4
+        }
+        let saved = frame(&emu);
+        emu.press(Button::Back); // save the place, deep in the book
+        assert_eq!(emu.activity(), "library");
+        (saved, seen)
+    };
+
+    // Second session: the book is fully decoded and a valid map exists, so the
+    // reader resumes straight from the map — it schedules no background work at
+    // all (a missing map would kick off a rebuild here).
+    let mut emu = open_book(store);
+    assert_eq!(emu.activity(), "reader");
+    assert!(
+        !emu.has_background_work(),
+        "a cached page-map is reused, not rebuilt"
+    );
+    assert_eq!(
+        frame(&emu),
+        saved_page,
+        "a mapped resume lands on the saved page"
+    );
+
+    // The Prev history seeded from the map retraces every earlier page to the start.
+    for expected in (0..earlier_pages.len() - 1).rev() {
+        emu.press(Button::Up);
+        assert_eq!(
+            frame(&emu),
+            earlier_pages[expected],
+            "Prev must retrace page {expected} from the mapped history"
+        );
+    }
+}
+
+#[test]
+fn cache_disabled_skips_the_page_map_build() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    // Persist "Disable cache = on": the book is re-decoded every open and the
+    // page-map is never loaded in that mode, so building it would be pure wasted
+    // background work — the reader must skip it.
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let mut emu = open_book(store.clone());
+    assert!(
+        emu.ink_coverage() > 0.0,
+        "the re-decoded book still renders"
+    );
+    emu.run_background_to_idle();
+    assert!(
+        !emu.has_background_work(),
+        "the decode completes and no page-map build is scheduled"
+    );
+    assert!(
+        !store.paths().iter().any(|p| p.ends_with("/pages.idx")),
+        "no page-map is written when the cache is disabled"
+    );
+}
+
+#[test]
+fn the_decoded_edge_shows_a_progress_percent_while_decoding() {
+    // A large book decodes in the background; at the decoded edge the marker
+    // shows how far along it is, so a slow first decode reads as working rather
+    // than a frozen "· Decoding… ·". Four spine sections make the percent
+    // non-trivial (section 0 done of 4 = 25%).
+    let store = MemoryStorage::new();
+    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[
+            ("s0", "<p>First page.</p>"),
+            ("s1", &big),
+            ("s2", "<p>Third.</p>"),
+            ("s3", "<p>Fourth.</p>"),
+        ]),
+    );
+
+    let mut emu = open_book(store);
+    assert!(emu.has_background_work(), "sections remain to decode");
+
+    let marker = emu
+        .scene()
+        .iter()
+        .find_map(|e| match e {
+            Element::Text { text, .. } if text.contains("Decoding") => Some(text.to_string()),
+            _ => None,
+        })
+        .expect("a Decoding marker at the decoded edge");
+    assert!(
+        marker.contains('%') && marker.chars().any(|c| c.is_ascii_digit()),
+        "marker shows a progress percent, not a bare ellipsis: {marker:?}"
+    );
+
+    // Once fully decoded the marker becomes the true end, no percent.
+    emu.run_background_to_idle();
+    assert!(!emu.has_background_work());
+}
+
 #[test]
 fn pages_into_a_section_that_is_still_decoding() {
     // The realistic shape: a tiny cover section, then a large body section. The
@@ -687,10 +830,10 @@ fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
 }
 
 #[test]
-fn epub_inline_emphasis_renders_as_bold_runs() {
-    // An `<b>` (and `<em>`) run must reach the panel as bold text, while the
-    // words around it stay regular — the whole point of the styled-run pipeline,
-    // observed on the real scene the reader draws.
+fn epub_bold_and_italic_render_as_distinct_faces() {
+    // A `<b>` run must reach the panel as bold, an `<em>` run as italic (the Luxi
+    // reading face has a true italic now), while the words around them stay
+    // regular upright — observed on the real scene the reader draws.
     let store = MemoryStorage::new();
     store.seed(
         "/book.epub",
@@ -703,34 +846,267 @@ fn epub_inline_emphasis_renders_as_bold_runs() {
     emu.run_background_to_idle();
 
     let scene = emu.scene();
-    let bold: Vec<String> = scene
-        .iter()
-        .filter_map(|e| match e {
+    let face_of = |want: &str| -> Option<(Weight, Slant)> {
+        scene.iter().find_map(|e| match e {
             Element::Text {
                 text,
-                weight: Weight::Bold,
+                weight,
+                slant,
                 ..
-            } => Some(text.to_string()),
+            } if text == want => Some((*weight, *slant)),
             _ => None,
         })
-        .collect();
-    // Both the `<b>` and the `<em>` run render bold (the only emphasis weight the
-    // panel's face set has); neither carries its surrounding plain words.
-    assert!(
-        bold.iter().any(|t| t == "emphatic"),
-        "the <b> run is bold on its own: {bold:?}"
+    };
+    // The `<b>` run is bold + upright; the `<em>` run is italic + regular weight —
+    // bold and italic no longer collapse to one face.
+    assert_eq!(
+        face_of("emphatic"),
+        Some((Weight::Bold, Slant::Regular)),
+        "the <b> run is bold and upright"
     );
-    assert!(
-        bold.iter().any(|t| t == "slanted"),
-        "the <em> run degrades to bold: {bold:?}"
+    assert_eq!(
+        face_of("slanted"),
+        Some((Weight::Regular, Slant::Italic)),
+        "the <em> run is italic, not bold"
     );
-    // A regular word from the same line is drawn at regular weight.
+    // A regular word from the same line is drawn upright at regular weight.
     assert!(
         scene.iter().any(|e| matches!(
             e,
-            Element::Text { text, weight: Weight::Regular, .. } if text.contains("normal")
+            Element::Text { text, weight: Weight::Regular, slant: Slant::Regular, .. }
+                if text.contains("normal")
         )),
-        "surrounding text stays regular weight"
+        "surrounding text stays regular upright"
     );
     snapshot(&emu, "x4-reader-epub-inline-emphasis");
+}
+
+#[test]
+fn epub_css_class_emphasis_reaches_the_panel() {
+    // Emphasis expressed through CSS — a `<style>` defining classes the body uses,
+    // not semantic `<b>`/`<i>` tags — must reach the panel as bold/italic. This is
+    // the whole stylesheet-parsing path, observed end to end on the drawn scene.
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[(
+            "Ch1",
+            "<style>.ital { font-style: italic } .heavy { font-weight: bold }</style>\
+             <p>plain <span class=\"ital\">classy</span> and \
+             <span class=\"heavy\">strong</span> end</p>",
+        )]),
+    );
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+
+    let scene = emu.scene();
+    let face_of = |want: &str| -> Option<(Weight, Slant)> {
+        scene.iter().find_map(|e| match e {
+            Element::Text {
+                text,
+                weight,
+                slant,
+                ..
+            } if text == want => Some((*weight, *slant)),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        face_of("classy"),
+        Some((Weight::Regular, Slant::Italic)),
+        "the CSS `font-style: italic` class renders italic"
+    );
+    assert_eq!(
+        face_of("strong"),
+        Some((Weight::Bold, Slant::Regular)),
+        "the CSS `font-weight: bold` class renders bold"
+    );
+    snapshot(&emu, "x4-reader-epub-css-class-emphasis");
+}
+
+#[test]
+fn reader_lays_out_in_the_configured_font_size() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::typography::{Font, ReadSize};
+    use ferris_core::Settings;
+
+    // A persisted small-size setting must drive the reading face the book pages
+    // in — the whole font-size setting wired end to end through app + reader.
+    let store = MemoryStorage::new();
+    let settings = Settings {
+        font_size: ReadSize::Small,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+    store.seed("/book.epub", &epub_bytes(&[("Ch1", "<p>hello world</p>")]));
+
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+
+    assert!(
+        emu.scene().iter().any(|e| matches!(
+            e,
+            Element::Text {
+                font: Font::Reading(ReadSize::Small),
+                ..
+            }
+        )),
+        "body text is drawn in the configured small reading face"
+    );
+}
+
+#[test]
+fn opening_a_book_never_triggers_a_full_flash() {
+    use ferris_core::settings::RefreshFrequency;
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+    use ferris_hal::RefreshMode;
+
+    // Tightest ghost-clearing period: every *counting* Fast escalates to a ~2.7s
+    // Full flash. A book open must still present as the quick ~0.5s Fast — it opts
+    // out of the streak so the open itself never becomes the flash.
+    let settings = Settings {
+        refresh_frequency: RefreshFrequency::Every1,
+        ..Settings::default()
+    };
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let emu = open_book(store);
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Fast),
+        "opening a book is always a fast differential update, never a full flash"
+    );
+}
+
+/// Read `store`'s single book (cache on) to a page well past the first section,
+/// remember that page, and save the place. Returns the deep page's pixels.
+fn read_deep_and_save(store: &MemoryStorage) -> Vec<u8> {
+    let mut emu = open_book(store.clone());
+    emu.run_background_to_idle();
+    for _ in 0..8 {
+        emu.press(Button::Down);
+    }
+    let deep = frame(&emu);
+    emu.press(Button::Back); // save the place
+    deep
+}
+
+#[test]
+fn a_re_decode_restores_the_reading_place() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = read_deep_and_save(&store);
+
+    // Simulate a CACHE_FORMAT bump / fresh install: every book re-decodes on open.
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    // Reopen: a page shows at once (not blank), but not the saved place yet — only
+    // the first section is decoded and the place is past it.
+    let mut emu = open_book(store.clone());
+    assert!(
+        emu.ink_coverage() > 0.0,
+        "a page shows immediately while re-decoding"
+    );
+    assert_ne!(
+        frame(&emu),
+        deep_page,
+        "not at the saved place yet — still decoding toward it"
+    );
+    assert!(emu.has_background_work(), "decode + restore still pending");
+
+    // As the re-decode finishes, the reader slides onto the saved place.
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        deep_page,
+        "the reader restores to the saved reading place after a full re-decode"
+    );
+}
+
+#[test]
+fn leaving_during_a_restore_keeps_the_saved_place() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = read_deep_and_save(&store);
+
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    // Open mid-re-decode and leave at once, before the place is restored.
+    {
+        let mut emu = open_book(store.clone());
+        assert_ne!(
+            frame(&emu),
+            deep_page,
+            "parked on the first page, not the place"
+        );
+        emu.press(Button::Back); // exit while the restore is still pending
+    }
+
+    // The place survived the early exit: reopening (still re-decoding) restores it.
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        deep_page,
+        "leaving mid-restore must not overwrite the bookmark with the first page"
+    );
+}
+
+#[test]
+fn a_cache_format_bump_restores_the_reading_place() {
+    // Exactly what a firmware upgrade with a CACHE_FORMAT bump leaves on the
+    // card: a complete cache whose marker carries the *old* format stamp, the
+    // old section files, the old page-map, and a deep bookmark. The reader must
+    // re-decode and land back on the saved page — never trust the stale map or
+    // the stale section offsets (seen on device: resuming through a stale map
+    // walked the bookmark onto wrong pages).
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = read_deep_and_save(&store);
+
+    // "Upgrade": restamp the marker with an older format, leaving all cache
+    // artifacts (section files, pages.idx) in place.
+    let marker_path = store
+        .paths()
+        .into_iter()
+        .find(|p| p.ends_with(".don"))
+        .expect("completion marker exists");
+    let marker = store.file(&marker_path).expect("marker bytes");
+    let counts = marker
+        .iter()
+        .position(|&b| b == b' ')
+        .and_then(|space| marker.get(space..))
+        .expect("marker holds counts");
+    let mut restamped = b"3".to_vec();
+    restamped.extend_from_slice(counts);
+    store.seed(&marker_path, &restamped);
+
+    let mut emu = open_book(store);
+    assert!(
+        emu.has_background_work(),
+        "a stale format stamp forces a re-decode"
+    );
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        deep_page,
+        "after a format-bump re-decode the reader restores the saved page"
+    );
 }

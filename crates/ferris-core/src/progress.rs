@@ -54,8 +54,11 @@ impl Progress {
         // can stop mid-character, and dropping only that incomplete tail (which
         // `parse_line` then rejects) keeps the earlier places instead of
         // throwing every one away.
-        let text = core::str::from_utf8(&buf[..n])
-            .unwrap_or_else(|e| core::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or(""));
+        // `n` and `valid_up_to()` are both <= buf.len(), so the `&[]` fallbacks
+        // are unreachable; an empty slice would just parse to no entries.
+        let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or_else(|e| {
+            core::str::from_utf8(buf.get(..e.valid_up_to()).unwrap_or(&[])).unwrap_or("")
+        });
         let entries = text
             .lines()
             .filter_map(parse_line)

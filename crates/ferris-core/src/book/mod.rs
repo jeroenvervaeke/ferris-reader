@@ -20,6 +20,7 @@
 //! stays entirely in the reader, which is unaware EPUB exists.
 
 mod epub;
+pub mod pagemap;
 
 use alloc::string::{String, ToString};
 
@@ -167,6 +168,15 @@ impl Builder {
         self.next >= self.total
     }
 
+    /// Decode progress as `(sections cached, total sections)` — the reader turns
+    /// it into a "Decoding N%" hint so a large book's slow first decode reads as
+    /// working rather than frozen. Granular to a spine section (chapter), so it
+    /// steps as each finishes.
+    #[must_use]
+    pub fn progress(&self) -> (usize, usize) {
+        (self.next, self.total)
+    }
+
     /// Advance the decode by one bounded slice (one inflate block). Completing a
     /// section writes its cache file and bumps the marker *after* the bytes are
     /// durable, so the marker never over-counts.
@@ -177,11 +187,13 @@ impl Builder {
                 finished: true,
             });
         }
-        if self.section.is_none() {
-            self.section = Some(self.epub.section_text(self.next, storage)?);
+        let section = if let Some(section) = self.section.as_mut() {
+            section
+        } else {
+            let fresh = self.epub.section_text(self.next, storage)?;
             self.section_written = false;
-        }
-        let section = self.section.as_mut().expect("section just set");
+            self.section.insert(fresh)
+        };
         let more = section.pump(storage, &mut self.records)?;
         let mut revealed = false;
         if self.records.len() >= FLUSH_BYTES {
@@ -266,8 +278,10 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// incompatible change to the on-disk block format or the cache layout, so old
 /// caches miss and rebuild. (v1 was a single flat `.fbk`; v2 is per-section
 /// files under `<CACHE_DIR>/<key>/`; v3 emits styled inline runs — a v2 cache is
-/// all-plain and must rebuild to show emphasis.)
-const CACHE_FORMAT: u8 = 3;
+/// all-plain and must rebuild to show emphasis; v4 resolves CSS class / inline
+/// `style` emphasis, so a v3 cache — which saw only semantic `<b>`/`<i>` tags —
+/// must rebuild to pick up class-styled bold/italic.)
+const CACHE_FORMAT: u8 = 4;
 
 /// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
 /// three small integers.
@@ -304,7 +318,7 @@ struct MarkerState {
 fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<MarkerState> {
     let mut buf = [0u8; MARKER_CAP];
     let n = storage.read_file(marker, &mut buf).ok()?;
-    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).ok()?;
     let mut parts = text.split_whitespace();
     let format: u8 = parts.next()?.parse().ok()?;
     if format != CACHE_FORMAT {
@@ -372,7 +386,9 @@ fn cache_key(path: &str, len: u64) -> String {
     let mut key = String::new();
     for shift in (0..8).rev() {
         let nibble = (hash >> (shift * 4)) & 0xf;
-        key.push(char::from_digit(nibble, 16).expect("nibble is < 16"));
+        // `nibble` is masked to 0..16, so `from_digit` always succeeds; the
+        // fallback keeps it panic-free without an `expect`.
+        key.push(char::from_digit(nibble, 16).unwrap_or('0'));
     }
     key
 }
@@ -536,8 +552,8 @@ mod tests {
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
         let restamped = storage.files.get(&marker).expect("marker");
         assert!(
-            restamped.starts_with(b"3 "),
-            "marker re-stamped at v3: {restamped:?}"
+            restamped.starts_with(b"4 "),
+            "marker re-stamped at v4: {restamped:?}"
         );
     }
 

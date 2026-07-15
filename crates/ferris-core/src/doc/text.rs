@@ -37,10 +37,13 @@ impl Document for TextDocument {
             return Ok(None); // nothing at `at`: end of document
         }
         let full = n == buf.len(); // window filled — a paragraph may run past it
-        let body = valid_prefix(&buf[..n]);
+
+        // `read_at` reports `n <= buf.len()`, so this prefix is always in range.
+        let body = buf.get(..n).map(valid_prefix).unwrap_or("");
 
         let (para, consumed, ends_paragraph) = if let Some(p) = body.find("\n\n") {
-            (&body[..p], p + 2, true) // clean paragraph end; skip the blank line
+            // `p` is the byte index of "\n\n": a valid boundary within `body`.
+            (body.get(..p).unwrap_or(""), p + 2, true) // skip the blank line
         } else if !full {
             (body, body.len(), true) // last paragraph: window reached EOF
         } else {
@@ -54,7 +57,8 @@ impl Document for TextDocument {
                 .map(|(i, c)| i + c.len_utf8())
                 .filter(|&i| i > 0)
                 .unwrap_or(body.len());
-            (&body[..split], split, false)
+            // `split` is a char boundary (`i + len_utf8`) or `body.len()`.
+            (body.get(..split).unwrap_or(""), split, false)
         };
 
         Ok(Some(Read {
@@ -69,8 +73,13 @@ impl Document for TextDocument {
 /// e.g. a window cut mid-character), or `""` if the first byte is already
 /// invalid.
 fn valid_prefix(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes)
-        .unwrap_or_else(|e| core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""))
+    core::str::from_utf8(bytes).unwrap_or_else(|e| {
+        // `valid_up_to()` is always <= `bytes.len()`, and that prefix is valid UTF-8.
+        bytes
+            .get(..e.valid_up_to())
+            .and_then(|prefix| core::str::from_utf8(prefix).ok())
+            .unwrap_or("")
+    })
 }
 
 #[cfg(test)]

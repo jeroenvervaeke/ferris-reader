@@ -319,6 +319,15 @@ impl App {
                 RenderRequest::Full => self.refresh.request(Some(RefreshMode::Full)),
             },
             Outcome::Push(kind) => {
+                // Opening a book must feel instant. A book open is a full-screen
+                // swap, so as a *counting* Fast it advances the ghost-clearing
+                // streak and, whenever it lands on the Nth update, escalates to a
+                // ~2.7s Full flash instead of the ~0.5s Fast — a slow open at
+                // unpredictable times. Present it as a non-counting (quiet) Fast so
+                // it is *always* the quick differential update, never the flash;
+                // the reader's own page-turn streak clears any ghosting it leaves.
+                // Other pushes (menus) stay counting.
+                let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
@@ -335,7 +344,11 @@ impl App {
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
-                    self.refresh.request(Some(RefreshMode::Fast));
+                    if opening_book {
+                        self.refresh.request_quiet();
+                    } else {
+                        self.refresh.request(Some(RefreshMode::Fast));
+                    }
                 }
             }
             Outcome::Pop => {
@@ -508,7 +521,9 @@ impl App {
         let dimensions = Dimensions { width, height };
         let elements = self.scene(dimensions);
         execute(&elements, fb);
-        panel.push_frame(fb.packed(), mode).await?;
+        if let Some(frame) = fb.packed() {
+            panel.push_frame(frame, mode).await?;
+        }
         Ok(Some(mode))
     }
 
@@ -536,11 +551,14 @@ impl App {
             } else {
                 self.settings.front_buttons.position_of(role)
             };
-            if let Some(i) = crate::settings::FRONT_POSITIONS
+            // `physical` is sized to match FRONT_POSITIONS, so `get_mut` on a
+            // position found within it is always `Some`.
+            if let Some(slot) = crate::settings::FRONT_POSITIONS
                 .iter()
                 .position(|&p| p == position)
+                .and_then(|i| physical.get_mut(i))
             {
-                physical[i] = Some(label);
+                *slot = Some(label);
             }
         }
         crate::ui::widgets::sheet(elements, self.model, physical, dimensions);

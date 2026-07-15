@@ -23,7 +23,7 @@ use ferris_hal::{Button, Clock, InputEvent};
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons};
 use crate::layout::Widget;
 use crate::render::{Dimensions, Element, RenderCtx, RoundedCorners};
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
 /// Which field the Up/Down buttons currently adjust.
@@ -45,17 +45,21 @@ impl SetClockActivity {
     /// Seed from the current time if the RTC has reported one, else a neutral
     /// midday default.
     pub fn new(start: Option<Clock>) -> Self {
-        let start = start.unwrap_or_else(|| Clock::new(12, 0).expect("12:00 is valid"));
+        // Neutral midday default when the RTC hasn't reported — as bare h/m so no
+        // fallible `Clock` construction is needed.
+        let (hour, minute) = start.map_or((12, 0), |c| (c.hour(), c.minute()));
         Self {
-            hour: start.hour(),
-            minute: start.minute(),
+            hour,
+            minute,
             field: Field::Hour,
         }
     }
 
-    /// The drafted time. Always in range by construction.
-    fn drafted(&self) -> Clock {
-        Clock::new(self.hour, self.minute).expect("in-range draft")
+    /// The drafted time. `None` only if `hour`/`minute` ever left their range
+    /// (they can't — the field steppers wrap within it), so the caller treats it
+    /// as "nothing to commit" rather than panicking.
+    fn drafted(&self) -> Option<Clock> {
+        Clock::new(self.hour, self.minute)
     }
 
     /// Step the highlighted field by `delta` (±1), wrapping within its range
@@ -92,7 +96,10 @@ impl SetClockActivity {
                 self.field = Field::Minute;
                 Outcome::Stay(RenderRequest::Fast)
             }
-            Field::Minute => Outcome::SetClockAndPop(self.drafted()),
+            Field::Minute => match self.drafted() {
+                Some(clock) => Outcome::SetClockAndPop(clock),
+                None => Outcome::Stay(RenderRequest::None),
+            },
         }
     }
 }
@@ -297,6 +304,8 @@ fn text(
         text,
         font,
         weight,
+        // The clock setter's digits are UI chrome — always upright.
+        slant: Slant::Regular,
         align,
         x,
         y,

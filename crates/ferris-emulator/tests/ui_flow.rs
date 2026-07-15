@@ -316,8 +316,8 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
         "the X3 shows the clock row"
     );
 
-    // Settings rows: Front buttons, Full refresh, Disable cache, Set clock.
-    for _ in 0..3 {
+    // Settings rows: Front buttons, Font size, Full refresh, Disable cache, Set clock.
+    for _ in 0..4 {
         emu.press(Button::Down);
     }
     emu.press(Button::Confirm);
@@ -358,7 +358,7 @@ fn cancelling_the_clock_setter_leaves_the_time_unchanged() {
     emu.finish_boot();
     emu.set_clock(clk(9, 15)).unwrap();
     open_settings(&mut emu);
-    for _ in 0..3 {
+    for _ in 0..4 {
         emu.press(Button::Down);
     }
     emu.press(Button::Confirm);

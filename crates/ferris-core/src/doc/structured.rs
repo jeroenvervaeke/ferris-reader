@@ -117,7 +117,10 @@ impl Document for StructuredDocument {
         // the read buffer, so one read always holds a whole record. A record
         // that does not parse (a stale offset into an older cache, a corrupt
         // card) is treated as end-of-document rather than decoded into garbage.
-        let Some((block, len, continues)) = decode_block(&buf[..n]) else {
+        let Some(record) = buf.get(..n) else {
+            return Ok(None);
+        };
+        let Some((block, len, continues)) = decode_block(record) else {
             return Ok(None);
         };
         Ok(Some(Read {
@@ -172,7 +175,8 @@ impl SectionedDocument {
     /// Global offset just past the last readable byte — the end of the completed
     /// sections plus however much of the in-flight section has been written.
     fn readable_end(&self) -> u64 {
-        self.starts[self.complete] + self.frontier_len
+        // `starts` always holds `complete + 1` entries, so index `complete` exists.
+        self.starts.get(self.complete).copied().unwrap_or(0) + self.frontier_len
     }
 
     /// Re-read the marker: append each newly-completed section's final length to
@@ -187,7 +191,9 @@ impl SectionedDocument {
             }
             let path = crate::book::section_file(&self.dir, self.complete);
             let len = storage.len(&path).unwrap_or(0);
-            self.starts.push(self.starts[self.complete] + len);
+            // `starts` currently ends at index `complete` (its last element).
+            let base = self.starts.get(self.complete).copied().unwrap_or(0);
+            self.starts.push(base + len);
             self.complete += 1;
         }
         // The section after the last completed one is the decode frontier; its
@@ -222,18 +228,24 @@ impl Document for SectionedDocument {
             }
         }
         // A completed section, or the in-flight frontier section (`complete`).
-        let section = if at < self.starts[self.complete] {
+        // `starts` always holds `complete + 1` entries and `section_of` returns an
+        // index in `0..=complete`, so both lookups are in range.
+        let frontier_start = self.starts.get(self.complete).copied().unwrap_or(0);
+        let section = if at < frontier_start {
             self.section_of(at)
         } else {
             self.complete
         };
-        let local = at - self.starts[section];
+        let local = at - self.starts.get(section).copied().unwrap_or(0);
         let path = crate::book::section_file(&self.dir, section);
         let n = storage.read_at(&path, local, buf)?;
         if n == 0 {
             return Ok(None);
         }
-        let Some((block, len, continues)) = decode_block(&buf[..n]) else {
+        let Some(record) = buf.get(..n) else {
+            return Ok(None);
+        };
+        let Some((block, len, continues)) = decode_block(record) else {
             return Ok(None);
         };
         Ok(Some(Read {
@@ -282,7 +294,8 @@ fn write_text_block(
     for &(start, end, style) in &runs {
         out.push(style.bits());
         out.extend_from_slice(&((end - start) as u16).to_le_bytes());
-        out.extend_from_slice(&text.as_bytes()[start..end]);
+        // `run_bounds` yields offsets within `text`, so this range is always valid.
+        out.extend_from_slice(text.as_bytes().get(start..end).unwrap_or(&[]));
     }
     Ok(())
 }
@@ -386,12 +399,17 @@ fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
 }
 
 fn u16_le(b: &[u8], i: usize) -> Option<u16> {
-    b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    match b.get(i..i + 2) {
+        Some(&[lo, hi]) => Some(u16::from_le_bytes([lo, hi])),
+        _ => None,
+    }
 }
 
 fn u32_le(b: &[u8], i: usize) -> Option<u32> {
-    b.get(i..i + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    match b.get(i..i + 4) {
+        Some(&[b0, b1, b2, b3]) => Some(u32::from_le_bytes([b0, b1, b2, b3])),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

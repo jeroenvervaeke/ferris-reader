@@ -39,7 +39,8 @@ pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
         line = String::from("...");
         for (i, _) in path.char_indices().skip(1) {
             let mut out = String::from("...");
-            out.push_str(&path[i..]);
+            // `i` is a char boundary from `char_indices`, so this slice is valid.
+            out.push_str(path.get(i..).unwrap_or(""));
             if text_width(Font::Small, Weight::Regular, &out) <= content_w {
                 line = out;
                 break;

@@ -428,7 +428,10 @@ impl Emulator {
     /// probe for tests. Rotation-invariant, so it counts over the packed
     /// buffer directly.
     pub fn ink_coverage(&self) -> f32 {
-        let black: u32 = self.fb.packed().bits().iter().map(|b| b.count_ones()).sum();
+        let black: u32 = self
+            .fb
+            .packed()
+            .map_or(0, |f| f.bits().iter().map(|b| b.count_ones()).sum());
         let (w, h) = self.fb.size();
         black as f32 / (w * h) as f32
     }

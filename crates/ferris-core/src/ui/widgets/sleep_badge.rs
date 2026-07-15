@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 
 use crate::render::{Dimensions, Element};
-use crate::typography::{text_width, Align, Font, Weight};
+use crate::typography::{text_width, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 
 /// The sleep badge: a full-width filled bar over the button-sheet strip with
@@ -48,6 +48,7 @@ pub fn sleep_badge(elements: &mut Vec<Element<'_>>, dims: Dimensions) {
         text: Cow::Borrowed(LABEL),
         font: Font::Medium,
         weight: Weight::Regular,
+        slant: Slant::Regular,
         align: Align::Center,
         x: group_x + MOON_D + GAP + text_w / 2,
         y: center_y,
