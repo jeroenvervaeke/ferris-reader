@@ -164,28 +164,55 @@ pub fn text_width(font: Font, weight: Weight, s: &str) -> u32 {
 /// glyphs advance differently from upright ones, so a mixed reading line flows
 /// its spans through this (see [`crate::layout::Widget::Line`]) to place each
 /// span at the right `x`.
+///
+/// A string carrying codepoints past Latin-1 measures per character through
+/// the supplement chain (see [`supplement_renderer`]); u8g2 advances have no
+/// kerning, so the per-character sum equals the whole-string measure exactly,
+/// and both equal what [`crate::render`] paints.
 #[must_use]
 pub fn text_width_styled(font: Font, weight: Weight, slant: Slant, s: &str) -> u32 {
     if font == Font::Mono {
         // FONT_10X20: a fixed 10px advance per character.
         return s.chars().count() as u32 * 10;
     }
-    width(&font_renderer(font, weight, slant), s)
+    let primary = font_renderer(font, weight, slant);
+    if s.chars().all(|c| !needs_supplement(c)) {
+        return width(&primary, s);
+    }
+    let supplement = supplement_renderer(font, weight, slant);
+    s.chars()
+        .map(|ch| char_advance(&primary, supplement.as_ref(), ch))
+        .sum()
 }
 
 /// Horizontal advance of a **single** character, in pixels. The paginator wraps a
 /// line by accumulating these (see [`crate::doc::paginate`]) rather than
 /// re-measuring the whole growing prefix per character — so wrapping is `O(n)`
-/// per line, and a glyph the face lacks costs one lookup, not a re-scan of every
-/// prefix. A missing glyph falls back to a space's advance (matching
-/// [`text_width_styled`]), so a line with an em dash still wraps.
+/// per line, and a glyph lookup costs one table walk, not a re-scan of every
+/// prefix. Codepoints past Latin-1 come from the reading roles' supplement
+/// face; a glyph neither face carries measures `0`, matching the renderer,
+/// which skips it.
 #[must_use]
 pub fn char_width(font: Font, weight: Weight, slant: Slant, ch: char) -> u32 {
     if font == Font::Mono {
         return 10;
     }
-    let font = font_renderer(font, weight, slant);
-    glyph_advance(&font, ch).unwrap_or_else(|| glyph_advance(&font, ' ').unwrap_or(8))
+    let primary = font_renderer(font, weight, slant);
+    let supplement = if needs_supplement(ch) {
+        supplement_renderer(font, weight, slant)
+    } else {
+        None
+    };
+    char_advance(&primary, supplement.as_ref(), ch)
+}
+
+/// Whether `ch` is beyond the Luxi faces' Latin-1 coverage and should be
+/// looked up in the supplement face first — em dashes, curly quotes, Greek
+/// (see [`supplement_renderer`]). Shared with [`crate::render`] so measuring
+/// and painting split a mixed line into the same runs.
+#[must_use]
+pub(crate) fn needs_supplement(ch: char) -> bool {
+    ch as u32 > 0xFF
 }
 
 /// The u8g2 renderer for a role/weight/slant — the one place a role maps to a
@@ -210,13 +237,97 @@ pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRen
         Font::ReadingHeading(size) => reading_heading_font(size, slant),
         Font::Mono => unreachable!("Mono has no u8g2 face; caller handles it"),
     };
-    // A glyph missing from the face — em dash, curly quotes: General
-    // Punctuation is absent from every bundled u8g2 face — must not kill the
-    // whole line. `render_aligned` sizes the string before drawing, so without
-    // this one unknown char errors that pass and the entire line silently
-    // never inks (observed on device: any text carrying an em dash drew
-    // nothing at all). Skip the glyph instead; the rest of the line renders.
+    // A glyph missing from the face must not kill the whole line.
+    // `render_aligned` sizes the string before drawing, so without this one
+    // unknown char errors that pass and the entire line silently never inks
+    // (observed on device: any text carrying an em dash drew nothing at all).
+    // Skip the glyph instead; the rest of the line renders.
     renderer.with_ignore_unknown_chars(true)
+}
+
+/// The **supplement face** paired with a reading role: General Punctuation
+/// (em/en dashes, curly quotes, ellipsis, daggers…) and Greek, rasterized
+/// from Liberation Serif into standalone u8g2 fonts by `ferris-fontgen`
+/// because no bundled u8g2 face carries those glyphs and the Luxi license
+/// forbids adding glyphs to the Luxi fonts themselves. Each supplement clones
+/// its Luxi partner's vertical header metrics, so both faces share a baseline
+/// under the renderer's `VerticalPosition` math and can be mixed on one line.
+///
+/// `None` for the UI roles — only book text needs the coverage. The returned
+/// renderer reports a missing glyph as an error (no ignore flag), so callers
+/// can probe for coverage; [`crate::render`] adds the ignore flag for
+/// painting.
+pub(crate) fn supplement_renderer(
+    font: Font,
+    weight: Weight,
+    slant: Slant,
+) -> Option<FontRenderer> {
+    use supplement_fonts::*;
+    let italic = slant == Slant::Italic;
+    let (size, bold) = match font {
+        Font::Reading(size) => (size, weight == Weight::Bold),
+        // Headings draw in the bold face a step larger (see
+        // `reading_heading_font`); the supplement follows the same ladder.
+        Font::ReadingHeading(size) => {
+            let big = matches!(size, ReadSize::Large | ReadSize::ExtraLarge);
+            return Some(match (big, italic) {
+                (false, false) => FontRenderer::new::<FerrisSupB18>(),
+                (false, true) => FontRenderer::new::<FerrisSupBI18>(),
+                (true, false) => FontRenderer::new::<FerrisSupB24>(),
+                (true, true) => FontRenderer::new::<FerrisSupBI24>(),
+            });
+        }
+        _ => return None,
+    };
+    Some(match (size, bold, italic) {
+        (ReadSize::Small, false, false) => FontRenderer::new::<FerrisSupR12>(),
+        (ReadSize::Small, true, false) => FontRenderer::new::<FerrisSupB12>(),
+        (ReadSize::Small, false, true) => FontRenderer::new::<FerrisSupI12>(),
+        (ReadSize::Small, true, true) => FontRenderer::new::<FerrisSupBI12>(),
+        (ReadSize::Medium, false, false) => FontRenderer::new::<FerrisSupR14>(),
+        (ReadSize::Medium, true, false) => FontRenderer::new::<FerrisSupB14>(),
+        (ReadSize::Medium, false, true) => FontRenderer::new::<FerrisSupI14>(),
+        (ReadSize::Medium, true, true) => FontRenderer::new::<FerrisSupBI14>(),
+        (ReadSize::Large, false, false) => FontRenderer::new::<FerrisSupR18>(),
+        (ReadSize::Large, true, false) => FontRenderer::new::<FerrisSupB18>(),
+        (ReadSize::Large, false, true) => FontRenderer::new::<FerrisSupI18>(),
+        (ReadSize::Large, true, true) => FontRenderer::new::<FerrisSupBI18>(),
+        (ReadSize::ExtraLarge, false, false) => FontRenderer::new::<FerrisSupR24>(),
+        (ReadSize::ExtraLarge, true, false) => FontRenderer::new::<FerrisSupB24>(),
+        (ReadSize::ExtraLarge, false, true) => FontRenderer::new::<FerrisSupI24>(),
+        (ReadSize::ExtraLarge, true, true) => FontRenderer::new::<FerrisSupBI24>(),
+    })
+}
+
+/// The generated supplement font binaries (see `crates/ferris-fontgen`),
+/// committed under `crates/ferris-core/fonts/` and registered with the
+/// `u8g2-fonts` renderer through its `Font` trait.
+mod supplement_fonts {
+    macro_rules! supplement_font {
+        ($name:ident, $file:literal) => {
+            pub struct $name;
+            impl u8g2_fonts::Font for $name {
+                const DATA: &'static [u8] = include_bytes!(concat!("../fonts/", $file));
+            }
+        };
+    }
+
+    supplement_font!(FerrisSupR12, "ferris_supR12.u8g2font");
+    supplement_font!(FerrisSupR14, "ferris_supR14.u8g2font");
+    supplement_font!(FerrisSupR18, "ferris_supR18.u8g2font");
+    supplement_font!(FerrisSupR24, "ferris_supR24.u8g2font");
+    supplement_font!(FerrisSupB12, "ferris_supB12.u8g2font");
+    supplement_font!(FerrisSupB14, "ferris_supB14.u8g2font");
+    supplement_font!(FerrisSupB18, "ferris_supB18.u8g2font");
+    supplement_font!(FerrisSupB24, "ferris_supB24.u8g2font");
+    supplement_font!(FerrisSupI12, "ferris_supI12.u8g2font");
+    supplement_font!(FerrisSupI14, "ferris_supI14.u8g2font");
+    supplement_font!(FerrisSupI18, "ferris_supI18.u8g2font");
+    supplement_font!(FerrisSupI24, "ferris_supI24.u8g2font");
+    supplement_font!(FerrisSupBI12, "ferris_supBI12.u8g2font");
+    supplement_font!(FerrisSupBI14, "ferris_supBI14.u8g2font");
+    supplement_font!(FerrisSupBI18, "ferris_supBI18.u8g2font");
+    supplement_font!(FerrisSupBI24, "ferris_supBI24.u8g2font");
 }
 
 /// Titles / headers: ~25 px cap height.
@@ -271,10 +382,10 @@ fn small_bold_font() -> FontRenderer {
 /// weight/slant. Unlike the UI Integral face this family carries regular, bold,
 /// italic *and* bold-italic across a size ladder (12/14/18/24 px), so a book
 /// renders every emphasis combination in its true style. The `_tf` variants
-/// cover ASCII + Latin-1 (accented Western-European text); no u8g2 face carries
-/// General Punctuation (em dash, curly quotes, ellipsis), so those codepoints —
-/// which the entity decoder emits — render blank, a pre-existing limitation the
-/// `_te` variants share but at ~2× the flash, so they aren't worth it.
+/// cover ASCII + Latin-1 (accented Western-European text); General Punctuation
+/// (em dash, curly quotes, ellipsis) and Greek come from the paired
+/// [`supplement_renderer`] face instead, since no bundled u8g2 face carries
+/// them.
 fn reading_font(size: ReadSize, weight: Weight, slant: Slant) -> FontRenderer {
     use fonts::*;
     let bold = weight == Weight::Bold;
@@ -315,27 +426,31 @@ fn reading_heading_font(size: ReadSize, slant: Slant) -> FontRenderer {
 }
 
 /// Horizontal advance of `text` in pixels for a concrete face — the measurement
-/// [`text_width`] performs for the u8g2 roles.
-///
-/// `get_rendered_dimensions` fails the **whole** string if any glyph is absent
-/// from the face (u8g2 aborts on the first missing glyph), which would make a
-/// line carrying an em dash or curly quote — glyphs no bundled face has —
-/// measure `0` and never wrap, so the paragraph runs off-screen. The fast path
-/// measures the whole string; on failure it falls back to summing per character,
-/// standing a missing glyph in at a space's advance so the width still tracks the
-/// rendering (a readable gap) and the line still breaks.
+/// [`text_width`] performs for the u8g2 roles. The primary renderers carry the
+/// ignore-unknown flag, so a glyph the face lacks contributes `0`, exactly like
+/// the skipped glyph at paint time.
 fn width(font: &FontRenderer, text: &str) -> u32 {
-    if let Ok(d) = font.get_rendered_dimensions(text, Point::zero(), VerticalPosition::Center) {
-        return d.advance.x.max(0) as u32;
-    }
-    let fallback = glyph_advance(font, ' ').unwrap_or(8);
-    text.chars()
-        .map(|c| glyph_advance(font, c).unwrap_or(fallback))
-        .sum()
+    font.get_rendered_dimensions(text, Point::zero(), VerticalPosition::Center)
+        .map_or(0, |d| d.advance.x.max(0) as u32)
 }
 
-/// The advance of a single character in `font`, or `None` if the face has no
-/// glyph for it (so [`width`] can substitute a fallback).
+/// The advance of one character through the supplement chain: the supplement
+/// face for codepoints it exists to cover, the primary face otherwise. A glyph
+/// neither face carries is `0` — the renderer skips it, so measuring it as
+/// anything else would misalign the line.
+fn char_advance(primary: &FontRenderer, supplement: Option<&FontRenderer>, ch: char) -> u32 {
+    if needs_supplement(ch) {
+        // The supplement renderer has no ignore flag, so an absent glyph is a
+        // lookup error here rather than a zero-advance success.
+        if let Some(advance) = supplement.and_then(|sup| glyph_advance(sup, ch)) {
+            return advance;
+        }
+    }
+    glyph_advance(primary, ch).unwrap_or(0)
+}
+
+/// The advance of a single character in `font`, or `None` if the lookup fails
+/// (for a renderer without the ignore flag, that means the face has no glyph).
 fn glyph_advance(font: &FontRenderer, ch: char) -> Option<u32> {
     font.get_rendered_dimensions(ch, Point::zero(), VerticalPosition::Center)
         .ok()
@@ -360,19 +475,90 @@ mod tests {
 
     #[test]
     fn a_missing_glyph_does_not_zero_the_whole_line_width() {
-        // The reading face has no em dash / curly quote glyph. A word carrying
-        // one must still measure a non-zero, sensible width (near the same word
-        // without it) — otherwise the paginator can't wrap the line and it runs
-        // off-screen. This is what a `0` width used to cause.
+        // A glyph no face carries (CJK is outside both Luxi and the
+        // supplement) must not zero the surrounding line's measure — the
+        // paginator could never wrap it and the paragraph would run
+        // off-screen. The absent glyph itself measures 0, matching the
+        // renderer, which skips it.
         let f = Font::Reading(ReadSize::Large);
         let plain = text_width(f, Weight::Regular, "the quick brown fox jumps");
-        let dashed = text_width(f, Weight::Regular, "the quick\u{2014}brown fox jumps");
-        let quoted = text_width(f, Weight::Regular, "the \u{2018}quick\u{2019} brown fox");
+        let exotic = text_width(f, Weight::Regular, "the quick \u{4E2D} brown fox jumps");
         assert!(plain > 0);
-        assert!(dashed > 0, "a line with an em dash must not measure zero");
-        assert!(quoted > 0, "a line with curly quotes must not measure zero");
-        // The dashed word is close to the plain one (a space stands in for the
-        // absent glyph), not zero and not wildly off.
-        assert!(dashed > plain / 2, "dashed={dashed} plain={plain}");
+        assert!(
+            exotic > 0,
+            "a line with an unknown glyph must not measure zero"
+        );
+        assert_eq!(
+            char_width(f, Weight::Regular, Slant::Regular, '\u{4E2D}'),
+            0,
+            "a glyph neither face carries measures like the glass: nothing"
+        );
+    }
+
+    #[test]
+    fn general_punctuation_measures_real_widths_in_every_reading_face() {
+        // Em dash, curly quotes and ellipsis come from the supplement face;
+        // they must measure real, plausible advances (an em dash is about an
+        // em wide) in all sizes, weights and slants — not zero, and not a
+        // space stand-in.
+        for size in ReadSize::ALL {
+            let f = Font::Reading(size);
+            for weight in [Weight::Regular, Weight::Bold] {
+                for slant in [Slant::Regular, Slant::Italic] {
+                    let em_dash = char_width(f, weight, slant, '\u{2014}');
+                    let en_dash = char_width(f, weight, slant, '\u{2013}');
+                    let quote = char_width(f, weight, slant, '\u{2019}');
+                    let ellipsis = char_width(f, weight, slant, '\u{2026}');
+                    assert!(
+                        em_dash > 0,
+                        "em dash missing in {size:?}/{weight:?}/{slant:?}"
+                    );
+                    assert!(
+                        em_dash > en_dash,
+                        "an em dash must be wider than an en dash ({size:?})"
+                    );
+                    assert!(quote > 0, "curly quote missing in {size:?}");
+                    assert!(ellipsis > em_dash / 2, "ellipsis implausibly narrow");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greek_letters_measure_real_widths_in_reading_and_heading_faces() {
+        for size in ReadSize::ALL {
+            for f in [Font::Reading(size), Font::ReadingHeading(size)] {
+                for ch in ['\u{03B1}', '\u{03B2}', '\u{0393}', '\u{03A9}', '\u{03C6}'] {
+                    let w = char_width(f, Weight::Regular, Slant::Regular, ch);
+                    assert!(w > 0, "U+{:04X} missing in {f:?}", ch as u32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_line_width_equals_the_sum_of_its_runs() {
+        // render splits a mixed line into primary/supplement runs and places
+        // each at the accumulated width of the previous ones — so the total
+        // must equal the sum of the parts exactly, or glyphs would overlap.
+        let f = Font::Reading(ReadSize::Medium);
+        let (w, s) = (Weight::Regular, Slant::Regular);
+        let total = text_width_styled(f, w, s, "said \u{2014} \u{2018}wait\u{2019}");
+        let parts = ["said ", "\u{2014}", " ", "\u{2018}", "wait", "\u{2019}"]
+            .iter()
+            .map(|part| text_width_styled(f, w, s, part))
+            .sum::<u32>();
+        assert_eq!(total, parts);
+    }
+
+    #[test]
+    fn thin_spaces_measure_narrower_than_a_word_space() {
+        let f = Font::Reading(ReadSize::Large);
+        let space = char_width(f, Weight::Regular, Slant::Regular, ' ');
+        let thin = char_width(f, Weight::Regular, Slant::Regular, '\u{2009}');
+        let zero_width = char_width(f, Weight::Regular, Slant::Regular, '\u{200B}');
+        assert!(thin > 0, "thin space must keep a real advance");
+        assert!(thin < space, "thin={thin} space={space}");
+        assert_eq!(zero_width, 0, "zero-width space must not advance");
     }
 }

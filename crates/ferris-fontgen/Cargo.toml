@@ -1,0 +1,14 @@
+[package]
+name = "ferris-fontgen"
+description = "Host tool: generate the reading-face supplement fonts (General Punctuation + Greek) as u8g2 font binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fontdue = "0.9"
+u8g2-fonts = "0.8.0"
+
+[dev-dependencies]
+embedded-graphics = { workspace = true }
