@@ -104,3 +104,46 @@ pub trait SleepingPanel: Sized {
     /// deep sleep, so the woken panel's first refresh is a full sync.
     async fn wake(self) -> Result<Self::Awake, Self::Error>;
 }
+
+/// The panel as a shell owns it: awake or deep asleep. The consuming
+/// typestate (`deep_sleep(self)` / `wake(self)`) makes pushing a frame to a
+/// slept controller unrepresentable; this enum is where a shell parks
+/// whichever type it currently holds. Shared by the firmware loop and the
+/// emulator so both mirror the app's sleep flag through the exact same
+/// transitions.
+pub enum PanelSlot<P: EinkPanel> {
+    Awake(P),
+    Asleep(P::Sleeping),
+}
+
+impl<P: EinkPanel> PanelSlot<P> {
+    /// Whether the slot currently holds the deep-slept type — for shells that
+    /// announce a transition before [`sync`](Self::sync) performs it.
+    #[must_use]
+    pub fn is_asleep(&self) -> bool {
+        matches!(self, PanelSlot::Asleep(_))
+    }
+
+    /// The awake panel, if the slot holds one — the render path presents
+    /// through this, so a frame push on a sleeping panel is unrepresentable.
+    pub fn awake_mut(&mut self) -> Option<&mut P> {
+        match self {
+            PanelSlot::Awake(panel) => Some(panel),
+            PanelSlot::Asleep(_) => None,
+        }
+    }
+
+    /// Drive the slot to match the app's sleep flag, consuming and returning
+    /// `self` (the typestate transitions take the panel by value). Shells
+    /// order the two directions around the present — wake *before* rendering
+    /// (the queued Full flash lands on a woken panel), deep-sleep *after* it
+    /// (the sleep badge is on glass before the controller sleeps) — by
+    /// calling this with the matching flag on each side.
+    pub async fn sync(self, sleeping: bool) -> Result<Self, P::Error> {
+        Ok(match (self, sleeping) {
+            (PanelSlot::Awake(panel), true) => PanelSlot::Asleep(panel.deep_sleep().await?),
+            (PanelSlot::Asleep(panel), false) => PanelSlot::Awake(panel.wake().await?),
+            (slot, _) => slot,
+        })
+    }
+}

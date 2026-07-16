@@ -52,6 +52,7 @@ pub mod app;
 pub mod debug;
 pub mod framebuffer;
 pub mod layout;
+pub mod present;
 pub mod progress;
 pub mod recents;
 pub mod render;

@@ -22,7 +22,7 @@ mod storage;
 
 pub use clock::Clock;
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
-pub use display::{EinkPanel, PackedFrame, RefreshMode, SleepingPanel};
+pub use display::{EinkPanel, PackedFrame, PanelSlot, RefreshMode, SleepingPanel};
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
 pub use power::BatteryReading;
