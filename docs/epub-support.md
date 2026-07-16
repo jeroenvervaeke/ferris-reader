@@ -77,7 +77,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | CSS (everything else: colors, margins, sizes, layout) | ❌ | Dropped. Only the emphasis properties above are read. |
 | Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`/`<code>`) | ✅ | Decoded into styled runs and rendered in the reading face's true bold / italic / bold-italic (a Luxi serif family with all four). `code` stays regular. Also picked up from CSS classes / inline styles (row above). |
 | Embedded fonts (`@font-face`, WOFF/OTF) | ❌ | Not used — the reading face is a built-in bitmap serif. |
-| General Punctuation glyphs (em/en dash, curly quotes, ellipsis) | ❌ | The XHTML decoder emits these codepoints (from `&mdash;`, smart quotes, …), but no bundled u8g2 face carries them, so they render blank. Latin-1 accents (é, ñ, ü…) do render. A long-standing gap, independent of the reading-face choice. |
+| General Punctuation & Greek glyphs | ✅ | Em/en dashes, curly quotes, ellipsis, daggers, bullet, primes, guillemets, €, ™, − and the Greek alphabet (including tonos accents) render from a **supplement face** paired with each reading size/weight/slant — rasterized from Liberation Serif by `ferris-fontgen` and baseline-matched to the Luxi body face (no bundled u8g2 face carries these ranges, and the Luxi license forbids extending the Luxi fonts). Typographic spaces (thin/hair/zero-width…) keep their true advances. Latin-1 accents (é, ñ, ü…) render from the Luxi face itself. |
 | Text alignment / indentation / drop caps | ❌ | Left-aligned body text only. |
 | Right-to-left, bidirectional, vertical writing, page-progression-direction | ❌ | Rendered left-to-right. |
 | Ruby annotations | ❌ | |
@@ -114,15 +114,16 @@ Structurally the reader handles the **common EPUB 2 / EPUB 3 core** that virtual
 every ebook shares — OCF ZIP → `container.xml` → OPF spine → XHTML reading order —
 and extracts clean, reflowable, resumable **text** with true bold *and* italic
 emphasis, from semantic tags or CSS `font-weight`/`font-style` rules (see the
-styling table), at a user-selectable reading size. It does **not** do the rest of
-presentation or rich media: no CSS beyond those emphasis properties, no custom
-fonts, no images (cover or inline), no tables (beyond flattening), no MathML, no
-SVG, no navigation/TOC, no fixed layout, no audio/scripting, and no DRM. For a
-prose novel that is close to complete; for an illustrated, tabular, or
-mathematical title (or a fixed-layout one) a lot of content is currently missing.
+styling table), typographically correct punctuation (em dashes, curly quotes,
+ellipsis) and Greek, at a user-selectable reading size. It does **not** do the
+rest of presentation or rich media: no CSS beyond those emphasis properties, no
+custom fonts, no images (cover or inline), no tables (beyond flattening), no
+MathML, no SVG, no navigation/TOC, no fixed layout, no audio/scripting, and no
+DRM. For a prose novel that is close to complete; for an illustrated, tabular,
+or mathematical title (or a fixed-layout one) a lot of content is currently
+missing.
 
-Likely next steps, roughly in value order: General-Punctuation glyphs so em
-dashes and curly quotes stop rendering blank; cover image, then inline images
+Likely next steps, roughly in value order: cover image, then inline images
 (needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache); a
 navigable table of contents from the nav/NCX document; OPF metadata for the
 title/author; and table column layout.
