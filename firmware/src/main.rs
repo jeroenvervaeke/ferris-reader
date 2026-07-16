@@ -251,7 +251,7 @@ async fn main(spawner: Spawner) {
         &CLOCK_SET,
         &mut fb,
         // By value: the sleep/wake typestate consumes and re-creates the
-        // panel, so the loop owns it (see `runner::PanelSlot`).
+        // panel, so the loop owns it (see `ferris_hal::PanelSlot`).
         board.panel,
         &mut board.storage,
         debug_rx,
