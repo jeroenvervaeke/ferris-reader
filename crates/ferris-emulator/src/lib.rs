@@ -6,10 +6,13 @@
 //!
 //! Two modes:
 //! - **Headless** ([`Emulator`]): synchronous, deterministic; drives `App`
-//!   directly for UI-flow tests. No window, no clock, no flakiness.
+//!   directly for UI-flow tests. No window, no clock, no flakiness. Presents
+//!   after every event; wrap it in [`PacedEmulator`] to present on the
+//!   firmware's debounced cadence with virtual time instead.
 //! - **Interactive** (`ferris-emulator` binary): serves the screen and
 //!   buttons to a browser so a human can click through the UI.
 
+mod paced;
 mod panel;
 mod profile;
 mod snapshot;
@@ -25,9 +28,10 @@ use ferris_core::activity::{Ctx, Event};
 use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{
-    BatteryReading, Button, Clock, EinkPanel, InputEvent, RefreshMode, SleepingPanel, Storage,
+    BatteryReading, Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage,
 };
 
+pub use paced::PacedEmulator;
 pub use panel::{EmulatedPanel, RecordedFrame, SleepingEmulatedPanel};
 pub use profile::{DeviceProfile, RefreshTimings};
 pub use storage::{DirStorage, MemoryStorage};
@@ -117,49 +121,17 @@ fn expect_ready<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// The panel as a shell owns it: awake or deep asleep. The same typestate
-/// dance the firmware loop performs, so tests exercise the exact wiring the
-/// device runs (a frame push on a sleeping panel is unrepresentable here
-/// too).
-enum PanelSlot {
-    Awake(EmulatedPanel),
-    Asleep(SleepingEmulatedPanel),
-}
-
-impl PanelSlot {
-    /// Drive the slot to match the app's sleep flag. Consuming and returning
-    /// `self` because the typestate transitions take the panel by value; both
-    /// are infallible and immediately ready on the emulated panel.
-    fn sync(self, sleeping: bool) -> PanelSlot {
-        match (self, sleeping) {
-            (PanelSlot::Awake(panel), true) => {
-                PanelSlot::Asleep(expect_ready(panel.deep_sleep()).unwrap_or_else(|e| match e {}))
-            }
-            (PanelSlot::Asleep(panel), false) => {
-                PanelSlot::Awake(expect_ready(panel.wake()).unwrap_or_else(|e| match e {}))
-            }
-            (slot, _) => slot,
-        }
-    }
-
-    /// The frame recorder inside, whichever state the panel is in.
-    fn recorder(&self) -> &EmulatedPanel {
-        match self {
-            PanelSlot::Awake(panel) => panel,
-            PanelSlot::Asleep(panel) => panel.recorder(),
-        }
-    }
-}
-
 /// Deterministic harness around the real application core.
 pub struct Emulator {
     profile: DeviceProfile,
     app: App,
     fb: FrameBuffer,
-    /// Awake or asleep panel. `None` only transiently inside
-    /// [`Self::sync_panel`] (the consuming transition needs ownership),
-    /// never observable elsewhere.
-    panel: Option<PanelSlot>,
+    /// Awake or asleep panel — the shared [`PanelSlot`] typestate parking the
+    /// firmware loop also uses, so tests exercise the exact wiring the device
+    /// runs (a frame push on a sleeping panel is unrepresentable here too).
+    /// `None` only transiently inside [`Self::sync_panel`] (the consuming
+    /// transition needs ownership), never observable elsewhere.
+    panel: Option<PanelSlot<EmulatedPanel>>,
     storage: Box<dyn Storage + Send>,
     /// True once the user has set the clock in Settings. The interactive
     /// front-end's host-time thread stops pushing readings after this, so a
@@ -230,9 +202,9 @@ impl Emulator {
     /// them all from the input channel and handles them before a single render
     /// (see `run_app`'s `LoopAction::Event` drain loop). It coalesces to one
     /// presented frame, landing on the same state as the same presses one at a
-    /// time. Use to test rapid-input behaviour deterministically — the headless
-    /// harness otherwise presents after every single event and so can't model a
-    /// burst without this.
+    /// time. Use to test buffered-burst behaviour deterministically without
+    /// time; [`PacedEmulator`] models the debounce side of a burst (presses
+    /// spread over virtual milliseconds coalescing at the deadline).
     pub fn press_burst(&mut self, buttons: &[Button]) {
         self.dispatch_burst(buttons.iter().map(|&b| InputEvent::Press(b).into()));
     }
@@ -319,8 +291,31 @@ impl Emulator {
     }
 
     fn dispatch(&mut self, event: Event) {
-        self.app.handle_event(event, &mut *self.storage);
+        self.feed(event);
         self.settle();
+    }
+
+    /// Feed one event into the app *without* presenting — [`PacedEmulator`]
+    /// separates the two so the shared presentation policy decides when the
+    /// frame lands, exactly like the firmware loop.
+    pub(crate) fn feed(&mut self, event: Event) {
+        self.app.handle_event(event, &mut *self.storage);
+    }
+
+    /// One bounded background slice without presenting — the paced
+    /// counterpart of [`Self::step_background`].
+    pub(crate) fn background_slice(&mut self) {
+        self.app.run_background(&mut *self.storage);
+    }
+
+    /// [`App::take_navigated`], for the paced harness's observations.
+    pub(crate) fn take_navigated(&mut self) -> bool {
+        self.app.take_navigated()
+    }
+
+    /// [`App::needs_render`], for the paced harness's observations.
+    pub(crate) fn needs_render(&self) -> bool {
+        self.app.needs_render()
     }
 
     /// Handle a run of events as ONE buffered burst, then present once — the
@@ -340,8 +335,9 @@ impl Emulator {
     /// The once-per-iteration tail the firmware loop runs after handling input
     /// (after draining the burst): persist any committed settings, record a
     /// set-clock write, and mirror the sleep flag onto the panel typestate
-    /// around a single present.
-    fn settle(&mut self) {
+    /// around a single present. `pub(crate)` so [`PacedEmulator`] runs the
+    /// same tail when its presenter decides to present.
+    pub(crate) fn settle(&mut self) {
         // Persist committed settings changes, exactly like the firmware shell
         // does at the end of a loop iteration.
         if let Some(settings) = self.app.take_dirty_settings() {
@@ -368,18 +364,23 @@ impl Emulator {
         }
     }
 
-    /// Drive the panel typestate to match [`App::is_sleeping`].
+    /// Drive the panel typestate to match [`App::is_sleeping`]. Both
+    /// transitions are infallible and immediately ready on the emulated panel.
     fn sync_panel(&mut self) {
         // take/put: the consuming transition needs ownership. Infallible —
         // the slot is only ever None inside this method.
         let slot = self.panel.take().expect("panel slot occupied");
-        self.panel = Some(slot.sync(self.app.is_sleeping()));
+        self.panel =
+            Some(expect_ready(slot.sync(self.app.is_sleeping())).unwrap_or_else(|e| match e {}));
     }
 
     /// The frame recorder, whichever sleep state the panel is in. Infallible —
     /// see [`Self::sync_panel`] for the only transient None.
     fn recorder(&self) -> &EmulatedPanel {
-        self.panel.as_ref().expect("panel slot occupied").recorder()
+        match self.panel.as_ref().expect("panel slot occupied") {
+            PanelSlot::Awake(panel) => panel,
+            PanelSlot::Asleep(panel) => panel.recorder(),
+        }
     }
 
     fn present(&mut self) {
