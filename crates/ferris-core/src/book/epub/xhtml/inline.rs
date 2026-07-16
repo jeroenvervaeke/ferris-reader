@@ -10,14 +10,15 @@
 
 use crate::doc::InlineStyle;
 
-/// Deepest inline nesting tracked. Past this, further opens are ignored (their
-/// style just isn't applied) — a bound against pathological markup, far above any
-/// real prose (`<b><i><code>…` is depth 3).
-const MAX_DEPTH: usize = 16;
+/// Deepest inline nesting tracked. Past this, opens are counted but their style
+/// isn't applied (the stack is full) — a bound against pathological markup, far
+/// above real prose. Every inline element occupies a slot now (not just the
+/// emphasis ones), so this sits well above the old emphasis-only depth.
+const MAX_DEPTH: usize = 32;
 
-/// The inline style an element switches on while open, or `None` if the element
-/// carries no styling this pass renders. Case-insensitive; applies to both the
-/// open tag (push) and the close tag (pop).
+/// The inline style a *semantic* element switches on, or `None` for an element
+/// this pass gives no emphasis of its own (a `<span>`, `<a>`, or unknown tag —
+/// which may still gain emphasis from CSS, resolved separately). Case-insensitive.
 #[must_use]
 pub fn style_of(name: &str) -> Option<InlineStyle> {
     // Presentational and semantic emphasis are treated the same — the reader
@@ -38,19 +39,41 @@ pub fn style_of(name: &str) -> Option<InlineStyle> {
     }
 }
 
-/// The stack of currently-open inline styles. The active style is the union of
-/// everything on the stack, so `<b><em>x</em></b>` yields bold+italic on `x`;
-/// closing a tag pops its most recent open. A block boundary [`clear`]s it, so an
-/// unclosed `<b>` cannot bleed emphasis into the next paragraph.
+/// Whether `name` is a void element — one that never has a close tag, so it must
+/// not open a span the stack would wait to pop. `<br>`/`<hr>` are handled as
+/// structure elsewhere; the rest are inline voids that could otherwise unbalance
+/// the stack (an `<img>` written without a self-closing slash).
+#[must_use]
+pub fn is_void(name: &str) -> bool {
+    const VOID: &[&str] = &[
+        "br", "hr", "img", "wbr", "area", "base", "col", "embed", "input", "link", "meta", "param",
+        "source", "track",
+    ];
+    VOID.iter().any(|k| name.eq_ignore_ascii_case(k))
+}
+
+/// The stack of currently-open inline **elements** — one slot per open element,
+/// carrying the emphasis it contributes ([`InlineStyle::PLAIN`] for an
+/// unemphasised wrapper like a bare `<span>`). The active style is the union of
+/// the stack, so `<b><span class="i">x</span></b>` yields bold+italic on `x`.
+///
+/// Tracking *every* inline element (not only emphasis ones) is what keeps
+/// `<span class="i"><span>plain</span> more</span>` correct: the inner plain
+/// `</span>` pops the plain slot, not the outer italic one. A block boundary
+/// [`clear`]s the stack so an unclosed element cannot bleed into the next block.
 ///
 /// [`clear`]: StyleStack::clear
 #[derive(Default)]
 pub struct StyleStack {
     stack: heapless::Vec<InlineStyle, MAX_DEPTH>,
+    /// Opens dropped because the stack was full; their closes are swallowed too,
+    /// so markup nested past [`MAX_DEPTH`] stays balanced instead of over-popping
+    /// a real span.
+    overflow: u32,
 }
 
 impl StyleStack {
-    /// The active style: the union of every open span.
+    /// The active style: the union of every open element's emphasis.
     #[must_use]
     pub fn current(&self) -> InlineStyle {
         self.stack
@@ -58,24 +81,30 @@ impl StyleStack {
             .fold(InlineStyle::PLAIN, |acc, &s| acc.with(s))
     }
 
-    /// Open an inline span. A push past [`MAX_DEPTH`] is dropped (its style is not
-    /// applied) rather than growing without bound.
-    pub fn push(&mut self, style: InlineStyle) {
-        let _ = self.stack.push(style);
-    }
-
-    /// Close the most recently-opened span of `style`. A close with no matching
-    /// open (malformed markup) is ignored.
-    pub fn pop(&mut self, style: InlineStyle) {
-        if let Some(i) = self.stack.iter().rposition(|&s| s == style) {
-            self.stack.remove(i);
+    /// Open an inline element carrying `style`. If the stack is full the open is
+    /// counted as overflow (its style not applied) rather than growing unbounded.
+    pub fn open(&mut self, style: InlineStyle) {
+        if self.stack.push(style).is_err() {
+            self.overflow = self.overflow.saturating_add(1);
         }
     }
 
-    /// Drop every open span — called at a block boundary so emphasis never
+    /// Close the most recently-opened element. An overflowed open is swallowed
+    /// first (keeping the pairing balanced); a close with nothing open (malformed
+    /// markup) is ignored.
+    pub fn close(&mut self) {
+        if self.overflow > 0 {
+            self.overflow -= 1;
+            return;
+        }
+        self.stack.pop();
+    }
+
+    /// Drop every open element — called at a block boundary so emphasis never
     /// crosses paragraphs.
     pub fn clear(&mut self) {
         self.stack.clear();
+        self.overflow = 0;
     }
 }
 
@@ -95,33 +124,81 @@ mod tests {
     }
 
     #[test]
-    fn nested_styles_union_and_pop_in_reverse() {
+    fn nested_styles_union_and_close_in_reverse() {
         let mut s = StyleStack::default();
         assert_eq!(s.current(), InlineStyle::PLAIN);
-        s.push(InlineStyle::BOLD);
-        s.push(InlineStyle::ITALIC);
+        s.open(InlineStyle::BOLD);
+        s.open(InlineStyle::ITALIC);
         assert_eq!(
             s.current(),
             InlineStyle::BOLD.with(InlineStyle::ITALIC),
             "nested emphasis combines"
         );
-        s.pop(InlineStyle::ITALIC);
+        s.close();
         assert_eq!(s.current(), InlineStyle::BOLD);
-        s.pop(InlineStyle::BOLD);
+        s.close();
+        assert_eq!(s.current(), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn a_plain_element_nested_in_an_emphasised_one_pops_its_own_slot() {
+        // `<i><span>x</span> more</i>`: the inner plain `</span>` must pop the
+        // plain slot, leaving italic in force — not pop the italic early.
+        let mut s = StyleStack::default();
+        s.open(InlineStyle::ITALIC); // <i>
+        s.open(InlineStyle::PLAIN); // <span>
+        assert_eq!(s.current(), InlineStyle::ITALIC);
+        s.close(); // </span>
+        assert_eq!(
+            s.current(),
+            InlineStyle::ITALIC,
+            "italic survives the inner close"
+        );
+        s.close(); // </i>
         assert_eq!(s.current(), InlineStyle::PLAIN);
     }
 
     #[test]
     fn an_unmatched_close_is_ignored() {
         let mut s = StyleStack::default();
-        s.pop(InlineStyle::BOLD); // never opened
+        s.close(); // nothing open
         assert_eq!(s.current(), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn overflow_opens_stay_balanced_with_their_closes() {
+        // Open past the cap, then close the same number: the real spans below the
+        // cap must be intact (no over-pop from the overflowed opens).
+        let mut s = StyleStack::default();
+        s.open(InlineStyle::BOLD);
+        for _ in 0..MAX_DEPTH + 5 {
+            s.open(InlineStyle::ITALIC);
+        }
+        for _ in 0..MAX_DEPTH + 5 {
+            s.close();
+        }
+        assert_eq!(
+            s.current(),
+            InlineStyle::BOLD,
+            "the pre-overflow span survives"
+        );
+        s.close();
+        assert_eq!(s.current(), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn void_elements_are_recognised() {
+        assert!(is_void("img"));
+        assert!(is_void("BR"));
+        assert!(is_void("wbr"));
+        assert!(!is_void("span"));
+        assert!(!is_void("em"));
     }
 
     #[test]
     fn clear_drops_unclosed_spans() {
         let mut s = StyleStack::default();
-        s.push(InlineStyle::BOLD);
+        s.open(InlineStyle::BOLD);
         s.clear();
         assert_eq!(s.current(), InlineStyle::PLAIN);
     }

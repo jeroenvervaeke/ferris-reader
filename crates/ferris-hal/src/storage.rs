@@ -65,6 +65,12 @@ pub trait Storage {
     /// locate a zip's end-of-central-directory record (anchored at the file's
     /// tail), which `read_at`'s clamp-to-EOF semantics hide — a streaming read
     /// alone can't find the size without walking the whole file.
+    ///
+    /// Must succeed for any readable path **even while other operations hold
+    /// handles on it** (e.g. an implementation's cached `read_at` handle) —
+    /// callers interleave `len` with streaming reads of the same file, and an
+    /// "already open" error surfacing as 0 silently corrupts the section
+    /// offset tables built on top of it.
     fn len(&mut self, path: &str) -> Result<u64, StorageError>;
 
     /// Create or replace the file at `path` with exactly `bytes`.

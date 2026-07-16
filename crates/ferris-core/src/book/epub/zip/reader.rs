@@ -85,7 +85,12 @@ impl EntryReader {
         // Refill the compressed input when the current chunk is spent.
         if self.in_pos == self.in_have && self.comp_left > 0 {
             let want = self.comp_left.min(self.in_buf.len() as u64) as usize;
-            let n = storage.read_at(&self.path, self.src, &mut self.in_buf[..want])?;
+            // `want <= in_buf.len()`, so this is the whole prefix; `.get_mut`
+            // keeps the read in bounds.
+            let Some(dst) = self.in_buf.get_mut(..want) else {
+                return Err(ZipError::Corrupt);
+            };
+            let n = storage.read_at(&self.path, self.src, dst)?;
             if n == 0 {
                 return Err(ZipError::Corrupt); // truncated compressed data
             }
@@ -96,8 +101,9 @@ impl EntryReader {
         }
 
         let Some(state) = self.inflate.as_mut() else {
-            // STORE: copy the input chunk straight through.
-            let chunk = &self.in_buf[self.in_pos..self.in_have];
+            // STORE: copy the input chunk straight through. `in_pos <= in_have <=
+            // in_buf.len()`, so an empty fallback can't happen; it never panics.
+            let chunk = self.in_buf.get(self.in_pos..self.in_have).unwrap_or(&[]);
             self.in_pos = self.in_have;
             self.done = self.comp_left == 0 && self.in_pos == self.in_have;
             let keep_going = sink(chunk);
@@ -111,13 +117,13 @@ impl EntryReader {
         // signals `StreamEnd` from the DEFLATE end-of-stream marker in the data.
         let result = inflate(
             state,
-            &self.in_buf[self.in_pos..self.in_have],
+            self.in_buf.get(self.in_pos..self.in_have).unwrap_or(&[]),
             &mut self.out_buf,
             MZFlush::None,
         );
         self.in_pos += result.bytes_consumed;
         let produced = result.bytes_written;
-        if produced > 0 && !sink(&self.out_buf[..produced]) {
+        if produced > 0 && !sink(self.out_buf.get(..produced).unwrap_or(&[])) {
             self.done = true; // downstream asked to stop
             return Ok(false);
         }

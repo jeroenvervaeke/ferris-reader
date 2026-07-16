@@ -7,12 +7,21 @@
 use alloc::vec::Vec;
 
 use crate::doc::{Block, ImageRef, InlineStyle, Position};
-use crate::typography::{text_width, Font, Weight};
+use crate::typography::{char_width, Font, Slant, Weight};
 
 use super::{Items, Placed, Placement, StyleMark};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
+
+/// How a page is measured: the width text wraps at and the reading body face it
+/// lays out in (headings derive from the body via [`Font::reading_heading`]).
+/// Fixed for a whole layout pass, so the `place_*` helpers share one value.
+#[derive(Clone, Copy)]
+pub struct Metrics {
+    pub content_width: u32,
+    pub body: Font,
+}
 
 /// The running height cursor for one page: how much vertical space is used and
 /// how much the budget allows. The first component on a page always fits (so an
@@ -46,10 +55,11 @@ pub fn place_spacer(
     pack: &mut Packer,
     items: &mut Items,
     page_len: u32,
+    metrics: Metrics,
     at: u64,
     within: usize,
 ) -> Placement {
-    let adv = Font::Body.line_advance();
+    let adv = metrics.body.line_advance();
     if !pack.fits(adv) {
         return Placement::Full(Position {
             block: at,
@@ -59,7 +69,7 @@ pub fn place_spacer(
     let _ = items.push(Placed::Line {
         start: page_len,
         len: 0,
-        font: Font::Body,
+        font: metrics.body,
     });
     pack.advance(adv);
     Placement::Placed
@@ -83,11 +93,11 @@ pub fn place_text(
     items: &mut Items,
     marks: &mut Vec<StyleMark>,
     block: &Block<'_>,
-    content_width: u32,
+    metrics: Metrics,
     from: Position,
 ) -> Placement {
     let within = from.within as usize;
-    let font = block_font(block);
+    let font = block_font(block, metrics.body);
     let base = page.len();
     if let Some(text) = block.text() {
         for run in &text.runs {
@@ -99,7 +109,10 @@ pub fn place_text(
     }
     let block_len = page.len() - base;
     // `page` is filtered UTF-8 and `within` is a line boundary, so this is valid.
-    let tail = core::str::from_utf8(&page[base + within..]).unwrap_or("");
+    let tail = page
+        .get(base + within..)
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("");
 
     let adv = font.line_advance();
     let mut pos = 0;
@@ -110,7 +123,9 @@ pub fn place_text(
                 within: (within + pos) as u32,
             });
         }
-        let (visible, consumed) = measure_line(&tail[pos..], content_width, font);
+        // `pos` is a line boundary within `tail` (advanced only by `measure_line`).
+        let Some(rest) = tail.get(pos..) else { break };
+        let (visible, consumed) = measure_line(rest, metrics.content_width, font);
         let _ = items.push(Placed::Line {
             start: (base + within + pos) as u32,
             len: visible as u32,
@@ -129,11 +144,14 @@ pub fn place_image(
     pack: &mut Packer,
     items: &mut Items,
     image: ImageRef,
-    content_width: u32,
+    metrics: Metrics,
     at: u64,
 ) -> Placement {
-    let h =
-        crate::layout::scaled_image_height(image.width as u32, image.height as u32, content_width);
+    let h = crate::layout::scaled_image_height(
+        image.width as u32,
+        image.height as u32,
+        metrics.content_width,
+    );
     if !pack.fits(h) {
         return Placement::Full(Position {
             block: at,
@@ -169,13 +187,15 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
     marks.push(StyleMark { at, style });
 }
 
-/// The role font a block lays out in.
-fn block_font(block: &Block<'_>) -> Font {
+/// The role font a block lays out in: the reading `body` face for prose, its
+/// paired heading face ([`Font::reading_heading`]) for headings — so heading and
+/// body share a typeface and scale together with the reader's size.
+fn block_font(block: &Block<'_>, body: Font) -> Font {
     match block {
-        Block::Heading { .. } => Font::Heading,
+        Block::Heading { .. } => body.reading_heading(),
         // Paragraph, list item and quote read as body text for now; distinct
         // list/quote treatment (markers, indent) is a later stage.
-        _ => Font::Body,
+        _ => body,
     }
 }
 
@@ -187,18 +207,25 @@ fn block_font(block: &Block<'_>) -> Font {
 fn measure_line(s: &str, max_width: u32, font: Font) -> (usize, usize) {
     // Last soft break: (visible bytes to keep, bytes to consume through the space).
     let mut soft: Option<(usize, usize)> = None;
+    // Running width of the chars kept so far — accumulated one advance at a time
+    // (bitmap-font advances are additive, no kerning) instead of re-measuring the
+    // whole prefix per char, which was `O(n²)` and, for a line with a face-missing
+    // glyph, `O(n³)` under the per-char measurement fallback.
+    let mut width = 0u32;
 
     for (i, ch) in s.char_indices() {
         if ch == '\n' {
             return (i, i + 1);
         }
-        let end = i + ch.len_utf8();
-        if i > 0 && text_width(font, Weight::Regular, &s[..end]) > max_width {
-            // `ch` overflows the line; break before it.
+        let advance = char_width(font, Weight::Regular, Slant::Regular, ch);
+        // The first char always fits (guarantees forward progress); after that,
+        // break before a char that would overflow.
+        if i > 0 && width + advance > max_width {
             return soft.unwrap_or((i, i));
         }
+        width += advance;
         if ch == ' ' {
-            soft = Some((i, end));
+            soft = Some((i, i + ch.len_utf8()));
         }
     }
     (s.len(), s.len())

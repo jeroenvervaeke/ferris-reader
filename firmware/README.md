@@ -40,10 +40,10 @@ What it does on real hardware:
   | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
   | `rotate <pose>` | set the screen rotation (`pose` ∈ portrait/inverted/cw/ccw) |
   | `time HH:MM` | inject a wall-clock reading, as the DS3231 sensor poll would (drives the clock indicator) |
-  | `scene` | dump the current screen as a structured `[SCENE]` element list (positioned draw primitives) |
+  | `scene` | dump the screen as a structured `[SCENE]` element list (positioned draw primitives). Answered *after* any pending frame presents; the header's `fb=0x<hash>` fingerprints the panel content (it equals the last `rendered` trace's hash exactly when the dump matches the glass) |
   | `tree` | dump the active screen's `[TREE]` widget tree *before* layout (nesting, spacing, per-node measure) |
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
-  | `trace on\|off` | log a `[TRACE]` line on every render |
+  | `trace on\|off` | log `[TRACE]` lines: `dirty activity=<a>` when the app has a new frame the glass does not show yet, and `rendered mode=<m> activity=<a> fb=0x<hash>` when a frame is actually pushed |
 
   `espflash`'s monitor is receive-only, so use the `ferris-debug` host CLI (in
   `crates/ferris-debug`) to send commands and decode a `shot` into a portrait

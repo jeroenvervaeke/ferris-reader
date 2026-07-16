@@ -11,6 +11,7 @@
 //! append [`Element`](crate::render::Element)s directly, and the app composes
 //! them over the laid-out body.
 
+mod banner;
 mod battery;
 mod clock;
 mod frame;
@@ -20,6 +21,7 @@ mod side_buttons;
 mod sleep_badge;
 mod text;
 
+pub use banner::progress_banner;
 pub use battery::battery_indicator;
 pub use clock::clock_indicator;
 pub use frame::{centered_screen, header, margin, screen};

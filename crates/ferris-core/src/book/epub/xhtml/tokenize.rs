@@ -7,8 +7,18 @@
 
 /// A lexed `<…>` tag, before any meaning is attached to its name.
 pub enum RawTag<'a> {
-    /// An element start or close tag, with its name (`p`, `h2`, `em`, `br`).
-    Element { name: &'a str, closing: bool },
+    /// An element start or close tag, with its name (`p`, `h2`, `em`, `br`), the
+    /// raw attribute text after the name (`class="i" style="…"`, empty for a
+    /// close tag), and whether it is self-closing (`<br/>`, `<img … />`). The
+    /// attributes let the styling pass resolve CSS class / inline emphasis
+    /// (see [`super::super::css`]); `self_closing` keeps the emphasis element
+    /// stack balanced (a void element opens no span to later close).
+    Element {
+        name: &'a str,
+        attrs: &'a str,
+        closing: bool,
+        self_closing: bool,
+    },
     /// Comment, doctype, processing instruction, or `<?xml …?>`: contributes
     /// nothing and is dropped whole.
     Ignore,
@@ -43,13 +53,34 @@ pub fn tag_span(s: &str, is_final: bool) -> Option<(usize, RawTag<'_>)> {
         None if is_final => (s.len(), s.len()),
         None => return None, // element tag not closed yet
     };
-    let inner = &s[1..body_end];
+    // `1` and `body_end` are char boundaries (`s[0]` is `<`, `body_end` is a
+    // `find('>')` index), so this is a total slice; `.get` keeps it panic-free.
+    let inner = s.get(1..body_end).unwrap_or("");
     let closing = inner.starts_with('/');
+    // Name is the leading run of ASCII letters/digits after any `/`; the rest is
+    // the attribute text, ending in a `/` for a self-closing tag.
+    let after_slash = inner.strip_prefix('/').unwrap_or(inner);
+    let name_end = after_slash
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(after_slash.len());
+    let (name, attrs) = after_slash
+        .split_at_checked(name_end)
+        .unwrap_or((after_slash, ""));
+    // Self-closing (`<br/>`, `<img … />`): a trailing `/` that closes the tag,
+    // not one buried in an unquoted value like `<a href=http://x/>`. So it only
+    // counts when the `/` follows the name, whitespace, or a closed quote — the
+    // only places a real self-close marker sits — never an unquoted value char.
+    let self_closing = attrs
+        .trim_end()
+        .strip_suffix('/')
+        .is_some_and(|before| before.is_empty() || before.ends_with(['"', '\'', ' ', '\t']));
     Some((
         end,
         RawTag::Element {
-            name: tag_name(inner),
+            name,
+            attrs,
             closing,
+            self_closing,
         },
     ))
 }
@@ -59,7 +90,16 @@ pub fn tag_span(s: &str, is_final: bool) -> Option<(usize, RawTag<'_>)> {
 /// not yet complete and `is_final` is false. Bounded scan for the `;` so a bare
 /// `&` in prose costs O(1).
 pub fn entity_span(s: &str, is_final: bool) -> Option<(usize, Option<char>)> {
-    let window = &s[..12.min(s.len())];
+    // Bound the `;` scan to ~12 bytes, backed off to a char boundary — a `&`
+    // followed within that window by a multi-byte char (e.g. `&gt; …` in real
+    // XML-in-prose) would otherwise slice mid-char and panic. Entity syntax is
+    // ASCII, so a valid `&…;` still fits before any such char.
+    let mut limit = 12.min(s.len());
+    while limit > 0 && !s.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    // `limit` is a char boundary `<= s.len()`, so `.get` yields the window.
+    let window = s.get(..limit).unwrap_or("");
     let Some(semi) = window.find(';') else {
         // No terminator in range. If we scanned every byte we have and more may
         // follow, wait; otherwise it is not an entity — a literal `&`.
@@ -69,7 +109,8 @@ pub fn entity_span(s: &str, is_final: bool) -> Option<(usize, Option<char>)> {
             Some((1, None))
         };
     };
-    let body = &s[1..semi];
+    // `1` and `semi` (a `find(';')` index into `s`) are char boundaries.
+    let body = s.get(1..semi).unwrap_or("");
     let consumed = semi + 1;
     if let Some(num) = body.strip_prefix('#') {
         let code = match num.strip_prefix(['x', 'X']) {
@@ -96,14 +137,4 @@ pub fn entity_span(s: &str, is_final: bool) -> Option<(usize, Option<char>)> {
         _ => None,
     };
     Some((consumed, decoded))
-}
-
-/// The element name at the start of a tag body (after any leading `/`), bounded
-/// to ASCII letters/digits — `p`, `h2`, `br`, `div`.
-fn tag_name(inner: &str) -> &str {
-    let inner = inner.strip_prefix('/').unwrap_or(inner);
-    let end = inner
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(inner.len());
-    &inner[..end]
 }

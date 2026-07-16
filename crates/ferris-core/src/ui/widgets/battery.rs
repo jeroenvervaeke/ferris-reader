@@ -8,7 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::BatteryReading;
 
 use crate::render::{Dimensions, Element};
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, Slant, Weight};
 
 /// The battery indicator: a small battery glyph (outline + charge-proportional
 /// fill + terminal nub) with the percent as small print to its left, pinned to
@@ -89,6 +89,7 @@ pub fn battery_indicator(
         text: Cow::Owned(alloc::format!("{pct}%")),
         font: Font::Small,
         weight: Weight::Regular,
+        slant: Slant::Regular,
         align: Align::Right,
         x: body_x - 6,
         y: TOP + BODY_H as i32 / 2 + LABEL_BASELINE_NUDGE,

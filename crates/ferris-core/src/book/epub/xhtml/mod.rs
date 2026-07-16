@@ -45,17 +45,30 @@ use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
 use tokenize::{entity_span, tag_span, RawTag};
 
+use super::css::Emphasis;
+
 /// A streaming XHTML-to-blocks converter. Feed it chunks with [`push`] and end
 /// with [`finish`]; encoded block records are appended to the caller's buffer.
 ///
 /// [`push`]: BlockEmitter::push
 /// [`finish`]: BlockEmitter::finish
 pub struct BlockEmitter {
-    /// `Some` while inside an element whose text content is dropped.
-    skip: Option<SkipKind>,
-    /// The open inline-emphasis spans — the styling half of the parse, kept apart
-    /// from the block text it decorates.
+    /// The open skip elements, innermost last. A stack (not a single flag) so a
+    /// `<style>` nested in `<head>` is still recognised — its text captured into
+    /// [`style_buf`](Self::style_buf) — rather than swallowed with the rest of the
+    /// head. The innermost skip decides text handling (drop, or capture for
+    /// `<style>`).
+    skip: heapless::Vec<SkipKind, MAX_SKIP_DEPTH>,
+    /// The open inline elements — the styling half of the parse, kept apart from
+    /// the block text it decorates.
     styles: StyleStack,
+    /// The book's CSS emphasis map, consulted per element so a class-styled or
+    /// inline-styled run gets its bold/italic (see [`super::css`]). Augmented in
+    /// place by this section's own `<style>` blocks as they are parsed.
+    css: Emphasis,
+    /// Accumulates the text of the `<style>` element currently open, parsed into
+    /// [`css`](Self::css) at its close.
+    style_buf: String,
     /// Input carried from a previous `push` that ended mid-token.
     carry: String,
     /// The block currently being accumulated.
@@ -66,11 +79,22 @@ pub struct BlockEmitter {
 }
 
 impl BlockEmitter {
+    /// A decoder with no CSS emphasis map — semantic emphasis tags only. Used by
+    /// the tests and any caller without a stylesheet.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_css(Emphasis::default())
+    }
+
+    /// A decoder that resolves class/inline emphasis through `css` (the book's
+    /// stylesheet map), on top of the semantic emphasis tags.
+    #[must_use]
+    pub fn with_css(css: Emphasis) -> Self {
         Self {
-            skip: None,
+            skip: heapless::Vec::new(),
             styles: StyleStack::default(),
+            css,
+            style_buf: String::new(),
             carry: String::new(),
             cur: CurBlock::new(BlockKind::Paragraph),
             error: None,
@@ -84,12 +108,13 @@ impl BlockEmitter {
         let buf = core::mem::take(&mut self.carry);
         let consumed = self.run(&buf, out, false);
         // Keep the unconsumed tail (an incomplete token) for next time.
-        self.carry = buf[consumed..].into();
+        // `consumed` is a byte offset `run` advanced to on char boundaries.
+        self.carry = buf.get(consumed..).unwrap_or("").into();
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text.
         if self.carry.len() > MAX_CARRY {
             let stuck = core::mem::take(&mut self.carry);
-            if self.skip.is_none() {
+            if self.skip.is_empty() {
                 self.push_text(&stuck, out);
             }
         }
@@ -104,10 +129,11 @@ impl BlockEmitter {
         self.flush_block(out);
     }
 
-    /// Whether a record append ran out of heap during decoding.
+    /// Whether a record append (or a stylesheet parse) ran out of heap during
+    /// decoding.
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
-        self.error.is_some()
+        self.error.is_some() || self.css.out_of_memory()
     }
 
     /// Process `s`, returning the number of bytes consumed. With `is_final`
@@ -119,14 +145,21 @@ impl BlockEmitter {
         while !rest.is_empty() {
             let next = rest.find(['<', '&']).unwrap_or(rest.len());
             if next > 0 {
-                if self.skip.is_none() {
-                    self.push_text(&rest[..next], out);
+                // `next` is a `find`/`len` byte offset — a char boundary — so the
+                // text slice and the tail advance are total via `.get`.
+                let text = rest.get(..next).unwrap_or("");
+                match self.skip.last() {
+                    None => self.push_text(text, out),
+                    // `<style>` text is captured for CSS, not rendered; other
+                    // skipped elements (`<head>`, `<script>`) drop their text.
+                    Some(SkipKind::Style) => self.collect_style(text),
+                    Some(_) => {}
                 }
                 consumed += next;
-                rest = &rest[next..];
+                rest = rest.get(next..).unwrap_or("");
                 continue;
             }
-            let span = if rest.as_bytes()[0] == b'<' {
+            let span = if rest.as_bytes().first() == Some(&b'<') {
                 match tag_span(rest, is_final) {
                     Some((len, tag)) => {
                         self.apply_tag(tag, out);
@@ -137,11 +170,16 @@ impl BlockEmitter {
             } else {
                 match entity_span(rest, is_final) {
                     Some((len, decoded)) => {
-                        if self.skip.is_none() {
-                            match decoded {
+                        let literal = rest.get(..len).unwrap_or("");
+                        match self.skip.last() {
+                            None => match decoded {
                                 Some(ch) => self.push_char(ch, out),
-                                None => self.push_text(&rest[..len], out),
-                            }
+                                None => self.push_text(literal, out),
+                            },
+                            // Preserve the literal bytes inside `<style>` (CSS has
+                            // no HTML entities, but keep it byte-faithful).
+                            Some(SkipKind::Style) => self.collect_style(literal),
+                            Some(_) => {}
                         }
                         len
                     }
@@ -149,24 +187,49 @@ impl BlockEmitter {
                 }
             };
             consumed += span;
-            rest = &rest[span..];
+            // `span` is a token length ending on a char boundary.
+            rest = rest.get(span..).unwrap_or("");
         }
         consumed
     }
 
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
-        let RawTag::Element { name, closing } = tag else {
+        let RawTag::Element {
+            name,
+            attrs,
+            closing,
+            self_closing,
+        } = tag
+        else {
             return; // comment / doctype / PI: nothing
         };
-        // Inside a skipped element only its own close tag matters.
-        if let Some(open) = self.skip {
-            if closing && name.eq_ignore_ascii_case(open.name()) {
-                self.skip = None;
+        // Inside a skipped element, only its own close tag and a *nested* skip
+        // element (a `<style>`/`<script>` within `<head>`) change anything.
+        if let Some(&top) = self.skip.last() {
+            if closing {
+                if name.eq_ignore_ascii_case(top.name()) {
+                    // A closing `</style>` hands its captured text to the CSS map.
+                    if top == SkipKind::Style {
+                        self.css.parse_into(&self.style_buf);
+                        self.style_buf.clear();
+                    }
+                    self.skip.pop();
+                }
+            } else if !self_closing {
+                if let Structure::Skip(kind) = structure::classify(name, false) {
+                    let _ = self.skip.push(kind);
+                }
             }
             return;
         }
         match structure::classify(name, closing) {
-            Structure::Skip(kind) => self.skip = Some(kind),
+            // A skip element opens a drop/capture region — but a self-closing one
+            // (`<script src=… />`) has no content and no close, so it opens nothing.
+            Structure::Skip(kind) => {
+                if !self_closing {
+                    let _ = self.skip.push(kind);
+                }
+            }
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
@@ -174,6 +237,18 @@ impl BlockEmitter {
                 self.flush_block(out);
                 self.styles.clear();
                 self.cur.kind = kind;
+                // A block element can itself carry emphasis via a CSS class or
+                // inline style (`<p class="verse">`, `<blockquote
+                // style="font-style:italic">`) — apply it to the whole block by
+                // opening it on the freshly-cleared stack. It lasts until the next
+                // block boundary clears it, so a nested styled block resets it;
+                // the flat, common case is what this covers.
+                if !closing {
+                    let style = self.css.for_element(name, attrs);
+                    if style != InlineStyle::PLAIN {
+                        self.styles.open(style);
+                    }
+                }
             }
             Structure::Rule => {
                 self.flush_block(out);
@@ -185,15 +260,23 @@ impl BlockEmitter {
                 self.cur.newline = true;
                 self.cur.pending_style = self.styles.current();
             }
-            // Not a block: an inline-style tag switches emphasis on/off; anything
-            // else (an unknown or purely inline element) contributes nothing.
+            // An inline (or unknown) element: each open pushes an element slot
+            // carrying its emphasis — semantic (`<em>`) unioned with any CSS
+            // class/inline emphasis — and each close pops one. A void element
+            // (`<img>`) opens nothing. Tracking every element (not just the
+            // emphasised ones) keeps nesting like `<i><span>…</span>…</i>`
+            // balanced.
             Structure::NotStructural => {
-                if let Some(style) = inline::style_of(name) {
-                    if closing {
-                        self.styles.pop(style);
-                    } else {
-                        self.styles.push(style);
-                    }
+                if inline::is_void(name) {
+                    return;
+                }
+                if closing {
+                    self.styles.close();
+                } else if !self_closing {
+                    let style = inline::style_of(name)
+                        .unwrap_or(InlineStyle::PLAIN)
+                        .with(self.css.for_element(name, attrs));
+                    self.styles.open(style);
                 }
             }
         }
@@ -203,6 +286,20 @@ impl BlockEmitter {
         for ch in text.chars() {
             self.push_char(ch, out);
         }
+    }
+
+    /// Accumulate `<style>` text for CSS parsing, bounded: past [`MAX_STYLE_TEXT`]
+    /// the tail is dropped (a book with a megabyte of inline CSS still decodes;
+    /// it just parses the first chunk). A reservation failure surfaces as OOM.
+    fn collect_style(&mut self, text: &str) {
+        if self.style_buf.len() >= MAX_STYLE_TEXT {
+            return;
+        }
+        if let Err(e) = self.style_buf.try_reserve(text.len()) {
+            self.error = Some(e);
+            return;
+        }
+        self.style_buf.push_str(text);
     }
 
     fn push_char(&mut self, ch: char, out: &mut Vec<u8>) {
@@ -392,6 +489,16 @@ const MAX_CARRY: usize = 8192;
 /// Bytes in the widest UTF-8 char, the headroom [`BlockEmitter::append`] keeps
 /// past the block cap so one more push never reallocates.
 const MAX_CHAR: usize = 4;
+
+/// Cap on in-document `<style>` text buffered for CSS parsing — a bound against a
+/// pathologically large inline stylesheet. Ample for any real book's `<style>`.
+const MAX_STYLE_TEXT: usize = 64 * 1024;
+
+/// Deepest skip nesting tracked: `<head>` plus one nested `<style>`/`<script>`
+/// is depth 2; a little headroom past that. A push beyond this is dropped, which
+/// only means a pathologically deep nested skip's text isn't dropped/captured —
+/// never a crash.
+const MAX_SKIP_DEPTH: usize = 4;
 
 /// Most style boundaries one in-flight block keeps — twice
 /// [`MAX_RUNS`](crate::doc::MAX_RUNS), enough headroom that a record's runs are
@@ -614,6 +721,22 @@ mod tests {
     }
 
     #[test]
+    fn an_ampersand_with_a_multibyte_char_in_the_scan_window_does_not_panic() {
+        // A `&` with a multi-byte char straddling the entity scanner's ~12-byte
+        // `;`-search window used to slice mid-char and panic — hit on a real EPUB
+        // with XML-in-prose (`&gt;` near a `…`). A non-entity `&` decodes literal;
+        // a valid entity that far from the multi-byte char still decodes.
+        assert_eq!(
+            blocks("<p>&aaaaaaaaa\u{2026}z</p>"),
+            std::vec![blk("p", "&aaaaaaaaa\u{2026}z")]
+        );
+        assert_eq!(
+            blocks("<p>&gt;      \u{2026}z</p>"),
+            std::vec![blk("p", "> \u{2026}z")]
+        );
+    }
+
+    #[test]
     fn a_paragraph_longer_than_the_cap_splits_into_continuation_records() {
         // Distinct words so a rejoin is unambiguous; long enough to exceed the
         // record cap several times over.
@@ -702,6 +825,201 @@ mod tests {
 
     fn run(text: &str, style: crate::doc::InlineStyle) -> (String, crate::doc::InlineStyle) {
         (text.to_string(), style)
+    }
+
+    /// Decode `input` into styled runs with a book-wide stylesheet `css` in force,
+    /// so the CSS class / element / inline-style emphasis path is exercised.
+    fn styled_css(css: &str, input: &str) -> Vec<Vec<(String, crate::doc::InlineStyle)>> {
+        let mut emphasis = super::super::css::Emphasis::default();
+        emphasis.parse_into(css);
+        let mut emitter = BlockEmitter::with_css(emphasis);
+        let mut out = Vec::new();
+        emitter.push(input, &mut out);
+        emitter.finish(&mut out);
+        assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
+
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", &out);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut blocks = Vec::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
+            if let Some(text) = read.block.text() {
+                blocks.push(
+                    text.runs
+                        .iter()
+                        .map(|r| (r.text.to_string(), r.style))
+                        .collect(),
+                );
+            }
+            at = read.next;
+        }
+        blocks
+    }
+
+    #[test]
+    fn a_css_class_makes_its_span_italic() {
+        use crate::doc::InlineStyle;
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p>plain <span class=\"i\">slanted</span> plain</p>"
+            ),
+            std::vec![std::vec![
+                run("plain ", InlineStyle::PLAIN),
+                run("slanted", InlineStyle::ITALIC),
+                run(" plain", InlineStyle::PLAIN),
+            ]]
+        );
+    }
+
+    #[test]
+    fn a_css_class_can_make_a_span_bold() {
+        use crate::doc::InlineStyle;
+        assert_eq!(
+            styled_css(
+                ".strong { font-weight: bold }",
+                "<p><span class=\"strong\">heavy</span></p>"
+            ),
+            std::vec![std::vec![run("heavy", InlineStyle::BOLD)]]
+        );
+    }
+
+    #[test]
+    fn an_inline_style_attribute_styles_its_element() {
+        use crate::doc::InlineStyle;
+        assert_eq!(
+            styled_css("", "<p>a <span style=\"font-style:italic\">b</span> c</p>"),
+            std::vec![std::vec![
+                run("a ", InlineStyle::PLAIN),
+                run("b", InlineStyle::ITALIC),
+                run(" c", InlineStyle::PLAIN),
+            ]]
+        );
+    }
+
+    #[test]
+    fn css_class_and_semantic_tag_emphasis_combine() {
+        use crate::doc::InlineStyle;
+        // `<b>` (semantic bold) around a CSS-italic class → bold-italic run.
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p><b><span class=\"i\">x</span></b></p>"
+            ),
+            std::vec![std::vec![run(
+                "x",
+                InlineStyle::BOLD.with(InlineStyle::ITALIC)
+            )]]
+        );
+    }
+
+    #[test]
+    fn a_plain_span_nested_in_a_styled_span_keeps_the_outer_emphasis() {
+        use crate::doc::InlineStyle;
+        // The inner plain `</span>` must not end the outer italic early: both the
+        // inner word and the trailing text stay italic.
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p><span class=\"i\">out <span>in</span> tail</span></p>"
+            ),
+            std::vec![std::vec![run("out in tail", InlineStyle::ITALIC)]]
+        );
+    }
+
+    #[test]
+    fn an_in_document_style_block_supplies_class_emphasis() {
+        use crate::doc::InlineStyle;
+        // The `<style>` in the head defines the class the body uses; its text is
+        // captured (not rendered) and applied to the run.
+        let html = "<html><head><style>.em { font-style: italic }</style></head>\
+            <body><p>see <span class=\"em\">this</span></p></body></html>";
+        assert_eq!(
+            styled_css("", html),
+            std::vec![std::vec![
+                run("see ", InlineStyle::PLAIN),
+                run("this", InlineStyle::ITALIC),
+            ]]
+        );
+    }
+
+    #[test]
+    fn a_void_img_between_styled_text_does_not_unbalance_emphasis() {
+        use crate::doc::InlineStyle;
+        // `<img>` opens no span, so the italic that surrounds it stays intact.
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p><span class=\"i\">before<img src=\"x.png\">after</span></p>"
+            ),
+            std::vec![std::vec![run("beforeafter", InlineStyle::ITALIC)]]
+        );
+    }
+
+    #[test]
+    fn an_unstyled_class_leaves_text_plain() {
+        use crate::doc::InlineStyle;
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p><span class=\"other\">x</span></p>"
+            ),
+            std::vec![std::vec![run("x", InlineStyle::PLAIN)]]
+        );
+    }
+
+    #[test]
+    fn a_styled_block_element_emphasises_its_whole_text() {
+        use crate::doc::InlineStyle;
+        // A class on the block itself (`<p class="verse">`) — a common way to set
+        // a whole paragraph italic — must italicise the entire paragraph.
+        assert_eq!(
+            styled_css(
+                ".verse { font-style: italic }",
+                "<p class=\"verse\">a line of verse</p>"
+            ),
+            std::vec![std::vec![run("a line of verse", InlineStyle::ITALIC)]]
+        );
+        // And via an inline style on a block.
+        assert_eq!(
+            styled_css(
+                "",
+                "<blockquote style=\"font-weight:bold\">quoted</blockquote>"
+            ),
+            std::vec![std::vec![run("quoted", InlineStyle::BOLD)]]
+        );
+    }
+
+    #[test]
+    fn a_styled_block_does_not_bleed_into_the_next_block() {
+        use crate::doc::InlineStyle;
+        assert_eq!(
+            styled_css(
+                ".i { font-style: italic }",
+                "<p class=\"i\">slanted</p><p>upright</p>"
+            ),
+            std::vec![
+                std::vec![run("slanted", InlineStyle::ITALIC)],
+                std::vec![run("upright", InlineStyle::PLAIN)],
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unquoted_url_ending_in_slash_does_not_break_emphasis_balance() {
+        use crate::doc::InlineStyle;
+        // `<a href=http://x/>` (unquoted, trailing slash) must NOT be read as a
+        // self-closing tag: its `</a>` closes the `<a>` slot, not the outer
+        // italic, so the text after the link stays italic.
+        assert_eq!(
+            styled_css(
+                "",
+                "<p><em>before <a href=http://x/>link</a> after</em></p>"
+            ),
+            std::vec![std::vec![run("before link after", InlineStyle::ITALIC)]]
+        );
     }
 
     #[test]

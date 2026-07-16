@@ -251,7 +251,19 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         // an input event only (re-)arms it. A serial command and a sleep/wake
         // transition force a present below.
         let is_command = matches!(action, LoopAction::Command(_));
+        let is_event = matches!(action, LoopAction::Event(_));
         let mut present = matches!(action, LoopAction::Render);
+        // A screen query (scene/tree/shot) answers *after* the pending frame
+        // presents below, so what it reports is exactly what the glass shows —
+        // not app state the debounce hasn't painted yet.
+        let mut deferred_query: Option<DebugCommand> = None;
+        let perf_label: &str = match &action {
+            LoopAction::Event(_) => "event",
+            LoopAction::Command(_) => "command",
+            LoopAction::Background => "bg",
+            LoopAction::Render => "render",
+        };
+        let perf_t0 = Instant::now();
         match action {
             LoopAction::Event(event) => {
                 app.handle_event(event, storage);
@@ -264,14 +276,34 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 while let Ok(event) = events.try_receive() {
                     app.handle_event(event, storage);
                 }
+                // A route change (push/pop/replace — opening a book, entering a
+                // folder, backing out) presents immediately: the debounce exists
+                // to coalesce scroll bursts *within* a screen, and holding the
+                // old screen for another 300ms after a navigation just reads as
+                // the device hanging.
+                if app.take_navigated() {
+                    present = true;
+                }
             }
-            LoopAction::Command(command) => {
-                tx.begin();
-                handle_command(command, &mut app, fb, &mut tx, storage, &mut trace);
-                tx.flush();
-            }
+            LoopAction::Command(command) => match command {
+                Ok(query @ (DebugCommand::Scene | DebugCommand::Tree | DebugCommand::Shot)) => {
+                    deferred_query = Some(query);
+                }
+                other => {
+                    tx.begin();
+                    handle_command(other, &mut app, fb, &mut tx, storage, &mut trace);
+                    tx.flush();
+                }
+            },
             LoopAction::Background => app.run_background(storage),
             LoopAction::Render => {}
+        }
+        let perf_ms = perf_t0.elapsed().as_millis();
+        if perf_ms > 40 {
+            println!(
+                "[DBG] perf {perf_label} {perf_ms}ms bg={}",
+                app.has_background_work()
+            );
         }
         // A set-clock commit (from Settings) hands the time to the sensor task,
         // the only owner of the I2C bus, to write to the RTC. Handled every
@@ -316,11 +348,15 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 let rendered = app.render_if_needed(fb, panel).await?;
                 if trace {
                     if let Some(mode) = rendered {
+                        // `fb=` fingerprints the exact frame pushed to the
+                        // glass (compare with a `scene` dump's header to prove
+                        // the dump matches what is displayed).
                         tx.begin();
                         let _ = writeln!(
                             tx,
-                            "[TRACE] rendered mode={mode:?} activity={}",
-                            app.current_activity()
+                            "[TRACE] rendered mode={mode:?} activity={} fb=0x{:08x}",
+                            app.current_activity(),
+                            fb.content_hash()
                         );
                         tx.flush();
                     }
@@ -347,12 +383,31 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             // Presented: the screen is current until the next change.
             last_change = None;
         } else if app.needs_render() {
-            // An un-presented change: (re-)arm the debounce to now. Re-arming on
-            // *every* change — not just the first — is what makes this a
-            // reset-on-each-press debounce: the repaint waits until input has
-            // been quiet for a full interval, so a burst never renders an
-            // intermediate frame while it is still moving.
-            last_change = Some(Instant::now());
+            // An un-presented change: arm the debounce, and re-arm it on every
+            // *input event* — that reset-on-each-press is what coalesces a
+            // physical button burst into one frame. Anything else (a background
+            // decode slice asking for a repaint) arms it once and leaves the
+            // deadline alone: background slices run back-to-back, and re-arming
+            // on every loop iteration pushed the deadline forever, starving
+            // progress repaints until the whole decode finished.
+            if is_event || last_change.is_none() {
+                if trace && last_change.is_none() {
+                    // The app has a new frame the glass does not show yet; a
+                    // `rendered` line follows when it presents. The gap between
+                    // the two is exactly the window where a state dump would
+                    // disagree with the screen.
+                    tx.begin();
+                    let _ = writeln!(tx, "[TRACE] dirty activity={}", app.current_activity());
+                    tx.flush();
+                }
+                last_change = Some(Instant::now());
+            }
+        }
+        // Answer a deferred screen query now that the frame above is on glass.
+        if let Some(query) = deferred_query {
+            tx.begin();
+            handle_command(Ok(query), &mut app, fb, &mut tx, storage, &mut trace);
+            tx.flush();
         }
     }
 }
@@ -466,7 +521,7 @@ fn handle_command<S: Storage>(
         DebugCommand::Scene => {
             let (width, height) = fb.size();
             let elements = app.scene(Dimensions { width, height });
-            let _ = debug::write_scene(tx, &elements);
+            let _ = debug::write_scene(tx, &elements, fb.content_hash());
         }
         DebugCommand::Tree => {
             let (width, height) = fb.size();
@@ -474,15 +529,16 @@ fn handle_command<S: Storage>(
             let _ = debug::write_tree(tx, &tree, width);
         }
         DebugCommand::Shot => {
-            let frame = fb.packed();
-            let geometry = frame.geometry();
-            let _ = debug::write_shot(
-                tx,
-                frame.bits(),
-                geometry.width,
-                geometry.height,
-                geometry.stride(),
-            );
+            if let Some(frame) = fb.packed() {
+                let geometry = frame.geometry();
+                let _ = debug::write_shot(
+                    tx,
+                    frame.bits(),
+                    geometry.width,
+                    geometry.height,
+                    geometry.stride(),
+                );
+            }
         }
         DebugCommand::Trace(on) => {
             *trace = on;

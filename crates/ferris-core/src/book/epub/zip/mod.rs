@@ -9,7 +9,7 @@
 //! - **Directory parsed in a rolling buffer, entries filtered to content
 //!   documents.** A picture-heavy book has hundreds of image/font entries;
 //!   keeping them all would cost tens of KB. We retain only the handful of
-//!   markup entries ([`is_content`]) the reader ever opens.
+//!   markup and stylesheet entries ([`is_content`]) the reader ever opens.
 //! - **Entries streamed, never buffered whole.** [`stream`](Archive::stream)
 //!   feeds decompressed bytes to a sink in [`OUT_CHUNK`] pieces, inflating with
 //!   a bounded window, so a 140 KB chapter costs a fixed ~50 KB of scratch, not
@@ -209,8 +209,9 @@ impl Archive {
     }
 }
 
-/// One entry we keep: a content document with the fields needed to locate and
-/// decompress it. Image/font entries are filtered out at parse time.
+/// One entry we keep: a markup/manifest document or stylesheet, with the fields
+/// needed to locate and decompress it. Image/font entries are filtered out at
+/// parse time.
 struct Entry {
     name: String,
     method: u16,
@@ -272,7 +273,9 @@ fn find_eocd(path: &str, size: u64, storage: &mut dyn Storage) -> Result<Eocd, Z
         .rev()
         .find(|&i| u32_le(&tail, i) == Some(SIG_EOCD))
         .ok_or(ZipError::NotAZip)?;
-    let rec = &tail[sig_pos..];
+    // `sig_pos` is a found offset `< n <= tail.len()`; an empty fallback would
+    // make the `u16_le`/`u32_le` reads below fail as `Corrupt`, never panic.
+    let rec = tail.get(sig_pos..).unwrap_or(&[]);
     let entry_count = u16_le(rec, 10).ok_or(ZipError::Corrupt)?;
     let directory_size = u32_le(rec, 12).ok_or(ZipError::Corrupt)? as u64;
     let directory_offset = u32_le(rec, 16).ok_or(ZipError::Corrupt)?;
@@ -374,35 +377,49 @@ fn fill(
 ) -> Result<(), ZipError> {
     while buf.len() < need && *dir_read < eocd.directory_size {
         let want = (eocd.directory_size - *dir_read).min(chunk.len() as u64) as usize;
-        let n = storage.read_at(path, eocd.directory_offset + *dir_read, &mut chunk[..want])?;
+        // `want <= chunk.len()`, so this borrows the whole prefix; `.get_mut`
+        // keeps it panic-free.
+        let Some(dst) = chunk.get_mut(..want) else {
+            break;
+        };
+        let n = storage.read_at(path, eocd.directory_offset + *dir_read, dst)?;
         if n == 0 {
             break;
         }
         reserve(buf, n)?;
-        buf.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
         *dir_read += n as u64;
     }
     Ok(())
 }
 
-/// Entries the reader might open: the markup and manifest documents. Everything
-/// else (images, fonts, CSS, JS) is skipped so the kept set stays tiny.
+/// Entries the reader might open: the markup and manifest documents, plus the
+/// stylesheets the decoder reads for class/inline emphasis. Everything else
+/// (images, fonts, JS) is skipped so the kept set stays tiny.
 fn is_content(name: &str) -> bool {
-    const EXTS: &[&str] = &[".xhtml", ".html", ".htm", ".opf", ".xml", ".ncx"];
+    const EXTS: &[&str] = &[".xhtml", ".html", ".htm", ".opf", ".xml", ".ncx", ".css"];
     EXTS.iter().any(|ext| ends_with_ci(name, ext))
 }
 
 fn ends_with_ci(name: &str, suffix: &str) -> bool {
-    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    // `.get` (not a raw slice) so a UTF-8 entry name whose `len - suffix.len()`
+    // lands mid-char returns `None` instead of panicking.
+    name.len() >= suffix.len()
+        && name
+            .get(name.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn u16_le(b: &[u8], i: usize) -> Option<u16> {
-    b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    b.get(i..i + 2)
+        .and_then(|s| s.try_into().ok())
+        .map(u16::from_le_bytes)
 }
 
 fn u32_le(b: &[u8], i: usize) -> Option<u32> {
     b.get(i..i + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
 }
 
 #[cfg(test)]
@@ -506,18 +523,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn filters_out_non_content_entries() {
+    fn keeps_markup_and_css_but_filters_images_and_fonts() {
         let mut storage = MemStorage::default();
         storage.seed(
             "/book.epub",
             &build_zip(&[
                 ("OPS/ch1.xhtml", b"<p>hi</p>"),
+                ("OPS/style.css", b".i{font-style:italic}"),
                 ("images/cover.jpg", b"\xFF\xD8\xFF"),
+                ("fonts/serif.otf", b"OTTO"),
             ]),
         );
         let archive = Archive::open("/book.epub", &mut storage).expect("open");
         assert!(archive.has("OPS/ch1.xhtml"));
+        assert!(
+            archive.has("OPS/style.css"),
+            "stylesheets are kept for emphasis"
+        );
         assert!(!archive.has("images/cover.jpg"), "images are not kept");
+        assert!(!archive.has("fonts/serif.otf"), "fonts are not kept");
     }
 
     #[test]

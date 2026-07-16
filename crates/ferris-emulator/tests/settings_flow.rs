@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS};
 use ferris_core::state_paths::SETTINGS_PATH;
+use ferris_core::typography::ReadSize;
 use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
@@ -85,6 +86,7 @@ fn navigation_never_changes_values() {
 fn confirm_cycles_refresh_frequency() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
+    emu.press(Button::Down); // Font size
     emu.press(Button::Down); // select "Full refresh"
     emu.press(Button::Confirm);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every30);
@@ -94,10 +96,32 @@ fn confirm_cycles_refresh_frequency() {
 }
 
 #[test]
+fn confirm_cycles_font_size_and_it_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    emu.press(Button::Down); // select "Font size"
+    assert_eq!(emu.settings().font_size, ReadSize::default());
+    emu.press(Button::Confirm); // cycle forward one rung
+    let cycled = emu.settings().font_size;
+    assert_ne!(cycled, ReadSize::default(), "confirm changes the size");
+    drop(emu);
+
+    // The chosen size survives a reboot through the store.
+    let rebooted = boot_on(store);
+    assert_eq!(
+        rebooted.settings().font_size,
+        cycled,
+        "size survives reboot"
+    );
+}
+
+#[test]
 fn confirm_toggles_disable_cache_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
+    emu.press(Button::Down); // Font size
     emu.press(Button::Down); // Full refresh
     emu.press(Button::Down); // Disable cache
     assert!(!emu.settings().disable_cache, "off by default");
@@ -234,6 +258,7 @@ fn settings_survive_a_reboot_through_the_store() {
 
     let mut first = boot_on(store.clone());
     open_settings(&mut first);
+    first.press(Button::Down); // Font size
     first.press(Button::Down); // select "Full refresh"
     first.press(Button::Confirm); // Every15 -> Every30
     assert_eq!(

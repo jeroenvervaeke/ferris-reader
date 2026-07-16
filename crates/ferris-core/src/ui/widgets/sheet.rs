@@ -8,7 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::DeviceModel;
 
 use crate::render::{Dimensions, Element, RoundedCorners};
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 
 /// The button-sheet: rounded tabs rising from the bottom edge showing what each
@@ -51,6 +51,7 @@ pub fn sheet<'a>(
                 text: Cow::Borrowed(label),
                 font: Font::Small,
                 weight: Weight::Regular,
+                slant: Slant::Regular,
                 align: Align::Center,
                 x: x + METRICS.sheet_tab_width as i32 / 2,
                 y: top + METRICS.sheet_height as i32 / 2 - 4,

@@ -6,8 +6,10 @@ once into a structured block cache — paragraphs, headings, rules, and styled
 inline runs — and page it** (see [`ARCHITECTURE.md`](ARCHITECTURE.md) → Reader
 engine, and the `ferris-core::book` module). That makes the structural plumbing
 (container → package → spine → XHTML) work well and keeps the little structure
-the reader renders — block kinds plus bold/italic emphasis — while leaving the
-rest of presentation (CSS, images, fonts, layout) out of scope for now.
+the reader renders — block kinds plus bold *and* italic emphasis (whether from a
+semantic tag or a CSS `font-weight`/`font-style` rule) — while leaving the rest of
+presentation (the remaining CSS, images, fonts, layout) out of scope for now. Body
+text renders in a serif reading face at a user-selectable size.
 
 EPUB layers, for reference: an EPUB is a ZIP **OCF container** holding a **package
 document (OPF)** — metadata, a manifest of resources, and a spine (reading order)
@@ -71,9 +73,11 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| CSS (any: fonts, sizes, colors, margins, layout) | ❌ | All CSS is dropped. What styling there is comes from the semantic tags themselves (heading face, bold/italic emphasis), never from a stylesheet. |
-| Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`/`<code>`) | ◐ | Decoded into styled runs and rendered. The u8g2 face set has only regular + bold, so bold *and* italic both draw **bold** (the true style is kept in the cache for a future italic face); `code` stays regular. Emphasis applied via **CSS class instead of a semantic tag** is not detected — there is no stylesheet parser. |
-| Embedded fonts (`@font-face`, WOFF/OTF) | ❌ | Not used. |
+| CSS `font-weight` / `font-style` → emphasis | ◐ | Parsed for **emphasis only**: a class, element, or inline `style=` rule that sets `font-weight:bold` (or ≥600) or `font-style:italic`/`oblique` makes its text bold / italic, so a book that emphasises via `<span class="i">` renders correctly. Additive only (a rule never *removes* emphasis) and no cascade/specificity — enough for emphasis, not general styling. |
+| CSS (everything else: colors, margins, sizes, layout) | ❌ | Dropped. Only the emphasis properties above are read. |
+| Inline emphasis (`<b>`/`<i>`/`<em>`/`<strong>`/`<code>`) | ✅ | Decoded into styled runs and rendered in the reading face's true bold / italic / bold-italic (a Luxi serif family with all four). `code` stays regular. Also picked up from CSS classes / inline styles (row above). |
+| Embedded fonts (`@font-face`, WOFF/OTF) | ❌ | Not used — the reading face is a built-in bitmap serif. |
+| General Punctuation glyphs (em/en dash, curly quotes, ellipsis) | ❌ | The XHTML decoder emits these codepoints (from `&mdash;`, smart quotes, …), but no bundled u8g2 face carries them, so they render blank. Latin-1 accents (é, ñ, ü…) do render. A long-standing gap, independent of the reading-face choice. |
 | Text alignment / indentation / drop caps | ❌ | Left-aligned body text only. |
 | Right-to-left, bidirectional, vertical writing, page-progression-direction | ❌ | Rendered left-to-right. |
 | Ruby annotations | ❌ | |
@@ -96,9 +100,11 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Feature | Status | Notes |
 |---|---|---|
 | Reflowable word-wrap pagination | ✅ | One screen per page, wrapped to the device width. |
+| Adjustable reading font size | ✅ | Four preset sizes (Settings → "Font size"), serif reading face. A size change re-flows on the next open; the block-anchored reading position is size-independent, so it survives (no cache rebuild). |
 | Reading position persistence + resume | ✅ | Per book, in `/ferris/progress.txt`. |
 | Back-navigation (page history) | ✅ | |
 | Decoded block cache (instant re-open) | ✅ | One `.fbk` file per spine section under `/ferris/cache/<hash>/` (plus a `.don` marker); the expensive decode runs once, incrementally and resumably. Stamped with a format version, so a format change rebuilds the cache. |
+| Page-map cache (instant resume of a deeply-read book) | ✅ | After a book finishes decoding, a `pages.idx` next to the block cache records every page start (keyed by font size + geometry + the decoded cache's byte length, so a map built from an older decode of the cache is rejected rather than mis-resumed), built in the background. Resuming then seeds the page history from it instead of re-paginating from the start — `O(1)` SD reads instead of `O(pages)`. A saved position that predates the current pagination (e.g. an older text-metric build) falls back to a full re-paginate. |
 | Fallible decode (declines a too-large book instead of crashing) | ✅ | Shows "Book too large to open". |
 | Chapters start on a new page | ❌ | Spine sections are separated by a blank line only. |
 
@@ -106,19 +112,20 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 Structurally the reader handles the **common EPUB 2 / EPUB 3 core** that virtually
 every ebook shares — OCF ZIP → `container.xml` → OPF spine → XHTML reading order —
-and extracts clean, reflowable, resumable **text** with inline emphasis (bold,
-via styled runs; see the styling table). It does **not** do the rest of
-presentation or rich media: no CSS beyond semantic emphasis tags, no custom
+and extracts clean, reflowable, resumable **text** with true bold *and* italic
+emphasis, from semantic tags or CSS `font-weight`/`font-style` rules (see the
+styling table), at a user-selectable reading size. It does **not** do the rest of
+presentation or rich media: no CSS beyond those emphasis properties, no custom
 fonts, no images (cover or inline), no tables (beyond flattening), no MathML, no
 SVG, no navigation/TOC, no fixed layout, no audio/scripting, and no DRM. For a
 prose novel that is close to complete; for an illustrated, tabular, or
 mathematical title (or a fixed-layout one) a lot of content is currently missing.
 
-Likely next steps, roughly in value order: cover image, then inline images
-(needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache), a
-navigable table of contents from the nav/NCX document, OPF metadata for the
-title/author, table column layout, and a true italic face (emphasis currently
-renders as bold).
+Likely next steps, roughly in value order: General-Punctuation glyphs so em
+dashes and curly quotes stop rendering blank; cover image, then inline images
+(needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache); a
+navigable table of contents from the nav/NCX document; OPF metadata for the
+title/author; and table column layout.
 
 ### Sources
 

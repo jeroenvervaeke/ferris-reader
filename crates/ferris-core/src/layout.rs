@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::BinaryColor;
 
 use crate::render::Element;
-use crate::typography::{text_width, Align, Font, Weight};
+use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
 /// into. `x`/`y` are signed so an inset can legally reach past a parent edge
@@ -127,12 +127,13 @@ pub enum Widget<'a> {
     },
 }
 
-/// One styled piece of a [`Widget::Line`]: a run of text and the weight it draws
-/// in. Borrowed (`Cow`) so a run copies no text — the same zero-copy the pager
-/// keeps end to end.
+/// One styled piece of a [`Widget::Line`]: a run of text and the weight/slant it
+/// draws in. Borrowed (`Cow`) so a run copies no text — the same zero-copy the
+/// pager keeps end to end.
 pub struct Segment<'a> {
     pub text: Cow<'a, str>,
     pub weight: Weight,
+    pub slant: Slant,
 }
 
 impl<'a> Widget<'a> {
@@ -182,6 +183,9 @@ impl<'a> Widget<'a> {
                 text: text.clone(),
                 font: *font,
                 weight: *weight,
+                // UI text is upright; italic only reaches the painter through a
+                // reading-line `Segment` (below).
+                slant: Slant::Regular,
                 align: *align,
                 x: anchor_x(rect, *align),
                 y: anchor_y(rect, *font),
@@ -197,12 +201,14 @@ impl<'a> Widget<'a> {
                         text: segment.text.clone(),
                         font: *font,
                         weight: segment.weight,
+                        slant: segment.slant,
                         align: Align::Left,
                         x,
                         y,
                         color: BinaryColor::On,
                     });
-                    x += text_width(*font, segment.weight, &segment.text) as i32;
+                    x += text_width_styled(*font, segment.weight, segment.slant, &segment.text)
+                        as i32;
                 }
             }
             Widget::Rule { weight } => out.push(Element::Fill {
@@ -527,10 +533,12 @@ mod tests {
                 Segment {
                     text: Cow::Borrowed("plain "),
                     weight: Weight::Regular,
+                    slant: Slant::Regular,
                 },
                 Segment {
                     text: Cow::Borrowed("bold"),
                     weight: Weight::Bold,
+                    slant: Slant::Regular,
                 },
             ],
         };
@@ -551,7 +559,8 @@ mod tests {
                 assert_eq!(*w1, Weight::Bold);
                 assert_eq!(
                     *x1,
-                    10 + text_width(Font::Body, Weight::Regular, "plain ") as i32
+                    10 + text_width_styled(Font::Body, Weight::Regular, Slant::Regular, "plain ")
+                        as i32
                 );
             }
             other => panic!("expected two Text elements, got {other:?}"),

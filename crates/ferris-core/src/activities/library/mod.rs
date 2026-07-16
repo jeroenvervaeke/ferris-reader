@@ -118,7 +118,9 @@ impl Activity for LibraryActivity {
         // Header: the current folder name; the storage medium at the root.
         let title = match path.rfind('/') {
             _ if path == "/" => "SD Card",
-            Some(cut) => &path[cut + 1..],
+            // `cut` is an ASCII '/' byte index, so slicing past it is a valid
+            // char boundary; the "" fallback is unreachable.
+            Some(cut) => path.get(cut + 1..).unwrap_or(""),
             None => path,
         };
 

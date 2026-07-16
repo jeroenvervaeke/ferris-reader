@@ -18,6 +18,7 @@ use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome,
 use crate::layout::Widget;
 use crate::render::RenderCtx;
 use crate::settings::{cycle, RefreshFrequency, Settings};
+use crate::typography::ReadSize;
 use crate::ui::{widgets, METRICS};
 
 /// The rows of the settings list. "Set clock" is present only on RTC-capable
@@ -26,6 +27,7 @@ use crate::ui::{widgets, METRICS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
     FrontButtons,
+    FontSize,
     RefreshFrequency,
     DisableCache,
     SetClock,
@@ -35,6 +37,7 @@ impl Item {
     fn label(self) -> &'static str {
         match self {
             Item::FrontButtons => "Front buttons",
+            Item::FontSize => "Font size",
             Item::RefreshFrequency => "Full refresh",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
@@ -79,9 +82,10 @@ impl SettingsActivity {
 
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 4> {
+    fn items(&self) -> heapless::Vec<Item, 5> {
         let mut items = heapless::Vec::new();
         let _ = items.push(Item::FrontButtons);
+        let _ = items.push(Item::FontSize);
         let _ = items.push(Item::RefreshFrequency);
         let _ = items.push(Item::DisableCache);
         if self.model.caps().rtc {
@@ -115,6 +119,9 @@ impl SettingsActivity {
                     let _ = value.push_str(role_short(*role));
                 }
             }
+            Item::FontSize => {
+                let _ = value.push_str(self.settings.font_size.label());
+            }
             Item::RefreshFrequency => {
                 let _ = write!(value, "{}", self.settings.refresh_frequency.label());
             }
@@ -146,6 +153,10 @@ impl SettingsActivity {
     fn activate(&mut self) -> Outcome {
         match self.selected {
             Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
+            Item::FontSize => {
+                self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, true);
+                Outcome::UpdateSettings(self.settings)
+            }
             Item::RefreshFrequency => {
                 self.settings.refresh_frequency = cycle(
                     &RefreshFrequency::ALL,
@@ -204,6 +215,7 @@ impl Activity for SettingsActivity {
             back: Some("Back"),
             confirm: Some(match self.selected {
                 Item::FrontButtons => "Remap",
+                Item::FontSize => "Change",
                 Item::RefreshFrequency => "Change",
                 Item::DisableCache => "Toggle",
                 Item::SetClock => "Set",

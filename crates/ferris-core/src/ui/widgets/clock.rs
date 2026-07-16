@@ -8,7 +8,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use ferris_hal::Clock;
 
 use crate::render::{Dimensions, Element};
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, Slant, Weight};
 
 /// The clock indicator: the current time as `HH:MM` small print in the top-left
 /// margin band, the left-hand counterpart to [`battery_indicator`](super::battery_indicator)
@@ -33,6 +33,7 @@ pub fn clock_indicator(elements: &mut Vec<Element<'_>>, clock: Clock, dims: Dime
         text: Cow::Owned(alloc::format!("{:02}:{:02}", clock.hour(), clock.minute())),
         font: Font::Small,
         weight: Weight::Regular,
+        slant: Slant::Regular,
         align: Align::Left,
         x: INSET,
         y: BASELINE,

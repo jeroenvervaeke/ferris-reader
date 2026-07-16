@@ -218,6 +218,12 @@ impl Storage for SdStorage<'_> {
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        // Same double-open hazard as `len`: release the sticky handle if it
+        // holds this path (no current caller hits this; kept for the trait's
+        // "any path, any time" contract).
+        if self.read.as_ref().is_some_and(|h| h.path.as_str() == path) {
+            self.close_read();
+        }
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
@@ -257,6 +263,22 @@ impl Storage for SdStorage<'_> {
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        // The sticky read handle may hold this very file open, and
+        // embedded-sdmmc refuses to open a file twice — a fresh open here would
+        // error, which callers' `unwrap_or(0)` fallbacks then turned into a
+        // phantom zero-length section (corrupting `SectionedDocument`'s offset
+        // table and the page-map's cache-length stamp). Serve the length from
+        // the already-open handle instead; nothing appends to a stickily-read
+        // file without closing the handle first (see `write_file`).
+        if let Some(handle) = self.read.as_ref() {
+            if handle.path.as_str() == path {
+                return self
+                    .volume_mgr
+                    .file_length(handle.file)
+                    .map(u64::from)
+                    .map_err(map_err);
+            }
+        }
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;

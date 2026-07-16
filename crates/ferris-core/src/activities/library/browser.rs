@@ -157,12 +157,14 @@ impl FileBrowser {
         }
         let child = match self.path.rfind('/') {
             Some(0) => {
-                let child = self.path[1..].to_string();
+                // `rfind('/')` returns a byte index at an ASCII '/', so slicing
+                // past it stays on a char boundary; the "" fallback is unreachable.
+                let child = self.path.get(1..).unwrap_or("").to_string();
                 self.path = String::from("/");
                 child
             }
             Some(cut) => {
-                let child = self.path[cut + 1..].to_string();
+                let child = self.path.get(cut + 1..).unwrap_or("").to_string();
                 self.path.truncate(cut);
                 child
             }

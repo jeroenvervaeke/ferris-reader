@@ -38,6 +38,9 @@ cargo build --release
 espflash flash --port /dev/ttyACM1 target/riscv32imc-unknown-none-elf/release/ferris-firmware
 ```
 
+(`espflash reset` can strand the board in download mode — "waiting for
+download" on serial; re-run `espflash flash` to boot normally.)
+
 Then drive it **as an AI, without physically touching the device**, over the
 serial debug channel — inject button presses, dump the screen as structured
 data, capture framebuffer screenshots, toggle a render trace. Full command list
@@ -57,6 +60,37 @@ The X3's USB-Serial-JTAG usually enumerates as `/dev/ttyACM1` (verify with
 `scene`, `tree`, `shot`, `trace on|off`. `scene` shows the lowered,
 positioned draw primitives; `tree` shows the widget tree before layout
 (structure, spacing, per-node measured height).
+
+### Verify pixels, not state
+
+When a claim is about **what the user sees**, prove it against the glass, not
+against app state — the two can diverge (the render debounce defers repaints,
+and a render error is silently swallowed):
+
+- `scene`/`tree` describe app state; `shot` is the actual panel pixels. For
+  "does X show on screen", capture a `shot` PNG and look at it.
+- Every dump is answered *after* any pending frame presents, and carries a
+  content fingerprint: `scene`'s header `fb=0x<hash>` equals the last
+  `[TRACE] rendered ... fb=0x<hash>` line exactly when the dump matches the
+  glass. `trace on` also logs `[TRACE] dirty activity=<a>` at the moment the
+  app has a change the panel hasn't painted yet — the window where state and
+  screen disagree.
+- Injected serial presses present **immediately**, bypassing the 300ms
+  physical-press debounce — timing or repaint behaviour measured by injection
+  understates what a finger experiences. Physical-only effects need the
+  emulator's frame-pixel tests (assert on `frame(&emu)`, not `scene()`) or the
+  user's hands.
+- **Passive listening**: put the tty in raw mode first —
+  `stty -F /dev/ttyACM1 raw -echo min 1 time 0` then `cat /dev/ttyACM1`.
+  The `ferris-debug` REPL only reads serial after sending a command, so it
+  cannot be used as a monitor; and never run `cat` and `ferris-debug`
+  concurrently — they steal each other's bytes.
+- The firmware logs `[DBG] perf <label> <ms>ms bg=<bool>` for any main-loop
+  action over 40ms; `bg=` is the quickest way to see whether background
+  decode/page-map work is pending.
+- Before trusting on-device decode/resume behaviour, check
+  **Settings → "Disable cache"**: it persists across sessions and flashes, and
+  silently turns every open into a full re-decode with the page-map skipped.
 
 ## Firmware clippy
 

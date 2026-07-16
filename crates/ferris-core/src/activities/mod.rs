@@ -86,6 +86,7 @@ impl ActivityState {
                 path,
                 model,
                 settings.disable_cache,
+                settings.font_size,
                 storage,
             ))),
         }

@@ -16,6 +16,7 @@
 //! only content-document entries, never buffered whole; and each section is
 //! pumped one bounded block at a time so a 140 KB chapter costs fixed scratch.
 
+mod css;
 mod xhtml;
 mod zip;
 
@@ -24,6 +25,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
+use self::css::Emphasis;
 use self::xhtml::BlockEmitter;
 use self::zip::{Archive, EntryReader, ZipError};
 
@@ -34,6 +36,11 @@ use self::zip::{Archive, EntryReader, ZipError};
 pub struct Epub {
     archive: Archive,
     spine: Vec<usize>,
+    /// Book-wide CSS emphasis map (which classes/elements/inline styles render
+    /// bold or italic), parsed once from every stylesheet the manifest lists.
+    /// Cloned into each section's decoder, which augments it with that section's
+    /// in-document `<style>` rules.
+    emphasis: Emphasis,
 }
 
 /// Why an EPUB could not be opened.
@@ -87,7 +94,7 @@ impl Epub {
         if parser.out_of_memory {
             return Err(EpubError::OutOfMemory);
         }
-        let (items, idrefs) = parser.finish();
+        let (items, idrefs, css_hrefs) = parser.finish();
 
         let base = parent_dir(&opf_path);
         let mut spine: Vec<usize> = Vec::new();
@@ -103,7 +110,34 @@ impl Epub {
         if spine.is_empty() {
             return Err(EpubError::Malformed);
         }
-        Ok(Self { archive, spine })
+
+        // Parse every stylesheet the manifest lists into one book-wide emphasis
+        // map. A sheet that is missing, too big, or malformed is skipped (it only
+        // costs some class emphasis) — never a reason to fail opening the book.
+        let mut emphasis = Emphasis::default();
+        for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
+            let name = resolve(base, href);
+            let Ok(bytes) = archive.read_small(&name, SMALL_CAP, storage) else {
+                continue;
+            };
+            if let Ok(text) = core::str::from_utf8(&bytes) {
+                emphasis.parse_into(text);
+            }
+            if emphasis.out_of_memory() {
+                return Err(EpubError::OutOfMemory);
+            }
+        }
+
+        Ok(Self {
+            archive,
+            spine,
+            emphasis,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.emphasis.rule_count()
     }
 
     /// Number of spine sections (reading-order documents).
@@ -122,7 +156,9 @@ impl Epub {
         let reader = self.archive.open_entry_at(entry_index, storage)?;
         Ok(SectionText {
             reader,
-            emitter: BlockEmitter::new(),
+            // Each section decodes against its own copy of the book-wide emphasis
+            // map, so its in-document `<style>` rules stay local to it.
+            emitter: BlockEmitter::with_css(self.emphasis.clone()),
             utf8: Utf8Reassembler::new(),
             finished: false,
         })
@@ -212,7 +248,7 @@ impl Utf8Reassembler {
             }
             return;
         }
-        if let Ok(text) = core::str::from_utf8(&self.carry[..valid]) {
+        if let Ok(text) = core::str::from_utf8(self.carry.get(..valid).unwrap_or(&[])) {
             emit(text);
         }
         self.carry.drain(..valid);
@@ -231,14 +267,20 @@ impl Utf8Reassembler {
 /// The OPF path named in `container.xml`'s `<rootfile full-path="…"/>`.
 fn find_opf(container: &[u8]) -> Option<String> {
     let text = core::str::from_utf8(container).ok()?;
-    let after = &text[text.find("full-path")? + "full-path".len()..];
-    let after = after.trim_start().strip_prefix('=')?.trim_start();
+    // `find + ASCII len` is a char boundary; `.get` keeps the slice total.
+    let start = text.find("full-path")? + "full-path".len();
+    let after = text
+        .get(start..)?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start();
     let quote = after.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
     }
-    let value = &after[1..];
-    Some(value[..value.find(quote)?].to_string())
+    let value = after.get(1..)?; // `after[0]` is the (ASCII) quote
+    let end = value.find(quote)?;
+    Some(value.get(..end)?.to_string())
 }
 
 /// The directory portion of an entry path (`"OPS/content.opf"` → `"OPS"`,
@@ -283,17 +325,19 @@ fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(hi) = (bytes[i + 1] as char).to_digit(16) {
-                if let Some(lo) = (bytes[i + 2] as char).to_digit(16) {
-                    out.push((hi * 16 + lo) as u8);
-                    i += 3;
-                    continue;
-                }
+    // `.get` drives the loop, so a `%` near the end (no two trailing hex digits)
+    // falls through to the literal-copy branch instead of indexing past the end.
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%' {
+            let hi = bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16));
+            let lo = bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16));
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
             }
         }
-        out.push(bytes[i]);
+        out.push(byte);
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
@@ -311,6 +355,8 @@ struct Item {
 struct OpfParser {
     items: Vec<Item>,
     idrefs: Vec<String>,
+    /// Hrefs of stylesheet manifest items, parsed for class/element emphasis.
+    css_hrefs: Vec<String>,
     carry: String,
     /// Set if any growth allocation failed; the caller turns it into a notice.
     out_of_memory: bool,
@@ -321,6 +367,7 @@ impl OpfParser {
         Self {
             items: Vec::new(),
             idrefs: Vec::new(),
+            css_hrefs: Vec::new(),
             carry: String::new(),
             out_of_memory: false,
         }
@@ -342,14 +389,16 @@ impl OpfParser {
                 rest = "";
                 break;
             };
-            let tag_start = &rest[lt..];
+            // All offsets here are `find` indices over ASCII `<`/`>` — char
+            // boundaries — so the `.get`s are total.
+            let tag_start = rest.get(lt..).unwrap_or("");
             let Some(gt) = tag_start.find('>') else {
                 // Tag continues past this chunk; carry from '<' onward.
                 rest = tag_start;
                 break;
             };
-            self.tag(&tag_start[1..gt]);
-            rest = &tag_start[gt + 1..];
+            self.tag(tag_start.get(1..gt).unwrap_or(""));
+            rest = tag_start.get(gt + 1..).unwrap_or("");
         }
         self.carry = rest.into();
         // A never-closing '<' must not grow the carry unbounded.
@@ -363,18 +412,26 @@ impl OpfParser {
         let name_end = body
             .find(|c: char| c.is_whitespace() || c == '/')
             .unwrap_or(body.len());
-        match &body[..name_end] {
+        match body.get(..name_end).unwrap_or("") {
             "item" => {
-                if let (Some(id), Some(href)) = (attr(body, "id"), attr(body, "href")) {
+                if let Some(href) = attr(body, "href") {
                     if is_content_href(href) {
-                        if self.items.try_reserve(1).is_err() {
+                        if let Some(id) = attr(body, "id") {
+                            if self.items.try_reserve(1).is_err() {
+                                self.out_of_memory = true;
+                                return;
+                            }
+                            self.items.push(Item {
+                                id: id.to_string(),
+                                href: href.to_string(),
+                            });
+                        }
+                    } else if is_css_href(href) {
+                        if self.css_hrefs.try_reserve(1).is_err() {
                             self.out_of_memory = true;
                             return;
                         }
-                        self.items.push(Item {
-                            id: id.to_string(),
-                            href: href.to_string(),
-                        });
+                        self.css_hrefs.push(href.to_string());
                     }
                 }
             }
@@ -391,20 +448,41 @@ impl OpfParser {
         }
     }
 
-    fn finish(self) -> (Vec<Item>, Vec<String>) {
-        (self.items, self.idrefs)
+    fn finish(self) -> (Vec<Item>, Vec<String>, Vec<String>) {
+        (self.items, self.idrefs, self.css_hrefs)
     }
 }
 
 /// Longest incomplete tag buffered between OPF chunks before giving up on it.
 const MAX_TAG: usize = 4096;
 
+/// Most stylesheets parsed for a book's emphasis map — a bound against a
+/// manifest padded with hundreds of CSS entries. Real books have a handful.
+const MAX_STYLESHEETS: usize = 32;
+
 /// Whether a manifest href points at a content document (the only items the
 /// spine ever references that we care to keep).
 fn is_content_href(href: &str) -> bool {
+    has_extension(href, &[".xhtml", ".html", ".htm"])
+}
+
+/// Whether a manifest href points at a stylesheet (parsed for class emphasis).
+fn is_css_href(href: &str) -> bool {
+    has_extension(href, &[".css"])
+}
+
+/// Whether `href`'s path (fragment stripped) ends in one of `exts`, case-insensitively.
+///
+/// Uses `.get(..)` rather than a raw slice: `len - ext.len()` is an arithmetic
+/// index, not a `find`-derived one, so on a UTF-8 href (`x€a.css`) it can land
+/// mid-char — a raw slice there panics, `.get(..)` returns `None`.
+fn has_extension(href: &str, exts: &[&str]) -> bool {
     let path = href.split('#').next().unwrap_or(href);
-    [".xhtml", ".html", ".htm"].iter().any(|ext| {
-        path.len() >= ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    exts.iter().any(|ext| {
+        path.len() >= ext.len()
+            && path
+                .get(path.len() - ext.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
     })
 }
 
@@ -415,8 +493,15 @@ fn attr<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let mut search = body;
     loop {
         let at = search.find(key)?;
-        let before_ok = at == 0 || search.as_bytes()[at - 1].is_ascii_whitespace();
-        let after = &search[at + key.len()..];
+        // `at >= 1` here (the `at == 0` short-circuit), so `at - 1` can't
+        // underflow; `.get` on the bytes keeps it panic-free anyway. `at +
+        // key.len()` is a char boundary (`key` is ASCII).
+        let before_ok = at == 0
+            || search
+                .as_bytes()
+                .get(at - 1)
+                .is_some_and(u8::is_ascii_whitespace);
+        let after = search.get(at + key.len()..).unwrap_or("");
         let after_ok = after
             .chars()
             .next()
@@ -425,11 +510,12 @@ fn attr<'a>(body: &'a str, key: &str) -> Option<&'a str> {
             let after = after.trim_start().strip_prefix('=')?.trim_start();
             let quote = after.chars().next()?;
             if quote == '"' || quote == '\'' {
-                let value = &after[1..];
-                return Some(&value[..value.find(quote)?]);
+                let value = after.get(1..)?; // `after[0]` is the quote
+                let end = value.find(quote)?;
+                return value.get(..end);
             }
         }
-        search = &search[at + key.len()..];
+        search = search.get(at + key.len()..).unwrap_or("");
     }
 }
 
@@ -481,6 +567,96 @@ pub(crate) mod tests {
             .map(|(n, d)| (n.as_str(), d.as_slice()))
             .collect();
         super::zip::tests::build_zip(&refs)
+    }
+
+    /// Build a one-section EPUB whose manifest lists a stylesheet (`css`), so the
+    /// full external-CSS path is exercised: manifest → read the sheet → emphasis
+    /// map → styled runs. `body` is the section's XHTML body.
+    fn build_epub_with_css(css: &str, body: &str) -> Vec<u8> {
+        let container = "<?xml version=\"1.0\"?><container><rootfiles>\
+            <rootfile full-path=\"OPS/content.opf\"/></rootfiles></container>";
+        let opf = "<package><manifest>\
+            <item id=\"s0\" href=\"s0.xhtml\" media-type=\"application/xhtml+xml\"/>\
+            <item id=\"css0\" href=\"style.css\" media-type=\"text/css\"/>\
+            </manifest><spine><itemref idref=\"s0\"/></spine></package>";
+        let doc = std::format!("<html><body>{body}</body></html>");
+        let entries: Vec<(&str, &[u8])> = std::vec![
+            ("mimetype", b"application/epub+zip".as_slice()),
+            ("META-INF/container.xml", container.as_bytes()),
+            ("OPS/content.opf", opf.as_bytes()),
+            ("OPS/style.css", css.as_bytes()),
+            ("OPS/s0.xhtml", doc.as_bytes()),
+        ];
+        super::zip::tests::build_zip(&entries)
+    }
+
+    /// The `(text, style)` runs of the first block of a single-section book.
+    fn first_block_runs(
+        epub: &Epub,
+        storage: &mut MemStorage,
+    ) -> Vec<(String, crate::doc::InlineStyle)> {
+        let mut records = Vec::new();
+        let mut section = epub.section_text(0, storage).expect("section");
+        while section.pump(storage, &mut records).expect("pump") {}
+        let mut decode_storage = MemStorage::default();
+        decode_storage.seed("/d.fbk", &records);
+        let mut doc = StructuredDocument::new("/d.fbk".to_string());
+        let mut buf = std::vec![0u8; 8192];
+        let read = doc
+            .block_at(0, &mut decode_storage, &mut buf)
+            .expect("decode")
+            .expect("one block");
+        read.block
+            .text()
+            .expect("text block")
+            .runs
+            .iter()
+            .map(|r| (r.text.to_string(), r.style))
+            .collect()
+    }
+
+    #[test]
+    fn opf_parser_collects_css_hrefs_separately_from_content() {
+        let opf = "<package><manifest>\
+            <item id=\"s0\" href=\"s0.xhtml\" media-type=\"application/xhtml+xml\"/>\
+            <item id=\"css0\" href=\"style.css\" media-type=\"text/css\"/>\
+            </manifest><spine><itemref idref=\"s0\"/></spine></package>";
+        let mut p = OpfParser::new();
+        p.push(opf);
+        let (items, idrefs, css) = p.finish();
+        assert_eq!(items.len(), 1, "one content item");
+        assert_eq!(idrefs, std::vec!["s0".to_string()]);
+        assert_eq!(
+            css,
+            std::vec!["style.css".to_string()],
+            "css item collected"
+        );
+    }
+
+    #[test]
+    fn a_linked_stylesheet_resolves_class_emphasis_into_runs() {
+        use crate::doc::InlineStyle;
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_epub_with_css(
+                ".i { font-style: italic }",
+                "<p>plain <span class=\"i\">slanted</span></p>",
+            ),
+        );
+        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        assert_eq!(
+            epub.rule_count(),
+            1,
+            "the linked stylesheet's rule was parsed"
+        );
+        assert_eq!(
+            first_block_runs(&epub, &mut storage),
+            std::vec![
+                ("plain ".to_string(), InlineStyle::PLAIN),
+                ("slanted".to_string(), InlineStyle::ITALIC),
+            ]
+        );
     }
 
     /// Decode the whole book to one string of block texts (in reading order):
@@ -551,6 +727,17 @@ pub(crate) mod tests {
         let container = b"<container><rootfiles><rootfile full-path='OEBPS/pkg.opf' \
             media-type='application/oebps-package+xml'/></rootfiles></container>";
         assert_eq!(find_opf(container).as_deref(), Some("OEBPS/pkg.opf"));
+    }
+
+    #[test]
+    fn has_extension_handles_non_ascii_hrefs_without_panicking() {
+        // A UTF-8 href where `len - ".xhtml".len()` lands mid-char used to panic
+        // the raw slice. It must classify without panicking.
+        assert!(is_css_href("x\u{20AC}a.css"));
+        assert!(!is_content_href("x\u{20AC}a.css"));
+        assert!(is_content_href("ch\u{20AC}1.xhtml"));
+        // Shorter than the extension: no underflow, just false.
+        assert!(!is_css_href("\u{20AC}"));
     }
 
     #[test]

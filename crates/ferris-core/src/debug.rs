@@ -100,8 +100,17 @@ impl DebugCommand {
 /// Write the scene as one prefixed line per element, bracketed by `begin`/`end`
 /// so a host tool can frame the dump. Elements print via their `Debug` form —
 /// this is a debug view for a human/agent, not a stable wire format.
-pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>]) -> fmt::Result {
-    writeln!(w, "[SCENE] begin count={}", elements.len())?;
+pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>], fb_hash: u32) -> fmt::Result {
+    // `fb=` is the panel's current content fingerprint
+    // ([`FrameBuffer::content_hash`](crate::framebuffer::FrameBuffer::content_hash)).
+    // The shell answers `scene` only after presenting any pending frame, so this
+    // hash matching the last `[TRACE] rendered fb=` line proves the dump below
+    // is what the glass shows — not un-presented app state.
+    writeln!(
+        w,
+        "[SCENE] begin count={} fb=0x{fb_hash:08x}",
+        elements.len()
+    )?;
     for (i, element) in elements.iter().enumerate() {
         writeln!(w, "[SCENE] {i} {element:?}")?;
     }
@@ -143,7 +152,11 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
         Widget::Line { font, segments } => {
             write!(w, "Line h={h} {font:?} segments={}", segments.len())?;
             for segment in segments {
-                write!(w, " {:?}:{:?}", segment.weight, segment.text)?;
+                write!(
+                    w,
+                    " {:?}/{:?}:{:?}",
+                    segment.weight, segment.slant, segment.text
+                )?;
             }
             writeln!(w)
         }
@@ -287,11 +300,14 @@ fn button_name(button: Button) -> &'static str {
 
 fn write_base64<W: Write>(w: &mut W, bytes: &[u8]) -> fmt::Result {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let symbol = |six: u32| ALPHABET[(six & 0x3f) as usize] as char;
+    // `six & 0x3f` is always 0..64 and ALPHABET has 64 entries, so it never falls back.
+    let symbol = |six: u32| ALPHABET.get((six & 0x3f) as usize).copied().unwrap_or(b'A') as char;
 
     let mut chunks = bytes.chunks_exact(3);
     for chunk in &mut chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        // `chunks_exact(3)` yields exactly three bytes per chunk.
+        let [a, b, c] = chunk else { continue };
+        let n = (u32::from(*a) << 16) | (u32::from(*b) << 8) | u32::from(*c);
         w.write_char(symbol(n >> 18))?;
         w.write_char(symbol(n >> 12))?;
         w.write_char(symbol(n >> 6))?;
@@ -324,7 +340,7 @@ mod tests {
 
     use embedded_graphics::pixelcolor::BinaryColor;
 
-    use crate::typography::{Align, Font, Weight};
+    use crate::typography::{Align, Font, Slant, Weight};
 
     #[test]
     fn parses_press_for_each_button() {
@@ -459,6 +475,7 @@ mod tests {
                 text: Cow::Borrowed("Hi"),
                 font: Font::Title,
                 weight: Weight::Regular,
+                slant: Slant::Regular,
                 align: Align::Left,
                 x: 4,
                 y: 5,
@@ -466,9 +483,9 @@ mod tests {
             },
         ];
         let mut out = String::new();
-        write_scene(&mut out, &elements).unwrap();
+        write_scene(&mut out, &elements, 0xdead_beef).unwrap();
         let mut lines = out.lines();
-        assert_eq!(lines.next(), Some("[SCENE] begin count=2"));
+        assert_eq!(lines.next(), Some("[SCENE] begin count=2 fb=0xdeadbeef"));
         assert!(lines.next().unwrap().starts_with("[SCENE] 0 Fill"));
         assert!(lines.next().unwrap().starts_with("[SCENE] 1 Text"));
         assert_eq!(lines.next(), Some("[SCENE] end"));

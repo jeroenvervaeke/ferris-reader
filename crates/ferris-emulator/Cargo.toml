@@ -11,6 +11,19 @@ ferris-hal = { workspace = true }
 ferris-core = { workspace = true }
 png = "0.18"
 
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
 [[bin]]
 name = "ferris-emulator"
 path = "src/main.rs"
+
+# Standalone hot-path driver for `cargo flamegraph --bin profile_pagination`.
+[[bin]]
+name = "profile_pagination"
+path = "src/bin/profile_pagination.rs"
+
+# `cargo bench -p ferris-emulator` — pagination / resume micro-benchmarks.
+[[bench]]
+name = "pagination"
+harness = false

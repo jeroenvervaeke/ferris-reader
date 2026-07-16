@@ -14,7 +14,7 @@ use embedded_graphics::pixelcolor::BinaryColor;
 
 use crate::activity::SideButtons;
 use crate::render::{Dimensions, Element, RoundedCorners};
-use crate::typography::{Align, Font, Weight};
+use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 
 /// Draw the side-button tabs a screen declared (each side independently
@@ -64,6 +64,7 @@ fn tab<'a>(elements: &mut Vec<Element<'a>>, screen_w: i32, edge: Edge, label: &'
         text: Cow::Borrowed(label),
         font: Font::Body,
         weight: Weight::Bold,
+        slant: Slant::Regular,
         align: Align::Center,
         x: symbol_cx,
         y: side_button_center_y(),

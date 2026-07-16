@@ -61,6 +61,13 @@ pub struct App {
     /// it to the RTC. Collected by [`take_clock_write`](Self::take_clock_write),
     /// mirroring the settings-persistence handshake.
     clock_write_pending: Option<Clock>,
+    /// Set when an event pushed, popped, or replaced an activity — a route
+    /// change, as opposed to an in-screen update. Collected by
+    /// [`take_navigated`](Self::take_navigated); shells present route changes
+    /// immediately instead of debouncing them (the debounce exists to coalesce
+    /// scroll bursts *within* a screen — holding the old screen through it
+    /// after a navigation reads as a freeze).
+    navigated: bool,
     /// True while the device sleeps (Power short-press toggles it). The panel
     /// holds its last frame at zero power, so sleeping draws nothing: input
     /// (except the Power wake press) is swallowed, background work pauses,
@@ -97,6 +104,7 @@ impl App {
             battery: None,
             clock: None,
             clock_write_pending: None,
+            navigated: false,
             sleeping: false,
             rotation: Rotation::default(),
         }
@@ -319,6 +327,15 @@ impl App {
                 RenderRequest::Full => self.refresh.request(Some(RefreshMode::Full)),
             },
             Outcome::Push(kind) => {
+                // Opening a book must feel instant. A book open is a full-screen
+                // swap, so as a *counting* Fast it advances the ghost-clearing
+                // streak and, whenever it lands on the Nth update, escalates to a
+                // ~2.7s Full flash instead of the ~0.5s Fast — a slow open at
+                // unpredictable times. Present it as a non-counting (quiet) Fast so
+                // it is *always* the quick differential update, never the flash;
+                // the reader's own page-turn streak clears any ghosting it leaves.
+                // Other pushes (menus) stay counting.
+                let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
@@ -335,19 +352,26 @@ impl App {
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
-                    self.refresh.request(Some(RefreshMode::Fast));
+                    self.navigated = true;
+                    if opening_book {
+                        self.refresh.request_quiet();
+                    } else {
+                        self.refresh.request(Some(RefreshMode::Fast));
+                    }
                 }
             }
             Outcome::Pop => {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 if self.overlay.pop().is_some() {
+                    self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Replace(kind) => {
                 *self.top_mut() =
                     ActivityState::create(kind, self.model, &self.settings, self.clock, storage);
+                self.navigated = true;
                 self.refresh.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {
@@ -364,6 +388,7 @@ impl App {
                     // The revealed parent may display the settings (the
                     // Settings screen under the wizard) — re-sync its copy.
                     self.top_mut().on_settings_changed(settings);
+                    self.navigated = true;
                 }
                 self.refresh.request(Some(RefreshMode::Fast));
             }
@@ -376,6 +401,7 @@ impl App {
                 if self.overlay.pop().is_some() {
                     // Refresh the revealed Settings screen's "Set clock" row.
                     self.top_mut().on_clock_changed(clock);
+                    self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
@@ -386,6 +412,16 @@ impl App {
     #[must_use]
     pub fn needs_render(&self) -> bool {
         self.refresh.needs_render()
+    }
+
+    /// Whether an event since the last call pushed, popped, or replaced an
+    /// activity — a route change. Cleared on read. Shells present a route
+    /// change immediately instead of arming the render debounce: the debounce
+    /// coalesces scroll bursts *within* a screen (cursor moves, page turns),
+    /// but a navigation is terminal, and holding the previous screen through
+    /// the debounce interval reads as a freeze.
+    pub fn take_navigated(&mut self) -> bool {
+        core::mem::take(&mut self.navigated)
     }
 
     /// Whether the top activity has resumable background work — the shell polls
@@ -407,7 +443,12 @@ impl App {
     pub fn run_background(&mut self, storage: &mut dyn Storage) {
         let background = self.top_mut().run_background(storage);
         if background.repaint {
-            self.refresh.request(Some(RefreshMode::Fast));
+            // Quiet: background repaints (a restore landing on the saved page, a
+            // decode-progress percent stepping) must never advance the ghost-
+            // clearing streak — a decode completes in dozens of slices, and
+            // counting them would fire the ~2.7s Full flash mid-read at random.
+            // The reader's own page turns clear any ghosting soon enough.
+            self.refresh.request_quiet();
         }
     }
 
@@ -508,7 +549,9 @@ impl App {
         let dimensions = Dimensions { width, height };
         let elements = self.scene(dimensions);
         execute(&elements, fb);
-        panel.push_frame(fb.packed(), mode).await?;
+        if let Some(frame) = fb.packed() {
+            panel.push_frame(frame, mode).await?;
+        }
         Ok(Some(mode))
     }
 
@@ -536,13 +579,65 @@ impl App {
             } else {
                 self.settings.front_buttons.position_of(role)
             };
-            if let Some(i) = crate::settings::FRONT_POSITIONS
+            // `physical` is sized to match FRONT_POSITIONS, so `get_mut` on a
+            // position found within it is always `Some`.
+            if let Some(slot) = crate::settings::FRONT_POSITIONS
                 .iter()
                 .position(|&p| p == position)
+                .and_then(|i| physical.get_mut(i))
             {
-                physical[i] = Some(label);
+                *slot = Some(label);
             }
         }
         crate::ui::widgets::sheet(elements, self.model, physical, dimensions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::test_support::MemStorage;
+
+    fn app(storage: &mut MemStorage) -> App {
+        App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage,
+            },
+            Settings::default(),
+        )
+    }
+
+    #[test]
+    fn take_navigated_reports_route_changes_and_clears_on_read() {
+        let mut storage = MemStorage::default();
+        let mut app = app(&mut storage);
+
+        // Boot completing replaces the root with home: a route change.
+        app.handle_event(Event::Tick, &mut storage);
+        assert!(app.take_navigated(), "boot -> home is a navigation");
+        assert!(!app.take_navigated(), "cleared on read");
+
+        // Moving the home selection stays on the same screen.
+        app.handle_event(InputEvent::Press(Button::Down).into(), &mut storage);
+        assert!(
+            !app.take_navigated(),
+            "an in-screen cursor move is not a navigation"
+        );
+
+        // Entering the Library pushes an activity.
+        app.handle_event(InputEvent::Press(Button::Up).into(), &mut storage);
+        app.handle_event(InputEvent::Press(Button::Confirm).into(), &mut storage);
+        assert!(app.take_navigated(), "a push is a navigation");
+
+        // Backing out pops.
+        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        assert!(app.take_navigated(), "a pop is a navigation");
+
+        // Back at the root: popping nothing is a no-op, not a navigation.
+        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        assert!(!app.take_navigated(), "a root pop changes no route");
     }
 }
