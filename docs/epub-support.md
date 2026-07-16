@@ -38,7 +38,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Manifest `<item>` (id → href) | ✅ | Only content documents are kept; images/fonts/CSS entries are filtered out. |
 | Spine `<itemref>` reading order | ✅ | Drives the order text is concatenated in. |
 | `spine` `linear="no"` | ◐ | Ignored — non-linear items are still included in the flow. |
-| `<metadata>` (title, author, language, identifier…) | ❌ | The on-screen title comes from the **file name**, not OPF metadata. Author/series/language are unused. |
+| `<metadata>` (title, author) | ◐ | The first `dc:title` and `dc:creator` are extracted (entities decoded, whitespace collapsed) and shown in the reader's title strip and the Recent Books rows, persisted next to the book cache as a `.met` sidecar. Language/identifier/series and further `dc:` elements are unused. |
 | `<guide>` (EPUB 2 structural refs) | ❌ | Ignored. |
 | Manifest `fallback` chains | ❌ | Ignored. |
 | Collections / multiple-rendition metadata | ❌ | Ignored. |
@@ -125,8 +125,7 @@ missing.
 
 Likely next steps, roughly in value order: cover image, then inline images
 (needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache); a
-navigable table of contents from the nav/NCX document; OPF metadata for the
-title/author; and table column layout.
+navigable table of contents from the nav/NCX document; and table column layout.
 
 ### Sources
 
