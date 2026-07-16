@@ -3,7 +3,7 @@ source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
 [SCENE] begin count=19
-[SCENE] 0 Text { text: "pg30155-images", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
+[SCENE] 0 Text { text: "Relativity: The Special and General Theory", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
 [SCENE] 1 Text { text: "ARCHIVE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: On }
 [SCENE] 2 Text { text: "RELATIVITY: THE SPECIAL AND", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: On }
 [SCENE] 3 Text { text: "GENERAL THEORY", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: On }

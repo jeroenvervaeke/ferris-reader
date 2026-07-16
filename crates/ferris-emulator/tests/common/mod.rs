@@ -7,9 +7,27 @@
 /// keeps this fixture dependency-free while still exercising the whole
 /// open → decode → cache → page flow.
 pub fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
+    epub_bytes_titled("", "", sections)
+}
+
+/// Like [`epub_bytes`], with an OPF `<metadata>` block declaring the Dublin
+/// Core title/author (both empty = no metadata block).
+pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -> Vec<u8> {
     const LOCAL: u32 = 0x0403_4b50;
     const CDIR: u32 = 0x0201_4b50;
     const EOCD: u32 = 0x0605_4b50;
+
+    let mut metadata = String::new();
+    if !title.is_empty() || !author.is_empty() {
+        metadata.push_str("<metadata>");
+        if !title.is_empty() {
+            metadata.push_str(&format!("<dc:title>{title}</dc:title>"));
+        }
+        if !author.is_empty() {
+            metadata.push_str(&format!("<dc:creator>{author}</dc:creator>"));
+        }
+        metadata.push_str("</metadata>");
+    }
 
     let mut manifest = String::new();
     let mut spine = String::new();
@@ -33,8 +51,10 @@ pub fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
     }
     entries.push((
         "OPS/content.opf".into(),
-        format!("<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>")
-            .into_bytes(),
+        format!(
+            "<package>{metadata}<manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        )
+        .into_bytes(),
     ));
 
     let mut out = Vec::new();

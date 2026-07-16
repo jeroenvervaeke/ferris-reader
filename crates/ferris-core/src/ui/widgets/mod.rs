@@ -29,7 +29,7 @@ pub use list_row::list_row;
 pub use sheet::sheet;
 pub use side_buttons::{side_button_center_y, side_buttons};
 pub use sleep_badge::sleep_badge;
-pub use text::{colored, footer_hint, note, path_footer, text};
+pub use text::{colored, footer_hint, note, path_footer, text, title_line};
 
 #[cfg(test)]
 mod test_util;
