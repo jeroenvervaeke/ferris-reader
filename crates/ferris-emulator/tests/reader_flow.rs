@@ -285,6 +285,33 @@ fn opens_an_epub_and_pages_its_decoded_text() {
     );
 }
 
+#[test]
+fn epub_page_inks_general_punctuation_and_greek_glyphs() {
+    // Em dashes, curly quotes, ellipses and Greek come from the reading
+    // faces' supplement font; they used to render blank on the glass. Compare
+    // a page whose body is *only* such glyphs against the same book with a
+    // whitespace body: any difference on the panel can only be supplement
+    // ink. Entities and raw UTF-8 both exercise the path the decoder emits.
+    let page = |body: &str| {
+        let store = MemoryStorage::new();
+        store.seed("/book.epub", &epub_bytes(&[("Ch1", body)]));
+        let mut emu = open_book(store);
+        emu.run_background_to_idle();
+        emu
+    };
+    let blank = page("<p> </p>");
+    let glyphs = page(
+        "<p>&mdash; &lsquo;\u{03B1}\u{03B2}\u{03B3}\u{03B4}\u{2026}\u{03A9}&rsquo; &mdash;</p>",
+    );
+    assert!(
+        glyphs.ink_coverage() > blank.ink_coverage(),
+        "punctuation/Greek body must put ink on the page (glyphs {} vs blank {})",
+        glyphs.ink_coverage(),
+        blank.ink_coverage()
+    );
+    snapshot(&glyphs, "x4-reader-epub-punctuation-greek");
+}
+
 /// EPUB reading content spanning many pages across a few spine sections — enough
 /// that a page-map, and a mapped resume, are worth exercising.
 fn multi_page_epub() -> Vec<u8> {

@@ -28,7 +28,9 @@ use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
 use crate::framebuffer::FrameBuffer;
-use crate::typography::{font_renderer, Align, Font, Slant, Weight};
+use crate::typography::{
+    font_renderer, needs_supplement, supplement_renderer, Align, Font, Slant, Weight,
+};
 
 /// Logical screen size in pixels. A named pair so width and height can't be
 /// silently swapped the way a bare `(u32, u32)` invites at a call site.
@@ -211,11 +213,88 @@ fn draw_text(
         return;
     }
     let renderer = font_renderer(font, weight, slant);
+    // A line carrying glyphs past Latin-1 (em dash, curly quotes, Greek…)
+    // interleaves the primary face with the reading roles' supplement face
+    // (see `typography::supplement_renderer`); everything else takes the
+    // single-face fast path.
+    if text.chars().any(needs_supplement) {
+        if let Some(supplement) = supplement_renderer(font, weight, slant) {
+            let supplement = supplement.with_ignore_unknown_chars(true);
+            draw_mixed(
+                fb,
+                &renderer,
+                &supplement,
+                text,
+                align,
+                Point::new(x, y),
+                color,
+            );
+            return;
+        }
+    }
     match align {
         Align::Left => draw_left(&renderer, text, x, y, color, fb),
         Align::Center => draw_centered(&renderer, text, x, y, color, fb),
         Align::Right => draw_right(&renderer, text, x, y, color, fb),
     }
+}
+
+/// Draw a line that mixes primary-face and supplement-face glyphs: split it
+/// into single-face runs at every coverage boundary and lay the runs out
+/// left-to-right, each starting where the previous one's advance ended. Both
+/// faces share the vertical header metrics (the generator clones them), so
+/// `VerticalPosition::Center` lands every run on the same baseline.
+fn draw_mixed(
+    fb: &mut FrameBuffer,
+    primary: &FontRenderer,
+    supplement: &FontRenderer,
+    text: &str,
+    align: Align,
+    anchor: Point,
+    color: BinaryColor,
+) {
+    let face = |run: &str| {
+        if run.chars().next().is_some_and(needs_supplement) {
+            supplement
+        } else {
+            primary
+        }
+    };
+    let run_width = |run: &str| -> i32 {
+        face(run)
+            .get_rendered_dimensions(run, Point::zero(), VerticalPosition::Center)
+            .map_or(0, |d| d.advance.x.max(0))
+    };
+
+    // Alignment needs the whole line's width before anything is placed; both
+    // faces measure advances the same way `typography::text_width_styled`
+    // does, so layout and paint agree.
+    let total: i32 = face_runs(text).map(run_width).sum();
+    let mut pen = match align {
+        Align::Left => anchor.x,
+        Align::Center => anchor.x - total / 2,
+        Align::Right => anchor.x - total,
+    };
+    for run in face_runs(text) {
+        draw_left(face(run), run, pen, anchor.y, color, fb);
+        pen += run_width(run);
+    }
+}
+
+/// Split `text` into maximal runs whose characters all resolve to the same
+/// face (see [`needs_supplement`]).
+fn face_runs(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    core::iter::from_fn(move || {
+        let first = rest.chars().next()?;
+        let in_supplement = needs_supplement(first);
+        let end = rest
+            .find(|c: char| needs_supplement(c) != in_supplement)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
 }
 
 /// Corner radii that round only one side of a tab (see [`RoundedCorners`]).
@@ -363,10 +442,8 @@ mod tests {
         use crate::typography::ReadSize;
         // The reading face (`_tf` Luxi) must render accented Western-European
         // letters, which the entity decoder and UTF-8 text both produce.
-        // (General Punctuation — em dash, curly quotes — is absent from every
-        // u8g2 face, a separate pre-existing limitation, so it isn't asserted
-        // here.) Rendering each and asserting ink proves the coverage on the
-        // host, standing in for the on-glass check.
+        // Rendering each and asserting ink proves the coverage on the host,
+        // standing in for the on-glass check.
         for ch in ['é', 'ñ', 'ü', 'ç', 'à', 'ö'] {
             let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
             let mut buf = [0u8; 4];
@@ -389,6 +466,109 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn reading_faces_ink_general_punctuation_and_greek() {
+        use crate::typography::ReadSize;
+        // Em dashes, curly quotes, ellipses and Greek come from the
+        // supplement face (see `typography::supplement_renderer`); they used
+        // to render blank. Assert every one of them puts ink on the page in
+        // both the body and heading reading roles.
+        for font in [
+            Font::Reading(ReadSize::Large),
+            Font::ReadingHeading(ReadSize::Large),
+        ] {
+            for ch in [
+                '\u{2014}', '\u{2013}', '\u{2018}', '\u{201D}', '\u{2026}', 'α', 'Ω', 'δ',
+            ] {
+                let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+                let mut buf = [0u8; 4];
+                execute(
+                    &[Element::Text {
+                        text: Cow::Owned(ch.encode_utf8(&mut buf).into()),
+                        font,
+                        weight: Weight::Regular,
+                        slant: Slant::Regular,
+                        align: Align::Left,
+                        x: 40,
+                        y: 60,
+                        color: BinaryColor::On,
+                    }],
+                    &mut fb,
+                );
+                assert!(
+                    black_pixels(&fb) > 0,
+                    "supplement glyph U+{:04X} rendered blank in {font:?}",
+                    ch as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_line_lays_supplement_runs_out_along_the_pen() {
+        use crate::typography::ReadSize;
+        // "a—b" must ink strictly more than "ab" (the dash is real ink) and
+        // extend further right (the pen advances across the supplement run
+        // instead of overprinting the next word on top of it).
+        let draw = |text: &'static str| {
+            let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+            execute(
+                &[Element::Text {
+                    text: Cow::Borrowed(text),
+                    font: Font::Reading(ReadSize::Large),
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align: Align::Left,
+                    x: 20,
+                    y: 60,
+                    color: BinaryColor::On,
+                }],
+                &mut fb,
+            );
+            let geometry = DeviceModel::X4.geometry();
+            let rightmost = (0..geometry.width)
+                .rev()
+                .find(|&x| (0..geometry.height).any(|y| fb.pixel(x, y)));
+            (black_pixels(&fb), rightmost)
+        };
+        let (plain_ink, plain_right) = draw("ab");
+        let (mixed_ink, mixed_right) = draw("a\u{2014}b");
+        assert!(mixed_ink > plain_ink, "the em dash contributes ink");
+        assert!(
+            mixed_right > plain_right,
+            "the pen advances past the supplement run"
+        );
+    }
+
+    #[test]
+    fn mixed_line_centers_like_its_left_aligned_twin() {
+        use crate::typography::ReadSize;
+        // Centering a mixed line offsets it by half its total width; the same
+        // glyphs must land, just shifted — equal ink proves nothing clipped
+        // or overprinted.
+        let ink = |align, x| {
+            let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+            execute(
+                &[Element::Text {
+                    text: Cow::Borrowed("a \u{2018}β\u{2019} b"),
+                    font: Font::Reading(ReadSize::Medium),
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align,
+                    x,
+                    y: 60,
+                    color: BinaryColor::On,
+                }],
+                &mut fb,
+            );
+            black_pixels(&fb)
+        };
+        let left = ink(Align::Left, 40);
+        let centered = ink(Align::Center, 120);
+        assert!(left > 0);
+        assert_eq!(left, centered);
     }
 
     #[test]

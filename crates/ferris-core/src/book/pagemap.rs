@@ -38,12 +38,16 @@ use crate::doc::Position;
 use crate::typography::Font;
 
 /// On-disk layout version of the page-map file. Bump on any change to the header
-/// or entry encoding below, so an old map misses and is rebuilt. Independent of
+/// or entry encoding below, **or to anything pagination measures** — the map
+/// records page starts, so a text-metric change strands header-valid maps with
+/// boundaries the current wrap would never produce. Independent of
 /// [`CACHE_FORMAT`] (the block cache), which the header also stamps. (v1 had no
 /// cache-length stamp; a v1 map could go stale undetected when the block cache
 /// was re-decoded by different code under the same `CACHE_FORMAT` — the
-/// disable-cache decoder-iteration workflow — and then mis-resume.)
-const PAGEMAP_FORMAT: u8 = 2;
+/// disable-cache decoder-iteration workflow — and then mis-resume. v2 maps
+/// predate the reading-face supplement fonts: General Punctuation and Greek
+/// measured 0 at wrap time, so any book carrying them paginated differently.)
+const PAGEMAP_FORMAT: u8 = 3;
 
 /// Fixed header size: two format bytes, the font-size index, a reserved byte, the
 /// two `u16` geometry fields, the `u32` entry count, and the `u64` decoded length
