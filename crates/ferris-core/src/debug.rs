@@ -100,8 +100,17 @@ impl DebugCommand {
 /// Write the scene as one prefixed line per element, bracketed by `begin`/`end`
 /// so a host tool can frame the dump. Elements print via their `Debug` form —
 /// this is a debug view for a human/agent, not a stable wire format.
-pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>]) -> fmt::Result {
-    writeln!(w, "[SCENE] begin count={}", elements.len())?;
+pub fn write_scene<W: Write>(w: &mut W, elements: &[Element<'_>], fb_hash: u32) -> fmt::Result {
+    // `fb=` is the panel's current content fingerprint
+    // ([`FrameBuffer::content_hash`](crate::framebuffer::FrameBuffer::content_hash)).
+    // The shell answers `scene` only after presenting any pending frame, so this
+    // hash matching the last `[TRACE] rendered fb=` line proves the dump below
+    // is what the glass shows — not un-presented app state.
+    writeln!(
+        w,
+        "[SCENE] begin count={} fb=0x{fb_hash:08x}",
+        elements.len()
+    )?;
     for (i, element) in elements.iter().enumerate() {
         writeln!(w, "[SCENE] {i} {element:?}")?;
     }
@@ -474,9 +483,9 @@ mod tests {
             },
         ];
         let mut out = String::new();
-        write_scene(&mut out, &elements).unwrap();
+        write_scene(&mut out, &elements, 0xdead_beef).unwrap();
         let mut lines = out.lines();
-        assert_eq!(lines.next(), Some("[SCENE] begin count=2"));
+        assert_eq!(lines.next(), Some("[SCENE] begin count=2 fb=0xdeadbeef"));
         assert!(lines.next().unwrap().starts_with("[SCENE] 0 Fill"));
         assert!(lines.next().unwrap().starts_with("[SCENE] 1 Text"));
         assert_eq!(lines.next(), Some("[SCENE] end"));

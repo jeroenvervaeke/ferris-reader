@@ -99,6 +99,21 @@ impl FrameBuffer {
         PackedFrame::new(&self.bits, self.geometry)
     }
 
+    /// A cheap fingerprint of the frame's pixels (FNV-1a over the packed bits).
+    /// Two calls returning the same value mean the panel content is identical —
+    /// the debug channel stamps it on render traces and screen dumps so tooling
+    /// can *prove* a dump describes the frame that was actually pushed to the
+    /// glass, rather than app state that has not presented yet.
+    #[must_use]
+    pub fn content_hash(&self) -> u32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for &byte in &self.bits {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+
     /// Map logical coordinates to native panel coordinates.
     fn to_native(&self, x: u32, y: u32) -> (u32, u32) {
         let (w, h) = (self.geometry.width, self.geometry.height);
@@ -187,6 +202,18 @@ mod tests {
         Rotation::LandscapeCcw,
         Rotation::LandscapeCw,
     ];
+
+    #[test]
+    fn content_hash_tracks_pixel_changes() {
+        let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+        let blank = fb.content_hash();
+        assert_eq!(fb.content_hash(), blank, "hashing is pure");
+        fb.set_pixel(5, 9, true);
+        let inked = fb.content_hash();
+        assert_ne!(inked, blank, "a pixel change changes the fingerprint");
+        fb.set_pixel(5, 9, false);
+        assert_eq!(fb.content_hash(), blank, "reverting restores it");
+    }
 
     #[test]
     fn logical_sizes_per_device_and_rotation() {

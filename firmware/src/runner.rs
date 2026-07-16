@@ -348,11 +348,15 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 let rendered = app.render_if_needed(fb, panel).await?;
                 if trace {
                     if let Some(mode) = rendered {
+                        // `fb=` fingerprints the exact frame pushed to the
+                        // glass (compare with a `scene` dump's header to prove
+                        // the dump matches what is displayed).
                         tx.begin();
                         let _ = writeln!(
                             tx,
-                            "[TRACE] rendered mode={mode:?} activity={}",
-                            app.current_activity()
+                            "[TRACE] rendered mode={mode:?} activity={} fb=0x{:08x}",
+                            app.current_activity(),
+                            fb.content_hash()
                         );
                         tx.flush();
                     }
@@ -387,6 +391,15 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             // on every loop iteration pushed the deadline forever, starving
             // progress repaints until the whole decode finished.
             if is_event || last_change.is_none() {
+                if trace && last_change.is_none() {
+                    // The app has a new frame the glass does not show yet; a
+                    // `rendered` line follows when it presents. The gap between
+                    // the two is exactly the window where a state dump would
+                    // disagree with the screen.
+                    tx.begin();
+                    let _ = writeln!(tx, "[TRACE] dirty activity={}", app.current_activity());
+                    tx.flush();
+                }
                 last_change = Some(Instant::now());
             }
         }
@@ -508,7 +521,7 @@ fn handle_command<S: Storage>(
         DebugCommand::Scene => {
             let (width, height) = fb.size();
             let elements = app.scene(Dimensions { width, height });
-            let _ = debug::write_scene(tx, &elements);
+            let _ = debug::write_scene(tx, &elements, fb.content_hash());
         }
         DebugCommand::Tree => {
             let (width, height) = fb.size();
