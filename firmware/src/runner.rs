@@ -271,6 +271,14 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 while let Ok(event) = events.try_receive() {
                     app.handle_event(event, storage);
                 }
+                // A route change (push/pop/replace — opening a book, entering a
+                // folder, backing out) presents immediately: the debounce exists
+                // to coalesce scroll bursts *within* a screen, and holding the
+                // old screen for another 300ms after a navigation just reads as
+                // the device hanging.
+                if app.take_navigated() {
+                    present = true;
+                }
             }
             LoopAction::Command(command) => {
                 tx.begin();

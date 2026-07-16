@@ -61,6 +61,13 @@ pub struct App {
     /// it to the RTC. Collected by [`take_clock_write`](Self::take_clock_write),
     /// mirroring the settings-persistence handshake.
     clock_write_pending: Option<Clock>,
+    /// Set when an event pushed, popped, or replaced an activity — a route
+    /// change, as opposed to an in-screen update. Collected by
+    /// [`take_navigated`](Self::take_navigated); shells present route changes
+    /// immediately instead of debouncing them (the debounce exists to coalesce
+    /// scroll bursts *within* a screen — holding the old screen through it
+    /// after a navigation reads as a freeze).
+    navigated: bool,
     /// True while the device sleeps (Power short-press toggles it). The panel
     /// holds its last frame at zero power, so sleeping draws nothing: input
     /// (except the Power wake press) is swallowed, background work pauses,
@@ -97,6 +104,7 @@ impl App {
             battery: None,
             clock: None,
             clock_write_pending: None,
+            navigated: false,
             sleeping: false,
             rotation: Rotation::default(),
         }
@@ -344,6 +352,7 @@ impl App {
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
+                    self.navigated = true;
                     if opening_book {
                         self.refresh.request_quiet();
                     } else {
@@ -355,12 +364,14 @@ impl App {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 if self.overlay.pop().is_some() {
+                    self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
             Outcome::Replace(kind) => {
                 *self.top_mut() =
                     ActivityState::create(kind, self.model, &self.settings, self.clock, storage);
+                self.navigated = true;
                 self.refresh.request(Some(RefreshMode::Fast));
             }
             Outcome::UpdateSettings(settings) => {
@@ -377,6 +388,7 @@ impl App {
                     // The revealed parent may display the settings (the
                     // Settings screen under the wizard) — re-sync its copy.
                     self.top_mut().on_settings_changed(settings);
+                    self.navigated = true;
                 }
                 self.refresh.request(Some(RefreshMode::Fast));
             }
@@ -389,6 +401,7 @@ impl App {
                 if self.overlay.pop().is_some() {
                     // Refresh the revealed Settings screen's "Set clock" row.
                     self.top_mut().on_clock_changed(clock);
+                    self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
             }
@@ -399,6 +412,16 @@ impl App {
     #[must_use]
     pub fn needs_render(&self) -> bool {
         self.refresh.needs_render()
+    }
+
+    /// Whether an event since the last call pushed, popped, or replaced an
+    /// activity — a route change. Cleared on read. Shells present a route
+    /// change immediately instead of arming the render debounce: the debounce
+    /// coalesces scroll bursts *within* a screen (cursor moves, page turns),
+    /// but a navigation is terminal, and holding the previous screen through
+    /// the debounce interval reads as a freeze.
+    pub fn take_navigated(&mut self) -> bool {
+        core::mem::take(&mut self.navigated)
     }
 
     /// Whether the top activity has resumable background work — the shell polls
@@ -562,5 +585,54 @@ impl App {
             }
         }
         crate::ui::widgets::sheet(elements, self.model, physical, dimensions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::test_support::MemStorage;
+
+    fn app(storage: &mut MemStorage) -> App {
+        App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage,
+            },
+            Settings::default(),
+        )
+    }
+
+    #[test]
+    fn take_navigated_reports_route_changes_and_clears_on_read() {
+        let mut storage = MemStorage::default();
+        let mut app = app(&mut storage);
+
+        // Boot completing replaces the root with home: a route change.
+        app.handle_event(Event::Tick, &mut storage);
+        assert!(app.take_navigated(), "boot -> home is a navigation");
+        assert!(!app.take_navigated(), "cleared on read");
+
+        // Moving the home selection stays on the same screen.
+        app.handle_event(InputEvent::Press(Button::Down).into(), &mut storage);
+        assert!(
+            !app.take_navigated(),
+            "an in-screen cursor move is not a navigation"
+        );
+
+        // Entering the Library pushes an activity.
+        app.handle_event(InputEvent::Press(Button::Up).into(), &mut storage);
+        app.handle_event(InputEvent::Press(Button::Confirm).into(), &mut storage);
+        assert!(app.take_navigated(), "a push is a navigation");
+
+        // Backing out pops.
+        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        assert!(app.take_navigated(), "a pop is a navigation");
+
+        // Back at the root: popping nothing is a no-op, not a navigation.
+        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        assert!(!app.take_navigated(), "a root pop changes no route");
     }
 }
