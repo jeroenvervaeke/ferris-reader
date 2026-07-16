@@ -18,9 +18,6 @@ here.
   (Δ, α, β, λ, μ, π, ρ, σ, φ, ω — exercises the Greek supplement reading
   faces inside ordinary English body text), a table, heavy General
   Punctuation use, and 63 `<img>` figures/equations (~0.9 MB of the file).
-  The decoder currently drops `<img>` blocks, so the images exercise
-  graceful degradation today and become a ready-made fixture when image
-  rendering lands.
 - **pg2009** — the typography-rich English classic: the heaviest General
   Punctuation use of the candidates surveyed (em dashes, curly quotes,
   ellipses) plus three tables (table flattening path).
