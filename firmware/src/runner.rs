@@ -251,7 +251,12 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         // an input event only (re-)arms it. A serial command and a sleep/wake
         // transition force a present below.
         let is_command = matches!(action, LoopAction::Command(_));
+        let is_event = matches!(action, LoopAction::Event(_));
         let mut present = matches!(action, LoopAction::Render);
+        // A screen query (scene/tree/shot) answers *after* the pending frame
+        // presents below, so what it reports is exactly what the glass shows —
+        // not app state the debounce hasn't painted yet.
+        let mut deferred_query: Option<DebugCommand> = None;
         let perf_label: &str = match &action {
             LoopAction::Event(_) => "event",
             LoopAction::Command(_) => "command",
@@ -280,11 +285,16 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                     present = true;
                 }
             }
-            LoopAction::Command(command) => {
-                tx.begin();
-                handle_command(command, &mut app, fb, &mut tx, storage, &mut trace);
-                tx.flush();
-            }
+            LoopAction::Command(command) => match command {
+                Ok(query @ (DebugCommand::Scene | DebugCommand::Tree | DebugCommand::Shot)) => {
+                    deferred_query = Some(query);
+                }
+                other => {
+                    tx.begin();
+                    handle_command(other, &mut app, fb, &mut tx, storage, &mut trace);
+                    tx.flush();
+                }
+            },
             LoopAction::Background => app.run_background(storage),
             LoopAction::Render => {}
         }
@@ -369,12 +379,22 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             // Presented: the screen is current until the next change.
             last_change = None;
         } else if app.needs_render() {
-            // An un-presented change: (re-)arm the debounce to now. Re-arming on
-            // *every* change — not just the first — is what makes this a
-            // reset-on-each-press debounce: the repaint waits until input has
-            // been quiet for a full interval, so a burst never renders an
-            // intermediate frame while it is still moving.
-            last_change = Some(Instant::now());
+            // An un-presented change: arm the debounce, and re-arm it on every
+            // *input event* — that reset-on-each-press is what coalesces a
+            // physical button burst into one frame. Anything else (a background
+            // decode slice asking for a repaint) arms it once and leaves the
+            // deadline alone: background slices run back-to-back, and re-arming
+            // on every loop iteration pushed the deadline forever, starving
+            // progress repaints until the whole decode finished.
+            if is_event || last_change.is_none() {
+                last_change = Some(Instant::now());
+            }
+        }
+        // Answer a deferred screen query now that the frame above is on glass.
+        if let Some(query) = deferred_query {
+            tx.begin();
+            handle_command(Ok(query), &mut app, fb, &mut tx, storage, &mut trace);
+            tx.flush();
         }
     }
 }

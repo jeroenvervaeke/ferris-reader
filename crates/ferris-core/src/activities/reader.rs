@@ -417,7 +417,8 @@ impl Activity for ReaderActivity {
                 let pct = (done * 100).checked_div(total).unwrap_or(0);
                 if self.pending_resume.is_some() {
                     Some(Cow::Owned(alloc::format!(
-                        "· Restoring your place — {pct}% ·"
+                        // ASCII hyphen: an em dash has no glyph in the UI faces.
+                        "· Restoring your place - {pct}% ·"
                     )))
                 } else if pager.at_end() {
                     Some(Cow::Owned(alloc::format!("· Decoding {pct}% ·")))
@@ -452,6 +453,7 @@ impl Activity for ReaderActivity {
         // Phase 1 — decode the EPUB into its block cache. When it finishes, start
         // the page-map build (nothing else triggers it once decoding is done).
         if let Some(builder) = &mut self.build {
+            let (done_before, _) = builder.progress();
             let step = match builder.step(storage) {
                 Ok(step) => step,
                 Err(_) => {
@@ -461,6 +463,7 @@ impl Activity for ReaderActivity {
                     return Background::default();
                 }
             };
+            let (done_after, _) = builder.progress();
             // Decode *silently*: the frontier grows in the cache, but the page is
             // not repainted as it fills, so it never visibly streams in on the
             // e-ink panel (and rapid repaints can't hold up input). New content is
@@ -471,6 +474,15 @@ impl Activity for ReaderActivity {
             // appeared, and it re-lays a single page (see `try_resume_pending`).
             if step.revealed || step.finished {
                 repaint |= self.try_resume_pending(storage);
+            }
+            // The screen may be wearing a progress marker ("Restoring your
+            // place — N%" while parked, "Decoding N%" at the decoded edge). A
+            // completed section moved that percent — repaint so the progress
+            // reads as alive, not frozen. (Checked after the resume attempt: a
+            // restore that just landed cleared the marker and already repaints.)
+            if done_after != done_before && !step.finished {
+                repaint |= self.pending_resume.is_some()
+                    || self.pager.as_ref().is_some_and(|p| p.at_end());
             }
             if step.finished {
                 self.build = None;

@@ -195,7 +195,7 @@ pub fn char_width(font: Font, weight: Weight, slant: Slant, ch: char) -> u32 {
 /// caller.
 pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRenderer {
     let bold = weight == Weight::Bold;
-    match font {
+    let renderer = match font {
         Font::Title if bold => title_bold_font(),
         Font::Title => title_font(),
         // Headings are already a bold face; bold weight leaves them as-is.
@@ -209,7 +209,14 @@ pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRen
         Font::Reading(size) => reading_font(size, weight, slant),
         Font::ReadingHeading(size) => reading_heading_font(size, slant),
         Font::Mono => unreachable!("Mono has no u8g2 face; caller handles it"),
-    }
+    };
+    // A glyph missing from the face — em dash, curly quotes: General
+    // Punctuation is absent from every bundled u8g2 face — must not kill the
+    // whole line. `render_aligned` sizes the string before drawing, so without
+    // this one unknown char errors that pass and the entire line silently
+    // never inks (observed on device: any text carrying an em dash drew
+    // nothing at all). Skip the glyph instead; the rest of the line renders.
+    renderer.with_ignore_unknown_chars(true)
 }
 
 /// Titles / headers: ~25 px cap height.

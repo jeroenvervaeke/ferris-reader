@@ -1110,3 +1110,82 @@ fn a_cache_format_bump_restores_the_reading_place() {
         "after a format-bump re-decode the reader restores the saved page"
     );
 }
+
+#[test]
+fn the_restore_marker_percent_repaints_while_decoding() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    // A deep place + a forced re-decode parks the reader on the first page
+    // wearing "Restoring your place — N%". The percent must actually *repaint*
+    // as sections decode — internal state alone isn't enough (seen on device:
+    // background repaints were never presented, so the marker read as frozen).
+    // Six sections with the place saved several sections deep, so a few
+    // sections complete (stepping the percent) while the reader is still
+    // parked waiting for the place to decode.
+    let para = "The lantern swayed against the low grey sky as the road wound down toward the \
+        harbour, past shuttered houses and the long line of empty market stalls, while the wind \
+        carried the smell of salt and coal smoke over the rooftops. ";
+    let body: String = (0..8)
+        .map(|i| format!("<p>Paragraph {i}. {para}</p>"))
+        .collect();
+    let sections: Vec<(String, String)> = (0..6).map(|i| (format!("s{i}"), body.clone())).collect();
+    let refs: Vec<(&str, &str)> = sections
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &epub_bytes(&refs));
+    let deep_page = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..20 {
+            emu.press(Button::Down);
+        }
+        let page = frame(&emu);
+        emu.press(Button::Back);
+        page
+    };
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let mut emu = open_book(store);
+    let marker = |emu: &Emulator| -> Option<String> {
+        emu.scene().iter().find_map(|e| match e {
+            Element::Text { text, .. } if text.contains("Restoring") => Some(text.to_string()),
+            _ => None,
+        })
+    };
+    let first = marker(&emu).expect("parked on the first page with a restore marker");
+    let parked_frame = frame(&emu);
+
+    // Step the decode until the marker's percent moves; the glass must move too.
+    let mut stepped_marker = None;
+    for _ in 0..10_000 {
+        if !emu.step_background() {
+            break;
+        }
+        match marker(&emu) {
+            Some(now) if now != first => {
+                stepped_marker = Some(now);
+                break;
+            }
+            Some(_) => {}
+            None => break, // restore already resolved — book too small to observe
+        }
+    }
+    let stepped = stepped_marker.expect("a section completes before the restore resolves");
+    assert_ne!(stepped, first, "the marker percent advances");
+    assert_ne!(
+        frame(&emu),
+        parked_frame,
+        "the new percent is painted to the panel, not just held as state"
+    );
+
+    // And the restore still completes onto the saved page.
+    emu.run_background_to_idle();
+    assert_eq!(frame(&emu), deep_page);
+}

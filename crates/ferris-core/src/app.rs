@@ -443,7 +443,12 @@ impl App {
     pub fn run_background(&mut self, storage: &mut dyn Storage) {
         let background = self.top_mut().run_background(storage);
         if background.repaint {
-            self.refresh.request(Some(RefreshMode::Fast));
+            // Quiet: background repaints (a restore landing on the saved page, a
+            // decode-progress percent stepping) must never advance the ghost-
+            // clearing streak — a decode completes in dozens of slices, and
+            // counting them would fire the ~2.7s Full flash mid-read at random.
+            // The reader's own page turns clear any ghosting soon enough.
+            self.refresh.request_quiet();
         }
     }
 
