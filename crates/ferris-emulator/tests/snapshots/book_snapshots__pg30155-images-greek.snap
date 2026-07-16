@@ -1,0 +1,6 @@
+---
+source: crates/ferris-emulator/tests/book_snapshots.rs
+expression: emu.gray_frame().to_png()
+extension: png
+snapshot_kind: binary
+---

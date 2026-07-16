@@ -1,0 +1,30 @@
+---
+source: crates/ferris-emulator/tests/book_snapshots.rs
+expression: scene
+---
+[SCENE] begin count=24
+[SCENE] 0 Text { text: "pg30155-images", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
+[SCENE] 1 Text { text: "The Project Gutenberg", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 95, color: On }
+[SCENE] 2 Text { text: "eBook of Relativity: The", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 141, color: On }
+[SCENE] 3 Text { text: "Special and General Theory", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 187, color: On }
+[SCENE] 4 Text { text: "This eBook is for the use of anyone", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 261, color: On }
+[SCENE] 5 Text { text: "anywhere in the United States and", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 295, color: On }
+[SCENE] 6 Text { text: "most other parts of the world at no", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 329, color: On }
+[SCENE] 7 Text { text: "cost and with almost no restrictions", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 363, color: On }
+[SCENE] 8 Text { text: "whatsoever. You may copy it, give it", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 397, color: On }
+[SCENE] 9 Text { text: "away or re-use it under the terms of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 431, color: On }
+[SCENE] 10 Text { text: "the Project Gutenberg License", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 465, color: On }
+[SCENE] 11 Text { text: "included with this eBook or online at", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 499, color: On }
+[SCENE] 12 Text { text: "www.gutenberg.org. If you are not", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 533, color: On }
+[SCENE] 13 Text { text: "located in the United States, you will", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 567, color: On }
+[SCENE] 14 Text { text: "have to check the laws of the country", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 601, color: On }
+[SCENE] 15 Text { text: "where you are located before using", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 635, color: On }
+[SCENE] 16 Text { text: "this eBook.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 669, color: On }
+[SCENE] 17 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 18 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: On }
+[SCENE] 19 TabOutline { x: 157, y: 777, w: 80, h: 16, radius: 6, corners: Top }
+[SCENE] 20 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 21 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: On }
+[SCENE] 22 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 23 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: On }
+[SCENE] end
