@@ -359,7 +359,7 @@ impl Activity for ReaderActivity {
         })
     }
 
-    fn scene(&self, _ctx: RenderCtx) -> Widget<'_> {
+    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         // Title strip: the book name, centered, small print.
         let mut children = vec![
             widgets::text(
@@ -406,32 +406,38 @@ impl Activity for ReaderActivity {
             }
         }
 
-        // A quiet marker under the page. While decoding toward a saved place the
-        // reader hasn't reached (the page shown is the start, not where they were),
-        // say so — this shows even mid-book, not just at the frontier. Otherwise:
-        // the decoded edge with a progress percent while sections stream in, or the
-        // true end of the book.
-        let marker: Option<Cow<'_, str>> = match &self.build {
+        // A working state gets the loud progress banner — a black pill over the
+        // page bottom, impossible to read past (its predecessor was a Small
+        // centered line that blended into the body text). While decoding toward
+        // a saved place the reader hasn't reached (the page shown is the start,
+        // not where they were) it says so — even mid-book, not just at the
+        // frontier. The true end of the book keeps the quiet flow marker: that
+        // one *should* be subtle.
+        match &self.build {
             Some(build) => {
                 let (done, total) = build.progress();
                 let pct = (done * 100).checked_div(total).unwrap_or(0);
-                if self.pending_resume.is_some() {
-                    Some(Cow::Owned(alloc::format!(
-                        // ASCII hyphen: an em dash has no glyph in the UI faces.
-                        "· Restoring your place - {pct}% ·"
-                    )))
+                let message = if self.pending_resume.is_some() {
+                    // ASCII hyphen: an em dash has no glyph in the UI faces.
+                    Some(alloc::format!("Restoring your place - {pct}%"))
                 } else if pager.at_end() {
-                    Some(Cow::Owned(alloc::format!("· Decoding {pct}% ·")))
+                    Some(alloc::format!("Decoding {pct}%"))
                 } else {
                     None
+                };
+                if let Some(message) = message {
+                    children.push(widgets::progress_banner(message, ctx.dimensions));
                 }
             }
-            None if pager.at_end() => Some(Cow::Borrowed("· End ·")),
-            None => None,
-        };
-        if let Some(marker) = marker {
-            children.push(Widget::Spacer { height: 8 });
-            children.push(widgets::text(marker, Font::Small, Align::Center));
+            None if pager.at_end() => {
+                children.push(Widget::Spacer { height: 8 });
+                children.push(widgets::text(
+                    Cow::Borrowed("· End ·"),
+                    Font::Small,
+                    Align::Center,
+                ));
+            }
+            None => {}
         }
         body(children)
     }

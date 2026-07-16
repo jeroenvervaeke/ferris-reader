@@ -1160,6 +1160,13 @@ fn the_restore_marker_percent_repaints_while_decoding() {
         })
     };
     let first = marker(&emu).expect("parked on the first page with a restore marker");
+    assert!(
+        emu.scene()
+            .iter()
+            .any(|e| matches!(e, Element::FillRounded { .. })),
+        "the restore marker draws inside a banner pill, not as a bare line"
+    );
+    snapshot(&emu, "x4-reader-restore-banner");
     let parked_frame = frame(&emu);
 
     // Step the decode until the marker's percent moves; the glass must move too.
