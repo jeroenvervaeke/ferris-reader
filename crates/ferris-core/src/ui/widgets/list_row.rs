@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::layout::Widget;
 use crate::typography::{text_width, Font, Weight};
@@ -27,11 +27,7 @@ pub fn list_row<'a>(
     selected: bool,
     content_w: u32,
 ) -> Widget<'a> {
-    let ink = if selected {
-        BinaryColor::Off
-    } else {
-        BinaryColor::On
-    };
+    let ink = if selected { Ink::White } else { Ink::Black };
     let mut children: Vec<Widget<'a>> = Vec::new();
     if selected {
         children.push(Widget::Highlight {
@@ -115,7 +111,7 @@ mod tests {
         );
         assert_eq!(
             texts(&elements),
-            [(String::from("Item"), BinaryColor::Off)],
+            [(String::from("Item"), Ink::White)],
             "label draws inverted over the bar"
         );
     }
@@ -130,8 +126,8 @@ mod tests {
         assert_eq!(
             texts(&elements),
             [
-                (String::from("Item"), BinaryColor::On),
-                (String::from("v"), BinaryColor::On)
+                (String::from("Item"), Ink::Black),
+                (String::from("v"), Ink::Black)
             ],
             "label and value both in normal ink"
         );

@@ -179,7 +179,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, scene, tree, shot, trace on|off"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -514,6 +514,13 @@ fn handle_command<S: Storage>(
         DebugCommand::Clock(clock) => {
             app.handle_event(Event::Clock(clock), storage);
             let _ = writeln!(tx, "[DBG] time {:02}:{:02}", clock.hour(), clock.minute());
+        }
+        // Pushes the grayscale test card; `press back` leaves it. The present
+        // that follows runs the full base → planes → gray-refresh → rebase
+        // sequence on the panel.
+        DebugCommand::Gray => {
+            app.open_gray_card(storage);
+            let _ = writeln!(tx, "[DBG] gray card opened");
         }
     }
 }

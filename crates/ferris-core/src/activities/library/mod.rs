@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
@@ -245,14 +245,14 @@ fn scrollbar(
             y: list_top,
             w: 2,
             h: track_height,
-            color: BinaryColor::On,
+            color: Ink::Black,
         },
         Element::Fill {
             x: x - 2,
             y: thumb_top,
             w: 6,
             h: thumb_height,
-            color: BinaryColor::On,
+            color: Ink::Black,
         },
     ]))
 }

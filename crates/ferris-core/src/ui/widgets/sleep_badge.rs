@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::render::{Dimensions, Element};
 use crate::typography::{text_width, Align, Font, Slant, Weight};
@@ -52,7 +52,7 @@ pub fn sleep_badge(elements: &mut Vec<Element<'_>>, dims: Dimensions) {
         align: Align::Center,
         x: group_x + MOON_D + GAP + text_w / 2,
         y: center_y,
-        color: BinaryColor::Off,
+        color: Ink::White,
     });
 }
 
@@ -60,7 +60,7 @@ pub fn sleep_badge(elements: &mut Vec<Element<'_>>, dims: Dimensions) {
 /// the badge label's `Medium` face.
 const MOON_D: i32 = 21;
 
-/// A crescent moon knocked out white (`BinaryColor::Off`) of the sleep
+/// A crescent moon knocked out white (`Ink::White`) of the sleep
 /// badge's solid fill, at `(x, y)` (top-left of its [`MOON_D`]² cell). No
 /// arc primitive and no U+23FE glyph in the u8g2 faces, so it is computed:
 /// an outer disc minus the same disc shifted right — one white row-span per
@@ -85,7 +85,7 @@ fn crescent(elements: &mut Vec<Element<'_>>, x: i32, y: i32) {
                 y: y + row,
                 w: (right - left) as u32,
                 h: 1,
-                color: BinaryColor::Off,
+                color: Ink::White,
             });
         }
     }

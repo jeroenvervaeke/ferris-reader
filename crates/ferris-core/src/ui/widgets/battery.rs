@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::BatteryReading;
 
 use crate::render::{Dimensions, Element};
@@ -43,7 +43,7 @@ pub fn battery_indicator(
             y,
             w,
             h,
-            color: BinaryColor::On,
+            color: Ink::Black,
         });
     };
     // Terminal nub, vertically centered on the body.
@@ -93,12 +93,12 @@ pub fn battery_indicator(
         align: Align::Right,
         x: body_x - 6,
         y: TOP + BODY_H as i32 / 2 + LABEL_BASELINE_NUDGE,
-        color: BinaryColor::On,
+        color: Ink::Black,
     });
 }
 
 /// A lightning bolt centered in `(box_x, box_y, box_w, box_h)`, knocked out in
-/// white (`BinaryColor::Off`) over the battery's solid black fill — the charging
+/// white (`Ink::White`) over the battery's solid black fill — the charging
 /// glyph. Drawn as a per-row stack of bars (there is no diagonal/line
 /// primitive).
 fn charge_bolt(elements: &mut Vec<Element<'_>>, box_x: i32, box_y: i32, box_w: u32, box_h: u32) {
@@ -122,7 +122,7 @@ fn charge_bolt(elements: &mut Vec<Element<'_>>, box_x: i32, box_y: i32, box_w: u
             y: oy + dy,
             w,
             h,
-            color: BinaryColor::Off,
+            color: Ink::White,
         });
     }
 }
@@ -144,7 +144,7 @@ mod tests {
             Element::Fill {
                 w,
                 h,
-                color: BinaryColor::On,
+                color: Ink::Black,
                 ..
             } if *h == FILL_H => Some(*w),
             _ => None,
@@ -159,7 +159,7 @@ mod tests {
                 matches!(
                     e,
                     Element::Fill {
-                        color: BinaryColor::Off,
+                        color: Ink::White,
                         ..
                     }
                 )

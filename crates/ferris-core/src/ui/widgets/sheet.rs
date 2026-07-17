@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::DeviceModel;
 
 use crate::render::{Dimensions, Element, RoundedCorners};
@@ -55,7 +55,7 @@ pub fn sheet<'a>(
                 align: Align::Center,
                 x: x + METRICS.sheet_tab_width as i32 / 2,
                 y: top + METRICS.sheet_height as i32 / 2 - 4,
-                color: BinaryColor::On,
+                color: Ink::Black,
             });
         }
     }

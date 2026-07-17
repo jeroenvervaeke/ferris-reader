@@ -32,6 +32,61 @@ use crate::typography::{
     font_renderer, needs_supplement, supplement_renderer, Align, Font, Slant, Weight,
 };
 
+/// The four tones an element can paint in — the panel's 4-level grayscale
+/// palette, not `embedded_graphics`' 1-bit `BinaryColor`. Screens declare
+/// intent (`DarkGray` caption, `LightGray` band) and [`execute`] lowers it per
+/// render pass: grays paint *black* in the BW base frame, then the grayscale
+/// nudge refresh (see [`ferris_hal::EinkPanel::push_gray_plane`]) lifts them
+/// to their level. On a screen with no gray ink nothing changes — one BW pass,
+/// exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    White,
+    LightGray,
+    DarkGray,
+    Black,
+}
+
+impl Ink {
+    /// Whether this tone needs the grayscale pass (i.e. is not pure B/W).
+    #[must_use]
+    pub fn is_gray(self) -> bool {
+        matches!(self, Ink::LightGray | Ink::DarkGray)
+    }
+
+    /// The 1-bit color this ink paints in the given pass. The mapping *is* the
+    /// 4-level scheme (mirroring CrossPoint's `renderCharImpl` plane packing):
+    /// - **Bw**: grays paint black — the base state the gray drive lifts from;
+    /// - **GrayLsb**: flags dark-gray pixels only;
+    /// - **GrayMsb**: flags both grays.
+    ///
+    /// White always maps to `Off`, so white-over-ink knockouts also *unflag*
+    /// the pixels they cover in the plane passes.
+    fn for_pass(self, pass: RenderPass) -> BinaryColor {
+        let on = match pass {
+            RenderPass::Bw => self != Ink::White,
+            RenderPass::GrayLsb => self == Ink::DarkGray,
+            RenderPass::GrayMsb => self.is_gray(),
+        };
+        if on {
+            BinaryColor::On
+        } else {
+            BinaryColor::Off
+        }
+    }
+}
+
+/// Which frame [`execute`] is painting: the BW base, or one of the two
+/// grayscale nudge planes (bit set = "pixel participates in the gray drive").
+/// The planes reuse the framebuffer, so a gray present renders the same
+/// element list once per pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderPass {
+    Bw,
+    GrayLsb,
+    GrayMsb,
+}
+
 /// Logical screen size in pixels. A named pair so width and height can't be
 /// silently swapped the way a bare `(u32, u32)` invites at a call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +122,17 @@ pub enum RoundedCorners {
 /// there is no explicit clear element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Element<'a> {
-    /// Filled rectangle. `color` is `On` (black ink) for the common case —
-    /// rules, scrollbars, the home highlight — and `Off` (white paper) to knock
+    /// Filled rectangle. `color` is [`Ink::Black`] for the common case —
+    /// rules, scrollbars, the home highlight — and [`Ink::White`] to knock
     /// a shape back out of an already-inked region, e.g. the white charging bolt
-    /// over the battery's solid fill.
+    /// over the battery's solid fill. The gray tones render through the
+    /// grayscale pass.
     Fill {
         x: i32,
         y: i32,
         w: u32,
         h: u32,
-        color: BinaryColor,
+        color: Ink,
     },
     /// Filled black rounded rectangle — the list-row selection highlight.
     FillRounded {
@@ -112,7 +168,7 @@ pub enum Element<'a> {
         align: Align,
         x: i32,
         y: i32,
-        color: BinaryColor,
+        color: Ink,
     },
     /// A 1-bit image blitted into the box `(x, y, w, h)`, identified by its
     /// cache id. The pixel decode/dither pipeline is a separate stage, so
@@ -129,14 +185,35 @@ pub enum Element<'a> {
 
 /// Paint a screen layout onto the framebuffer: clear to white paper, then draw
 /// each element in order. The single bridge from layout to pixels — everything
-/// upstream stays testable data.
+/// upstream stays testable data. This is the BW base pass; a screen carrying
+/// gray ink is additionally lowered into its two nudge planes with
+/// [`execute_pass`].
 pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
+    execute_pass(elements, fb, RenderPass::Bw);
+}
+
+/// Whether any element paints in a gray tone — i.e. presenting this scene
+/// needs the grayscale plane passes after the BW base frame.
+#[must_use]
+pub fn uses_gray(elements: &[Element<'_>]) -> bool {
+    elements.iter().any(|element| match element {
+        Element::Fill { color, .. } | Element::Text { color, .. } => color.is_gray(),
+        Element::FillRounded { .. } | Element::TabOutline { .. } | Element::Image { .. } => false,
+    })
+}
+
+/// Paint one render pass of a screen layout (see [`RenderPass`]). Every pass
+/// clears first — for the plane passes "white" doubles as "unflagged", so the
+/// same clear serves both meanings — then lowers each element's [`Ink`]
+/// through [`Ink::for_pass`] and draws in order, letting later white/knockout
+/// elements unflag pixels exactly as they un-ink them in the base pass.
+pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: RenderPass) {
     fb.clear_white();
     for element in elements {
         match element {
             Element::Fill { x, y, w, h, color } => {
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
-                    .into_styled(PrimitiveStyle::with_fill(*color))
+                    .into_styled(PrimitiveStyle::with_fill(color.for_pass(pass)))
                     .draw(fb);
             }
             Element::FillRounded { x, y, w, h, radius } => {
@@ -145,7 +222,7 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                     Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
                     CornerRadiiBuilder::new().all(r).build(),
                 )
-                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                .into_styled(PrimitiveStyle::with_fill(Ink::Black.for_pass(pass)))
                 .draw(fb);
             }
             Element::TabOutline {
@@ -157,8 +234,8 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                 corners,
             } => {
                 let style = PrimitiveStyleBuilder::new()
-                    .fill_color(BinaryColor::Off)
-                    .stroke_color(BinaryColor::On)
+                    .fill_color(Ink::White.for_pass(pass))
+                    .stroke_color(Ink::Black.for_pass(pass))
                     .stroke_width(1)
                     .build();
                 let _ = RoundedRectangle::new(
@@ -177,14 +254,24 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
                 x,
                 y,
                 color,
-            } => draw_text(fb, text, *font, *weight, *slant, *align, *x, *y, *color),
+            } => draw_text(
+                fb,
+                text,
+                *font,
+                *weight,
+                *slant,
+                *align,
+                *x,
+                *y,
+                color.for_pass(pass),
+            ),
             Element::Image { x, y, w, h, .. } => {
                 // Placeholder until the image pipeline lands: an outlined box of
                 // the laid-out size, so pages that reserve image space read
                 // correctly on glass.
                 let style = PrimitiveStyleBuilder::new()
-                    .fill_color(BinaryColor::Off)
-                    .stroke_color(BinaryColor::On)
+                    .fill_color(Ink::White.for_pass(pass))
+                    .stroke_color(Ink::Black.for_pass(pass))
                     .stroke_width(1)
                     .build();
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
@@ -397,6 +484,128 @@ mod tests {
     }
 
     #[test]
+    fn ink_pass_mapping_is_the_4_level_scheme() {
+        // BW base: everything but white paints black (grays included — the
+        // gray drive lifts them from black).
+        for (ink, on) in [
+            (Ink::White, false),
+            (Ink::LightGray, true),
+            (Ink::DarkGray, true),
+            (Ink::Black, true),
+        ] {
+            assert_eq!(
+                ink.for_pass(RenderPass::Bw) == BinaryColor::On,
+                on,
+                "{ink:?} in Bw"
+            );
+        }
+        // LSB plane flags dark gray only; MSB flags both grays; black/white
+        // never flag (they keep their base state).
+        for (ink, lsb, msb) in [
+            (Ink::White, false, false),
+            (Ink::LightGray, false, true),
+            (Ink::DarkGray, true, true),
+            (Ink::Black, false, false),
+        ] {
+            assert_eq!(
+                ink.for_pass(RenderPass::GrayLsb) == BinaryColor::On,
+                lsb,
+                "{ink:?} in GrayLsb"
+            );
+            assert_eq!(
+                ink.for_pass(RenderPass::GrayMsb) == BinaryColor::On,
+                msb,
+                "{ink:?} in GrayMsb"
+            );
+        }
+    }
+
+    #[test]
+    fn uses_gray_spots_gray_ink_and_only_gray_ink() {
+        let black = Element::Fill {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            color: Ink::Black,
+        };
+        let gray = Element::Fill {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            color: Ink::LightGray,
+        };
+        assert!(!uses_gray(core::slice::from_ref(&black)));
+        assert!(uses_gray(&[black, gray]));
+    }
+
+    #[test]
+    fn gray_plane_passes_flag_grays_and_knock_out_overpainted_text() {
+        // A dark-gray band with white text over it: the LSB plane must flag
+        // the band but not the glyph pixels (white unflags what it covers).
+        let elements = [
+            Element::Fill {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 60,
+                color: Ink::DarkGray,
+            },
+            Element::Text {
+                text: Cow::Borrowed("knockout"),
+                font: Font::Body,
+                weight: Weight::Regular,
+                slant: Slant::Regular,
+                align: Align::Left,
+                x: 20,
+                y: 30,
+                color: Ink::White,
+            },
+        ];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute_pass(&elements, &mut fb, RenderPass::GrayLsb);
+        let lsb_flags = black_pixels(&fb);
+        assert!(lsb_flags > 0, "the dark-gray band flags the LSB plane");
+        assert!(
+            lsb_flags < 200 * 60,
+            "the white glyphs unflag pixels inside the band"
+        );
+        // The same scene in the MSB pass flags the identical set (dark gray
+        // flags both planes; nothing light-gray here).
+        execute_pass(&elements, &mut fb, RenderPass::GrayMsb);
+        assert_eq!(black_pixels(&fb), lsb_flags);
+        // And in the BW base the band paints black, so the gray drive has its
+        // black starting state.
+        execute(&elements, &mut fb);
+        assert_eq!(
+            black_pixels(&fb),
+            lsb_flags,
+            "grays render black in the base"
+        );
+    }
+
+    #[test]
+    fn light_gray_flags_msb_but_not_lsb() {
+        let elements = [Element::Fill {
+            x: 5,
+            y: 5,
+            w: 10,
+            h: 10,
+            color: Ink::LightGray,
+        }];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute_pass(&elements, &mut fb, RenderPass::GrayLsb);
+        assert_eq!(
+            black_pixels(&fb),
+            0,
+            "light gray stays out of the LSB plane"
+        );
+        execute_pass(&elements, &mut fb, RenderPass::GrayMsb);
+        assert_eq!(black_pixels(&fb), 100, "light gray fills the MSB plane");
+    }
+
+    #[test]
     fn execute_clears_then_inks_only_the_rectangle() {
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
         // Pre-dirty a pixel outside the fill: execute's implicit clear wipes it.
@@ -407,7 +616,7 @@ mod tests {
                 y: 20,
                 w: 4,
                 h: 3,
-                color: BinaryColor::On,
+                color: Ink::Black,
             }],
             &mut fb,
         );
@@ -430,7 +639,7 @@ mod tests {
                 align: Align::Left,
                 x: 20,
                 y: 40,
-                color: BinaryColor::On,
+                color: Ink::Black,
             }],
             &mut fb,
         );
@@ -456,7 +665,7 @@ mod tests {
                     align: Align::Left,
                     x: 40,
                     y: 60,
-                    color: BinaryColor::On,
+                    color: Ink::Black,
                 }],
                 &mut fb,
             );
@@ -493,7 +702,7 @@ mod tests {
                         align: Align::Left,
                         x: 40,
                         y: 60,
-                        color: BinaryColor::On,
+                        color: Ink::Black,
                     }],
                     &mut fb,
                 );
@@ -523,7 +732,7 @@ mod tests {
                     align: Align::Left,
                     x: 20,
                     y: 60,
-                    color: BinaryColor::On,
+                    color: Ink::Black,
                 }],
                 &mut fb,
             );
@@ -559,7 +768,7 @@ mod tests {
                     align,
                     x,
                     y: 60,
-                    color: BinaryColor::On,
+                    color: Ink::Black,
                 }],
                 &mut fb,
             );
@@ -588,7 +797,7 @@ mod tests {
                     align: Align::Left,
                     x: 40,
                     y: 60,
-                    color: BinaryColor::On,
+                    color: Ink::Black,
                 }],
                 &mut fb,
             );

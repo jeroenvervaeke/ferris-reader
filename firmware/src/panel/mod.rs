@@ -4,7 +4,9 @@
 //! `libs/display/FreeInkDisplay/src/driver/Uc8253X3Driver.cpp` (init
 //! sequence, LUT/CDI selection, DTM1/DTM2 plane bookkeeping) and
 //! `src/bus/EpdBus.cpp` (4-wire protocol, reset timing, two-phase busy
-//! wait, bottom-up plane transmission). Grayscale paths are not ported yet.
+//! wait, bottom-up plane transmission). The 4-level grayscale path (the
+//! community `gc` nudge bank) is ported; the OEM `preBwMid` preconditioning
+//! bank is deliberately not (see `luts.rs`).
 //!
 //! The two C++ classes are kept as two types here too: [`EpdBus`] (in
 //! [`bus`]) owns the 4-wire transport (bus + control pins),
@@ -33,7 +35,7 @@ use esp_hal::gpio::{Input, Output};
 use esp_hal::spi::master::Spi;
 use esp_hal::Blocking;
 use esp_println::println;
-use ferris_hal::{EinkPanel, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
+use ferris_hal::{EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
 
 use crate::luts::{self, LutBank};
 
@@ -95,6 +97,14 @@ pub struct Uc8253X3Panel<'d> {
     /// conditioning); the last one runs an extra windowed settle pass.
     /// Range 0..=2.
     initial_full_syncs_remaining: u8,
+    /// True after a grayscale refresh until the planes are rebased (or the
+    /// scrub revert runs): the gray waveform bank left DTM1/DTM2 holding
+    /// nudge planes, so a plain BW refresh over them would mis-drive.
+    in_grayscale_mode: bool,
+    /// The LSB nudge plane has been written over DTM1 since the last refresh
+    /// (SDK `lsbValid`): [`refresh_gray`](EinkPanel::refresh_gray) is a
+    /// defensive no-op without it, exactly like `displayGray`.
+    gray_lsb_written: bool,
 }
 
 /// A deep-slept [`Uc8253X3Panel`]. Holds only the transport: the controller's
@@ -133,6 +143,8 @@ impl<'d> Uc8253X3Panel<'d> {
             is_screen_on: false,
             red_ram_synced: false,
             initial_full_syncs_remaining: 2,
+            in_grayscale_mode: false,
+            gray_lsb_written: false,
         };
         panel.bus.reset().await;
         panel.init_controller()?;
@@ -269,6 +281,12 @@ impl<'d> Uc8253X3Panel<'d> {
             "frame rendered for a different panel geometry"
         );
         let frame = frame.bits();
+        // Stale gray waveform state (an interrupted gray sequence that never
+        // rebased) must be scrubbed before a BW refresh can trust the planes
+        // — Uc8253X3Driver::display's grayscaleRevert entry.
+        if self.in_grayscale_mode {
+            self.grayscale_revert().await?;
+        }
         let mode = if !self.is_screen_on && power == PowerAfter::StayOn {
             RefreshMode::Half // wake transition gets a stronger waveform
         } else {
@@ -324,6 +342,9 @@ impl<'d> Uc8253X3Panel<'d> {
         self.bus.send_plane_flipped(CMD_DTM1, frame)?;
         self.bus.cmd(CMD_DATA_STOP)?;
         self.red_ram_synced = true;
+        // Both DTM planes now hold a BW frame, not nudge planes (SDK: clears
+        // lsbValid here so an aborted gray sequence can't pin state forever).
+        self.gray_lsb_written = false;
 
         if do_full_sync {
             self.post_full_settle_refresh(frame, power).await?;
@@ -332,6 +353,24 @@ impl<'d> Uc8253X3Panel<'d> {
         if do_full_sync && self.initial_full_syncs_remaining > 0 {
             self.initial_full_syncs_remaining -= 1;
         }
+        Ok(())
+    }
+
+    /// Uc8253X3Driver::grayscaleRevert — scrub the panel to clean white with
+    /// both planes white and the HALF bank, leaving DTM1 in sync (white) so
+    /// the display that follows takes the normal white-baseline path. The
+    /// recovery for a gray sequence that never rebased; a completed sequence
+    /// never comes through here.
+    async fn grayscale_revert(&mut self) -> PanelResult {
+        self.in_grayscale_mode = false;
+        self.bus.fill_plane(CMD_DTM1, 0xFF)?;
+        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.fill_plane(CMD_DTM2, 0xFF)?;
+        self.bus.cmd(CMD_DATA_STOP)?;
+        self.load_bank_cdi(CDI_SCRUB, &luts::HALF)?;
+        self.trigger_refresh(PowerAfter::StayOn).await?;
+        self.gray_lsb_written = false;
+        self.red_ram_synced = true;
         Ok(())
     }
 }
@@ -346,6 +385,65 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
 
     async fn push_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
         self.display(frame, mode, PowerAfter::StayOn).await
+    }
+
+    /// Uc8253X3Driver::copyGrayscaleLsb / copyGrayscaleMsb — one nudge plane
+    /// into its DTM RAM, **without** the BW bit inversion (plane bits are
+    /// "update this pixel" flags, wire bit 1 = update).
+    async fn push_gray_plane(&mut self, plane: GrayPlane, frame: PackedFrame<'_>) -> PanelResult {
+        assert!(
+            frame.geometry() == GEOMETRY,
+            "gray plane rendered for a different panel geometry"
+        );
+        let ram_cmd = match plane {
+            GrayPlane::Lsb => CMD_DTM1,
+            GrayPlane::Msb => CMD_DTM2,
+        };
+        self.bus.send_plane_raw(ram_cmd, frame.bits())?;
+        self.bus.cmd(CMD_DATA_STOP)?;
+        if plane == GrayPlane::Lsb {
+            self.gray_lsb_written = true;
+            // DTM1 no longer mirrors the displayed frame: if the sequence is
+            // abandoned here, the next display must take the full-sync path
+            // rather than diff against a nudge plane.
+            self.red_ram_synced = false;
+        }
+        Ok(())
+    }
+
+    /// Uc8253X3Driver::displayGray (community 4-level, non-factory): fire the
+    /// GC bank over the written planes. Defensively skipped when the LSB
+    /// plane was never written, like the SDK.
+    async fn refresh_gray(&mut self) -> PanelResult {
+        if !self.gray_lsb_written {
+            println!("[PANEL] refresh_gray skipped: no LSB plane written");
+            return Ok(());
+        }
+        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC)?;
+        self.trigger_refresh(PowerAfter::StayOn).await?;
+        self.in_grayscale_mode = true;
+        self.gray_lsb_written = false;
+        self.red_ram_synced = false;
+        Ok(())
+    }
+
+    /// Uc8253X3Driver::cleanupGrayscaleBuffers — rebase both DTM planes from
+    /// the displayed BW frame (RAM only, no refresh), so the next fast diff
+    /// is valid and no scrub revert is needed.
+    async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> PanelResult {
+        assert!(
+            frame.geometry() == GEOMETRY,
+            "rebase frame rendered for a different panel geometry"
+        );
+        let frame = frame.bits();
+        self.bus.send_plane_flipped(CMD_DTM2, frame)?;
+        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.send_plane_flipped(CMD_DTM1, frame)?;
+        self.bus.cmd(CMD_DATA_STOP)?;
+        self.in_grayscale_mode = false;
+        self.gray_lsb_written = false;
+        self.red_ram_synced = true;
+        Ok(())
     }
 
     /// Uc8253X3Driver::deepSleep — power the charge pump down, then put the

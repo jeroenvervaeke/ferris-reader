@@ -17,7 +17,7 @@
 
 use alloc::borrow::Cow;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::{Button, Clock, InputEvent};
 
 use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons};
@@ -286,7 +286,7 @@ fn fill(x: i32, y: i32, w: u32, h: u32) -> Element<'static> {
         y,
         w,
         h,
-        color: BinaryColor::On,
+        color: Ink::Black,
     }
 }
 
@@ -309,11 +309,7 @@ fn text(
         align,
         x,
         y,
-        color: if black {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        },
+        color: if black { Ink::Black } else { Ink::White },
     }
 }
 

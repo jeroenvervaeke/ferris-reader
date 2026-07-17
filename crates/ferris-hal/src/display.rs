@@ -17,6 +17,19 @@ pub enum RefreshMode {
     Fast,
 }
 
+/// One of the two 1bpp grayscale nudge planes (see [`EinkPanel`]'s grayscale
+/// contract). The names match the freeink-sdk convention: the LSB plane goes
+/// to the controller's "old" RAM (DTM1), the MSB plane to its "new" RAM
+/// (DTM2), and the gray waveform bank interprets the (old, new) bit pair per
+/// pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrayPlane {
+    /// Flags **dark-gray** pixels only.
+    Lsb,
+    /// Flags **both** gray levels (dark and light).
+    Msb,
+}
+
 /// A packed 1bpp frame (row-major, MSB-first, bit set = black ink) that
 /// carries the geometry it was rendered for. Constructible only when the
 /// byte length matches the geometry, so "frame of the wrong size for this
@@ -82,6 +95,47 @@ pub trait EinkPanel: Sized {
         frame: PackedFrame<'_>,
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
+
+    /// Write one grayscale nudge plane into controller RAM (no refresh).
+    ///
+    /// Grayscale is a **second pass over an already-displayed BW frame**
+    /// (the CrossPoint/OEM 4-level scheme): gray pixels render *black* in the
+    /// base frame, then a gentler waveform lifts them toward their gray level.
+    /// A plane is a packed 1bpp frame in the same layout as [`PackedFrame`],
+    /// but its bits mean "this pixel participates in the gray drive", not ink:
+    /// - [`GrayPlane::Msb`] set on light-gray *and* dark-gray pixels;
+    /// - [`GrayPlane::Lsb`] set on dark-gray pixels only (a strict subset).
+    ///
+    /// The full sequence a shell/core drives, in order:
+    /// 1. [`push_frame`](Self::push_frame) — the BW base (grays painted black);
+    /// 2. `push_gray_plane(Lsb, …)` then `push_gray_plane(Msb, …)`;
+    /// 3. [`refresh_gray`](Self::refresh_gray) — fires the gray waveform;
+    /// 4. [`rebase_gray`](Self::rebase_gray) with the BW base — re-syncs
+    ///    controller RAM so the next differential refresh is valid.
+    ///
+    /// Rendering each plane may reuse the single framebuffer (render LSB,
+    /// push, render MSB, push), which is why the planes are two calls rather
+    /// than one — the core never holds both planes in memory at once.
+    async fn push_gray_plane(
+        &mut self,
+        plane: GrayPlane,
+        frame: PackedFrame<'_>,
+    ) -> Result<(), Self::Error>;
+
+    /// Fire the grayscale refresh over the planes written by
+    /// [`push_gray_plane`](Self::push_gray_plane). Flagged pixels move from
+    /// their (black) base state to their gray level; unflagged pixels are
+    /// untouched. Leaves the controller in "gray mode": its RAM holds nudge
+    /// planes, not the displayed frame, until [`rebase_gray`](Self::rebase_gray)
+    /// (or a reverting [`push_frame`](Self::push_frame)) cleans up.
+    async fn refresh_gray(&mut self) -> Result<(), Self::Error>;
+
+    /// Exit gray mode without disturbing the glass: rewrite both controller
+    /// RAM planes with the displayed BW base frame, so the next differential
+    /// [`push_frame`](Self::push_frame) diffs against reality instead of the
+    /// nudge planes. Skipping this is safe but ugly — the driver then has to
+    /// scrub the panel white before the next BW frame (a visible flash).
+    async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error>;
 
     /// Put the controller into its lowest-power state, consuming the awake
     /// panel. An error means the transport failed mid-sequence and the panel

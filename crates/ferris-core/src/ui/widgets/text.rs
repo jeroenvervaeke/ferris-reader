@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::layout::Widget;
 use crate::typography::{text_width, Align, Font, Weight};
@@ -74,12 +74,12 @@ pub fn title_line(title: &str, content_w: u32) -> Widget<'_> {
 /// A single line of text in `font`/`align`, normal ink.
 #[must_use]
 pub fn text(content: Cow<'_, str>, font: Font, align: Align) -> Widget<'_> {
-    colored(content, font, align, BinaryColor::On)
+    colored(content, font, align, Ink::Black)
 }
 
 /// A single line of text in `font`/`align` with an explicit ink color.
 #[must_use]
-pub fn colored(content: Cow<'_, str>, font: Font, align: Align, color: BinaryColor) -> Widget<'_> {
+pub fn colored(content: Cow<'_, str>, font: Font, align: Align, color: Ink) -> Widget<'_> {
     Widget::Text {
         text: content,
         font,

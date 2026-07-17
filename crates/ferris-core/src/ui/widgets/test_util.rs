@@ -5,7 +5,7 @@ use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::layout::{Rect, Widget};
 use crate::render::Element;
@@ -66,7 +66,7 @@ pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
 }
 
 /// (text, ink) of every `Element::Text`, in order.
-pub(super) fn texts(elements: &[Element<'_>]) -> Vec<(String, BinaryColor)> {
+pub(super) fn texts(elements: &[Element<'_>]) -> Vec<(String, Ink)> {
     elements
         .iter()
         .filter_map(|c| match c {

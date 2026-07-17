@@ -32,9 +32,11 @@ fn main() {
     let mut device = DeviceProfile::x4();
     let mut port = 3456u16;
     let mut sd_root: Option<std::path::PathBuf> = None;
+    let mut open_gray = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--gray" => open_gray = true,
             "--device" => {
                 let name = args.next().unwrap_or_default();
                 device = DeviceProfile::by_name(&name).unwrap_or_else(|| {
@@ -53,7 +55,7 @@ fn main() {
             }
             other => {
                 eprintln!("unknown argument '{other}'");
-                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N] [--sd DIR]");
+                eprintln!("usage: ferris-emulator [--device x3|x4] [--port N] [--sd DIR] [--gray]");
                 std::process::exit(2);
             }
         }
@@ -94,11 +96,17 @@ fn main() {
     }
 
     // The shell owns time: complete the boot splash after a real delay.
+    // `--gray` then lands straight on the grayscale test card (the twin of
+    // the on-device serial `gray` command).
     {
         let emulator = Arc::clone(&emulator);
         std::thread::spawn(move || {
             std::thread::sleep(BOOT_SPLASH);
-            emulator.lock().unwrap().finish_boot();
+            let mut emu = emulator.lock().unwrap();
+            emu.finish_boot();
+            if open_gray {
+                emu.open_gray_card();
+            }
         });
     }
 

@@ -20,6 +20,9 @@ pub struct RefreshTimings {
     pub full_ms: u32,
     pub half_ms: u32,
     pub fast_ms: u32,
+    /// The grayscale nudge refresh (the `gc` waveform bank) — a short, gentle
+    /// drive fired on top of an already-displayed BW frame.
+    pub gray_ms: u32,
 }
 
 impl RefreshTimings {
@@ -49,6 +52,7 @@ impl DeviceProfile {
                 full_ms: 900,
                 half_ms: 500,
                 fast_ms: 250,
+                gray_ms: 300,
             },
         }
     }
@@ -56,12 +60,14 @@ impl DeviceProfile {
     pub const fn x3() -> Self {
         Self {
             model: DeviceModel::X3,
-            // X3 full syncs measured at ~770ms on hardware;
-            // half/fast remain approximate.
+            // X3 full syncs measured at ~770ms and the gc gray refresh at
+            // ~230ms on hardware (X3_DRF busy waits); half/fast remain
+            // approximate.
             timings: RefreshTimings {
                 full_ms: 770,
                 half_ms: 500,
                 fast_ms: 250,
+                gray_ms: 230,
             },
         }
     }

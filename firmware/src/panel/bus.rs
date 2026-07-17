@@ -117,6 +117,18 @@ impl<'d> EpdBus<'d> {
     /// EpdBus::sendPlaneFlipped: rows transmitted bottom-first in one CS-low
     /// burst — plus our black/white inversion (see module docs).
     pub fn send_plane_flipped(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
+        self.send_plane_bottom_up(ram_cmd, frame, true)
+    }
+
+    /// Bottom-first plane transmission *without* the black/white inversion —
+    /// for the grayscale nudge planes, whose bits mean "pixel participates in
+    /// the gray drive" (wire bit 1 = update), not ink. Inverting them like a
+    /// BW frame would drive exactly the wrong pixels.
+    pub fn send_plane_raw(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
+        self.send_plane_bottom_up(ram_cmd, frame, false)
+    }
+
+    fn send_plane_bottom_up(&mut self, ram_cmd: u8, frame: &[u8], invert: bool) -> PanelResult {
         self.cmd(ram_cmd)?;
         self.cs.set_low();
         self.dc.set_high();
@@ -125,7 +137,8 @@ impl<'d> EpdBus<'d> {
         let mut result = Ok(());
         for row in frame.chunks_exact(STRIDE).rev() {
             for (dst, src) in row_buf.iter_mut().zip(row) {
-                *dst = !*src; // core bit=1 black -> UC8253 bit=1 white
+                // BW frames: core bit=1 black -> UC8253 bit=1 white.
+                *dst = if invert { !*src } else { *src };
             }
             result = spi.write(&row_buf);
             if result.is_err() {

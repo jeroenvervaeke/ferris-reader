@@ -40,6 +40,12 @@ pub(crate) struct RefreshPolicy {
     /// [`request_quiet`](Self::request_quiet), and OR-merged so a counting
     /// request coalesced into a quiet window still counts.
     counts: bool,
+    /// The last present ran the grayscale nudge pass, which leaves gray charge
+    /// a plain Fast differential can't clear (text over the region ghosts gray
+    /// — CrossPoint #2190). Set by [`note_gray_presented`](Self::note_gray_presented);
+    /// the next presented Fast is upgraded to the Half scrub, which drives
+    /// every pixel to target regardless of residue.
+    gray_residue: bool,
 }
 
 impl RefreshPolicy {
@@ -68,6 +74,13 @@ impl RefreshPolicy {
         self.pending.is_some()
     }
 
+    /// Record that the present just performed included the grayscale pass —
+    /// the next presented Fast (quiet or counting) upgrades to a Half scrub
+    /// to clear the gray charge the nudge waveform leaves behind.
+    pub(crate) fn note_gray_presented(&mut self) {
+        self.gray_residue = true;
+    }
+
     /// Consume the pending refresh and decide the mode to actually present.
     /// Escalates the `updates`-th consecutive counting Fast to a Full flash —
     /// Full, not the Half scrub, because on the X3 only Full's white-baseline
@@ -79,6 +92,14 @@ impl RefreshPolicy {
     pub(crate) fn take(&mut self, updates: u8) -> Option<RefreshMode> {
         let mut mode = self.pending.take()?;
         let counts = core::mem::take(&mut self.counts);
+        // Gray residue upgrade first: even a quiet Fast over the residue would
+        // ghost, and the Half it becomes scrubs — so it legitimately resets the
+        // streak below. Full/Half consume the flag too (both clear residue).
+        if core::mem::take(&mut self.gray_residue) && mode == RefreshMode::Fast {
+            mode = RefreshMode::Half;
+            self.fast_streak = 0;
+            return Some(mode);
+        }
         if mode == RefreshMode::Fast && !counts {
             // A quiet Fast: present it, but leave the streak untouched so a run
             // of cursor moves can never drive a full-screen flash.
@@ -245,6 +266,50 @@ mod tests {
         policy.request(Some(RefreshMode::Full));
         policy.request_quiet();
         assert_eq!(policy.take(5), Some(RefreshMode::Full));
+    }
+
+    #[test]
+    fn gray_residue_upgrades_the_next_fast_to_half() {
+        let mut policy = RefreshPolicy::default();
+        policy.note_gray_presented();
+        // Even a quiet Fast over the residue would ghost gray: upgraded.
+        policy.request_quiet();
+        assert_eq!(policy.take(15), Some(RefreshMode::Half));
+        // Residue consumed: the following Fast is a plain Fast again.
+        policy.request(Some(RefreshMode::Fast));
+        assert_eq!(policy.take(15), Some(RefreshMode::Fast));
+    }
+
+    #[test]
+    fn gray_residue_half_resets_the_fast_streak() {
+        let mut policy = RefreshPolicy::default();
+        // Two counting Fasts bring the streak to the edge (updates = 3)...
+        for _ in 0..2 {
+            policy.request(Some(RefreshMode::Fast));
+            assert_eq!(policy.take(3), Some(RefreshMode::Fast));
+        }
+        // ...the residue Half scrubs, so the streak restarts.
+        policy.note_gray_presented();
+        policy.request(Some(RefreshMode::Fast));
+        assert_eq!(policy.take(3), Some(RefreshMode::Half));
+        policy.request(Some(RefreshMode::Fast));
+        assert_eq!(
+            policy.take(3),
+            Some(RefreshMode::Fast),
+            "the scrub restarted the ghost streak"
+        );
+    }
+
+    #[test]
+    fn gray_residue_is_consumed_by_a_stronger_refresh_too() {
+        let mut policy = RefreshPolicy::default();
+        policy.note_gray_presented();
+        // A Full clears residue by nature; the flag must not linger and
+        // upgrade some later Fast.
+        policy.request(Some(RefreshMode::Full));
+        assert_eq!(policy.take(15), Some(RefreshMode::Full));
+        policy.request(Some(RefreshMode::Fast));
+        assert_eq!(policy.take(15), Some(RefreshMode::Fast));
     }
 
     #[test]
