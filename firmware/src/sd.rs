@@ -60,14 +60,22 @@ struct ReadHandle {
     file: RawFile,
 }
 
+/// How many read handles stay sticky at once. The cache build interleaves two
+/// read streams every step — the multi-megabyte book archive and a cache file
+/// (a paged section, a reused image) — and a single slot forced a reopen on
+/// every switch. A reopen is not just an open: reaching a deep offset again
+/// walks the FAT cluster chain from the file's start, which on a 100+ MB
+/// archive costs *seconds* per switch. Two slots keep both streams warm.
+const MAX_STICKY_READS: usize = 2;
+
 pub struct SdStorage<'d> {
     volume_mgr: VolumeManager<Card<'d>, FixedTime>,
     /// The card's FAT volume, opened once and kept open (a fresh volume per
     /// operation would forbid holding a read handle across a write, since the
     /// manager allows only one volume at a time).
     volume: Option<RawVolume>,
-    /// The currently-open book file for streaming reads, if any.
-    read: Option<ReadHandle>,
+    /// The sticky read handles, most recently used first.
+    reads: heapless::Vec<ReadHandle, MAX_STICKY_READS>,
 }
 
 impl<'d> SdStorage<'d> {
@@ -77,7 +85,7 @@ impl<'d> SdStorage<'d> {
         Self {
             volume_mgr: VolumeManager::new(card, FixedTime),
             volume: None,
-            read: None,
+            reads: heapless::Vec::new(),
         }
     }
 
@@ -117,17 +125,75 @@ impl<'d> SdStorage<'d> {
         Ok(volume)
     }
 
-    /// Close the sticky read handle (if any); the next read reopens.
-    fn close_read(&mut self) {
-        if let Some(handle) = self.read.take() {
+    /// Close every sticky read handle; the next read reopens. Required before
+    /// any operation that mutates *directory structure* (create_dir), and on
+    /// device errors.
+    fn close_reads(&mut self) {
+        while let Some(handle) = self.reads.pop() {
             let _ = self.volume_mgr.close_file(handle.file);
         }
+    }
+
+    /// Close the sticky read handle of `path` alone, if one is held. A write
+    /// to a file invalidates only *that file's* cached cluster chain and
+    /// length — other files' chains are untouched by the FAT allocation — so
+    /// writes drop just the matching handle and the expensive archive handle
+    /// survives every cache-file append (see [`MAX_STICKY_READS`]).
+    fn close_read_of(&mut self, path: &str) {
+        if let Some(index) = self.reads.iter().position(|h| h.path.as_str() == path) {
+            let handle = self.reads.remove(index);
+            let _ = self.volume_mgr.close_file(handle.file);
+        }
+    }
+
+    fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        // Drop this file's sticky read handle first: the write rewrites its
+        // cluster chain and length, which would leave that handle's cached
+        // chain stale and make later reads return wrong bytes. Handles on
+        // *other* files stay warm — the FAT allocation for this write never
+        // touches their chains — which is what keeps the book archive's
+        // expensive deep-offset handle alive across cache writes.
+        self.close_read_of(path);
+        self.with_root(|root| {
+            let (dir, name) = walk_to_parent(root, path)?;
+            // Re-use the on-disk short name when the file exists (so the
+            // write can't create a duplicate under different 8.3 aliasing);
+            // otherwise create it — which requires an 8.3-clean name, true
+            // of every file the firmware creates.
+            let file = match resolve(&dir, name)? {
+                Some(short) => dir.open_file_in_dir(&short, Mode::ReadWriteTruncate),
+                None => dir.open_file_in_dir(name, Mode::ReadWriteCreateOrTruncate),
+            }
+            .map_err(map_err)?;
+            file.write(bytes).map_err(map_err)?;
+            // Explicit close so a failed directory-entry/FAT flush is an
+            // error, not a silently dropped write.
+            file.close().map_err(map_err)
+        })
+    }
+
+    fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        // Drop only this file's sticky read handle (see `write_file`).
+        self.close_read_of(path);
+        self.with_root(|root| {
+            let (dir, name) = walk_to_parent(root, path)?;
+            // Append to an existing file, or create it 8.3-clean (as with
+            // write_file, only names the firmware itself picks reach here —
+            // the cache uses 8-hex-char stems).
+            let file = match resolve(&dir, name)? {
+                Some(short) => dir.open_file_in_dir(&short, Mode::ReadWriteAppend),
+                None => dir.open_file_in_dir(name, Mode::ReadWriteCreateOrAppend),
+            }
+            .map_err(map_err)?;
+            file.write(bytes).map_err(map_err)?;
+            file.close().map_err(map_err)
+        })
     }
 
     /// Drop all cached handles after a card error, so the next operation
     /// re-acquires from scratch (matching the old per-operation behaviour).
     fn invalidate(&mut self) {
-        self.close_read();
+        self.close_reads();
         if let Some(volume) = self.volume.take() {
             let _ = self.volume_mgr.close_volume(volume);
         }
@@ -145,16 +211,33 @@ impl<'d> SdStorage<'d> {
         // A path too long to cache falls back to a one-shot open (never a real
         // library path).
         let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) else {
-            self.close_read();
             return self.with_root(|root| read_at_in_dir(root, path, offset, buf));
         };
-        // (Re)open only when switching books; otherwise reuse the handle.
-        if self.read.as_ref().is_none_or(|h| h.path != key) {
-            self.close_read();
-            let file = open_read_file(&self.volume_mgr, volume, path)?;
-            self.read = Some(ReadHandle { path: key, file });
+        // Reuse a warm handle, promoting it to most-recent; otherwise evict
+        // the least-recent slot and open fresh.
+        match self.reads.iter().position(|h| h.path == key) {
+            Some(0) => {}
+            Some(index) => {
+                let handle = self.reads.remove(index);
+                // Capacity was just freed by the remove, so this cannot fail.
+                let _ = self.reads.insert(0, handle);
+            }
+            None => {
+                if self.reads.is_full() {
+                    if let Some(oldest) = self.reads.pop() {
+                        let _ = self.volume_mgr.close_file(oldest.file);
+                    }
+                }
+                let file = open_read_file(&self.volume_mgr, volume, path)?;
+                // A slot was freed above (or was already free), so this
+                // cannot fail; the guard keeps it panic-free regardless.
+                let _ = self.reads.insert(0, ReadHandle { path: key, file });
+            }
         }
-        let file = self.read.as_ref().expect("just set").file;
+        let Some(handle) = self.reads.first() else {
+            return Err(StorageError::NotFound);
+        };
+        let file = handle.file;
 
         // Clamp in u64 *before* narrowing: a stale/garbled saved position past
         // the file end — including a >4 GiB value from a torn progress write —
@@ -218,12 +301,10 @@ impl Storage for SdStorage<'_> {
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
-        // Same double-open hazard as `len`: release the sticky handle if it
-        // holds this path (no current caller hits this; kept for the trait's
-        // "any path, any time" contract).
-        if self.read.as_ref().is_some_and(|h| h.path.as_str() == path) {
-            self.close_read();
-        }
+        // Same double-open hazard as `len`: release the sticky handle if one
+        // holds this path (the reader's image loads go through here while a
+        // build may hold the same `.fim` open).
+        self.close_read_of(path);
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
@@ -255,7 +336,12 @@ impl Storage for SdStorage<'_> {
     /// because the volume is persistent (see the struct fields). Opening a
     /// different book transparently swaps the handle.
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let start = embassy_time::Instant::now();
         let result = self.read_at_inner(path, offset, buf);
+        let ms = start.elapsed().as_millis();
+        if ms > 150 {
+            println!("[DBG] perf sd read_at({offset}) {ms}ms {path}");
+        }
         if matches!(result, Err(StorageError::NotAvailable)) {
             self.invalidate();
         }
@@ -263,21 +349,19 @@ impl Storage for SdStorage<'_> {
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        // The sticky read handle may hold this very file open, and
+        // A sticky read handle may hold this very file open, and
         // embedded-sdmmc refuses to open a file twice — a fresh open here would
         // error, which callers' `unwrap_or(0)` fallbacks then turned into a
         // phantom zero-length section (corrupting `SectionedDocument`'s offset
         // table and the page-map's cache-length stamp). Serve the length from
         // the already-open handle instead; nothing appends to a stickily-read
-        // file without closing the handle first (see `write_file`).
-        if let Some(handle) = self.read.as_ref() {
-            if handle.path.as_str() == path {
-                return self
-                    .volume_mgr
-                    .file_length(handle.file)
-                    .map(u64::from)
-                    .map_err(map_err);
-            }
+        // file without closing that handle first (see `write_file`).
+        if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
+            return self
+                .volume_mgr
+                .file_length(handle.file)
+                .map(u64::from)
+                .map_err(map_err);
         }
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
@@ -290,53 +374,30 @@ impl Storage for SdStorage<'_> {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        // Drop the sticky read handle first: this write mutates the directory /
-        // FAT, which would leave an open read handle's cached cluster chain stale
-        // and make later reads return wrong bytes. Reads and writes now
-        // interleave (the reader pages the cache while a background decode
-        // appends to it), so this invariant has to be enforced per write.
-        self.close_read();
-        self.with_root(|root| {
-            let (dir, name) = walk_to_parent(root, path)?;
-            // Re-use the on-disk short name when the file exists (so the
-            // write can't create a duplicate under different 8.3 aliasing);
-            // otherwise create it — which requires an 8.3-clean name, true
-            // of every file the firmware creates.
-            let file = match resolve(&dir, name)? {
-                Some(short) => dir.open_file_in_dir(&short, Mode::ReadWriteTruncate),
-                None => dir.open_file_in_dir(name, Mode::ReadWriteCreateOrTruncate),
-            }
-            .map_err(map_err)?;
-            file.write(bytes).map_err(map_err)?;
-            // Explicit close so a failed directory-entry/FAT flush is an
-            // error, not a silently dropped write.
-            file.close().map_err(map_err)
-        })
+        let __start = embassy_time::Instant::now();
+        let __result = self.write_file_inner(path, bytes);
+        let __ms = __start.elapsed().as_millis();
+        if __ms > 150 {
+            println!("[DBG] perf sd write_file({}) {__ms}ms {path}", bytes.len());
+        }
+        __result
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        // Invalidate the sticky read handle before mutating the filesystem (see
-        // `write_file`).
-        self.close_read();
-        self.with_root(|root| {
-            let (dir, name) = walk_to_parent(root, path)?;
-            // Append to an existing file, or create it 8.3-clean (as with
-            // write_file, only names the firmware itself picks reach here —
-            // the cache uses 8-hex-char stems).
-            let file = match resolve(&dir, name)? {
-                Some(short) => dir.open_file_in_dir(&short, Mode::ReadWriteAppend),
-                None => dir.open_file_in_dir(name, Mode::ReadWriteCreateOrAppend),
-            }
-            .map_err(map_err)?;
-            file.write(bytes).map_err(map_err)?;
-            file.close().map_err(map_err)
-        })
+        let __start = embassy_time::Instant::now();
+        let __result = self.append_file_inner(path, bytes);
+        let __ms = __start.elapsed().as_millis();
+        if __ms > 150 {
+            println!("[DBG] perf sd append_file({}) {__ms}ms {path}", bytes.len());
+        }
+        __result
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        // Invalidate the sticky read handle before mutating the filesystem (see
-        // `write_file`).
-        self.close_read();
+        // Directory mutation: drop every sticky handle — a new directory can
+        // relocate/extend directory clusters in ways an open handle's cached
+        // walk state must not survive.
+        self.close_reads();
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             if resolve(&dir, name)?.is_some() {

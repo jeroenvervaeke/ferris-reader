@@ -7,9 +7,11 @@
 //!   flag, so local headers alone can't be trusted for sizes). Finding it needs
 //!   the file length — hence [`Storage::len`].
 //! - **Directory parsed in a rolling buffer, entries filtered to content
-//!   documents.** A picture-heavy book has hundreds of image/font entries;
-//!   keeping them all would cost tens of KB. We retain only the handful of
-//!   markup and stylesheet entries ([`is_content`]) the reader ever opens.
+//!   documents.** An image-heavy book has thousands of image/font entries;
+//!   keeping them all would exhaust the heap. Only the markup and stylesheet
+//!   entries ([`is_content`]) stay resident; binary entries (images) live in
+//!   a compact hash index built during the same walk, with a directory
+//!   re-scan as the verified fallback ([`Archive::raw_entry`]).
 //! - **Entries streamed, never buffered whole.** [`stream`](Archive::stream)
 //!   feeds decompressed bytes to a sink in [`OUT_CHUNK`] pieces, inflating with
 //!   a bounded window, so a 140 KB chapter costs a fixed ~50 KB of scratch, not
@@ -34,6 +36,42 @@ pub use reader::EntryReader;
 pub struct Archive {
     path: String,
     entries: Vec<Entry>,
+    /// Central-directory location, kept so a *binary* entry can still be found
+    /// by re-scanning the directory when the compact index below misses.
+    eocd: Eocd,
+    /// Compact index of the decodable binary entries (images), built during
+    /// the same directory walk that collects the content entries: a name hash
+    /// plus the location fields — ~16 bytes per image instead of its name, so
+    /// a 600-image book costs ~10 KB, not ~40 KB of `String`s. Looked up by
+    /// hash and *verified against the local file header's name* before use, so
+    /// a hash collision degrades to the slow directory re-scan, never to the
+    /// wrong image. Capped at [`MAX_BINARY_INDEX`]; entries beyond the cap
+    /// fall back to the re-scan too.
+    binary_index: Vec<BinEntry>,
+}
+
+/// One indexed binary entry: FNV-1a hash of its full name, plus the fields
+/// needed to open it.
+struct BinEntry {
+    name_hash: u32,
+    name_len: u16,
+    method: u16,
+    encrypted: bool,
+    comp_size: u64,
+    local_offset: u64,
+}
+
+/// Most binary entries the compact index holds (~32 KB worst case).
+const MAX_BINARY_INDEX: usize = 2048;
+
+/// FNV-1a over an entry name, for the compact binary index.
+fn name_hash(name: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 /// Why reading a ZIP failed. Coarse on purpose — the reader turns any of these
@@ -84,10 +122,12 @@ impl Archive {
     pub fn open(path: &str, storage: &mut dyn Storage) -> Result<Self, ZipError> {
         let size = storage.len(path)?;
         let eocd = find_eocd(path, size, storage)?;
-        let entries = read_directory(path, &eocd, storage)?;
+        let (entries, binary_index) = read_directory(path, &eocd, storage)?;
         Ok(Self {
             path: String::from(path),
             entries,
+            eocd,
+            binary_index,
         })
     }
 
@@ -103,6 +143,13 @@ impl Archive {
     #[must_use]
     pub fn entry_index(&self, name: &str) -> Option<usize> {
         self.entries.iter().position(|e| e.name == name)
+    }
+
+    /// The name of the entry at `index` (the inverse of
+    /// [`entry_index`](Archive::entry_index)).
+    #[must_use]
+    pub fn entry_name(&self, index: usize) -> Option<&str> {
+        self.entries.get(index).map(|e| e.name.as_str())
     }
 
     /// Read a whole (small) entry into memory — for the container manifest and
@@ -194,6 +241,89 @@ impl Archive {
         self.entries.iter().find(|e| e.name == name)
     }
 
+    /// An entry's raw bytes for a *binary* consumer (the image decoder), as a
+    /// byte-window descriptor into the archive file — never buffered here. A
+    /// STOREd entry's window is its data verbatim; a DEFLATEd one's window is
+    /// its compressed stream, which the consumer inflates as it pulls.
+    ///
+    /// Binary entries are *not* in the resident entry list (holding thousands
+    /// of image names would exhaust the device heap — the reason the list is
+    /// filtered), so a miss re-scans the central directory from storage: a
+    /// bounded rolling read, paid once per unique image at cache-build time.
+    pub fn raw_entry(&self, name: &str, storage: &mut dyn Storage) -> Result<RawEntry, ZipError> {
+        let found;
+        let entry = match self.entry(name) {
+            Some(entry) => entry,
+            None => {
+                // Fast path: the compact index (name-verified). Fallback: a
+                // full central-directory re-scan.
+                found = match self.indexed_entry(name, storage)? {
+                    Some(entry) => entry,
+                    None => scan_for(&self.path, &self.eocd, name, storage)?
+                        .ok_or(ZipError::NotFound)?,
+                };
+                &found
+            }
+        };
+        if entry.encrypted {
+            return Err(ZipError::Unsupported);
+        }
+        let make = match entry.method {
+            METHOD_STORE => RawEntry::Stored,
+            METHOD_DEFLATE => RawEntry::Deflated,
+            _ => return Err(ZipError::Unsupported),
+        };
+        let offset = self.entry_data_start(entry, storage)?;
+        Ok(make(EntryWindow {
+            path: self.path.clone(),
+            offset,
+            len: entry.comp_size,
+        }))
+    }
+
+    /// Look `name` up in the compact binary index and — on a hash hit —
+    /// verify the name stored in the entry's local file header matches, so a
+    /// hash collision can never serve the wrong bytes. `Ok(None)` = not
+    /// indexed (or a collision): the caller re-scans the directory.
+    fn indexed_entry(
+        &self,
+        name: &str,
+        storage: &mut dyn Storage,
+    ) -> Result<Option<Entry>, ZipError> {
+        let hash = name_hash(name);
+        let hit = self
+            .binary_index
+            .iter()
+            .find(|e| e.name_hash == hash && usize::from(e.name_len) == name.len());
+        let Some(hit) = hit else {
+            return Ok(None);
+        };
+        // Verify against the local header's name (it follows the fixed 30-byte
+        // header). A short or non-matching read is a collision/corruption:
+        // report "not indexed" and let the scan decide.
+        let mut header = [0u8; LOCAL_HEADER_LEN + MAX_VERIFY_NAME];
+        let want = LOCAL_HEADER_LEN + usize::from(hit.name_len).min(MAX_VERIFY_NAME);
+        let Some(buf) = header.get_mut(..want) else {
+            return Ok(None);
+        };
+        let n = storage.read_at(&self.path, hit.local_offset, buf)?;
+        if n < want || u32_le(&header, 0) != Some(SIG_LOCAL) {
+            return Ok(None);
+        }
+        let stored = header.get(LOCAL_HEADER_LEN..want).unwrap_or(&[]);
+        let expect = name.as_bytes().get(..stored.len()).unwrap_or(&[]);
+        if stored != expect {
+            return Ok(None); // hash collision: fall back to the scan
+        }
+        Ok(Some(Entry {
+            name: String::from(name),
+            method: hit.method,
+            encrypted: hit.encrypted,
+            comp_size: hit.comp_size,
+            local_offset: hit.local_offset,
+        }))
+    }
+
     /// The byte offset where an entry's (compressed) data begins. The local
     /// header repeats the name/extra lengths, which may differ from the central
     /// directory's, so they must be read here rather than assumed.
@@ -209,9 +339,25 @@ impl Archive {
     }
 }
 
-/// One entry we keep: a markup/manifest document or stylesheet, with the fields
-/// needed to locate and decompress it. Image/font entries are filtered out at
-/// parse time.
+/// An entry's raw bytes, per [`Archive::raw_entry`]: a byte window of the
+/// archive file, tagged with whether those bytes still need inflating.
+pub enum RawEntry {
+    /// The exact (uncompressed) byte window of a STOREd entry.
+    Stored(EntryWindow),
+    /// The compressed byte window of a DEFLATEd entry (raw DEFLATE stream).
+    Deflated(EntryWindow),
+}
+
+/// A byte range of the archive file on storage.
+pub struct EntryWindow {
+    pub path: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// One entry we keep: a markup/manifest document, stylesheet, or decodable
+/// image, with the fields needed to locate and decompress it. Fonts and other
+/// binary entries are filtered out at parse time.
 struct Entry {
     name: String,
     method: u16,
@@ -292,14 +438,82 @@ fn find_eocd(path: &str, size: u64, storage: &mut dyn Storage) -> Result<Eocd, Z
     })
 }
 
-/// Walk the central directory in a rolling buffer, keeping only content
-/// entries. Never buffers more than one chunk plus one header at a time.
+/// Walk the central directory in a rolling buffer, keeping the content
+/// entries by name and indexing the decodable binary entries compactly (one
+/// walk serves both). Never buffers more than one chunk plus one header at a
+/// time.
 fn read_directory(
     path: &str,
     eocd: &Eocd,
     storage: &mut dyn Storage,
-) -> Result<Vec<Entry>, ZipError> {
+) -> Result<(Vec<Entry>, Vec<BinEntry>), ZipError> {
     let mut entries = Vec::new();
+    let mut index = Vec::new();
+    let mut failure = None;
+    scan_directory(path, eocd, storage, &mut |name, entry| {
+        if is_content(name) {
+            if reserve(&mut entries, 1).is_err() {
+                failure = Some(ZipError::OutOfMemory);
+                return false;
+            }
+            entries.push(Entry {
+                name: String::from(name),
+                ..entry
+            });
+        } else if is_decodable_image(name) && index.len() < MAX_BINARY_INDEX {
+            // Index growth is best-effort: past the cap (or on OOM) lookups
+            // fall back to the directory re-scan.
+            if index.try_reserve(1).is_ok() {
+                index.push(BinEntry {
+                    name_hash: name_hash(name),
+                    name_len: name.len().min(usize::from(u16::MAX)) as u16,
+                    method: entry.method,
+                    encrypted: entry.encrypted,
+                    comp_size: entry.comp_size,
+                    local_offset: entry.local_offset,
+                });
+            }
+        }
+        true
+    })?;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok((entries, index)),
+    }
+}
+
+/// Find one entry by exact name with a fresh directory scan — the on-demand
+/// lookup for binary entries the resident list deliberately omits.
+fn scan_for(
+    path: &str,
+    eocd: &Eocd,
+    wanted: &str,
+    storage: &mut dyn Storage,
+) -> Result<Option<Entry>, ZipError> {
+    let mut hit = None;
+    scan_directory(path, eocd, storage, &mut |name, entry| {
+        if name == wanted {
+            hit = Some(Entry {
+                name: String::from(name),
+                ..entry
+            });
+            return false; // stop the walk
+        }
+        true
+    })?;
+    Ok(hit)
+}
+
+/// Stream every central-directory record to `visit` (name + located entry, the
+/// name only valid for the call) in a rolling buffer — one chunk plus one
+/// header resident at a time. `visit` returns `false` to stop early. Records
+/// with zip64 sentinels or a non-UTF-8 name are skipped, not surfaced.
+fn scan_directory(
+    path: &str,
+    eocd: &Eocd,
+    storage: &mut dyn Storage,
+    visit: &mut dyn FnMut(&str, Entry) -> bool,
+) -> Result<(), ZipError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut dir_read = 0u64; // bytes of the directory pulled from storage
     let mut chunk = alloc_bytes(IN_CHUNK)?;
@@ -343,24 +557,28 @@ fn read_directory(
         }
         let name_bytes = buf.get(CDIR_HEADER_LEN..CDIR_HEADER_LEN + name_len);
         if let Some(name) = name_bytes.and_then(|b| core::str::from_utf8(b).ok()) {
-            if is_content(name)
-                && comp_size != ZIP64_SENTINEL
+            if comp_size != ZIP64_SENTINEL
                 && uncomp_size != ZIP64_SENTINEL
                 && local_offset != ZIP64_SENTINEL
             {
-                reserve(&mut entries, 1)?;
-                entries.push(Entry {
-                    name: String::from(name),
-                    method,
-                    encrypted: flags & FLAG_ENCRYPTED != 0,
-                    comp_size: comp_size as u64,
-                    local_offset: local_offset as u64,
-                });
+                let keep_going = visit(
+                    name,
+                    Entry {
+                        name: String::new(),
+                        method,
+                        encrypted: flags & FLAG_ENCRYPTED != 0,
+                        comp_size: comp_size as u64,
+                        local_offset: local_offset as u64,
+                    },
+                );
+                if !keep_going {
+                    return Ok(());
+                }
             }
         }
         buf.drain(..total);
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// Grow `buf` to at least `need` bytes by pulling more of the central directory
@@ -393,13 +611,28 @@ fn fill(
     Ok(())
 }
 
-/// Entries the reader might open: the markup and manifest documents, plus the
-/// stylesheets the decoder reads for class/inline emphasis. Everything else
-/// (images, fonts, JS) is skipped so the kept set stays tiny.
+/// Entries kept *resident*: the markup and manifest documents plus the
+/// stylesheets the decoder reads for class/inline emphasis. Images are
+/// deliberately not kept — an image-heavy manifest has thousands of them, and
+/// their names alone would exhaust the device heap; [`Archive::raw_entry`]
+/// finds them by re-scanning the directory on demand instead. Fonts, JS and
+/// the rest are simply never looked up.
 fn is_content(name: &str) -> bool {
     const EXTS: &[&str] = &[".xhtml", ".html", ".htm", ".opf", ".xml", ".ncx", ".css"];
     EXTS.iter().any(|ext| ends_with_ci(name, ext))
 }
+
+/// Whether a name looks like an image the decode pipeline handles — what the
+/// compact binary index covers.
+fn is_decodable_image(name: &str) -> bool {
+    const EXTS: &[&str] = &[".jpg", ".jpeg", ".png"];
+    EXTS.iter().any(|ext| ends_with_ci(name, ext))
+}
+
+/// Longest name prefix verified against the local header on an index hit.
+/// Real entry names are shorter; a longer one only weakens the check to its
+/// first bytes (the length is compared exactly regardless).
+const MAX_VERIFY_NAME: usize = 96;
 
 fn ends_with_ci(name: &str, suffix: &str) -> bool {
     // `.get` (not a raw slice) so a UTF-8 entry name whose `len - suffix.len()`
@@ -523,7 +756,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn keeps_markup_and_css_but_filters_images_and_fonts() {
+    fn keeps_markup_and_css_resident_and_finds_images_by_directory_scan() {
         let mut storage = MemStorage::default();
         storage.seed(
             "/book.epub",
@@ -540,8 +773,65 @@ pub(crate) mod tests {
             archive.has("OPS/style.css"),
             "stylesheets are kept for emphasis"
         );
-        assert!(!archive.has("images/cover.jpg"), "images are not kept");
-        assert!(!archive.has("fonts/serif.otf"), "fonts are not kept");
+        // Images are not resident (thousands of them would exhaust the device
+        // heap) but resolve on demand through the directory re-scan.
+        assert!(
+            !archive.has("images/cover.jpg"),
+            "images stay out of the resident list"
+        );
+        assert!(
+            archive.raw_entry("images/cover.jpg", &mut storage).is_ok(),
+            "the on-demand scan still finds them"
+        );
+        assert!(
+            archive.raw_entry("fonts/serif.otf", &mut storage).is_ok(),
+            "the scan is name-based, not extension-filtered"
+        );
+        assert_eq!(
+            archive.raw_entry("images/missing.jpg", &mut storage).err(),
+            Some(ZipError::NotFound)
+        );
+    }
+
+    #[test]
+    fn raw_entry_windows_stored_and_deflated_entries_without_buffering() {
+        // `build_zip` stores even entries and deflates odd ones.
+        let payload = b"\xFF\xD8fake jpeg payload".repeat(50);
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_zip(&[("a.jpg", payload.as_slice()), ("b.png", payload.as_slice())]),
+        );
+        let archive = Archive::open("/book.epub", &mut storage).expect("open");
+        match archive.raw_entry("a.jpg", &mut storage).expect("stored") {
+            RawEntry::Stored(w) => {
+                assert_eq!(w.len as usize, payload.len(), "STORE keeps the exact size");
+                let mut window = std::vec![0u8; w.len as usize];
+                storage
+                    .read_at(&w.path, w.offset, &mut window)
+                    .expect("window");
+                assert_eq!(window, payload, "offset addresses the entry bytes");
+            }
+            RawEntry::Deflated(_) => panic!("a STOREd entry must not read as deflated"),
+        }
+        match archive.raw_entry("b.png", &mut storage).expect("deflated") {
+            RawEntry::Deflated(w) => {
+                // The window is the *compressed* stream; inflating it yields
+                // the payload (the image reader does this incrementally).
+                let mut compressed = std::vec![0u8; w.len as usize];
+                storage
+                    .read_at(&w.path, w.offset, &mut compressed)
+                    .expect("window");
+                let inflated = miniz_oxide::inflate::decompress_to_vec(&compressed)
+                    .expect("valid deflate stream");
+                assert_eq!(inflated, payload);
+            }
+            RawEntry::Stored(_) => panic!("a DEFLATEd entry must read as deflated"),
+        }
+        assert_eq!(
+            archive.raw_entry("missing.png", &mut storage).err(),
+            Some(ZipError::NotFound)
+        );
     }
 
     #[test]

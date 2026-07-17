@@ -54,6 +54,12 @@ pub struct EmulatedPanel {
     gray_reverts: u32,
     busy_ms: u32,
     sleeps: u32,
+    /// When false, only the most recent frame is retained instead of the full
+    /// presentation history. The history is host-side observability (flow
+    /// tests assert on it) that the device has no equivalent of; the
+    /// memory-budget test disables it so recorded frames don't drown the
+    /// measurement.
+    record_history: bool,
 }
 
 impl EmulatedPanel {
@@ -66,7 +72,18 @@ impl EmulatedPanel {
             gray_reverts: 0,
             busy_ms: 0,
             sleeps: 0,
+            record_history: true,
         }
+    }
+
+    /// Keep only the latest presented frame from now on (see
+    /// `record_history`). Pixel/`gray_frame` accessors keep working; only the
+    /// multi-frame history assertions lose their past.
+    pub fn retain_latest_frame_only(&mut self) {
+        self.record_history = false;
+        let latest = self.frames.pop();
+        self.frames.clear();
+        self.frames.extend(latest);
     }
 
     pub fn frames(&self) -> &[RecordedFrame] {
@@ -115,6 +132,12 @@ impl SleepingEmulatedPanel {
     pub fn recorder(&self) -> &EmulatedPanel {
         &self.panel
     }
+
+    /// Mutable access for recorder configuration (not for recording — a
+    /// sleeping panel presents nothing).
+    pub fn recorder_mut(&mut self) -> &mut EmulatedPanel {
+        &mut self.panel
+    }
 }
 
 impl EinkPanel for EmulatedPanel {
@@ -150,6 +173,9 @@ impl EinkPanel for EmulatedPanel {
         self.gray.pending_lsb = None;
         self.gray.pending_msb = None;
         self.busy_ms += self.profile.timings.for_mode(mode);
+        if !self.record_history {
+            self.frames.clear();
+        }
         self.frames.push(RecordedFrame {
             bits: frame.bits().to_vec(),
             mode,

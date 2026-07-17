@@ -77,9 +77,32 @@ pub struct BlockEmitter {
     carry: String,
     /// The block currently being accumulated.
     cur: CurBlock,
+    /// Images seen in the markup, in document order: the byte offset in the
+    /// output record buffer where each belongs, plus its raw `src` href. The
+    /// emitter can't decode pixels (it is pure — no storage), so the cache
+    /// builder drains these each step, decodes them, and splices the image
+    /// records in at the recorded offsets. At most
+    /// [`MAX_IMAGES_PER_PUSH`] are collected per push — a figure-dense chunk
+    /// parks the rest in the carry ([`backlog`](Self::backlog)) so the
+    /// builder's per-step image bookkeeping stays bounded.
+    images: Vec<PendingImage>,
+    /// Set when a push stopped early at the image cap: the carry holds
+    /// *complete, consumable* markup (not an incomplete token), so the driver
+    /// must [`resume`](Self::resume) before feeding more input.
+    capped: bool,
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: Option<alloc::collections::TryReserveError>,
+}
+
+/// One `<img>`/`<image>` the emitter passed over: where its record belongs in
+/// the output buffer, and the (still-relative) href naming its pixels.
+pub struct PendingImage {
+    /// Byte offset into the caller's record buffer at the tag's position.
+    pub at: usize,
+    /// The tag's `src` / `xlink:href`, exactly as written (resolved later
+    /// against the section's directory).
+    pub href: String,
 }
 
 impl BlockEmitter {
@@ -101,13 +124,48 @@ impl BlockEmitter {
             style_buf: String::new(),
             carry: String::new(),
             cur: CurBlock::new(BlockKind::Paragraph),
+            images: Vec::new(),
+            capped: false,
             error: None,
         }
+    }
+
+    /// Whether the last push stopped at the per-push image cap with
+    /// unconsumed markup parked in the carry. The driver must call
+    /// [`resume`](Self::resume) (after draining [`take_images`]) instead of
+    /// pushing new input, or the carry would grow past its bound.
+    ///
+    /// [`take_images`]: Self::take_images
+    #[must_use]
+    pub fn backlog(&self) -> bool {
+        self.capped
+    }
+
+    /// Continue consuming the parked carry (no new input), collecting up to
+    /// the image cap again.
+    pub fn resume(&mut self, out: &mut Vec<u8>) {
+        self.push("", out);
+    }
+
+    /// Drain the images seen since the last call, in document order. Offsets
+    /// are valid for the same output buffer the caller has been passing to
+    /// [`push`](Self::push)/[`finish`](Self::finish), *until* it is next
+    /// truncated or appended to — the cache builder drains and splices before
+    /// each flush.
+    pub fn take_images(&mut self) -> Vec<PendingImage> {
+        core::mem::take(&mut self.images)
     }
 
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
+        self.capped = false;
+        // Fallible growth: under decode-time heap pressure an OOM here must
+        // surface as a decode error, never an allocator panic.
+        if let Err(e) = self.carry.try_reserve(chunk.len()) {
+            self.error = Some(e);
+            return;
+        }
         self.carry.push_str(chunk);
         let buf = core::mem::take(&mut self.carry);
         let consumed = self.run(&buf, out, false);
@@ -115,8 +173,10 @@ impl BlockEmitter {
         // `consumed` is a byte offset `run` advanced to on char boundaries.
         self.carry = buf.get(consumed..).unwrap_or("").into();
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
-        // the carry without bound: past the cap, emit it as literal text.
-        if self.carry.len() > MAX_CARRY {
+        // the carry without bound: past the cap, emit it as literal text. A
+        // carry parked by the image cap is real markup, not a stuck token —
+        // never dump it.
+        if !self.capped && self.carry.len() > MAX_CARRY {
             let stuck = core::mem::take(&mut self.carry);
             if self.skip.is_empty() {
                 self.push_text(&stuck, out);
@@ -166,6 +226,18 @@ impl BlockEmitter {
             let span = if rest.as_bytes().first() == Some(&b'<') {
                 match tag_span(rest, is_final) {
                     Some((len, tag)) => {
+                        // Cap the images collected per push: a figure-dense
+                        // chunk stops here (mid-stream only — the final flush
+                        // consumes everything), leaving the rest of the markup
+                        // parked in the carry for `resume`.
+                        if !is_final
+                            && self.images.len() >= MAX_IMAGES_PER_PUSH
+                            && is_image_tag(&tag)
+                            && self.skip.is_empty()
+                        {
+                            self.capped = true;
+                            break;
+                        }
                         self.apply_tag(tag, out);
                         len
                     }
@@ -271,6 +343,9 @@ impl BlockEmitter {
             // emphasised ones) keeps nesting like `<i><span>…</span>…</i>`
             // balanced.
             Structure::NotStructural => {
+                if !closing {
+                    self.note_image(name, attrs, out);
+                }
                 if inline::is_void(name) {
                     return;
                 }
@@ -290,6 +365,32 @@ impl BlockEmitter {
         for ch in text.chars() {
             self.push_char(ch, out);
         }
+    }
+
+    /// If this open tag is an image (`<img src=…>`, or SVG `<image
+    /// xlink:href=…>`), end the current block and remember the image's place in
+    /// the record stream for the builder to splice a record into. The image
+    /// acts as a block boundary — prose never wraps around it.
+    fn note_image(&mut self, name: &str, attrs: &str, out: &mut Vec<u8>) {
+        let href = if name.eq_ignore_ascii_case("img") {
+            super::attr(attrs, "src")
+        } else if name.eq_ignore_ascii_case("image") {
+            super::attr(attrs, "xlink:href").or_else(|| super::attr(attrs, "href"))
+        } else {
+            None
+        };
+        let Some(href) = href else {
+            return;
+        };
+        if href.is_empty() || self.images.try_reserve(1).is_err() {
+            return; // dropping the image is the graceful failure
+        }
+        let href: String = href.into();
+        self.flush_block(out);
+        self.images.push(PendingImage {
+            at: out.len(),
+            href,
+        });
     }
 
     /// Accumulate `<style>` text for CSS parsing, bounded: past [`MAX_STYLE_TEXT`]
@@ -487,8 +588,38 @@ impl Default for BlockEmitter {
 
 /// Longest input tail buffered while waiting for a token to close. A real tag or
 /// entity is far shorter; the cap only bounds memory against malformed input
-/// with a never-closing `<` or `&`.
+/// with a never-closing `<` or `&`. (An image-capped carry is different — it
+/// holds a full input chunk by design — so the overflow dump below skips it.)
 const MAX_CARRY: usize = 8192;
+
+/// Most images collected per [`BlockEmitter::push`]. Each *new* pending image
+/// costs the cache builder real storage work (a cache-dir probe is ~150 ms on
+/// the device), so bounding the intake bounds the background step — the rest
+/// of the chunk waits in the carry. One per push keeps the worst step around
+/// half a second even in figure-dense sections.
+const MAX_IMAGES_PER_PUSH: usize = 1;
+
+/// Whether a lexed tag is an image reference the emitter would collect.
+fn is_image_tag(tag: &RawTag<'_>) -> bool {
+    let RawTag::Element {
+        name,
+        attrs,
+        closing: false,
+        ..
+    } = tag
+    else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("img") {
+        super::attr(attrs, "src").is_some_and(|href| !href.is_empty())
+    } else if name.eq_ignore_ascii_case("image") {
+        super::attr(attrs, "xlink:href")
+            .or_else(|| super::attr(attrs, "href"))
+            .is_some_and(|href| !href.is_empty())
+    } else {
+        false
+    }
+}
 
 /// Bytes in the widest UTF-8 char, the headroom [`BlockEmitter::append`] keeps
 /// past the block cap so one more push never reallocates.
@@ -952,13 +1083,91 @@ mod tests {
     #[test]
     fn a_void_img_between_styled_text_does_not_unbalance_emphasis() {
         use crate::doc::InlineStyle;
-        // `<img>` opens no span, so the italic that surrounds it stays intact.
+        // `<img>` opens no span — and now also ends the current block (the
+        // image is a block of its own) — so the surrounding italic must hold
+        // across it: both halves stay italic, in separate blocks.
         assert_eq!(
             styled_css(
                 ".i { font-style: italic }",
                 "<p><span class=\"i\">before<img src=\"x.png\">after</span></p>"
             ),
-            std::vec![std::vec![run("beforeafter", InlineStyle::ITALIC)]]
+            std::vec![
+                std::vec![run("before", InlineStyle::ITALIC)],
+                std::vec![run("after", InlineStyle::ITALIC)],
+            ]
+        );
+    }
+
+    #[test]
+    fn img_and_svg_image_tags_are_collected_with_their_position() {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push("<p>before</p><img src=\"pics/a.jpg\"/>", &mut out);
+        emitter.push(
+            "<svg><image xlink:href=\"b.png\" width=\"5\"/></svg><p>after</p>",
+            &mut out,
+        );
+        emitter.finish(&mut out);
+        let images = emitter.take_images();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].href, "pics/a.jpg");
+        assert_eq!(images[1].href, "b.png");
+        // Both offsets fall between the records around them: after "before",
+        // before "after" — and in order.
+        assert!(images[0].at <= images[1].at);
+        assert!(images[1].at < out.len());
+        // Draining twice yields nothing new.
+        assert!(emitter.take_images().is_empty());
+    }
+
+    #[test]
+    fn a_figure_dense_chunk_caps_images_per_push_and_resumes_from_the_carry() {
+        // Five images in one chunk: the push collects at most the cap, parks
+        // the rest, and `resume` picks them up — with no text lost or
+        // reordered across the seam.
+        let html = "<p>a</p><img src=\"1.png\"/><img src=\"2.png\"/>\
+                    <img src=\"3.png\"/><img src=\"4.png\"/><img src=\"5.png\"/><p>z</p>";
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(html, &mut out);
+        let first = emitter.take_images();
+        assert_eq!(first.len(), MAX_IMAGES_PER_PUSH, "capped per push");
+        assert!(emitter.backlog(), "the rest is parked in the carry");
+
+        let mut hrefs: Vec<String> = first.into_iter().map(|i| i.href).collect();
+        let mut guard = 0;
+        while emitter.backlog() {
+            emitter.resume(&mut out);
+            hrefs.extend(emitter.take_images().into_iter().map(|i| i.href));
+            guard += 1;
+            assert!(guard < 10, "resume must make progress");
+        }
+        emitter.finish(&mut out);
+        hrefs.extend(emitter.take_images().into_iter().map(|i| i.href));
+        assert_eq!(
+            hrefs,
+            std::vec!["1.png", "2.png", "3.png", "4.png", "5.png"],
+            "all images collected, in document order"
+        );
+        assert_eq!(
+            decode(&out),
+            std::vec![blk("p", "a"), blk("p", "z")],
+            "text around the capped run is intact"
+        );
+    }
+
+    #[test]
+    fn an_img_without_src_or_inside_head_is_ignored() {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(
+            "<head><img src=\"chrome.png\"></head><p>x<img></p>",
+            &mut out,
+        );
+        emitter.finish(&mut out);
+        assert!(
+            emitter.take_images().is_empty(),
+            "no src, or inside a skipped element: not collected"
         );
     }
 

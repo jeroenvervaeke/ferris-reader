@@ -92,8 +92,15 @@ pub enum Widget<'a> {
     /// [`Widget::Highlight`] it decorates a rect rather than claiming flow
     /// height.
     Band { color: Ink },
-    /// A 1-bit image, scaled down to fit the content width if it is wider.
-    Image { id: u32, w: u32, h: u32 },
+    /// A 4-level gray image, scaled down to fit the content width if it is
+    /// wider. `data` borrows the preloaded pixels for the visible page; absent,
+    /// the painter draws a placeholder box of the same laid-out size.
+    Image {
+        id: u32,
+        w: u32,
+        h: u32,
+        data: Option<&'a crate::render::GrayImage>,
+    },
     /// Empty vertical space.
     Spacer { height: u32 },
     /// The selection bar: a rounded fill of its rect, grown (positive) or shrunk
@@ -230,7 +237,7 @@ impl<'a> Widget<'a> {
                 h: rect.h,
                 color: *color,
             }),
-            Widget::Image { id, w, h } => {
+            Widget::Image { id, w, h, data } => {
                 let draw_w = (*w).min(rect.w);
                 out.push(Element::Image {
                     x: rect.x,
@@ -238,6 +245,7 @@ impl<'a> Widget<'a> {
                     w: draw_w,
                     h: scaled_image_height(*w, *h, rect.w),
                     id: *id,
+                    data: *data,
                 });
             }
             Widget::Spacer { .. } => {}
@@ -588,6 +596,7 @@ mod tests {
             id: 1,
             w: 200,
             h: 100,
+            data: None,
         };
         assert_eq!(w.measure(100), 50);
         let mut out = Vec::new();

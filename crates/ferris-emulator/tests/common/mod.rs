@@ -6,13 +6,89 @@
 /// `ferris-core`'s unit tests and by the real book in interactive use; STORE
 /// keeps this fixture dependency-free while still exercising the whole
 /// open → decode → cache → page flow.
+#[allow(dead_code)] // each test binary compiles its own copy of this module
 pub fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
-    epub_bytes_titled("", "", sections)
+    epub_bytes_full("", "", sections, &[])
+}
+
+/// Like [`epub_bytes`], with extra binary image entries stored under `OPS/`
+/// (referenced from section bodies as e.g. `<img src="tones.png"/>`).
+#[allow(dead_code)] // each test binary compiles its own copy of this module
+pub fn epub_bytes_with_images(sections: &[(&str, &str)], images: &[(&str, &[u8])]) -> Vec<u8> {
+    epub_bytes_full("", "", sections, images)
+}
+
+/// An 8-bit grayscale PNG of `w`×`h` with four equal horizontal bands — black,
+/// dark gray (85), light gray (170), white — the luminances that dither to the
+/// four `Ink` levels exactly, so on-glass assertions are deterministic.
+#[allow(dead_code)]
+pub fn four_tone_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rows = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        let tone = match y * 4 / h {
+            0 => 0u8,
+            1 => 85,
+            2 => 170,
+            _ => 255,
+        };
+        rows.extend(std::iter::repeat_n(tone, w as usize));
+    }
+    encode_gray_png(w, h, &rows)
+}
+
+/// An 8-bit grayscale PNG holding only pure black/white checker pixels — a
+/// picture that must *not* engage the grayscale pass.
+#[allow(dead_code)]
+pub fn bw_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rows = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rows.push(if (x / 8 + y / 8) % 2 == 0 { 0 } else { 255 });
+        }
+    }
+    encode_gray_png(w, h, &rows)
+}
+
+/// An 8-bit grayscale PNG of incompressible noise — big enough that its pixel
+/// decode spans many background slices (a stand-in for a real multi-MB chart).
+#[allow(dead_code)]
+pub fn noise_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rows = Vec::with_capacity((w * h) as usize);
+    let mut lcg = 0x1234_5678u32;
+    for _ in 0..w * h {
+        lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        rows.push((lcg >> 24) as u8);
+    }
+    encode_gray_png(w, h, &rows)
+}
+
+#[allow(dead_code)]
+fn encode_gray_png(w: u32, h: u32, rows: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(rows).expect("png rows");
+    }
+    out
 }
 
 /// Like [`epub_bytes`], with an OPF `<metadata>` block declaring the Dublin
 /// Core title/author (both empty = no metadata block).
+#[allow(dead_code)]
 pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -> Vec<u8> {
+    epub_bytes_full(title, author, sections, &[])
+}
+
+/// The shared builder behind every fixture variant.
+fn epub_bytes_full(
+    title: &str,
+    author: &str,
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
     const LOCAL: u32 = 0x0403_4b50;
     const CDIR: u32 = 0x0201_4b50;
     const EOCD: u32 = 0x0605_4b50;
@@ -38,6 +114,9 @@ pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -
           <rootfile full-path=\"OPS/content.opf\"/></rootfiles></container>"
             .to_vec(),
     ));
+    for (name, bytes) in images {
+        entries.push((format!("OPS/{name}"), bytes.to_vec()));
+    }
     for (i, (_title, body)) in sections.iter().enumerate() {
         let (id, href) = (format!("s{i}"), format!("s{i}.xhtml"));
         manifest.push_str(&format!(

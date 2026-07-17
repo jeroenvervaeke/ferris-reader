@@ -102,6 +102,18 @@ pub fn write_rule(out: &mut Vec<u8>) -> Result<(), TryReserveError> {
     Ok(())
 }
 
+/// Append an image record: the cache id of its pixel file and its stored
+/// dimensions (what the paginator lays out against).
+pub fn write_image(out: &mut Vec<u8>, image: ImageRef) -> Result<(), TryReserveError> {
+    out.try_reserve(2 + 8)?;
+    out.push(KIND_IMAGE);
+    out.push(0);
+    out.extend_from_slice(&image.id.to_le_bytes());
+    out.extend_from_slice(&image.width.to_le_bytes());
+    out.extend_from_slice(&image.height.to_le_bytes());
+    Ok(())
+}
+
 impl Document for StructuredDocument {
     fn block_at<'b>(
         &mut self,
@@ -260,8 +272,8 @@ impl Document for SectionedDocument {
 const KIND_PARAGRAPH: u8 = 0;
 const KIND_HEADING: u8 = 1;
 const KIND_RULE: u8 = 2;
-/// Reserved: the decoder reads it so a future build can emit pre-rendered
-/// images, but the XHTML pass does not produce it yet.
+/// A pre-rendered image: `u32` pixel-file id plus stored width/height (see
+/// [`write_image`]; the pixels live in the cache's `.fim` files).
 const KIND_IMAGE: u8 = 3;
 
 /// `flags` bit 0: this record does not end its paragraph — the next record
@@ -517,6 +529,52 @@ mod tests {
             "the split piece does not end the paragraph"
         );
         assert!(got[1].ends_paragraph, "the final piece ends it");
+    }
+
+    #[test]
+    fn image_record_roundtrips_id_and_dimensions() {
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "before", &[], false).unwrap();
+        write_image(
+            &mut out,
+            ImageRef {
+                id: 0xA1B2_C3D4,
+                width: 320,
+                height: 200,
+            },
+        )
+        .unwrap();
+        write_paragraph(&mut out, "after", &[], false).unwrap();
+
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", &out);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut buf = std::vec![0u8; 8192];
+        let first = doc.block_at(0, &mut storage, &mut buf).unwrap().unwrap();
+        let mut buf2 = std::vec![0u8; 8192];
+        let second = doc
+            .block_at(first.next, &mut storage, &mut buf2)
+            .unwrap()
+            .unwrap();
+        match second.block {
+            Block::Image(image) => {
+                assert_eq!(image.id, 0xA1B2_C3D4);
+                assert_eq!((image.width, image.height), (320, 200));
+            }
+            _ => panic!("expected an image block"),
+        }
+        assert!(second.ends_paragraph);
+        // And the stream continues past it.
+        let mut buf3 = std::vec![0u8; 8192];
+        let third = doc
+            .block_at(second.next, &mut storage, &mut buf3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            third.block.text().map(|t| t.runs[0].text),
+            Some("after"),
+            "decoding resumes after the image record"
+        );
     }
 
     #[test]

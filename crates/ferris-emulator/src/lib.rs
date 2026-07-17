@@ -518,6 +518,16 @@ impl Emulator {
     }
 
     /// How many grayscale refreshes the panel has fired.
+    /// Stop accumulating presented-frame history (keep only the latest).
+    /// For memory-measuring tests — the history is host-side observability
+    /// with no device equivalent.
+    pub fn retain_latest_frame_only(&mut self) {
+        match self.panel.as_mut().expect("panel slot occupied") {
+            PanelSlot::Awake(panel) => panel.retain_latest_frame_only(),
+            PanelSlot::Asleep(panel) => panel.recorder_mut().retain_latest_frame_only(),
+        }
+    }
+
     pub fn gray_refreshes(&self) -> u32 {
         self.recorder().gray_refreshes()
     }

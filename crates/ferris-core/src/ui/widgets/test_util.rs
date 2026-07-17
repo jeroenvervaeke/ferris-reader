@@ -60,7 +60,16 @@ pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
                 radius,
                 corners,
             },
-            Element::Image { x, y, w, h, id } => Element::Image { x, y, w, h, id },
+            // `data` borrows the widget; the UI screens under test never carry
+            // image pixels, so dropping it keeps the clone 'static.
+            Element::Image { x, y, w, h, id, .. } => Element::Image {
+                x,
+                y,
+                w,
+                h,
+                id,
+                data: None,
+            },
         })
         .collect()
 }

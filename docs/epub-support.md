@@ -8,7 +8,7 @@ engine, and the `ferris-core::book` module). That makes the structural plumbing
 (container → package → spine → XHTML) work well and keeps the little structure
 the reader renders — block kinds plus bold *and* italic emphasis (whether from a
 semantic tag or a CSS `font-weight`/`font-style` rule) — while leaving the rest of
-presentation (the remaining CSS, images, fonts, layout) out of scope for now. Body
+presentation (the remaining CSS, fonts, layout) out of scope for now. Body
 text renders in a serif reading face at a user-selectable size.
 
 EPUB layers, for reference: an EPUB is a ZIP **OCF container** holding a **package
@@ -35,7 +35,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Manifest `<item>` (id → href) | ✅ | Only content documents are kept; images/fonts/CSS entries are filtered out. |
+| Manifest `<item>` (id → href) | ✅ | Content documents, stylesheets and decodable images (JPEG/PNG) are kept; fonts and other binaries are filtered out. |
 | Spine `<itemref>` reading order | ✅ | Drives the order text is concatenated in. |
 | `spine` `linear="no"` | ◐ | Ignored — non-linear items are still included in the flow. |
 | `<metadata>` (title, author) | ◐ | The first `dc:title` and `dc:creator` are extracted (entities decoded, whitespace collapsed) and shown in the reader's title strip and the Recent Books rows, persisted next to the book cache as a `.met` sidecar. |
@@ -87,8 +87,8 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Images — cover (`<img epub:type="cover">`) | ❌ | The cover is dropped; the reader shows the first text page instead. |
-| Images — inline figures (raster `PNG`/`JPEG`/`GIF`/`WebP`, `SVG`) | ❌ | All `<img>` are dropped, including their `alt` text. In a figure-heavy book this loses real content. |
+| Images — cover | ✅ | The cover page renders as a full-width 4-level grayscale image (see inline figures below for formats). |
+| Images — inline figures (`JPEG`, `PNG`) | ✅ | `<img src>` and SVG-wrapper `<image xlink:href>` decode at cache-build time — baseline/extended-sequential JPEG (luma only, sampling 1–2) and non-interlaced PNG (all color types, depths 1–16) — scaled to the content width, ordered-dithered to the panel's 4 gray levels, and stored as packed 2-bit pixel files (`.fim`) next to the block cache. Laid out scaled-to-width between paragraphs. Progressive JPEG, `GIF`, `WebP` and real `SVG` vector art are skipped (the prose flows on without the figure); `alt` text is not rendered. |
 | MathML | ❌ | Stripped to (mangled) text; equations are lost. |
 | Audio / video | ❌ | |
 | Media Overlays (SMIL read-along narration) | ❌ | |
@@ -117,15 +117,15 @@ emphasis, from semantic tags or CSS `font-weight`/`font-style` rules (see the
 styling table), typographically correct punctuation (em dashes, curly quotes,
 ellipsis) and Greek, at a user-selectable reading size. It does **not** do the
 rest of presentation or rich media: no CSS beyond those emphasis properties, no
-custom fonts, no images (cover or inline), no tables (beyond flattening), no
-MathML, no SVG, no navigation/TOC, no fixed layout, no audio/scripting, and no
-DRM. For a prose novel that is close to complete; for an illustrated, tabular,
-or mathematical title (or a fixed-layout one) a lot of content is currently
-missing.
+custom fonts, no tables (beyond flattening), no MathML, no vector SVG, no
+navigation/TOC, no fixed layout, no audio/scripting, and no DRM. Covers and
+raster figures (JPEG/PNG) render in 4-level grayscale, so a prose novel is
+close to complete and an illustrated title keeps its pictures; tabular and
+mathematical titles (and fixed-layout ones) still lose content.
 
-Likely next steps, roughly in value order: cover image, then inline images
-(needs a `no_std` JPEG/PNG decoder + 1-bit dithering + an image-aware cache); a
-navigable table of contents from the nav/NCX document; and table column layout.
+Likely next steps, roughly in value order: a navigable table of contents from
+the nav/NCX document; table column layout; and progressive-JPEG/GIF decode for
+the rarer image formats.
 
 ### Sources
 
