@@ -46,8 +46,11 @@ use crate::typography::Font;
 /// was re-decoded by different code under the same `CACHE_FORMAT` — the
 /// disable-cache decoder-iteration workflow — and then mis-resume. v2 maps
 /// predate the reading-face supplement fonts: General Punctuation and Greek
-/// measured 0 at wrap time, so any book carrying them paginated differently.)
-const PAGEMAP_FORMAT: u8 = 3;
+/// measured 0 at wrap time, so any book carrying them paginated differently.
+/// v3 maps store flat global byte offsets; v4 positions are section-encoded
+/// (see [`crate::doc::structured::SECTION_POS_TAG`]), so a v3 map's starts
+/// address nothing under the current documents and it must rebuild.)
+const PAGEMAP_FORMAT: u8 = 4;
 
 /// Fixed header size: two format bytes, the font-size index, a reserved byte, the
 /// two `u16` geometry fields, the `u32` entry count, and the `u64` decoded length
@@ -299,7 +302,7 @@ fn map_path(cache_dir: &str) -> String {
 /// rewritten by a different decoder revision almost surely changes it. A few
 /// `len` calls per open, negligible next to the page layout itself.
 fn cache_len(cache_dir: &str, marker: &str, storage: &mut dyn Storage) -> u64 {
-    let complete = super::cached_section_count(marker, storage);
+    let complete = super::read_cache_state(marker, storage).complete;
     (0..complete)
         .map(|section| {
             let path = super::section_file(cache_dir, section);

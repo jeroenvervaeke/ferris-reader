@@ -20,7 +20,7 @@ use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, R
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, Prepared};
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
-use crate::doc::structured::SectionedDocument;
+use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
 use crate::doc::{Document, InlineStyle, Position};
 use crate::layout::{LineFrag, MainAlign, Segment, Widget};
@@ -160,13 +160,18 @@ impl ReaderActivity {
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
         let body_font = Font::Reading(font_size);
         let (content_width, page_height) = geometry(model, body_font);
+        // The saved place is loaded *before* the EPUB is opened: its section
+        // (when section-encoded) steers the decoder to decode that section
+        // first, so a deeply-read book restores without decoding the prefix.
+        let mut saved_pos = Progress::load(storage).position_for(&path);
+        let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let (content, notice) = resolve_content(&path, disable_cache, content_width, storage);
+        let (content, notice) =
+            resolve_content(&path, disable_cache, content_width, target, storage);
         let mut build = None;
         let mut map_ctx = None;
         let mut have_map = false;
-        let mut saved_pos = None;
         let mut image_dir = None;
         let mut pager = content.map(|content| {
             let doc: Box<dyn Document + Send> = match content {
@@ -182,6 +187,21 @@ impl ReaderActivity {
                     image_dir = Some(cache_dir.clone());
                     if let Some(book_title) = meta.title {
                         title = book_title;
+                    }
+                    // A legacy saved place (a flat byte offset from a session
+                    // before positions became section-encoded) is translated
+                    // exactly against the decoded prefix — or dropped when the
+                    // cache no longer holds the bytes it indexed (the book then
+                    // restores from the start, once).
+                    if let Some(pos) = saved_pos {
+                        if structured::split_section_position(pos.block).is_none() {
+                            saved_pos =
+                                structured::translate_flat(&cache_dir, &marker, pos.block, storage)
+                                    .map(|block| Position {
+                                        block,
+                                        within: pos.within,
+                                    });
+                        }
                     }
                     // The page-map is a card-cache artifact: with the cache
                     // disabled (the decoder-iteration debug toggle) the book is
@@ -207,8 +227,10 @@ impl ReaderActivity {
             // there: the re-pagination is `O(pages)` of SD reads and runs before the
             // first render, so a deep place froze the open with no feedback. Seek is
             // `O(1)` when the place is decoded; when it is not yet (a fresh decode,
-            // place past the edge), stay on the first page and let the background
-            // restore reach it (see [`try_resume_pending`], with a progress hint).
+            // place past the decoded set), park on the first page of the place's
+            // *section* — the decoder is bringing that section in first — and let
+            // the background restore land on it (see [`try_resume_pending`], with a
+            // progress hint).
             //
             // [`try_resume_pending`]: Self::try_resume_pending
             let map = map_ctx
@@ -216,14 +238,47 @@ impl ReaderActivity {
                 .filter(|_| build.is_none())
                 .and_then(|ctx| PageMap::load(&ctx.cache_dir, &ctx.marker, ctx.key(), storage));
             have_map = map.is_some();
-            saved_pos = Progress::load(storage).position_for(&path);
             if let Some(saved) = saved_pos {
                 match &map {
                     Some(map) => pager.resume_from_starts(storage, saved, map.starts()),
                     None => {
                         pager.seek(storage, saved);
                         if pager.item_count() == 0 && saved != Position::default() {
-                            pager.seek(storage, Position::default());
+                            // The place didn't lay out. If its section is already
+                            // fully decoded (a complete cache whose bytes were
+                            // since rewritten — the disable-cache iteration
+                            // workflow), the offset is just stale: snap to the
+                            // nearest record boundary. Otherwise it simply isn't
+                            // decoded yet: park at the place's section start
+                            // (the decoder brings that section in first), falling
+                            // back to the book start if even that has nothing.
+                            let snap = structured::split_section_position(saved.block)
+                                .filter(|&(section, _)| {
+                                    build.as_ref().is_none_or(|b| b.is_decoded(section))
+                                })
+                                .and_then(|(section, local)| {
+                                    structured::snap_to_record(
+                                        &image_dir.clone()?,
+                                        section,
+                                        local,
+                                        storage,
+                                    )
+                                });
+                            if let Some(block) = snap {
+                                pager.seek(storage, Position { block, within: 0 });
+                            }
+                            if pager.item_count() == 0 {
+                                let section_start = target
+                                    .map(|(section, _)| Position {
+                                        block: structured::section_position(section, 0),
+                                        within: 0,
+                                    })
+                                    .unwrap_or_default();
+                                pager.seek(storage, section_start);
+                                if pager.item_count() == 0 && section_start != Position::default() {
+                                    pager.seek(storage, Position::default());
+                                }
+                            }
                         }
                     }
                 }
@@ -248,9 +303,9 @@ impl ReaderActivity {
             }
         }
         // A saved place past the decoded edge of a still-decoding book: the reader
-        // couldn't land on it (it fell back to the first page). Remember it so the
-        // background decode slides onto it as its content arrives, and so exit
-        // doesn't overwrite it in the meantime.
+        // couldn't land on it (it fell back to the first available page). Remember
+        // it so the background decode slides onto it as its content arrives, and so
+        // exit doesn't overwrite it in the meantime.
         let pending_resume = saved_pos.filter(|&saved| {
             saved != Position::default()
                 && build.is_some()
@@ -386,11 +441,28 @@ impl ReaderActivity {
         pager.seek(storage, target);
         if pager.item_count() > 0 {
             self.pending_resume = None; // reached the saved place
-            true
-        } else {
-            pager.seek(storage, showing); // not decoded far enough yet — keep showing
-            false
+            return true;
         }
+        // The saved offset may no longer sit on a record boundary — the cache
+        // was re-decoded by different code since the place was saved (a
+        // `CACHE_FORMAT` bump shifts every offset within the section). Once the
+        // place's section is fully decoded that verdict is final: snap to the
+        // nearest record boundary before it and land there, or — if even that
+        // fails (the section decoded to nothing) — give the restore up and stay.
+        let section_done = structured::split_section_position(target.block)
+            .zip(self.image_dir.as_deref())
+            .filter(|&((section, _), _)| self.build.as_ref().is_none_or(|b| b.is_decoded(section)));
+        if let Some(((section, local), dir)) = section_done {
+            self.pending_resume = None; // resolved either way below
+            if let Some(block) = structured::snap_to_record(dir, section, local, storage) {
+                pager.seek(storage, Position { block, within: 0 });
+                if pager.item_count() > 0 {
+                    return true;
+                }
+            }
+        }
+        pager.seek(storage, showing); // keep showing what we had
+        false
     }
 
     /// Commit the current place and leave the book. A book showing a notice has
@@ -785,18 +857,21 @@ fn resolve_content(
     path: &str,
     disable_cache: bool,
     image_width: u32,
+    target: Option<(usize, u64)>,
     storage: &mut dyn Storage,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
-        Format::Epub => match crate::book::open_epub(path, storage, disable_cache, image_width) {
-            Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
-            // A decode that ran out of heap gets its own message; everything
-            // else (bad zip, malformed EPUB) is one generic notice.
-            Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
-            Err(_) => (None, Some("Can't open this EPUB")),
-        },
+        Format::Epub => {
+            match crate::book::open_epub(path, storage, disable_cache, image_width, target) {
+                Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
+                // A decode that ran out of heap gets its own message; everything
+                // else (bad zip, malformed EPUB) is one generic notice.
+                Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
+                Err(_) => (None, Some("Can't open this EPUB")),
+            }
+        }
     }
 }
 

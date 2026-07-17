@@ -194,85 +194,111 @@ impl Document for StructuredDocument {
     }
 }
 
+/// Tag bit marking a [`Position`](super::Position) `block` value as
+/// **section-encoded**: the low 32 bits are a byte offset *within* a spine
+/// section's cache file, bits 32–62 the section index. Section-local addressing
+/// is what lets the builder decode sections out of order (a saved place's
+/// section first) and still hand the reader a stable position: the section
+/// index never moves when other sections re-decode to different lengths. A
+/// `block` of 0 (the untagged [`Position::default`](super::Position)) always
+/// means the start of the book; any other untagged value is a legacy flat
+/// offset from a pre-tag session — translate it with [`translate_flat`] before
+/// seeking.
+pub const SECTION_POS_TAG: u64 = 1 << 63;
+
+/// Mask of the section-local byte offset within a tagged position.
+const LOCAL_MASK: u64 = u32::MAX as u64;
+
+/// Encode `(section, local byte offset)` as a tagged position `block` value.
+#[must_use]
+pub fn section_position(section: usize, local: u64) -> u64 {
+    SECTION_POS_TAG | ((section as u64) << 32) | (local & LOCAL_MASK)
+}
+
+/// Split a tagged position back into `(section, local offset)`. Untagged 0 (the
+/// start of the book) maps to `(0, 0)`; any other untagged value is a legacy
+/// flat offset this document cannot address — `None`.
+#[must_use]
+pub fn split_section_position(block: u64) -> Option<(usize, u64)> {
+    if block & SECTION_POS_TAG == 0 {
+        return (block == 0).then_some((0, 0));
+    }
+    let section = ((block & !SECTION_POS_TAG) >> 32) as usize;
+    Some((section, block & LOCAL_MASK))
+}
+
 /// A book stored as **one file per spine section** (the incremental EPUB cache
 /// under `<CACHE_DIR>/<key>/N.fbk`), paged as a single continuous document.
 ///
-/// A page position is a global byte offset over the concatenation of the
-/// completed section files, mapped internally to `(section, local offset)` — so
-/// [`Position`](super::Position) stays an opaque `u64` and the paginator needs no
-/// changes. As a background build finishes more sections, `block_at` at the
-/// decoded edge re-reads the completion marker and extends its section table, so
-/// the document reveals new content with no back-channel from the reader.
+/// A page position is a [`SECTION_POS_TAG`]-encoded `(section, local offset)`
+/// pair, so [`Position`](super::Position) stays an opaque `u64` and the
+/// paginator needs no changes. Reading past a fully-decoded section's end chains
+/// into the next *readable* section (skipping empty ones); reaching a section
+/// the build has not decoded yet ends the document there, so out-of-order
+/// decode gaps are never paged across. As a background build progresses,
+/// `block_at` re-reads the completion marker on a miss, so the document reveals
+/// new content with no back-channel from the reader.
 pub struct SectionedDocument {
     /// Directory of the per-section files (`<CACHE_DIR>/<key>`).
     dir: String,
-    /// The completion marker recording how many sections are decoded.
+    /// The completion marker recording which sections are decoded.
     marker: String,
-    /// Fully-decoded sections known so far.
-    complete: usize,
-    /// `starts[s]` is the global offset where section `s` begins; length is
-    /// `complete + 1`, so `starts[complete]` is where the *in-flight* section
-    /// (the one currently decoding) begins.
-    starts: Vec<u64>,
-    /// Current byte length of the in-flight section `complete`'s file — the
-    /// background build appends to it, so its content is pageable *as it grows*,
-    /// not only once the section finishes. `0` when there is no in-flight section
-    /// (all decoded) or it has not been written yet.
-    frontier_len: u64,
+    /// Decoded-set snapshot from the marker, refreshed on a read miss.
+    state: crate::book::CacheState,
 }
 
 impl SectionedDocument {
     #[must_use]
     pub fn new(dir: String, marker: String, storage: &mut dyn Storage) -> Self {
-        let mut doc = Self {
-            dir,
-            marker,
-            complete: 0,
-            starts: alloc::vec![0u64],
-            frontier_len: 0,
-        };
-        doc.extend(storage);
-        doc
+        let state = crate::book::read_cache_state(&marker, storage);
+        Self { dir, marker, state }
     }
 
-    /// Global offset just past the last readable byte — the end of the completed
-    /// sections plus however much of the in-flight section has been written.
-    fn readable_end(&self) -> u64 {
-        // `starts` always holds `complete + 1` entries, so index `complete` exists.
-        self.starts.get(self.complete).copied().unwrap_or(0) + self.frontier_len
-    }
-
-    /// Re-read the marker: append each newly-completed section's final length to
-    /// `starts`, then refresh the in-flight section's current length. A growth
-    /// allocation failure just stops early (extra sections stay hidden until the
-    /// next call).
-    fn extend(&mut self, storage: &mut dyn Storage) {
-        let target = crate::book::cached_section_count(&self.marker, storage);
-        while self.complete < target {
-            if self.starts.try_reserve(1).is_err() {
-                break;
+    /// One attempt to locate the record at `(section, local)` without touching
+    /// the marker: chain across fully-decoded section ends to the next readable
+    /// section, read the record's bytes into `buf`, and return where it was
+    /// found — `(section, local, byte count)`, the record bytes left in `buf`
+    /// for the caller to decode. `Ok(None)` is a *miss* — no readable content
+    /// there right now — which the caller may retry after a marker refresh.
+    /// Returns only scalars so `buf`'s borrow ends with the call.
+    fn locate(
+        &self,
+        section: usize,
+        local: u64,
+        storage: &mut dyn Storage,
+        buf: &mut [u8],
+    ) -> Result<Option<(usize, u64, usize)>, DocError> {
+        let mut section = section;
+        let mut local = local;
+        loop {
+            if !self.state.readable(section) {
+                return Ok(None);
             }
-            let path = crate::book::section_file(&self.dir, self.complete);
-            let len = storage.len(&path).unwrap_or(0);
-            // `starts` currently ends at index `complete` (its last element).
-            let base = self.starts.get(self.complete).copied().unwrap_or(0);
-            self.starts.push(base + len);
-            self.complete += 1;
+            let path = crate::book::section_file(&self.dir, section);
+            let n = match storage.read_at(&path, local, buf) {
+                Ok(n) => n,
+                // The frontier section's file may not exist yet (nothing flushed);
+                // a decoded section's missing file reads as end-of-content, the
+                // same degradation a zero-length one gives.
+                Err(ferris_hal::StorageError::NotFound) => 0,
+                Err(e) => return Err(e.into()),
+            };
+            if n == 0 {
+                // At (or past) this section's end. A fully-decoded section chains
+                // into the next readable one; the in-flight frontier just has no
+                // more content *yet*.
+                if self.state.decoded(section) && section < self.state.total {
+                    section += 1;
+                    local = 0;
+                    continue;
+                }
+                return Ok(None);
+            }
+            if buf.get(..n).and_then(decode_block).is_none() {
+                return Ok(None); // truncated / stale tail: end of content
+            }
+            return Ok(Some((section, local, n)));
         }
-        // The section after the last completed one is the decode frontier; its
-        // file grows as the build appends. `len` fails (→ 0) if it does not exist
-        // yet, or if the whole book is decoded (there is no next section).
-        let frontier = crate::book::section_file(&self.dir, self.complete);
-        self.frontier_len = storage.len(&frontier).unwrap_or(0);
-    }
-
-    /// The completed-section index owning global offset `at`
-    /// (`at < starts[complete]`).
-    fn section_of(&self, at: u64) -> usize {
-        // Number of section starts at or before `at`, minus one. An empty
-        // section (`starts[s] == starts[s+1]`) is skipped to the next non-empty
-        // one, which is correct — it has no bytes at that offset.
-        self.starts.partition_point(|&start| start <= at).max(1) - 1
     }
 }
 
@@ -283,41 +309,95 @@ impl Document for SectionedDocument {
         storage: &mut dyn Storage,
         buf: &'b mut [u8],
     ) -> Result<Option<Read<'b>>, DocError> {
-        if at >= self.readable_end() {
-            // At the decoded edge: the background build may have written more.
-            self.extend(storage);
-            if at >= self.readable_end() {
-                return Ok(None); // truly the end of decoded content
+        let Some((section, local)) = split_section_position(at) else {
+            return Ok(None); // a legacy flat offset: not addressable here
+        };
+        let located = match self.locate(section, local, storage, buf)? {
+            Some(hit) => Some(hit),
+            None => {
+                // A miss may just mean the background build moved past our
+                // snapshot: refresh the decoded-set once and retry.
+                self.state = crate::book::read_cache_state(&self.marker, storage);
+                self.locate(section, local, storage, buf)?
             }
-        }
-        // A completed section, or the in-flight frontier section (`complete`).
-        // `starts` always holds `complete + 1` entries and `section_of` returns an
-        // index in `0..=complete`, so both lookups are in range.
-        let frontier_start = self.starts.get(self.complete).copied().unwrap_or(0);
-        let section = if at < frontier_start {
-            self.section_of(at)
-        } else {
-            self.complete
         };
-        let local = at - self.starts.get(section).copied().unwrap_or(0);
-        let path = crate::book::section_file(&self.dir, section);
-        let n = storage.read_at(&path, local, buf)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let Some(record) = buf.get(..n) else {
+        let Some((section, local, n)) = located else {
             return Ok(None);
         };
-        let Some((block, len, continues)) = decode_block(record) else {
+        // `locate` verified this exact parse, so the `None` arms are unreachable.
+        let Some((block, len, continues)) = buf.get(..n).and_then(decode_block) else {
             return Ok(None);
         };
         Ok(Some(Read {
             block,
-            next: at + len as u64,
+            next: section_position(section, local + len as u64),
             ends_paragraph: !continues,
         }))
     }
 }
+
+/// Translate a **legacy flat position** (a global byte offset over the
+/// concatenation of the completed sections, from a pre-tag session) into the
+/// equivalent tagged position, by walking the completed sections' file lengths.
+/// Exact for any offset within the decoded prefix (a complete cache translates
+/// every saved place); `None` when the offset lies beyond it — the caller then
+/// restores from the start.
+#[must_use]
+pub fn translate_flat(
+    dir: &str,
+    marker: &str,
+    flat: u64,
+    storage: &mut dyn Storage,
+) -> Option<u64> {
+    let state = crate::book::read_cache_state(marker, storage);
+    let mut base = 0u64;
+    for section in 0..state.complete {
+        let len = storage
+            .len(&crate::book::section_file(dir, section))
+            .unwrap_or(0);
+        if flat < base + len {
+            return Some(section_position(section, flat - base));
+        }
+        base += len;
+    }
+    None
+}
+
+/// Snap a tagged position whose `local` no longer sits on a record boundary (a
+/// cache re-decoded since the place was saved — a `CACHE_FORMAT` bump shifts
+/// every offset within the section) to the **nearest record boundary at or
+/// before it**, by walking the section's records from its start. Bounded by one
+/// section's size. `None` when the section has no readable records at all.
+#[must_use]
+pub fn snap_to_record(
+    dir: &str,
+    section: usize,
+    local: u64,
+    storage: &mut dyn Storage,
+) -> Option<u64> {
+    let path = crate::book::section_file(dir, section);
+    let mut buf = Vec::new();
+    buf.try_reserve(SNAP_BUF).ok()?;
+    buf.resize(SNAP_BUF, 0);
+    let mut at = 0u64;
+    loop {
+        let n = storage.read_at(&path, at, &mut buf).ok()?;
+        let Some((_, len, _)) = buf.get(..n).and_then(decode_block) else {
+            // End of the section (or a corrupt tail): the last good boundary is
+            // the snap — unless we never read a single record.
+            return (at > 0).then(|| section_position(section, at));
+        };
+        let next = at + len as u64;
+        if next > local {
+            return Some(section_position(section, at));
+        }
+        at = next;
+    }
+}
+
+/// Read granularity for [`snap_to_record`]'s walk — one whole record always
+/// fits (see [`MAX_BLOCK_TEXT`]).
+const SNAP_BUF: usize = 8192;
 
 // Record kinds (the leading byte of every record).
 const KIND_PARAGRAPH: u8 = 0;
@@ -922,6 +1002,183 @@ mod tests {
         let mut out = Vec::new();
         write_heading(&mut out, 2, text, &[], &images, false).unwrap();
         assert_eq!(decode_inline(&out), std::vec![(1, 0x9, 40, 40)]);
+    }
+
+    #[test]
+    fn section_positions_round_trip_and_legacy_offsets_split_as_none() {
+        // Tagged coordinates survive the round trip exactly.
+        for (section, local) in [(0usize, 0u64), (0, 7), (3, 0), (511, 0xFFFF_0000)] {
+            let block = section_position(section, local);
+            assert_ne!(block & SECTION_POS_TAG, 0, "tag bit set");
+            assert_eq!(split_section_position(block), Some((section, local)));
+        }
+        // Untagged 0 is the canonical book start; any other untagged value is a
+        // legacy flat offset that must not be misread as coordinates.
+        assert_eq!(split_section_position(0), Some((0, 0)));
+        assert_eq!(split_section_position(12_345), None);
+    }
+
+    /// Seed a marker of the given shape plus one record file per section body.
+    fn seed_sections(storage: &mut MemStorage, marker_body: &str, sections: &[(usize, &[&str])]) {
+        storage.seed("/cache.don", marker_body.as_bytes());
+        for &(index, paragraphs) in sections {
+            let mut bytes = Vec::new();
+            for text in paragraphs {
+                write_paragraph(&mut bytes, text, &[], &[], false).unwrap();
+            }
+            storage.seed(&crate::book::section_file("/cache", index), &bytes);
+        }
+    }
+
+    /// Page everything reachable from `start`, one string per block.
+    fn walk(storage: &mut MemStorage, start: u64) -> Vec<std::string::String> {
+        let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), storage);
+        let mut out = Vec::new();
+        let mut at = start;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, storage, &mut buf).unwrap() {
+            out.push(
+                read.block
+                    .text()
+                    .map_or_else(std::string::String::new, |t| {
+                        t.runs.iter().map(|r| r.text).collect()
+                    }),
+            );
+            at = read.next;
+        }
+        out
+    }
+
+    use crate::doc::structured::SectionedDocument;
+
+    #[test]
+    fn an_out_of_order_run_pages_within_itself_but_never_across_the_gap() {
+        // Marker: nothing contiguous, sections 2–3 decoded out of order (of 5).
+        let mut storage = MemStorage::default();
+        seed_sections(
+            &mut storage,
+            "6 0 5 2 2",
+            &[(2, &["two-a", "two-b"]), (3, &["three"])],
+        );
+        // Paging from the run's start crosses 2 → 3, then stops at the gap
+        // (section 4 is only the in-flight frontier, and it has no file).
+        assert_eq!(
+            walk(&mut storage, section_position(2, 0)),
+            std::vec!["two-a", "two-b", "three"]
+        );
+        // The undecoded prefix has nothing to page.
+        assert_eq!(walk(&mut storage, 0), Vec::<std::string::String>::new());
+    }
+
+    #[test]
+    fn paging_never_crosses_from_the_prefix_into_an_out_of_order_run() {
+        // Prefix holds section 0; the run holds section 2. Reading forward from
+        // the prefix must stop at undecoded section 1, not leap the gap into 2
+        // (which would silently show text from the wrong chapter).
+        let mut storage = MemStorage::default();
+        seed_sections(&mut storage, "6 1 4 2 1", &[(0, &["zero"]), (2, &["two"])]);
+        assert_eq!(walk(&mut storage, 0), std::vec!["zero"]);
+        assert_eq!(walk(&mut storage, section_position(2, 0)), std::vec!["two"]);
+    }
+
+    #[test]
+    fn a_grown_marker_is_picked_up_without_a_new_document() {
+        // The reader holds one SectionedDocument across the whole background
+        // build: content decoded after the document was created must appear.
+        let mut storage = MemStorage::default();
+        seed_sections(&mut storage, "6 1 2", &[(0, &["zero"])]);
+        let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
+        let mut buf = std::vec![0u8; 8192];
+        let end = doc
+            .block_at(0, &mut storage, &mut buf)
+            .unwrap()
+            .expect("section 0 pages")
+            .next;
+        assert!(doc.block_at(end, &mut storage, &mut buf).unwrap().is_none());
+
+        // Section 1 decodes and the marker moves — the same document sees it.
+        let mut bytes = Vec::new();
+        write_paragraph(&mut bytes, "one", &[], &[], false).unwrap();
+        storage.seed(&crate::book::section_file("/cache", 1), &bytes);
+        storage.seed("/cache.don", b"6 2 2");
+        let read = doc.block_at(end, &mut storage, &mut buf).unwrap();
+        let text: std::string::String = read
+            .expect("newly decoded section pages")
+            .block
+            .text()
+            .unwrap()
+            .runs
+            .iter()
+            .map(|r| r.text)
+            .collect();
+        assert_eq!(text, "one");
+    }
+
+    #[test]
+    fn translate_flat_maps_legacy_offsets_exactly_and_rejects_the_beyond() {
+        let mut storage = MemStorage::default();
+        seed_sections(
+            &mut storage,
+            "6 2 2",
+            &[(0, &["alpha"]), (1, &["beta", "gamma"])],
+        );
+        let len0 = storage
+            .len(&crate::book::section_file("/cache", 0))
+            .unwrap();
+        // An offset inside section 0 keeps its local value; one past section 0
+        // lands in section 1 at the rebased offset.
+        assert_eq!(
+            translate_flat("/cache", "/cache.don", 0, &mut storage),
+            Some(section_position(0, 0))
+        );
+        assert_eq!(
+            translate_flat("/cache", "/cache.don", len0 + 3, &mut storage),
+            Some(section_position(1, 3))
+        );
+        // Beyond the decoded prefix: untranslatable.
+        let total: u64 = (0..2)
+            .map(|s| {
+                storage
+                    .len(&crate::book::section_file("/cache", s))
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(
+            translate_flat("/cache", "/cache.don", total + 1, &mut storage),
+            None
+        );
+    }
+
+    #[test]
+    fn snap_to_record_lands_on_the_nearest_boundary_at_or_before() {
+        let mut storage = MemStorage::default();
+        seed_sections(&mut storage, "6 1 1", &[(0, &["first", "second", "third"])]);
+        // Record boundaries of the section, by decoding it.
+        let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
+        let mut buf = std::vec![0u8; 8192];
+        let second_start = doc
+            .block_at(0, &mut storage, &mut buf)
+            .unwrap()
+            .expect("section 0 pages")
+            .next;
+        let (_, second_local) = split_section_position(second_start).unwrap();
+
+        // A stale offset one byte into the second record snaps back to it.
+        assert_eq!(
+            snap_to_record("/cache", 0, second_local + 1, &mut storage),
+            Some(second_start)
+        );
+        // An offset before any boundary snaps to the section start.
+        assert_eq!(
+            snap_to_record("/cache", 0, 2, &mut storage),
+            Some(section_position(0, 0))
+        );
+        // Far past the end: the last record's start.
+        let snapped = snap_to_record("/cache", 0, 1_000_000, &mut storage).unwrap();
+        let (_, local) = split_section_position(snapped).unwrap();
+        assert!(local > second_local, "snapped to the last record");
+        // A section with no records: nothing to snap to.
+        assert_eq!(snap_to_record("/cache", 7, 10, &mut storage), None);
     }
 
     #[test]

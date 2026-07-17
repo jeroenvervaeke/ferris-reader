@@ -53,11 +53,20 @@ pub struct Prepared {
 /// ignores any existing cache and re-decodes from the start. `image_width` is
 /// the widest the build stores an image's pixels (the reader's content width —
 /// wider sources are downscaled at decode time, not on every render).
+///
+/// `target` is the saved reading place as `(section, local byte offset)`, if
+/// one exists past the decoded set: the build then decodes **that section
+/// first, out of order** (recorded in the marker as an extra run), continues
+/// forward to the end of the book, and backfills the earlier sections last —
+/// so a deeply-read book restores in one section's decode time instead of the
+/// whole prefix's. The local offset only orders that section's image decodes
+/// (the saved page's pictures first); it never changes what is decoded.
 pub fn open_epub(
     epub_path: &str,
     storage: &mut dyn Storage,
     force: bool,
     image_width: u32,
+    target: Option<(usize, u64)>,
 ) -> Result<Prepared, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -96,7 +105,11 @@ pub fn open_epub(
             });
         }
     }
-    let resume_from = marker_state.map_or(0, |m| m.complete);
+    let resume = marker_state.unwrap_or(CacheState {
+        complete: 0,
+        total: 0,
+        extra: None,
+    });
 
     let epub = epub::Epub::open(epub_path, storage)?;
     let meta = epub.meta().clone();
@@ -111,11 +124,10 @@ pub fn open_epub(
         let _ = write_meta_file(&met, &meta, storage);
     }
 
-    let resume_from = resume_from.min(total);
-    if resume_from >= total {
+    if resume.complete.min(total) >= total {
         // Nothing to decode (an empty book): record completion so later opens
         // take the fast path.
-        write_marker(&marker, total, total, storage)?;
+        write_marker(&marker, total, total, None, storage)?;
         return Ok(Prepared {
             cache_dir: dir,
             marker,
@@ -129,15 +141,19 @@ pub fn open_epub(
         dir.clone(),
         marker.clone(),
         total,
-        resume_from,
+        resume,
+        target,
         image_width,
     )?;
-    // A fresh open decodes just enough for the first page (the first flush), so
-    // the reader shows content at once even when the first section is one big
-    // chapter — the rest, including the rest of that section, streams in the
-    // background as a pageable frontier. A resume leaves sections
-    // `0..resume_from` already cached (the saved place is within them).
-    if resume_from == 0 {
+    // Decode just enough for the first page the reader will show (the first
+    // flush of the cursor section — the saved place's section on a targeted
+    // open, section 0 on a fresh one), so content appears at once even when
+    // that section is one big chapter — the rest streams in the background as
+    // a pageable frontier. A plain resume (readable content already cached)
+    // skips this. Starting a fresh out-of-order run also commits the marker
+    // now, so the reader's document can see the run's frontier immediately.
+    if builder.cursor_is_fresh_start() {
+        builder.commit_marker(storage)?;
         builder.decode_first_page(storage)?;
     }
     let build = (!builder.is_finished()).then_some(builder);
@@ -169,28 +185,58 @@ pub struct Step {
     pub finished: bool,
 }
 
-/// One queued image decode: the resolved archive entry, its `.fim` path, and
-/// — only while it is the front job — the live decoder state.
+/// One queued image decode: the resolved archive entry, its `.fim` path, the
+/// section-local byte offset of the record referencing it (what the target-page
+/// priority rotation sorts by), and — only while it is the front job — the live
+/// decoder state.
 struct ImageJob {
     name: String,
     path: String,
+    at: u64,
     build: Option<image::ImageBuild>,
 }
 
 /// A resumable EPUB decoder: streams spine sections to per-section cache files,
 /// one bounded slice ([`step`](Builder::step)) at a time, so the shell can
 /// interleave it with the UI. Cheap to hold; drop it to stop decoding.
+///
+/// **Decode order.** Sequentially from section 0 by default. With a `target`
+/// (a saved reading place past the decoded set), the target's section decodes
+/// **first**, the build then continues forward to the last section, and finally
+/// backfills the skipped earlier sections — so the reader restores after one
+/// section's decode and never waits at the frontier while reading on. The
+/// out-of-order part is recorded in the marker as an *extra run* `(start, len)`
+/// alongside the contiguous prefix count, so an interrupted build resumes
+/// without re-decoding either part.
 pub struct Builder {
     epub: epub::Epub,
     dir: String,
     marker: String,
     total: usize,
-    /// Next spine section to decode; equals the number already fully cached.
-    next: usize,
+    /// Fully-cached contiguous prefix (sections `0..complete`).
+    complete: usize,
+    /// The out-of-order run of cached sections `(start, len)` beyond the
+    /// prefix, if a targeted decode started one. Absorbed into `complete` when
+    /// the backfill reaches `start`.
+    run: Option<(usize, usize)>,
+    /// The section currently being decoded.
+    cursor: usize,
+    /// The saved place steering this build: `(section, local offset)`. Fixed at
+    /// open; only orders work (which section first, which images first), never
+    /// what is decoded.
+    target: Option<(usize, u64)>,
     section: Option<epub::SectionText>,
     /// Whether the current section's file has been created (truncating any
     /// leftover partial) — the first write truncates, the rest append.
     section_written: bool,
+    /// Bytes already flushed to the current section's file — the section-local
+    /// offset where the next flush lands, so a queued image job can record
+    /// where in the section its record lives.
+    section_flushed: u64,
+    /// The current section's text has fully pumped (image drain may remain).
+    text_done: bool,
+    /// The current section's image queue has been target-rotated (at most once).
+    jobs_rotated: bool,
     records: alloc::vec::Vec<u8>,
     /// Widest stored image (the reader's content width) — see [`open_epub`].
     image_width: u32,
@@ -223,21 +269,53 @@ impl Builder {
         dir: String,
         marker: String,
         total: usize,
-        next: usize,
+        resume: CacheState,
+        target: Option<(usize, u64)>,
         image_width: u32,
     ) -> Result<Self, EpubError> {
         let mut records = alloc::vec::Vec::new();
         records
             .try_reserve(RECORD_CAPACITY)
             .map_err(|_| EpubError::OutOfMemory)?;
+        let complete = resume.complete.min(total);
+        // Resume any recorded out-of-order run (clamped defensively — a marker
+        // from a shrunk book must not seed a cursor past the end).
+        let mut run = resume
+            .extra
+            .filter(|&(start, len)| start > complete && start + len <= total);
+        // Where the resumed schedule stands: extending the run if it hasn't
+        // reached the end yet, else backfilling the prefix.
+        let mut cursor = match run {
+            Some((start, len)) if start + len < total => start + len,
+            _ => complete,
+        };
+        // A saved place in a section the cache doesn't hold yet (and that the
+        // schedule isn't already about to decode) starts a fresh run there,
+        // replacing any stale one — its sections stay on disk and simply
+        // re-decode when the backfill passes them.
+        let target = target.filter(|&(section, _)| section < total);
+        if let Some((section, _)) = target {
+            let already = section < complete
+                || run.is_some_and(|(start, len)| section >= start && section < start + len);
+            if !already && section != cursor {
+                run = Some((section, 0));
+                cursor = section;
+            }
+        }
         Ok(Self {
             epub,
             dir,
             marker,
             total,
-            next,
+            complete,
+            run,
+            cursor,
+            target,
             section: None,
             section_written: false,
+            section_flushed: 0,
+            text_done: false,
+            jobs_rotated: false,
             records,
             image_width,
             image_jobs: alloc::collections::VecDeque::new(),
@@ -249,23 +327,80 @@ impl Builder {
     /// Whether all spine sections are decoded.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.next >= self.total
+        self.complete >= self.total
     }
 
     /// Decode progress as `(sections cached, total sections)` — the reader turns
     /// it into a "Decoding N%" hint so a large book's slow first decode reads as
     /// working rather than frozen. Granular to a spine section (chapter), so it
-    /// steps as each finishes.
+    /// steps as each finishes. Counts the out-of-order run alongside the prefix.
     #[must_use]
     pub fn progress(&self) -> (usize, usize) {
-        (self.next, self.total)
+        let run_len = self.run.map_or(0, |(_, len)| len);
+        (self.complete + run_len, self.total)
+    }
+
+    /// Whether the cache already holds section `section` in full.
+    #[must_use]
+    pub fn is_decoded(&self, section: usize) -> bool {
+        section < self.complete
+            || self
+                .run
+                .is_some_and(|(start, len)| section >= start && section < start + len)
+    }
+
+    /// Whether the cursor section has nothing cached yet — a fresh build at
+    /// section 0, or a fresh out-of-order run at the target: the open should
+    /// eagerly decode its first flush so the reader has a page to show.
+    fn cursor_is_fresh_start(&self) -> bool {
+        !self.is_decoded(self.cursor)
+            && (self.cursor == 0
+                || self
+                    .run
+                    .is_some_and(|(start, len)| len == 0 && start == self.cursor))
+    }
+
+    /// Persist the schedule (prefix count plus any out-of-order run) to the
+    /// marker. Called after a section's bytes are durable — and once at the
+    /// start of a fresh run, so the reader's document can address the run's
+    /// frontier immediately.
+    fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        write_marker(&self.marker, self.complete, self.total, self.run, storage)
+    }
+
+    /// Advance the schedule past the just-completed cursor section: extend the
+    /// run (jumping to the backfill once it reaches the end of the book), or
+    /// grow the prefix (absorbing the run when the backfill meets it).
+    fn advance_cursor(&mut self) {
+        match &mut self.run {
+            Some((start, len)) if self.cursor >= *start => {
+                *len += 1;
+                self.cursor += 1;
+                if *start + *len >= self.total {
+                    // The run reached the end of the book: backfill the prefix.
+                    self.cursor = self.complete;
+                }
+            }
+            _ => {
+                self.complete += 1;
+                if let Some((start, len)) = self.run {
+                    if self.complete >= start {
+                        // The backfill met the run: everything through its end
+                        // is now contiguous.
+                        self.complete = self.complete.max(start + len);
+                        self.run = None;
+                    }
+                }
+                self.cursor = self.complete;
+            }
+        }
     }
 
     /// Advance the decode by one bounded slice (one inflate block). Completing a
     /// section writes its cache file and bumps the marker *after* the bytes are
     /// durable, so the marker never over-counts.
     pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
-        if self.next >= self.total {
+        if self.is_finished() {
             return Ok(Step {
                 revealed: false,
                 finished: true,
@@ -287,8 +422,12 @@ impl Builder {
         // bounded slice and yield, so a multi-megabyte figure costs many short
         // steps instead of one input-starving monster step. A failure abandons
         // that image (its partial `.fim` fails the reuse probe, so a later
-        // rebuild retries) — an image never fails a book.
-        if !self.image_jobs.is_empty() {
+        // rebuild retries) — an image never fails a book. In the **target
+        // section** the pixel decodes are instead held until its text has fully
+        // pumped (the queue carries only names, not decoder state), then run
+        // saved-page-first — so the words of the page being restored to never
+        // wait behind a chapter's earlier figures.
+        if !self.image_jobs.is_empty() && !self.defer_images() {
             self.step_front_image(storage);
             return Ok(Step {
                 revealed: false,
@@ -308,8 +447,11 @@ impl Builder {
         let section = if let Some(section) = self.section.as_mut() {
             section
         } else {
-            let fresh = self.epub.section_text(self.next, storage)?;
+            let fresh = self.epub.section_text(self.cursor, storage)?;
             self.section_written = false;
+            self.section_flushed = 0;
+            self.text_done = false;
+            self.jobs_rotated = false;
             self.section.insert(fresh)
         };
         let more = section.pump(storage, &mut self.records)?;
@@ -335,10 +477,11 @@ impl Builder {
         // written, so an empty section (an image-only cover, say) doesn't count
         // as the first page — the eager open keeps going until there is
         // something to read.
+        self.text_done = true;
         if self.pending_inline.is_empty() {
             revealed |= self.flush_records(storage)?;
             if !self.section_written {
-                storage.write_file(&section_file(&self.dir, self.next), b"")?;
+                storage.write_file(&section_file(&self.dir, self.cursor), b"")?;
                 self.section_written = true;
             }
         }
@@ -348,6 +491,9 @@ impl Builder {
             // section is a cheap no-op) and hold the marker, so an interrupted
             // build re-decodes this section — and its images — instead of
             // trusting half-written `.fim`s or unresolved records.
+            if self.pending_inline.is_empty() {
+                self.rotate_jobs_to_target();
+            }
             return Ok(Step {
                 revealed,
                 finished: false,
@@ -356,12 +502,43 @@ impl Builder {
         // Now the section is durable in full — commit the marker (bytes
         // before count).
         self.section = None;
-        self.next += 1;
-        write_marker(&self.marker, self.next, self.total, storage)?;
+        self.advance_cursor();
+        self.commit_marker(storage)?;
         Ok(Step {
             revealed,
-            finished: self.next >= self.total,
+            finished: self.is_finished(),
         })
+    }
+
+    /// Whether image pixel decodes should wait: only while the **target
+    /// section's** text is still pumping — every other section interleaves as
+    /// before (its queue order already is document order).
+    fn defer_images(&self) -> bool {
+        !self.text_done
+            && self
+                .target
+                .is_some_and(|(section, _)| section == self.cursor)
+    }
+
+    /// Rotate the current section's image queue so the first job at or past the
+    /// target's local offset — the saved page's first picture — decodes first,
+    /// the rest following in document order and the pre-target jobs wrapping to
+    /// the back. Runs at most once per section, and only in the target section.
+    fn rotate_jobs_to_target(&mut self) {
+        if self.jobs_rotated {
+            return;
+        }
+        self.jobs_rotated = true;
+        let Some((section, local)) = self.target else {
+            return;
+        };
+        if section != self.cursor {
+            return;
+        }
+        let first_at_or_past = self.image_jobs.iter().position(|job| job.at >= local);
+        if let Some(index) = first_at_or_past {
+            self.image_jobs.rotate_left(index);
+        }
     }
 
     /// Drive [`step`](Builder::step) until the first content is readable — the
@@ -453,7 +630,8 @@ impl Builder {
             }
             copied = end;
             let before = spliced.len();
-            if let Some(reference) = self.image_ref(base, &href, storage) {
+            let at = self.section_flushed + end as u64;
+            if let Some(reference) = self.image_ref(base, &href, at, storage) {
                 // A reservation failure inside write_image only loses this image
                 // record, matching the best-effort contract.
                 let _ = crate::doc::structured::write_image(&mut spliced, reference);
@@ -483,7 +661,8 @@ impl Builder {
         let Some(base) = self.section.as_ref().map(|s| String::from(s.base())) else {
             return;
         };
-        if let Some(reference) = self.image_ref(&base, &href, storage) {
+        let at = self.section_flushed + off as u64;
+        if let Some(reference) = self.image_ref(&base, &href, at, storage) {
             crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
         }
     }
@@ -521,11 +700,13 @@ impl Builder {
 
     /// The [`ImageRef`](crate::doc::ImageRef) for `href`: reuse the already-
     /// decoded `.fim` in the cache directory (same image referenced twice, or a
-    /// resumed build), else decode and persist it now.
+    /// resumed build), else decode and persist it now. `at` is the section-local
+    /// byte offset of the referencing record (the queue's priority key).
     fn image_ref(
         &mut self,
         base: &str,
         href: &str,
+        at: u64,
         storage: &mut dyn Storage,
     ) -> Option<crate::doc::ImageRef> {
         // Resolve the href to its archive entry name *without* touching
@@ -560,6 +741,7 @@ impl Builder {
         self.image_jobs.push_back(ImageJob {
             name,
             path,
+            at,
             build: None,
         });
         self.remember_image(id, width, height);
@@ -582,13 +764,14 @@ impl Builder {
         if self.records.is_empty() {
             return Ok(false);
         }
-        let path = section_file(&self.dir, self.next);
+        let path = section_file(&self.dir, self.cursor);
         if self.section_written {
             storage.append_file(&path, &self.records)?;
         } else {
             storage.write_file(&path, &self.records)?;
             self.section_written = true;
         }
+        self.section_flushed += self.records.len() as u64;
         self.records.clear();
         Ok(true)
     }
@@ -624,18 +807,69 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// the text baseline) rather than splitting the prose around it, adding the
 /// `inline_count` + inline-image table to the text payload — a v5 cache splits
 /// paragraphs around every inline image and must rebuild to read continuously.)
+///
+/// The marker's optional trailing `<extra_start> <extra_len>` pair (an
+/// out-of-order decode run) is **not** a format break: a marker without it
+/// reads as "no run", so v6 caches stay valid and no bump is needed.
 const CACHE_FORMAT: u8 = 6;
 
-/// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
-/// three small integers.
-const MARKER_CAP: usize = 32;
+/// Upper bound on the marker's size — it holds
+/// `"<format> <complete> <total> [<extra_start> <extra_len>]"`, five small
+/// integers at most.
+const MARKER_CAP: usize = 48;
 
-/// The number of fully-cached spine sections recorded in `marker`, or 0 if the
+/// The decoded-set a marker records, plus which section is currently in
+/// flight — everything [`SectionedDocument`] needs to know what is readable.
+///
+/// [`SectionedDocument`]: crate::doc::structured::SectionedDocument
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheState {
+    /// Fully-cached contiguous prefix (sections `0..complete`).
+    pub complete: usize,
+    /// Total spine sections.
+    pub total: usize,
+    /// An out-of-order run of cached sections `(start, len)` beyond the
+    /// prefix — a targeted decode's saved-place section and what it decoded
+    /// forward from there.
+    pub extra: Option<(usize, usize)>,
+}
+
+impl CacheState {
+    /// Whether section `section` is fully decoded.
+    pub fn decoded(&self, section: usize) -> bool {
+        section < self.complete
+            || self
+                .extra
+                .is_some_and(|(start, len)| section >= start && section < start + len)
+    }
+
+    /// The section the build is currently appending to (its file is pageable as
+    /// it grows): the run's leading edge while the run is still marching to the
+    /// end of the book, the prefix edge otherwise (sequential or backfill).
+    pub fn in_flight(&self) -> usize {
+        match self.extra {
+            Some((start, len)) if start + len < self.total => start + len,
+            _ => self.complete,
+        }
+    }
+
+    /// Whether section `section` has readable content (decoded, or the growing
+    /// in-flight frontier).
+    pub fn readable(&self, section: usize) -> bool {
+        self.decoded(section) || section == self.in_flight()
+    }
+}
+
+/// The decoded-set recorded in `marker` — zeroed (nothing decoded) if the
 /// marker is missing, unreadable, or from an incompatible format. Shared with
 /// [`SectionedDocument`](crate::doc::structured::SectionedDocument), which reads
 /// it to learn how far a background build has progressed.
-pub(crate) fn cached_section_count(marker: &str, storage: &mut dyn Storage) -> usize {
-    read_marker(marker, storage).map_or(0, |m| m.complete)
+pub(crate) fn read_cache_state(marker: &str, storage: &mut dyn Storage) -> CacheState {
+    read_marker(marker, storage).unwrap_or(CacheState {
+        complete: 0,
+        total: 0,
+        extra: None,
+    })
 }
 
 /// The cache file path for section `index` within `dir` (`<dir>/<index>.fbk`).
@@ -688,17 +922,14 @@ fn write_meta_file(
     storage.write_file(path, body.as_bytes())
 }
 
-/// The completion marker's counts.
-#[derive(Clone, Copy)]
-struct MarkerState {
-    complete: usize,
-    total: usize,
-}
-
-/// Parse the marker (`"<format> <complete> <total>"`). `None` if missing,
-/// unreadable, malformed, or written by a different [`CACHE_FORMAT`] — the
-/// caller then rebuilds.
-fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<MarkerState> {
+/// Parse the marker (`"<format> <complete> <total> [<extra_start>
+/// <extra_len>]"` — the optional pair records an out-of-order run, see
+/// [`CacheState::extra`]). `None` if missing, unreadable, malformed, or written
+/// by a different [`CACHE_FORMAT`] — the caller then rebuilds. A nonsensical
+/// extra run (overlapping the prefix, or past the total) is dropped rather than
+/// invalidating the whole marker: the prefix is still trustworthy, and the
+/// run's sections simply re-decode.
+fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
     let mut buf = [0u8; MARKER_CAP];
     let n = storage.read_file(marker, &mut buf).ok()?;
     let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).ok()?;
@@ -709,14 +940,28 @@ fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<MarkerState> {
     }
     let complete: usize = parts.next()?.parse().ok()?;
     let total: usize = parts.next()?.parse().ok()?;
-    Some(MarkerState { complete, total })
+    let extra = match (parts.next(), parts.next()) {
+        (Some(start), Some(len)) => {
+            let start: usize = start.parse().ok()?;
+            let len: usize = len.parse().ok()?;
+            (start > complete && start.checked_add(len)? <= total).then_some((start, len))
+        }
+        _ => None,
+    };
+    Some(CacheState {
+        complete,
+        total,
+        extra,
+    })
 }
 
-/// Stamp the marker with the current format and section counts.
+/// Stamp the marker with the current format, the section counts, and any
+/// out-of-order run.
 fn write_marker(
     marker: &str,
     complete: usize,
     total: usize,
+    extra: Option<(usize, usize)>,
     storage: &mut dyn Storage,
 ) -> Result<(), StorageError> {
     let mut body = CACHE_FORMAT.to_string();
@@ -724,6 +969,12 @@ fn write_marker(
     body.push_str(&complete.to_string());
     body.push(' ');
     body.push_str(&total.to_string());
+    if let Some((start, len)) = extra {
+        body.push(' ');
+        body.push_str(&start.to_string());
+        body.push(' ');
+        body.push_str(&len.to_string());
+    }
     storage.write_file(marker, body.as_bytes())
 }
 
@@ -841,7 +1092,7 @@ mod tests {
 
         // A fresh open decodes only section 0 (the first chapter) — enough to
         // page — and hands back a builder for the rest.
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         assert!(prepared.build.is_some(), "more sections remain to decode");
         let after_open = decoded(&mut storage, &prepared);
         assert!(
@@ -864,11 +1115,11 @@ mod tests {
     fn a_complete_cache_is_reused_without_rebuilding() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         // Reopening a fully-decoded book needs no builder and re-reads nothing.
-        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
         let full = decoded(&mut storage, &reopened);
         assert!(full.contains("Chapter One"));
@@ -882,7 +1133,7 @@ mod tests {
 
         // Open + decode section 0 only (leave the builder mid-book), then "close"
         // by dropping the prepared build.
-        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         assert!(prepared.build.is_some());
         let section0_path = section_file(&prepared.cache_dir, 0);
         let section0_before = storage
@@ -893,7 +1144,7 @@ mod tests {
         drop(prepared); // close mid-decode
 
         // Reopen: resumes from the marker (section 1), leaving section 0 untouched.
-        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         assert!(reopened.build.is_some(), "still has section 1 to decode");
         assert_eq!(
             storage.files.get(&section0_path),
@@ -910,11 +1161,11 @@ mod tests {
     fn force_re_decodes_from_the_start() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         // `force` ignores the complete cache and rebuilds from section 0.
-        let mut forced = open_epub("/book.epub", &mut storage, true, 480).expect("forced");
+        let mut forced = open_epub("/book.epub", &mut storage, true, 480, None).expect("forced");
         assert!(forced.build.is_some(), "force re-decodes, so work remains");
         drain(&mut forced, &mut storage);
         let full = decoded(&mut storage, &forced);
@@ -932,7 +1183,7 @@ mod tests {
         // A marker from an older cache format (v1 stored just the version).
         storage.seed(&marker, b"1");
 
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         // Rebuilt from scratch: builder present, marker re-stamped at the current
         // format.
         assert!(prepared.build.is_some());
@@ -957,7 +1208,7 @@ mod tests {
             &epub::tests::build_epub(&[("cover", "<p>Cover page.</p>"), ("body", &big)]),
         );
 
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let builder = prepared
             .build
             .as_mut()
@@ -995,7 +1246,7 @@ mod tests {
                 ("body", "<p>Real reading content here.</p>"),
             ]),
         );
-        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let text = decoded(&mut storage, &prepared);
         assert!(
             text.contains("Real reading content here."),
@@ -1016,7 +1267,7 @@ mod tests {
                 ("three", "<p>Gamma.</p>"),
             ]),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
         // The empty section's file exists but is zero bytes.
         let empty = section_file(&prepared.cache_dir, 1);
@@ -1089,7 +1340,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks(&mut storage, &prepared);
@@ -1133,7 +1384,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks(&mut storage, &prepared);
@@ -1159,7 +1410,7 @@ mod tests {
                 &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks(&mut storage, &prepared);
@@ -1229,7 +1480,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks_inline(&mut storage, &prepared);
@@ -1260,7 +1511,7 @@ mod tests {
                 &[("fig.png", &png), ("inl.png", &png)],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks_inline(&mut storage, &prepared);
@@ -1286,7 +1537,7 @@ mod tests {
                 &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks_inline(&mut storage, &prepared);
@@ -1324,7 +1575,7 @@ mod tests {
 
         let mut storage = CountingStorage::default();
         storage.inner.seed("/book.epub", &epub);
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         storage.take(); // the open has its own budget, asserted elsewhere
         let builder = prepared
             .build
@@ -1406,7 +1657,7 @@ mod tests {
                 &[("dummy.png", &small), ("big.png", &png)],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks(&mut storage, &prepared);
@@ -1467,7 +1718,7 @@ mod tests {
 
         let mut storage = CountingStorage::default();
         storage.inner.seed("/book.epub", &hostile_image_epub());
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         storage.take(); // the open has its own (coarser) budget below
 
         let builder = prepared.build.as_mut().expect("build in progress");
@@ -1512,7 +1763,7 @@ mod tests {
 
         let mut storage = CountingStorage::default();
         storage.inner.seed("/book.epub", &hostile_image_epub());
-        let _prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let _prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let used = storage.take();
         assert!(
             used.opens <= MAX_OPENS_ON_OPEN,
@@ -1537,12 +1788,12 @@ mod tests {
         );
         // Open, then drive the build until section 0 commits — which now
         // requires its image pixels to be fully written, not just its text.
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let marker = prepared.marker.clone();
         {
             let builder = prepared.build.as_mut().expect("build in progress");
             let mut guard = 0;
-            while cached_section_count(&marker, &mut storage) < 1 {
+            while read_cache_state(&marker, &mut storage).complete < 1 {
                 builder.step(&mut storage).expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "section 0 must commit");
@@ -1557,7 +1808,7 @@ mod tests {
         let fim_before = storage.files.get(&fim_path).cloned().expect("fim");
         drop(prepared); // close mid-book
 
-        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         drain(&mut reopened, &mut storage);
         assert_eq!(
             storage.files.get(&fim_path),
@@ -1587,7 +1838,7 @@ mod tests {
                 ],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let builder = prepared.build.as_mut().expect("build in progress");
         let mut steps = 0u32;
         loop {
@@ -1616,7 +1867,7 @@ mod tests {
                 ],
             ),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         {
             let builder = prepared.build.as_mut().expect("build in progress");
             // Step until the image's first batches hit storage, then stop —
@@ -1641,7 +1892,7 @@ mod tests {
         );
         drop(prepared); // close mid-image; the marker never advanced
 
-        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         drain(&mut reopened, &mut storage);
         assert_eq!(
             image::stored_dims(&fim_path, &mut storage),
@@ -1656,10 +1907,286 @@ mod tests {
     }
 
     #[test]
+    fn marker_round_trips_with_and_without_an_extra_run() {
+        let mut storage = MemStorage::default();
+        write_marker("/m.don", 3, 10, Some((6, 2)), &mut storage).unwrap();
+        assert_eq!(
+            read_marker("/m.don", &mut storage),
+            Some(CacheState {
+                complete: 3,
+                total: 10,
+                extra: Some((6, 2)),
+            })
+        );
+        write_marker("/m.don", 10, 10, None, &mut storage).unwrap();
+        assert_eq!(
+            read_marker("/m.don", &mut storage),
+            Some(CacheState {
+                complete: 10,
+                total: 10,
+                extra: None,
+            })
+        );
+        // The pre-run three-field marker still parses (no format break).
+        storage.seed("/m.don", b"6 2 5");
+        assert_eq!(
+            read_marker("/m.don", &mut storage),
+            Some(CacheState {
+                complete: 2,
+                total: 5,
+                extra: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_nonsense_extra_run_is_dropped_but_the_prefix_is_kept() {
+        let mut storage = MemStorage::default();
+        // Run overlapping the prefix, and one past the total: both dropped.
+        for bad in [b"6 3 10 2 4".as_slice(), b"6 3 10 8 5".as_slice()] {
+            storage.seed("/m.don", bad);
+            assert_eq!(
+                read_marker("/m.don", &mut storage),
+                Some(CacheState {
+                    complete: 3,
+                    total: 10,
+                    extra: None,
+                }),
+                "for marker {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn cache_state_decoded_readable_and_in_flight_cover_the_run() {
+        let state = CacheState {
+            complete: 2,
+            total: 8,
+            extra: Some((4, 2)),
+        };
+        // Decoded: the prefix and the run, nothing else.
+        for (section, decoded) in [
+            (0, true),
+            (1, true),
+            (2, false),
+            (3, false),
+            (4, true),
+            (5, true),
+            (6, false),
+        ] {
+            assert_eq!(state.decoded(section), decoded, "section {section}");
+        }
+        // In-flight: the run's leading edge while it still marches forward…
+        assert_eq!(state.in_flight(), 6);
+        assert!(state.readable(6));
+        assert!(
+            !state.readable(2),
+            "the backfill target is not readable yet"
+        );
+        // …and the prefix edge once the run has reached the end of the book.
+        let backfilling = CacheState {
+            complete: 2,
+            total: 8,
+            extra: Some((4, 4)),
+        };
+        assert_eq!(backfilling.in_flight(), 2);
+    }
+
+    /// A four-section EPUB whose sections are labelled for order assertions.
+    fn four_section_epub() -> std::vec::Vec<u8> {
+        epub::tests::build_epub(&[
+            ("zero", "<p>Section zero text.</p>"),
+            ("one", "<p>Section one text.</p>"),
+            ("two", "<p>Section two text.</p>"),
+            ("three", "<p>Section three text.</p>"),
+        ])
+    }
+
+    /// Which section cache files exist, by index.
+    fn cached_sections(storage: &MemStorage, dir: &str) -> std::vec::Vec<usize> {
+        let mut present: std::vec::Vec<usize> = (0..8)
+            .filter(|&i| storage.files.contains_key(&section_file(dir, i)))
+            .collect();
+        present.sort_unstable();
+        present
+    }
+
+    #[test]
+    fn a_targeted_open_decodes_the_saved_section_first_then_forward_then_back() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &four_section_epub());
+        let mut prepared =
+            open_epub("/book.epub", &mut storage, false, 480, Some((2, 0))).expect("open");
+
+        // The open decoded the target section (and only it) so the reader can
+        // land there at once, and the marker already records the run.
+        assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
+        let marker = storage.files.get(&prepared.marker).expect("marker");
+        assert_eq!(marker.as_slice(), b"6 0 4 2 1");
+
+        // The build then continues forward (section 3) before backfilling 0–1.
+        let builder = prepared.build.as_mut().expect("build in progress");
+        while !storage
+            .files
+            .contains_key(&section_file(&prepared.cache_dir, 3))
+        {
+            builder.step(&mut storage).expect("step");
+        }
+        assert_eq!(
+            cached_sections(&storage, &prepared.cache_dir),
+            std::vec![2, 3],
+            "forward decode runs before the backfill"
+        );
+        drain(&mut prepared, &mut storage);
+        assert_eq!(
+            cached_sections(&storage, &prepared.cache_dir),
+            std::vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            storage
+                .files
+                .get(&prepared.marker)
+                .expect("marker")
+                .as_slice(),
+            b"6 4 4",
+            "the finished backfill absorbs the run"
+        );
+        let full = decoded(&mut storage, &prepared);
+        for text in ["zero", "one", "two", "three"] {
+            assert!(full.contains(text), "{text} missing from {full:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_targeted_build_resumes_without_redoing_the_run() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &four_section_epub());
+        let mut prepared =
+            open_epub("/book.epub", &mut storage, false, 480, Some((2, 0))).expect("open");
+        {
+            let builder = prepared.build.as_mut().expect("build in progress");
+            // Step until the run holds section 2 committed (marker extra len 1).
+            let mut guard = 0;
+            while read_marker(&prepared.marker, &mut storage)
+                .and_then(|m| m.extra)
+                .map_or(true, |(_, len)| len < 1)
+            {
+                builder.step(&mut storage).expect("step");
+                guard += 1;
+                assert!(guard < 10_000, "section 2 must commit");
+            }
+        }
+        let section2 = section_file(&prepared.cache_dir, 2);
+        let section2_bytes = storage.files.get(&section2).cloned().expect("section 2");
+        drop(prepared); // close mid-build
+
+        // Reopen with the same saved place: the run resumes at section 3 —
+        // section 2 is not re-decoded.
+        let mut reopened =
+            open_epub("/book.epub", &mut storage, false, 480, Some((2, 0))).expect("reopen");
+        drain(&mut reopened, &mut storage);
+        assert_eq!(
+            storage.files.get(&section2),
+            Some(&section2_bytes),
+            "the resumed run must not re-decode its committed section"
+        );
+        let full = decoded(&mut storage, &reopened);
+        for text in ["zero", "one", "two", "three"] {
+            assert!(full.contains(text), "{text} missing from {full:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_already_decoded_starts_no_run() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &four_section_epub());
+        // Decode sections 0–1 sequentially, then stop.
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
+        {
+            let builder = prepared.build.as_mut().expect("build");
+            let mut guard = 0;
+            while read_marker(&prepared.marker, &mut storage).map_or(0, |m| m.complete) < 2 {
+                builder.step(&mut storage).expect("step");
+                guard += 1;
+                assert!(guard < 10_000);
+            }
+        }
+        drop(prepared);
+
+        // A saved place in already-cached section 1 resumes sequentially.
+        let mut reopened =
+            open_epub("/book.epub", &mut storage, false, 480, Some((1, 0))).expect("reopen");
+        drain(&mut reopened, &mut storage);
+        let marker = storage.files.get(&reopened.marker).expect("marker");
+        assert_eq!(marker.as_slice(), b"6 4 4", "no run was ever recorded");
+    }
+
+    #[test]
+    fn target_section_images_decode_saved_page_first() {
+        // Two figures in the target section — one early, one late. With the
+        // saved place between them, the late figure (the one on the page being
+        // restored) must reach its pixel decode first.
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        let filler = "The quick brown fox jumps over the lazy dog. ".repeat(60);
+        let body = std::format!(
+            "<img src=\"early.png\"/><p>{filler}</p><img src=\"late.png\"/><p>tail</p>"
+        );
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", &body)],
+                &[("early.png", &png), ("late.png", &png)],
+            ),
+        );
+        // Target: mid-section, past the filler's early records but before the
+        // late figure — i.e. "the saved page shows the late figure".
+        let mut prepared =
+            open_epub("/book.epub", &mut storage, false, 480, Some((0, 1_000))).expect("open");
+        let mut fims_in_order: std::vec::Vec<String> = std::vec::Vec::new();
+        if let Some(builder) = prepared.build.as_mut() {
+            let mut guard = 0;
+            while !builder.is_finished() {
+                builder.step(&mut storage).expect("step");
+                for key in storage.files.keys() {
+                    if key.ends_with(".fim") && !fims_in_order.iter().any(|k| k == key) {
+                        fims_in_order.push(key.clone());
+                    }
+                }
+                guard += 1;
+                assert!(guard < 100_000, "must terminate");
+            }
+        }
+        assert_eq!(fims_in_order.len(), 2, "both figures decoded");
+
+        // Map each pixel file back to its document order: the late figure is
+        // the second image record in the decoded cache.
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        let ids: std::vec::Vec<String> = blocks
+            .iter()
+            .filter(|(kind, _)| kind == "image")
+            .map(|(_, text)| {
+                let id = text.rsplit_once("id=").expect("id").1;
+                image::fim_path(
+                    &prepared.cache_dir,
+                    u32::from_str_radix(id, 16).expect("hex"),
+                )
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            fims_in_order.first(),
+            ids.get(1),
+            "the saved page's (late) figure decodes before the chapter's earlier one"
+        );
+    }
+
+    #[test]
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");
-        assert!(open_epub("/bad.epub", &mut storage, false, 480).is_err());
+        assert!(open_epub("/bad.epub", &mut storage, false, 480, None).is_err());
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
     }
 
@@ -1682,7 +2209,7 @@ mod tests {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
 
-        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         assert_eq!(prepared.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(prepared.meta.author.as_deref(), Some("Ann Author"));
         assert_eq!(
@@ -1696,14 +2223,14 @@ mod tests {
     fn a_complete_cache_serves_meta_from_the_sidecar_without_the_archive() {
         let mut storage = MemStorage::default();
         seed_titled_epub(&mut storage);
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
 
         // Clobber the EPUB (same length, so the cache key still matches): a
         // fast-path reopen must not touch the archive, only the sidecar.
         let len = storage.len("/book.epub").expect("len") as usize;
         storage.seed("/book.epub", &std::vec![0u8; len]);
-        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
         assert_eq!(reopened.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(reopened.meta.author.as_deref(), Some("Ann Author"));
@@ -1713,12 +2240,12 @@ mod tests {
     fn a_missing_sidecar_on_a_complete_cache_is_backfilled() {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
         // A cache built by firmware that predates the sidecar.
         storage.files.remove(&met);
 
-        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
         assert_eq!(
             reopened.meta.title.as_deref(),
@@ -1733,7 +2260,7 @@ mod tests {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
         let original = storage.files.get("/book.epub").cloned().expect("epub");
-        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         drain(&mut prepared, &mut storage);
         storage.files.remove(&met);
 
@@ -1741,7 +2268,7 @@ mod tests {
         // length): the open still succeeds, but no blank sidecar is cached —
         // "no metadata" must never be recorded from a failed read.
         storage.seed("/book.epub", &std::vec![0u8; original.len()]);
-        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480, None).expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
         assert_eq!(reopened.meta, BookMeta::default());
         assert!(
@@ -1751,7 +2278,7 @@ mod tests {
 
         // Once the archive reads again, the next open backfills for real.
         storage.seed("/book.epub", &original);
-        let healed = open_epub("/book.epub", &mut storage, false, 480).expect("heal");
+        let healed = open_epub("/book.epub", &mut storage, false, 480, None).expect("heal");
         assert_eq!(healed.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert!(storage.files.contains_key(&met), "sidecar backfilled");
     }
@@ -1763,7 +2290,7 @@ mod tests {
         let len = storage.len("/book.epub").expect("len");
         let met = cache_file(&cache_key("/book.epub", len), "met");
 
-        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         assert_eq!(prepared.meta, BookMeta::default());
         assert_eq!(
             storage.files.get(&met).map(|v| v.as_slice()),
@@ -1782,7 +2309,7 @@ mod tests {
             "no sidecar before the first open"
         );
 
-        open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        open_epub("/book.epub", &mut storage, false, 480, None).expect("open");
         let meta = book_meta("/book.epub", &mut storage).expect("sidecar");
         assert_eq!(meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(meta.author.as_deref(), Some("Ann Author"));

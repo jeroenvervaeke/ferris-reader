@@ -947,7 +947,7 @@ fn read_deep_and_save(store: &MemoryStorage) -> Vec<u8> {
 }
 
 #[test]
-fn a_re_decode_restores_the_reading_place() {
+fn a_re_decode_restores_the_reading_place_before_the_rest_decodes() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;
 
@@ -962,27 +962,53 @@ fn a_re_decode_restores_the_reading_place() {
     };
     store.seed(SETTINGS_PATH, &settings.encode());
 
-    // Reopen: a page shows at once (not blank), but not the saved place yet — only
-    // the first section is decoded and the place is past it.
+    // Reopen: a page shows at once (not blank), and because the saved place's
+    // *section* decodes first — out of order — the saved page appears while the
+    // rest of the book is still decoding, not after it.
     let mut emu = open_book(store.clone());
     assert!(
         emu.ink_coverage() > 0.0,
         "a page shows immediately while re-decoding"
     );
-    assert_ne!(
-        frame(&emu),
-        deep_page,
-        "not at the saved place yet — still decoding toward it"
+    let mut landed = false;
+    for _ in 0..10_000 {
+        if frame(&emu) == deep_page {
+            landed = true;
+            break;
+        }
+        if !emu.step_background() {
+            break;
+        }
+    }
+    assert!(
+        landed,
+        "the reader restores to the saved reading place during the re-decode"
     );
-    assert!(emu.has_background_work(), "decode + restore still pending");
+    assert!(
+        emu.has_background_work(),
+        "the place appeared out of order — the rest of the book is still decoding"
+    );
 
-    // As the re-decode finishes, the reader slides onto the saved place.
+    // Finishing the decode (forward, then the backfill) leaves the page put.
     emu.run_background_to_idle();
     assert_eq!(
         frame(&emu),
         deep_page,
-        "the reader restores to the saved reading place after a full re-decode"
+        "the finished decode leaves the reader on the restored place"
     );
+}
+
+/// A tiny cover section, then one large chapter — big enough that the open's
+/// eager first flush cannot reach a place saved deep inside it, so the reader
+/// parks (with the restore banner) while the target section streams in.
+fn big_section_epub() -> Vec<u8> {
+    let para = "The lantern swayed against the low grey sky as the road wound down toward the \
+        harbour, past shuttered houses and the long line of empty market stalls, while the wind \
+        carried the smell of salt and coal smoke over the rooftops. ";
+    let body: String = (0..160)
+        .map(|i| format!("<p>Deep paragraph {i}. {para}</p>"))
+        .collect();
+    epub_bytes(&[("s0", "<p>Cover text.</p>"), ("s1", &body)])
 }
 
 #[test]
@@ -991,8 +1017,17 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
     use ferris_core::Settings;
 
     let store = MemoryStorage::new();
-    store.seed("/novel.epub", &multi_page_epub());
-    let deep_page = read_deep_and_save(&store);
+    store.seed("/novel.epub", &big_section_epub());
+    let deep_page = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..40 {
+            emu.press(Button::Down);
+        }
+        let page = frame(&emu);
+        emu.press(Button::Back); // save the place
+        page
+    };
 
     let settings = Settings {
         disable_cache: true,
@@ -1000,14 +1035,22 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
     };
     store.seed(SETTINGS_PATH, &settings.encode());
 
-    // Open mid-re-decode and leave at once, before the place is restored.
+    // Open mid-re-decode and leave at once, before the place (deep inside the
+    // big section, past the open's eager first flush) is restored.
     {
         let mut emu = open_book(store.clone());
         assert_ne!(
             frame(&emu),
             deep_page,
-            "parked on the first page, not the place"
+            "parked at the section's first page, not the place"
         );
+        assert!(
+            emu.scene()
+                .iter()
+                .any(|e| matches!(e, Element::Text { text, .. } if text.contains("Restoring"))),
+            "the parked page wears the restore banner"
+        );
+        snapshot(&emu, "x4-reader-restore-banner");
         emu.press(Button::Back); // exit while the restore is still pending
     }
 
@@ -1018,6 +1061,46 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
         frame(&emu),
         deep_page,
         "leaving mid-restore must not overwrite the bookmark with the first page"
+    );
+}
+
+#[test]
+fn after_a_deep_restore_prev_pages_back_into_the_backfilled_sections() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    // The deep restore decodes the place's section first and backfills the
+    // earlier sections last; once the backfill lands, Prev must walk back into
+    // those sections exactly as if the book had decoded in order.
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let (deep_page, page_before) = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..7 {
+            emu.press(Button::Down);
+        }
+        let before = frame(&emu);
+        emu.press(Button::Down);
+        let deep = frame(&emu);
+        emu.press(Button::Back);
+        (deep, before)
+    };
+
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+    assert_eq!(frame(&emu), deep_page, "restored to the place");
+    emu.press(Button::Up);
+    assert_eq!(
+        frame(&emu),
+        page_before,
+        "Prev from a restored place pages back through the backfilled sections"
     );
 }
 
@@ -1064,34 +1147,23 @@ fn a_cache_format_bump_restores_the_reading_place() {
 }
 
 #[test]
-fn the_restore_marker_percent_repaints_while_decoding() {
+fn the_restore_banner_draws_in_a_pill_and_resolves_onto_the_place() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;
 
-    // A deep place + a forced re-decode parks the reader on the first page
-    // wearing "Restoring your place — N%". The percent must actually *repaint*
-    // as sections decode — internal state alone isn't enough (seen on device:
-    // background repaints were never presented, so the marker read as frozen).
-    // Six sections with the place saved several sections deep, so a few
-    // sections complete (stepping the percent) while the reader is still
-    // parked waiting for the place to decode.
-    let para = "The lantern swayed against the low grey sky as the road wound down toward the \
-        harbour, past shuttered houses and the long line of empty market stalls, while the wind \
-        carried the smell of salt and coal smoke over the rooftops. ";
-    let body: String = (0..8)
-        .map(|i| format!("<p>Paragraph {i}. {para}</p>"))
-        .collect();
-    let sections: Vec<(String, String)> = (0..6).map(|i| (format!("s{i}"), body.clone())).collect();
-    let refs: Vec<(&str, &str)> = sections
-        .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
-        .collect();
+    // A place saved deep inside a large section parks the reader (briefly, on
+    // that section's first page) wearing "Restoring your place — N%" in the
+    // banner pill; the moment the place's content streams in, the banner
+    // resolves onto the saved page. (The banner window is short by design now —
+    // the place's own section decodes first — so this only asserts the banner's
+    // form and its resolution, not any percent movement: the percent is
+    // section-granular and the restore resolves within its first section.)
     let store = MemoryStorage::new();
-    store.seed("/novel.epub", &epub_bytes(&refs));
+    store.seed("/novel.epub", &big_section_epub());
     let deep_page = {
         let mut emu = open_book(store.clone());
         emu.run_background_to_idle();
-        for _ in 0..20 {
+        for _ in 0..40 {
             emu.press(Button::Down);
         }
         let page = frame(&emu);
@@ -1111,40 +1183,28 @@ fn the_restore_marker_percent_repaints_while_decoding() {
             _ => None,
         })
     };
-    let first = marker(&emu).expect("parked on the first page with a restore marker");
+    marker(&emu).expect("parked with a restore marker");
     assert!(
         emu.scene()
             .iter()
             .any(|e| matches!(e, Element::FillRounded { .. })),
         "the restore marker draws inside a banner pill, not as a bare line"
     );
-    snapshot(&emu, "x4-reader-restore-banner");
-    let parked_frame = frame(&emu);
 
-    // Step the decode until the marker's percent moves; the glass must move too.
-    let mut stepped_marker = None;
+    // The restore resolves onto the saved page — and does so while the book
+    // still has background work (the banner never waits for the whole book).
+    let mut landed = false;
     for _ in 0..10_000 {
+        if frame(&emu) == deep_page {
+            landed = true;
+            break;
+        }
         if !emu.step_background() {
             break;
         }
-        match marker(&emu) {
-            Some(now) if now != first => {
-                stepped_marker = Some(now);
-                break;
-            }
-            Some(_) => {}
-            None => break, // restore already resolved — book too small to observe
-        }
     }
-    let stepped = stepped_marker.expect("a section completes before the restore resolves");
-    assert_ne!(stepped, first, "the marker percent advances");
-    assert_ne!(
-        frame(&emu),
-        parked_frame,
-        "the new percent is painted to the panel, not just held as state"
-    );
-
-    // And the restore still completes onto the saved page.
+    assert!(landed, "the restore resolves onto the saved page");
+    assert!(marker(&emu).is_none(), "the banner cleared on landing");
     emu.run_background_to_idle();
     assert_eq!(frame(&emu), deep_page);
 }
