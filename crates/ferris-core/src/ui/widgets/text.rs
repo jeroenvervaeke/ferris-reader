@@ -50,6 +50,27 @@ pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
     text(Cow::Owned(line), Font::Small, Align::Center)
 }
 
+/// A book title as centered small print, right-truncated with `...` so an
+/// overlong title (OPF titles often carry a subtitle) stays within
+/// `content_w`. Borrows straight through when it already fits.
+#[must_use]
+pub fn title_line(title: &str, content_w: u32) -> Widget<'_> {
+    if text_width(Font::Small, Weight::Regular, title) <= content_w {
+        return text(Cow::Borrowed(title), Font::Small, Align::Center);
+    }
+    let ellipsis_w = text_width(Font::Small, Weight::Regular, "...");
+    let mut out = String::new();
+    for c in title.chars() {
+        out.push(c);
+        if text_width(Font::Small, Weight::Regular, &out) + ellipsis_w > content_w {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("...");
+    text(Cow::Owned(out), Font::Small, Align::Center)
+}
+
 /// A single line of text in `font`/`align`, normal ink.
 #[must_use]
 pub fn text(content: Cow<'_, str>, font: Font, align: Align) -> Widget<'_> {
@@ -65,5 +86,36 @@ pub fn colored(content: Cow<'_, str>, font: Font, align: Align, color: BinaryCol
         weight: Weight::Regular,
         align,
         color,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::widgets::test_util::{lay, texts, CONTENT_W};
+    use alloc::string::ToString;
+
+    #[test]
+    fn title_line_borrows_a_fitting_title_unchanged() {
+        let widget = title_line("A Short Name", CONTENT_W);
+        let elements = lay(&widget);
+        let (text, _) = &texts(&elements)[0];
+        assert_eq!(text, "A Short Name");
+    }
+
+    #[test]
+    fn title_line_truncates_an_overlong_title_with_an_ellipsis() {
+        let long = "An Exceedingly Long Book Title: Or, a Subtitle That Rambles On Far \
+                    Past the Width of Any Reasonable Panel Whatsoever"
+            .to_string();
+        let widget = title_line(&long, CONTENT_W);
+        let elements = lay(&widget);
+        let (text, _) = &texts(&elements)[0];
+        assert!(text.ends_with("..."), "expected an ellipsis, got {text:?}");
+        assert!(text.len() < long.len(), "truncated below the original");
+        assert!(
+            crate::typography::text_width(Font::Small, Weight::Regular, text) <= CONTENT_W,
+            "the truncated line fits the content width"
+        );
     }
 }

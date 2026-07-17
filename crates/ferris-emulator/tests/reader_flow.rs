@@ -16,7 +16,7 @@ use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::Button;
 
 mod common;
-use common::epub_bytes;
+use common::{epub_bytes, epub_bytes_titled};
 
 /// Dump the screen to `target/tmp/ui-snapshots/<name>.png` for human review.
 fn snapshot(emu: &Emulator, name: &str) {
@@ -1147,4 +1147,83 @@ fn the_restore_marker_percent_repaints_while_decoding() {
     // And the restore still completes onto the saved page.
     emu.run_background_to_idle();
     assert_eq!(frame(&emu), deep_page);
+}
+
+/// Every text run currently on screen, for asserting on labels.
+fn scene_texts(emu: &Emulator) -> Vec<String> {
+    emu.scene()
+        .iter()
+        .filter_map(|e| match e {
+            Element::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn epub_reader_titles_the_strip_from_the_opf_metadata() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes_titled(
+            "The Emulated Garden",
+            "Ada Fixture",
+            &[("s", "<p>A page of body text to render.</p>")],
+        ),
+    );
+    let emu = open_book(store);
+    let texts = scene_texts(&emu);
+    assert!(
+        texts.iter().any(|t| t == "The Emulated Garden"),
+        "the strip shows the OPF title: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "book"),
+        "the file name is replaced by the OPF title: {texts:?}"
+    );
+}
+
+#[test]
+fn epub_reader_falls_back_to_the_file_name_without_metadata() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("s", "<p>A page of body text to render.</p>")]),
+    );
+    let emu = open_book(store);
+    let texts = scene_texts(&emu);
+    assert!(
+        texts.iter().any(|t| t == "book"),
+        "no metadata: strip falls back to the file name: {texts:?}"
+    );
+}
+
+#[test]
+fn recent_books_lists_the_opf_title_and_author() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes_titled(
+            "The Emulated Garden",
+            "Ada Fixture",
+            &[("s", "<p>A page of body text to render.</p>")],
+        ),
+    );
+    // Opening the book records it in recents and writes the metadata sidecar.
+    let mut emu = open_book(store);
+    emu.press(Button::Back); // reader -> library
+    emu.press(Button::Back); // library -> home
+    emu.press(Button::Down); // Home order: Library, Recent Books, …
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+
+    let texts = scene_texts(&emu);
+    assert!(
+        texts.iter().any(|t| t == "The Emulated Garden"),
+        "the row is labelled with the OPF title: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Ada Fixture"),
+        "the row's value shows the author: {texts:?}"
+    );
 }

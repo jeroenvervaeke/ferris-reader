@@ -2,8 +2,10 @@
 //!
 //! The persisted list is pruned (files that vanished drop out) and re-saved
 //! on entry; long-press Confirm removes the selected entry. Confirm re-records the selection as most
-//! recent and opens it in the reader. Rows show the file name without
-//! extension; the selected entry's full path runs along the footer.
+//! recent and opens it in the reader. Rows show the book's title and author
+//! from its cache metadata sidecar ([`crate::book::book_meta`]), falling back
+//! to the file name without extension; the selected entry's full path runs
+//! along the footer.
 
 use alloc::borrow::Cow;
 use alloc::vec;
@@ -12,6 +14,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::book::{book_meta, BookMeta};
 use crate::layout::Widget;
 use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
@@ -19,6 +22,10 @@ use crate::ui::{widgets, METRICS};
 
 pub struct RecentBooksActivity {
     recents: RecentBooks,
+    /// The metadata sidecar per entry, aligned with `recents.paths()` —
+    /// looked up on entry and after every list mutation, because `scene`
+    /// has no storage access.
+    metas: Vec<Option<BookMeta>>,
     selected: usize,
 }
 
@@ -30,8 +37,10 @@ impl RecentBooksActivity {
         // Pruning may have shrunk the list; persisting here keeps the file
         // honest without waiting for the next record().
         let _ = recents.save(storage);
+        let metas = load_metas(&recents, storage);
         Self {
             recents,
+            metas,
             selected: 0,
         }
     }
@@ -57,6 +66,8 @@ impl RecentBooksActivity {
         let path = path.clone();
         self.recents.record(&path);
         let _ = self.recents.save(storage);
+        // The record() reordered the list under the rows.
+        self.metas = load_metas(&self.recents, storage);
         self.selected = 0;
         Outcome::Push(ActivityKind::Reader { path })
     }
@@ -68,6 +79,7 @@ impl RecentBooksActivity {
         }
         self.recents.remove(self.selected);
         let _ = self.recents.save(storage);
+        self.metas = load_metas(&self.recents, storage);
         if self.selected >= self.recents.paths().len() {
             self.selected = self.recents.paths().len().saturating_sub(1);
         }
@@ -105,12 +117,12 @@ impl Activity for RecentBooksActivity {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                widgets::list_row(
-                    Cow::Borrowed(display_name(path)),
-                    "",
-                    i == self.selected,
-                    content_w,
-                )
+                let meta = self.metas.get(i).and_then(Option::as_ref);
+                let title = meta
+                    .and_then(|m| m.title.as_deref())
+                    .unwrap_or_else(|| display_name(path));
+                let author = meta.and_then(|m| m.author.as_deref()).unwrap_or("");
+                widgets::list_row(Cow::Borrowed(title), author, i == self.selected, content_w)
             })
             .collect();
         // The selected entry's full path under the list, like the browser.
@@ -131,7 +143,17 @@ impl Activity for RecentBooksActivity {
     }
 }
 
-/// Row label for a book path: file name without directory or extension.
+/// The metadata sidecar for each entry, aligned with `recents.paths()`.
+fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<BookMeta>> {
+    recents
+        .paths()
+        .iter()
+        .map(|path| book_meta(path, storage))
+        .collect()
+}
+
+/// Fallback row label for a book without a metadata sidecar: file name
+/// without directory or extension.
 fn display_name(path: &str) -> &str {
     let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)

@@ -2,9 +2,9 @@
 //! persisted on storage.
 //!
 //! A bounded most-recent-first store (max 10, move-to-front, prune entries
-//! whose file vanished); carries only paths: title/author/cover
-//! metadata arrives with the reader engine that can extract it, and the
-//! display name until then is the file name. Persisted as plain text —
+//! whose file vanished); carries only paths: title/author labels come from
+//! the book-cache metadata sidecar ([`crate::book::book_meta`]) at display
+//! time, with the file name as the fallback. Persisted as plain text —
 //! one path per line — because paths are the whole payload and a torn
 //! write at worst loses list entries, never real data.
 

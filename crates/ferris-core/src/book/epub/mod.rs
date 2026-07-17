@@ -26,8 +26,36 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use self::css::Emphasis;
-use self::xhtml::BlockEmitter;
+use self::xhtml::{entity_span, BlockEmitter};
 use self::zip::{Archive, EntryReader, ZipError};
+
+/// Book identity from the OPF `<metadata>` block: the Dublin Core title and
+/// creator (author). A field is `None` when the book doesn't declare one — the
+/// screens then fall back to the file name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BookMeta {
+    pub title: Option<String>,
+    pub author: Option<String>,
+}
+
+impl BookMeta {
+    /// Record a captured metadata text into `field` if it is the first
+    /// non-empty one — a book may declare several creators (author,
+    /// illustrator, …); the first is the primary author by convention.
+    fn store(&mut self, field: MetaField, raw: &str) {
+        let text = decode_meta_text(raw);
+        if text.is_empty() {
+            return;
+        }
+        let slot = match field {
+            MetaField::Title => &mut self.title,
+            MetaField::Author => &mut self.author,
+        };
+        if slot.is_none() {
+            *slot = Some(text);
+        }
+    }
+}
 
 /// A parsed EPUB: its ZIP archive and the resolved reading order as indices
 /// into the archive's entry list (never the paths again — those already live in
@@ -41,6 +69,8 @@ pub struct Epub {
     /// Cloned into each section's decoder, which augments it with that section's
     /// in-document `<style>` rules.
     emphasis: Emphasis,
+    /// Title/author from the OPF metadata.
+    meta: BookMeta,
 }
 
 /// Why an EPUB could not be opened.
@@ -94,7 +124,12 @@ impl Epub {
         if parser.out_of_memory {
             return Err(EpubError::OutOfMemory);
         }
-        let (items, idrefs, css_hrefs) = parser.finish();
+        let OpfDoc {
+            items,
+            idrefs,
+            css_hrefs,
+            meta,
+        } = parser.finish();
 
         let base = parent_dir(&opf_path);
         let mut spine: Vec<usize> = Vec::new();
@@ -132,7 +167,14 @@ impl Epub {
             archive,
             spine,
             emphasis,
+            meta,
         })
+    }
+
+    /// The book's OPF metadata (title/author).
+    #[must_use]
+    pub fn meta(&self) -> &BookMeta {
+        &self.meta
     }
 
     #[cfg(test)]
@@ -212,6 +254,32 @@ impl SectionText {
         }
         Ok(more)
     }
+}
+
+/// Parse only the book metadata (title/author) from the EPUB at `path`: the
+/// container plus the OPF's `<metadata>` block, skipping spine resolution and
+/// stylesheet reads. Used to backfill the metadata sidecar of a cache built by
+/// firmware that predates it — without re-decoding the book.
+pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMeta, EpubError> {
+    let archive = Archive::open(path, storage)?;
+    let container = archive.read_small(CONTAINER, SMALL_CAP, storage)?;
+    let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
+    if !archive.has(&opf_path) {
+        return Err(EpubError::Malformed);
+    }
+    let mut parser = OpfParser::new();
+    let mut utf8 = Utf8Reassembler::new();
+    archive.stream(&opf_path, storage, &mut |bytes| {
+        utf8.feed(bytes, &mut |text| parser.push(text));
+        // The dc block sits at the top of the OPF; once it closes there is
+        // nothing left to find, so skip the (possibly huge) manifest.
+        !parser.meta_done
+    })?;
+    utf8.finish(&mut |text| parser.push(text));
+    if parser.out_of_memory {
+        return Err(EpubError::OutOfMemory);
+    }
+    Ok(parser.finish().meta)
 }
 
 /// Fixed path of the EPUB container manifest.
@@ -349,14 +417,42 @@ struct Item {
     href: String,
 }
 
-/// Streaming OPF reader: collects content-document manifest items and the
-/// ordered spine `idref`s while never holding the whole OPF. Carries an
-/// incomplete `<…>` tag across chunk boundaries.
+/// Which OPF metadata element's text a capture collects.
+#[derive(Clone, Copy)]
+enum MetaField {
+    Title,
+    Author,
+}
+
+/// An in-progress metadata text capture: everything between a `<dc:title>` /
+/// `<dc:creator>` open tag and the next tag.
+struct Capture {
+    field: MetaField,
+    text: String,
+}
+
+/// Everything [`OpfParser`] extracts from the package file.
+struct OpfDoc {
+    items: Vec<Item>,
+    idrefs: Vec<String>,
+    css_hrefs: Vec<String>,
+    meta: BookMeta,
+}
+
+/// Streaming OPF reader: collects content-document manifest items, the
+/// ordered spine `idref`s and the dc metadata while never holding the whole
+/// OPF. Carries an incomplete `<…>` tag across chunk boundaries.
 struct OpfParser {
     items: Vec<Item>,
     idrefs: Vec<String>,
     /// Hrefs of stylesheet manifest items, parsed for class/element emphasis.
     css_hrefs: Vec<String>,
+    meta: BookMeta,
+    /// The dc element text being collected, while one is open.
+    capture: Option<Capture>,
+    /// Set once `</metadata>` is seen — a metadata-only parse ([`read_meta`])
+    /// stops streaming there instead of walking the whole manifest.
+    meta_done: bool,
     carry: String,
     /// Set if any growth allocation failed; the caller turns it into a notice.
     out_of_memory: bool,
@@ -368,6 +464,9 @@ impl OpfParser {
             items: Vec::new(),
             idrefs: Vec::new(),
             css_hrefs: Vec::new(),
+            meta: BookMeta::default(),
+            capture: None,
+            meta_done: false,
             carry: String::new(),
             out_of_memory: false,
         }
@@ -386,11 +485,13 @@ impl OpfParser {
         let mut rest = buf.as_str();
         loop {
             let Some(lt) = rest.find('<') else {
+                self.capture_text(rest);
                 rest = "";
                 break;
             };
             // All offsets here are `find` indices over ASCII `<`/`>` — char
             // boundaries — so the `.get`s are total.
+            self.capture_text(rest.get(..lt).unwrap_or(""));
             let tag_start = rest.get(lt..).unwrap_or("");
             let Some(gt) = tag_start.find('>') else {
                 // Tag continues past this chunk; carry from '<' onward.
@@ -409,6 +510,17 @@ impl OpfParser {
 
     /// Handle one tag body (between `<` and `>`).
     fn tag(&mut self, body: &str) {
+        // Any tag — normally the matching `</dc:…>` — ends a metadata text
+        // capture: Dublin Core elements hold plain text, never nested markup.
+        if let Some(capture) = self.capture.take() {
+            self.meta.store(capture.field, &capture.text);
+        }
+        if let Some(closing) = body.strip_prefix('/') {
+            if local_name(closing.trim_end()).eq_ignore_ascii_case("metadata") {
+                self.meta_done = true;
+            }
+            return;
+        }
         let name_end = body
             .find(|c: char| c.is_whitespace() || c == '/')
             .unwrap_or(body.len());
@@ -444,13 +556,106 @@ impl OpfParser {
                     self.idrefs.push(idref.to_string());
                 }
             }
-            _ => {}
+            name => {
+                // Dublin Core metadata carries a namespace prefix (`dc:title`,
+                // rarely `opf:` or none), so match on the local name.
+                let field = match local_name(name) {
+                    n if n.eq_ignore_ascii_case("title") => MetaField::Title,
+                    n if n.eq_ignore_ascii_case("creator") => MetaField::Author,
+                    _ => return,
+                };
+                self.begin_capture(field, body);
+            }
         }
     }
 
-    fn finish(self) -> (Vec<Item>, Vec<String>, Vec<String>) {
-        (self.items, self.idrefs, self.css_hrefs)
+    /// Start collecting text for `field` — unless it already holds a value
+    /// (the first declaration wins) or the element self-closes (no text
+    /// follows).
+    fn begin_capture(&mut self, field: MetaField, body: &str) {
+        let filled = match field {
+            MetaField::Title => self.meta.title.is_some(),
+            MetaField::Author => self.meta.author.is_some(),
+        };
+        if filled || body.trim_end().ends_with('/') {
+            return;
+        }
+        let mut text = String::new();
+        if text.try_reserve(MAX_META_TEXT).is_err() {
+            self.out_of_memory = true;
+            return;
+        }
+        self.capture = Some(Capture { field, text });
     }
+
+    /// Append element text to the open capture, bounded to [`MAX_META_TEXT`]
+    /// bytes (a title is a line, not a chapter) — excess is silently dropped.
+    fn capture_text(&mut self, text: &str) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        for c in text.chars() {
+            if capture.text.len() + c.len_utf8() > MAX_META_TEXT {
+                return;
+            }
+            // Never reallocates: MAX_META_TEXT was reserved at capture start.
+            capture.text.push(c);
+        }
+    }
+
+    fn finish(mut self) -> OpfDoc {
+        // A capture the document never closed (truncated OPF) still counts.
+        if let Some(capture) = self.capture.take() {
+            self.meta.store(capture.field, &capture.text);
+        }
+        OpfDoc {
+            items: self.items,
+            idrefs: self.idrefs,
+            css_hrefs: self.css_hrefs,
+            meta: self.meta,
+        }
+    }
+}
+
+/// Byte bound for one captured metadata text ([`OpfParser::capture_text`]).
+const MAX_META_TEXT: usize = 256;
+
+/// The tag name without its namespace prefix (`dc:title` → `title`).
+fn local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// Decode a captured metadata text for display: character entities resolved
+/// (`&amp;` → `&`), whitespace runs collapsed to single spaces, and the ends
+/// trimmed — OPF pretty-printing wraps long titles across indented lines.
+fn decode_meta_text(raw: &str) -> String {
+    let mut decoded = String::new();
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        if c == '&' {
+            // `is_final: true` (the capture is complete), so the span is
+            // always resolved — never deferred for more input.
+            if let Some((consumed, resolved)) = entity_span(rest, true) {
+                match resolved {
+                    Some(ch) => decoded.push(ch),
+                    // Unknown entity: keep it literally, like the prose pass.
+                    None => decoded.push_str(rest.get(..consumed).unwrap_or("")),
+                }
+                rest = rest.get(consumed..).unwrap_or("");
+                continue;
+            }
+        }
+        decoded.push(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or("");
+    }
+    let mut out = String::new();
+    for word in decoded.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Longest incomplete tag buffered between OPF chunks before giving up on it.
@@ -535,6 +740,25 @@ pub(crate) mod tests {
     /// directory) with the given content documents in spine order. Shared with
     /// the cache-builder tests in [`super::super`].
     pub(crate) fn build_epub(sections: &[(&str, &str)]) -> Vec<u8> {
+        build_epub_with_metadata("", sections)
+    }
+
+    /// Like [`build_epub`], with an OPF `<metadata>` block declaring the
+    /// Dublin Core title and creator.
+    pub(crate) fn build_epub_titled(
+        title: &str,
+        author: &str,
+        sections: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let metadata = std::format!(
+            "<metadata><dc:title>{title}</dc:title>\
+             <dc:creator>{author}</dc:creator></metadata>"
+        );
+        build_epub_with_metadata(&metadata, sections)
+    }
+
+    /// The shared EPUB builder: `metadata` is a raw OPF block (or empty).
+    fn build_epub_with_metadata(metadata: &str, sections: &[(&str, &str)]) -> Vec<u8> {
         let mut manifest = String::new();
         let mut spine = String::new();
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -558,7 +782,7 @@ pub(crate) mod tests {
             entries.push((std::format!("OPS/{href}"), doc.into_bytes()));
         }
         let opf = std::format!(
-            "<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+            "<package>{metadata}<manifest>{manifest}</manifest><spine>{spine}</spine></package>"
         );
         entries.push(("OPS/content.opf".into(), opf.into_bytes()));
 
@@ -623,11 +847,11 @@ pub(crate) mod tests {
             </manifest><spine><itemref idref=\"s0\"/></spine></package>";
         let mut p = OpfParser::new();
         p.push(opf);
-        let (items, idrefs, css) = p.finish();
-        assert_eq!(items.len(), 1, "one content item");
-        assert_eq!(idrefs, std::vec!["s0".to_string()]);
+        let doc = p.finish();
+        assert_eq!(doc.items.len(), 1, "one content item");
+        assert_eq!(doc.idrefs, std::vec!["s0".to_string()]);
         assert_eq!(
-            css,
+            doc.css_hrefs,
             std::vec!["style.css".to_string()],
             "css item collected"
         );
@@ -756,5 +980,129 @@ pub(crate) mod tests {
             Epub::open("/x.epub", &mut storage),
             Err(EpubError::Zip(_))
         ));
+    }
+
+    /// Parse a whole OPF string and return its metadata.
+    fn meta_of(opf: &str) -> BookMeta {
+        let mut p = OpfParser::new();
+        p.push(opf);
+        p.finish().meta
+    }
+
+    #[test]
+    fn opf_metadata_title_and_creator_are_captured() {
+        let meta = meta_of(
+            "<package><metadata>\
+             <dc:title>Roses &amp; Thorns</dc:title>\
+             <dc:creator opf:role=\"aut\">R. Q. Fixture</dc:creator>\
+             </metadata><manifest/></package>",
+        );
+        assert_eq!(meta.title.as_deref(), Some("Roses & Thorns"));
+        assert_eq!(meta.author.as_deref(), Some("R. Q. Fixture"));
+    }
+
+    #[test]
+    fn opf_metadata_collapses_pretty_printed_whitespace() {
+        let meta = meta_of(
+            "<package><metadata><dc:title>\n      A Long\n      Wrapped   Name\n  </dc:title></metadata></package>",
+        );
+        assert_eq!(meta.title.as_deref(), Some("A Long Wrapped Name"));
+    }
+
+    #[test]
+    fn opf_metadata_first_creator_wins() {
+        let meta = meta_of(
+            "<package><metadata>\
+             <dc:creator>The Author</dc:creator>\
+             <dc:creator>The Illustrator</dc:creator>\
+             </metadata></package>",
+        );
+        assert_eq!(meta.author.as_deref(), Some("The Author"));
+    }
+
+    #[test]
+    fn opf_metadata_survives_arbitrary_chunk_splits() {
+        let opf = "<package><metadata><dc:title>Split Right Through</dc:title>\
+                   <dc:creator>Chunk Ed</dc:creator></metadata></package>";
+        // Feed in 3-byte chunks so tags *and* text split mid-way.
+        let mut p = OpfParser::new();
+        let bytes = opf.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let end = (at + 3).min(bytes.len());
+            let chunk = bytes.get(at..end).expect("in range");
+            p.push(core::str::from_utf8(chunk).expect("ascii"));
+            at = end;
+        }
+        let meta = p.finish().meta;
+        assert_eq!(meta.title.as_deref(), Some("Split Right Through"));
+        assert_eq!(meta.author.as_deref(), Some("Chunk Ed"));
+    }
+
+    #[test]
+    fn opf_without_metadata_yields_none() {
+        let meta =
+            meta_of("<package><manifest><item id=\"a\" href=\"a.xhtml\"/></manifest></package>");
+        assert_eq!(meta, BookMeta::default());
+    }
+
+    #[test]
+    fn opf_empty_or_self_closing_title_stays_none() {
+        assert_eq!(
+            meta_of("<package><metadata><dc:title></dc:title></metadata></package>").title,
+            None
+        );
+        assert_eq!(
+            meta_of("<package><metadata><dc:title/></metadata></package>").title,
+            None
+        );
+        assert_eq!(
+            meta_of("<package><metadata><dc:title>   </dc:title></metadata></package>").title,
+            None
+        );
+    }
+
+    #[test]
+    fn opf_metadata_capture_is_bounded() {
+        let long = "x".repeat(4 * MAX_META_TEXT);
+        let opf = std::format!(
+            "<package><metadata><dc:title>{long}</dc:title></metadata>\
+             <manifest><item id=\"s0\" href=\"s0.xhtml\"/></manifest></package>"
+        );
+        let mut p = OpfParser::new();
+        p.push(&opf);
+        let doc = p.finish();
+        let title = doc.meta.title.expect("truncated, not dropped");
+        assert!(title.len() <= MAX_META_TEXT, "bounded: {}", title.len());
+        // Parsing carried on past the oversized element.
+        assert_eq!(doc.items.len(), 1, "manifest still parsed");
+    }
+
+    #[test]
+    fn read_meta_extracts_title_and_author_from_a_real_epub() {
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_epub_titled(
+                "A Study Of Fixtures",
+                "F. Q. Author",
+                &[("s", "<p>Body.</p>")],
+            ),
+        );
+        let meta = read_meta("/book.epub", &mut storage).expect("read meta");
+        assert_eq!(meta.title.as_deref(), Some("A Study Of Fixtures"));
+        assert_eq!(meta.author.as_deref(), Some("F. Q. Author"));
+    }
+
+    #[test]
+    fn epub_open_carries_the_metadata() {
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_epub_titled("Carried Along", "By Hand", &[("s", "<p>Body.</p>")]),
+        );
+        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        assert_eq!(epub.meta().title.as_deref(), Some("Carried Along"));
+        assert_eq!(epub.meta().author.as_deref(), Some("By Hand"));
     }
 }

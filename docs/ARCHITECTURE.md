@@ -209,6 +209,13 @@ scope, not a checklist to replicate one-to-one.
    text styling stay apart. Emphasis via CSS classes (no semantic tag) is not
    picked up — there is no stylesheet parser.
 
+   **OPF metadata** now labels books: the streaming OPF parser also captures
+   the first `dc:title`/`dc:creator` (entities decoded, whitespace collapsed,
+   bounded capture), persists them as a `.met` sidecar next to the cache
+   marker — backfilled with a metadata-only parse when a pre-sidecar cache is
+   reopened — and shows them in the reader's (truncating) title strip and the
+   Recent Books rows, with the file name as the fallback.
+
    Still remaining for EPUB: images, tables, navigation/TOC, markdown styling,
    and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
    supported/unsupported feature matrix.

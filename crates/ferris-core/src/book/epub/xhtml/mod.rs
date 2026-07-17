@@ -36,6 +36,10 @@ mod inline;
 mod structure;
 mod tokenize;
 
+// The OPF metadata parser in [`super`] decodes entities in title/author text
+// with the same rules as prose.
+pub(super) use tokenize::entity_span;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -43,7 +47,7 @@ use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::InlineStyle;
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
-use tokenize::{entity_span, tag_span, RawTag};
+use tokenize::{tag_span, RawTag};
 
 use super::css::Emphasis;
 

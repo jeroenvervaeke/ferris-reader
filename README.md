@@ -140,7 +140,9 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   or CSS `font-weight`/`font-style` rules) rendered in the reading face's true
   bold/italic/bold-italic, **General Punctuation and Greek** (em/en dashes,
   curly quotes, ellipsis, α–Ω) from a bundled supplement face, character
-  entities, and correct dropping of `<head>`/`<style>`/`<script>`. Plus reader
+  entities, **title and author** from the OPF metadata (shown in the reader's
+  title strip and the Recent Books rows, cached next to the book's block
+  cache), and correct dropping of `<head>`/`<style>`/`<script>`. Plus reader
   behaviours: reflowable word-wrap, per-book resume, page-history back
   navigation, an instant-reopen decode cache, and a fallible decode that
   declines an over-large book instead of crashing.
@@ -150,12 +152,11 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   are flattened, not columnar).
 - **Not supported** — CSS beyond the emphasis properties, images (cover and
   inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
-  internal links, OPF metadata (the on-screen title comes from the file name),
-  fixed-layout EPUB, audio/video, scripting, and DRM.
+  internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (cover then inline images, a navigable TOC, OPF metadata),
-grayscale rendering, and IMU-driven auto-rotate are the next milestones — see
-the [roadmap](docs/ARCHITECTURE.md).
+Richer EPUB (cover then inline images, a navigable TOC), grayscale rendering,
+and IMU-driven auto-rotate are the next milestones — see the
+[roadmap](docs/ARCHITECTURE.md).
 
 ## License
 

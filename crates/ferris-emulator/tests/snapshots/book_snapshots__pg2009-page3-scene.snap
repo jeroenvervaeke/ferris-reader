@@ -3,7 +3,7 @@ source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
 [SCENE] begin count=19
-[SCENE] 0 Text { text: "pg2009", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
+[SCENE] 0 Text { text: "The Origin of Species by Means of Natural Selection / Or, the Preservation...", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
 [SCENE] 1 Text { text: "the definitive edition.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: On }
 [SCENE] 2 Text { text: "On", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 163, color: On }
 [SCENE] 3 Text { text: "the Origin of Species", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 209, color: On }

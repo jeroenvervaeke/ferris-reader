@@ -28,7 +28,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
-pub use epub::EpubError;
+pub use epub::{BookMeta, EpubError};
 
 /// A prepared EPUB: where its block cache lives, plus the remaining background
 /// decode work. `build` is `None` when the whole book is already cached (a
@@ -41,6 +41,9 @@ pub struct Prepared {
     pub marker: String,
     /// Resumable decoder for the not-yet-cached sections, or `None` if complete.
     pub build: Option<Builder>,
+    /// Title/author from the OPF metadata — also persisted as the `.met`
+    /// sidecar so list screens can label the book without opening it.
+    pub meta: BookMeta,
 }
 
 /// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
@@ -56,29 +59,53 @@ pub fn open_epub(
     let key = cache_key(epub_path, len);
     let dir = cache_dir(&key);
     let marker = cache_file(&key, "don");
+    let met = cache_file(&key, "met");
 
     let marker_state = if force {
         None
     } else {
         read_marker(&marker, storage)
     };
-    // Fully-cached fast path: reuse without even opening the archive.
+    // Fully-cached fast path: reuse without decoding anything. The metadata
+    // sidecar normally already exists (written when the cache was built); a
+    // cache from firmware that predates it is backfilled here with a
+    // metadata-only parse — best-effort, never a reason to fail the open.
     if let Some(m) = &marker_state {
         if m.complete >= m.total {
+            let meta = read_meta_file(&met, storage).unwrap_or_else(|| {
+                // Only a successful parse is recorded: a transient read error
+                // must not cache "no metadata" forever — leaving the sidecar
+                // missing retries on the next open instead.
+                match epub::read_meta(epub_path, storage) {
+                    Ok(meta) => {
+                        let _ = write_meta_file(&met, &meta, storage);
+                        meta
+                    }
+                    Err(_) => BookMeta::default(),
+                }
+            });
             return Ok(Prepared {
                 cache_dir: dir,
                 marker,
                 build: None,
+                meta,
             });
         }
     }
     let resume_from = marker_state.map_or(0, |m| m.complete);
 
     let epub = epub::Epub::open(epub_path, storage)?;
+    let meta = epub.meta().clone();
     let total = epub.section_count();
     storage.create_dir(FERRIS_DIR)?;
     storage.create_dir(CACHE_DIR)?;
     storage.create_dir(&dir)?;
+    // Persist the sidecar with the cache it belongs to. Best-effort (a failed
+    // write only costs list labels); `force` — the decoder-iteration debug
+    // toggle — rewrites it so metadata-parse changes show up too.
+    if force || read_meta_file(&met, storage).is_none() {
+        let _ = write_meta_file(&met, &meta, storage);
+    }
 
     let resume_from = resume_from.min(total);
     if resume_from >= total {
@@ -89,6 +116,7 @@ pub fn open_epub(
             cache_dir: dir,
             marker,
             build: None,
+            meta,
         });
     }
 
@@ -106,7 +134,16 @@ pub fn open_epub(
         cache_dir: dir,
         marker,
         build,
+        meta,
     })
+}
+
+/// The persisted metadata for the book at `path`, if its cache has a sidecar —
+/// a cheap read that never opens the archive, for list screens labelling many
+/// books at once. `None` for a book never opened (or a non-EPUB).
+pub fn book_meta(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
+    let len = storage.len(path).ok()?;
+    read_meta_file(&cache_file(&cache_key(path, len), "met"), storage)
 }
 
 /// One bounded outcome of [`Builder::step`].
@@ -303,6 +340,46 @@ pub(crate) fn section_file(dir: &str, index: usize) -> String {
     s.push_str(&index.to_string());
     s.push_str(".fbk");
     s
+}
+
+/// Byte cap for the metadata sidecar read: two lines, each bounded by the OPF
+/// parser's capture limit (256 bytes) — anything longer is foreign garbage.
+const META_FILE_CAP: usize = 600;
+
+/// Parse the metadata sidecar (`"<title>\n<author>\n"`, a blank line = none).
+/// `None` when the file is missing or unreadable — the caller then backfills
+/// it. A book with no declared metadata still has a (blank) sidecar, so its
+/// absence always means "never extracted", never "nothing to extract".
+fn read_meta_file(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
+    let mut buf = [0u8; META_FILE_CAP];
+    let n = storage.read_file(path, &mut buf).ok()?;
+    let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+    let mut lines = text.lines();
+    let mut field = || {
+        lines
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    Some(BookMeta {
+        title: field(),
+        author: field(),
+    })
+}
+
+/// Write the metadata sidecar next to the completion marker. Best-effort at
+/// the call sites: a failed write only costs list labels, never the open.
+fn write_meta_file(
+    path: &str,
+    meta: &BookMeta,
+    storage: &mut dyn Storage,
+) -> Result<(), StorageError> {
+    let mut body = String::from(meta.title.as_deref().unwrap_or(""));
+    body.push('\n');
+    body.push_str(meta.author.as_deref().unwrap_or(""));
+    body.push('\n');
+    storage.write_file(path, body.as_bytes())
 }
 
 /// The completion marker's counts.
@@ -644,5 +721,130 @@ mod tests {
         storage.seed("/bad.epub", b"not an epub");
         assert!(open_epub("/bad.epub", &mut storage, false).is_err());
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
+    }
+
+    /// A titled EPUB fixture and its sidecar path on storage.
+    fn seed_titled_epub(storage: &mut MemStorage) -> String {
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_titled(
+                "The Sidecar Papers",
+                "Ann Author",
+                &[("s", "<p>Some body text.</p>")],
+            ),
+        );
+        let len = storage.len("/book.epub").expect("len");
+        cache_file(&cache_key("/book.epub", len), "met")
+    }
+
+    #[test]
+    fn open_carries_the_metadata_and_writes_the_sidecar() {
+        let mut storage = MemStorage::default();
+        let met = seed_titled_epub(&mut storage);
+
+        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        assert_eq!(prepared.meta.title.as_deref(), Some("The Sidecar Papers"));
+        assert_eq!(prepared.meta.author.as_deref(), Some("Ann Author"));
+        assert_eq!(
+            storage.files.get(&met).map(|v| v.as_slice()),
+            Some(b"The Sidecar Papers\nAnn Author\n".as_slice()),
+            "sidecar written next to the marker"
+        );
+    }
+
+    #[test]
+    fn a_complete_cache_serves_meta_from_the_sidecar_without_the_archive() {
+        let mut storage = MemStorage::default();
+        seed_titled_epub(&mut storage);
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        // Clobber the EPUB (same length, so the cache key still matches): a
+        // fast-path reopen must not touch the archive, only the sidecar.
+        let len = storage.len("/book.epub").expect("len") as usize;
+        storage.seed("/book.epub", &std::vec![0u8; len]);
+        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        assert!(reopened.build.is_none(), "complete cache reused");
+        assert_eq!(reopened.meta.title.as_deref(), Some("The Sidecar Papers"));
+        assert_eq!(reopened.meta.author.as_deref(), Some("Ann Author"));
+    }
+
+    #[test]
+    fn a_missing_sidecar_on_a_complete_cache_is_backfilled() {
+        let mut storage = MemStorage::default();
+        let met = seed_titled_epub(&mut storage);
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+        // A cache built by firmware that predates the sidecar.
+        storage.files.remove(&met);
+
+        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        assert!(reopened.build.is_none(), "cache still complete");
+        assert_eq!(
+            reopened.meta.title.as_deref(),
+            Some("The Sidecar Papers"),
+            "metadata re-parsed from the archive"
+        );
+        assert!(storage.files.contains_key(&met), "sidecar backfilled");
+    }
+
+    #[test]
+    fn a_failed_backfill_parse_leaves_the_sidecar_missing_for_a_retry() {
+        let mut storage = MemStorage::default();
+        let met = seed_titled_epub(&mut storage);
+        let original = storage.files.get("/book.epub").cloned().expect("epub");
+        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        drain(&mut prepared, &mut storage);
+        storage.files.remove(&met);
+
+        // The backfill parse fails (the archive is garbage of the same
+        // length): the open still succeeds, but no blank sidecar is cached —
+        // "no metadata" must never be recorded from a failed read.
+        storage.seed("/book.epub", &std::vec![0u8; original.len()]);
+        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        assert!(reopened.build.is_none(), "cache still complete");
+        assert_eq!(reopened.meta, BookMeta::default());
+        assert!(
+            !storage.files.contains_key(&met),
+            "a failed parse must not cache a blank sidecar"
+        );
+
+        // Once the archive reads again, the next open backfills for real.
+        storage.seed("/book.epub", &original);
+        let healed = open_epub("/book.epub", &mut storage, false).expect("heal");
+        assert_eq!(healed.meta.title.as_deref(), Some("The Sidecar Papers"));
+        assert!(storage.files.contains_key(&met), "sidecar backfilled");
+    }
+
+    #[test]
+    fn a_book_without_metadata_writes_a_blank_sidecar() {
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let len = storage.len("/book.epub").expect("len");
+        let met = cache_file(&cache_key("/book.epub", len), "met");
+
+        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        assert_eq!(prepared.meta, BookMeta::default());
+        assert_eq!(
+            storage.files.get(&met).map(|v| v.as_slice()),
+            Some(b"\n\n".as_slice()),
+            "blank sidecar recorded so later opens don't re-parse"
+        );
+    }
+
+    #[test]
+    fn book_meta_reads_the_sidecar_and_is_none_before_any_open() {
+        let mut storage = MemStorage::default();
+        seed_titled_epub(&mut storage);
+        assert_eq!(
+            book_meta("/book.epub", &mut storage),
+            None,
+            "no sidecar before the first open"
+        );
+
+        open_epub("/book.epub", &mut storage, false).expect("open");
+        let meta = book_meta("/book.epub", &mut storage).expect("sidecar");
+        assert_eq!(meta.title.as_deref(), Some("The Sidecar Papers"));
+        assert_eq!(meta.author.as_deref(), Some("Ann Author"));
     }
 }

@@ -49,7 +49,8 @@ pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
     /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
-    /// Title shown at the top: the file name without directory or extension.
+    /// Title shown at the top: the book's OPF title when its metadata declares
+    /// one, else the file name without directory or extension.
     title: String,
     /// `Some(message)` when the book can't be paged: Markdown (still awaiting a
     /// styling pass) or an EPUB that failed to decode. The reader shows the
@@ -133,7 +134,7 @@ impl ReaderActivity {
         font_size: ReadSize,
         storage: &mut dyn Storage,
     ) -> Self {
-        let title = display_name(&path).to_string();
+        let mut title = display_name(&path).to_string();
         let (content, notice) = resolve_content(&path, disable_cache, storage);
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
@@ -151,8 +152,12 @@ impl ReaderActivity {
                         cache_dir,
                         marker,
                         build: remaining,
+                        meta,
                     } = *prepared;
                     build = remaining;
+                    if let Some(book_title) = meta.title {
+                        title = book_title;
+                    }
                     // The page-map is a card-cache artifact: with the cache
                     // disabled (the decoder-iteration debug toggle) the book is
                     // re-decoded every open and the map is never loaded, so
@@ -360,13 +365,11 @@ impl Activity for ReaderActivity {
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        // Title strip: the book name, centered, small print.
+        // Title strip: the book name, centered, small print, truncated so an
+        // overlong OPF title (subtitle and all) never overruns the margins.
+        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
         let mut children = vec![
-            widgets::text(
-                Cow::Borrowed(self.title.as_str()),
-                Font::Small,
-                Align::Center,
-            ),
+            widgets::title_line(&self.title, content_w),
             Widget::Spacer { height: TITLE_GAP },
         ];
 

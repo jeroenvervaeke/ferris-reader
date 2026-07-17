@@ -3,7 +3,7 @@ source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
 [SCENE] begin count=24
-[SCENE] 0 Text { text: "pg30155-images", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
+[SCENE] 0 Text { text: "Relativity: The Special and General Theory", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: On }
 [SCENE] 1 Text { text: "The Project Gutenberg", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 95, color: On }
 [SCENE] 2 Text { text: "eBook of Relativity: The", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 141, color: On }
 [SCENE] 3 Text { text: "Special and General Theory", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 187, color: On }
