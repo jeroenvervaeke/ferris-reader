@@ -26,14 +26,27 @@
 //! -- text payload (Paragraph, Heading only) --
 //! u8  run_count
 //! run × { u8 style, u16 len, [u8; len] utf8 }
+//! u8  inline_count
+//! inline × { u32 at, u32 id, u16 width, u16 height }
 //! ```
 //!
 //! The record set is deliberately extensible: unknown kinds decode as
 //! end-of-document (so a misaligned/corrupt offset degrades safely rather than
-//! yielding garbage). The multi-run text payload carries per-run styling — the
-//! XHTML pass now emits it (bold/italic/code inline runs; see
-//! [`crate::book::epub::xhtml`]) — leaving room for later passes (list markers,
-//! decoded images) without a format break.
+//! yielding garbage). The multi-run text payload carries per-run styling (the
+//! XHTML pass emits bold/italic/code inline runs; see
+//! [`crate::book::epub::xhtml`]).
+//!
+//! **v6 (`CACHE_FORMAT` 6):** the text payload gained the `inline_count` +
+//! inline-image table after the runs — an `<img>` that flows *inside* a
+//! paragraph (an inline equation) is anchored by `at`, the byte offset of an
+//! [`OBJECT_REPLACEMENT`](crate::doc::OBJECT_REPLACEMENT) sentinel in the
+//! concatenated run text, rather than splitting the paragraph into its own
+//! [`KIND_IMAGE`] record. `inline_count` is always present (0 for the
+//! overwhelming majority of blocks); an `id` of 0 is a tombstone (an image that
+//! failed to decode) the reader skips. Block-level figures still use their own
+//! `KIND_IMAGE` record. This is a hard format break — a v5 cache reads the
+//! next record's `kind` byte where v6 expects `inline_count` — so it rides a
+//! `CACHE_FORMAT` bump that regenerates every cached book.
 //!
 //! [`block_at`]: Document::block_at
 
@@ -43,7 +56,10 @@ use alloc::vec::Vec;
 
 use ferris_hal::Storage;
 
-use super::{Block, DocError, Document, ImageRef, InlineStyle, Read, Run, Text, MAX_RUNS};
+use super::{
+    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, Run, Text,
+    MAX_INLINE_IMAGES, MAX_RUNS,
+};
 
 /// Largest text payload a single record carries. Sized so a whole record stays
 /// within the pager's per-block read buffer; the builder splits a longer block
@@ -77,21 +93,24 @@ pub fn write_paragraph(
     out: &mut Vec<u8>,
     text: &str,
     marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_PARAGRAPH, 0, text, marks, continues)
+    write_text_block(out, KIND_PARAGRAPH, 0, text, marks, inline, continues)
 }
 
 /// Append a heading record at `level` (1–6, as in `<h1>`…`<h6>`). `marks` carry
-/// inline styling exactly as for [`write_paragraph`].
+/// inline styling exactly as for [`write_paragraph`]; `inline` carries any
+/// images anchored in the heading text.
 pub fn write_heading(
     out: &mut Vec<u8>,
     level: u8,
     text: &str,
     marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_HEADING, level, text, marks, continues)
+    write_text_block(out, KIND_HEADING, level, text, marks, inline, continues)
 }
 
 /// Append a horizontal-rule record (no text, never a continuation).
@@ -102,8 +121,10 @@ pub fn write_rule(out: &mut Vec<u8>) -> Result<(), TryReserveError> {
     Ok(())
 }
 
-/// Append an image record: the cache id of its pixel file and its stored
-/// dimensions (what the paginator lays out against).
+/// Append a block-level image record: the cache id of its pixel file and its
+/// stored dimensions (what the paginator lays out against). Block-level figures
+/// keep their own record; an image that flows *inside* a paragraph is written
+/// into that paragraph's inline-image table instead (see [`write_paragraph`]).
 pub fn write_image(out: &mut Vec<u8>, image: ImageRef) -> Result<(), TryReserveError> {
     out.try_reserve(2 + 8)?;
     out.push(KIND_IMAGE);
@@ -112,6 +133,36 @@ pub fn write_image(out: &mut Vec<u8>, image: ImageRef) -> Result<(), TryReserveE
     out.extend_from_slice(&image.width.to_le_bytes());
     out.extend_from_slice(&image.height.to_le_bytes());
     Ok(())
+}
+
+/// Byte offset of the `id` field of inline entry `index` (of `count`) in a text
+/// record that ends at `record_end` in the output buffer. The inline table is
+/// the final `count * INLINE_ENTRY_BYTES` bytes of a record (it is written last,
+/// see [`write_text_block`]); each entry leads with its 4-byte `at`, so the
+/// resolvable `id`/`width`/`height` triple starts 4 bytes in. The cache builder
+/// uses this to patch a placeholder slot with resolved dimensions once its
+/// image decodes.
+#[must_use]
+pub(crate) fn inline_id_field_offset(record_end: usize, count: usize, index: usize) -> usize {
+    let table_start = record_end - count * INLINE_ENTRY_BYTES;
+    table_start + index * INLINE_ENTRY_BYTES + 4
+}
+
+/// Overwrite an inline-image slot's `id`/`width`/`height` (at the id-field offset
+/// from [`inline_id_field_offset`]) with a resolved reference — the cache
+/// builder's in-place patch after a deferred probe. No-ops if the slot runs past
+/// `buf` (truncation / corruption guard), matching the best-effort image
+/// contract: a slot that cannot be patched stays a zeroed tombstone the reader
+/// skips.
+pub(crate) fn patch_inline_dims(buf: &mut [u8], id_field: usize, image: ImageRef) {
+    let Some(slot) = buf.get_mut(id_field..id_field + 8) else {
+        return;
+    };
+    // Same layout write_text_block gives an inline entry after its 4-byte `at`.
+    let id = image.id.to_le_bytes();
+    let w = image.width.to_le_bytes();
+    let h = image.height.to_le_bytes();
+    slot.copy_from_slice(&[id[0], id[1], id[2], id[3], w[0], w[1], h[0], h[1]]);
 }
 
 impl Document for StructuredDocument {
@@ -280,22 +331,31 @@ const KIND_IMAGE: u8 = 3;
 /// continues the same block (a block split because its text outran one record).
 const FLAG_CONTINUES: u8 = 1 << 0;
 
+/// Bytes one inline-image table entry occupies: `u32 at, u32 id, u16 w, u16 h`.
+const INLINE_ENTRY_BYTES: usize = 4 + 4 + 2 + 2;
+
 fn write_text_block(
     out: &mut Vec<u8>,
     kind: u8,
     level: u8,
     text: &str,
     marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
     debug_assert!(text.len() <= MAX_BLOCK_TEXT, "record text exceeds the cap");
+    debug_assert!(
+        inline.len() <= MAX_INLINE_IMAGES,
+        "more inline images than a record can hold — the emitter must split"
+    );
     let runs = run_bounds(text, marks);
     let has_level = kind == KIND_HEADING;
     let payload: usize = runs
         .iter()
         .map(|&(start, end, _)| 1 + 2 + (end - start))
         .sum();
-    let need = 2 + usize::from(has_level) + 1 + payload;
+    // kind + flags [+ level] + run_count + runs + inline_count + inline table.
+    let need = 2 + usize::from(has_level) + 1 + payload + 1 + inline.len() * INLINE_ENTRY_BYTES;
     out.try_reserve(need)?;
     out.push(kind);
     out.push(if continues { FLAG_CONTINUES } else { 0 });
@@ -308,6 +368,13 @@ fn write_text_block(
         out.extend_from_slice(&((end - start) as u16).to_le_bytes());
         // `run_bounds` yields offsets within `text`, so this range is always valid.
         out.extend_from_slice(text.as_bytes().get(start..end).unwrap_or(&[]));
+    }
+    out.push(inline.len() as u8);
+    for entry in inline {
+        out.extend_from_slice(&entry.at.to_le_bytes());
+        out.extend_from_slice(&entry.image.id.to_le_bytes());
+        out.extend_from_slice(&entry.image.width.to_le_bytes());
+        out.extend_from_slice(&entry.image.height.to_le_bytes());
     }
     Ok(())
 }
@@ -387,8 +454,9 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
     Some((block, pos, continues))
 }
 
-/// Decode a text payload (`run_count` then that many runs) starting at `pos`,
-/// returning the [`Text`] and the offset just past it.
+/// Decode a text payload (`run_count` then that many runs, then `inline_count`
+/// and that many inline-image entries) starting at `pos`, returning the [`Text`]
+/// and the offset just past it.
 fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
     let run_count = *buf.get(pos)? as usize;
     pos += 1;
@@ -396,6 +464,7 @@ fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
         return None; // more runs than a block can hold: corrupt
     }
     let mut runs = heapless::Vec::new();
+    let mut text_len = 0usize;
     for _ in 0..run_count {
         let style = InlineStyle::from_bits(*buf.get(pos)?);
         pos += 1;
@@ -406,8 +475,43 @@ fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
         let text = core::str::from_utf8(bytes).ok()?;
         // `run_count <= MAX_RUNS` (checked above) is exactly the Vec's capacity.
         runs.push(Run { style, text }).ok()?;
+        text_len += len;
     }
-    Some((Text { runs }, pos))
+
+    let inline_count = *buf.get(pos)? as usize;
+    pos += 1;
+    if inline_count > MAX_INLINE_IMAGES {
+        return None; // more inline images than a block can hold: corrupt
+    }
+    let mut inline_images = heapless::Vec::new();
+    for _ in 0..inline_count {
+        let at = u32_le(buf, pos)?;
+        let id = u32_le(buf, pos + 4)?;
+        let width = u16_le(buf, pos + 8)?;
+        let height = u16_le(buf, pos + 10)?;
+        pos += INLINE_ENTRY_BYTES;
+        // Skip a tombstone (an image that failed to decode: id 0) and any anchor
+        // beyond the text — both degrade to invisible, prose flows unbroken.
+        if id == 0 || at as usize > text_len {
+            continue;
+        }
+        // `inline_count <= MAX_INLINE_IMAGES` is exactly the Vec's capacity, and
+        // skips only shrink it, so this push cannot fail.
+        inline_images
+            .push(InlineImage {
+                at,
+                image: ImageRef { id, width, height },
+            })
+            .ok()?;
+    }
+
+    Some((
+        Text {
+            runs,
+            inline_images,
+        },
+        pos,
+    ))
 }
 
 fn u16_le(b: &[u8], i: usize) -> Option<u16> {
@@ -483,10 +587,10 @@ mod tests {
     #[test]
     fn roundtrips_paragraph_heading_and_rule_in_order() {
         let mut out = Vec::new();
-        write_heading(&mut out, 1, "Chapter One", &[], false).unwrap();
-        write_paragraph(&mut out, "First body.", &[], false).unwrap();
+        write_heading(&mut out, 1, "Chapter One", &[], &[], false).unwrap();
+        write_paragraph(&mut out, "First body.", &[], &[], false).unwrap();
         write_rule(&mut out).unwrap();
-        write_paragraph(&mut out, "After the rule.", &[], false).unwrap();
+        write_paragraph(&mut out, "After the rule.", &[], &[], false).unwrap();
 
         let got = decode_all(&out);
         assert_eq!(
@@ -519,8 +623,8 @@ mod tests {
     #[test]
     fn continues_flag_becomes_ends_paragraph_false() {
         let mut out = Vec::new();
-        write_paragraph(&mut out, "A long paragraph split", &[], true).unwrap();
-        write_paragraph(&mut out, "across two records.", &[], false).unwrap();
+        write_paragraph(&mut out, "A long paragraph split", &[], &[], true).unwrap();
+        write_paragraph(&mut out, "across two records.", &[], &[], false).unwrap();
 
         let got = decode_all(&out);
         assert_eq!(got.len(), 2);
@@ -534,7 +638,7 @@ mod tests {
     #[test]
     fn image_record_roundtrips_id_and_dimensions() {
         let mut out = Vec::new();
-        write_paragraph(&mut out, "before", &[], false).unwrap();
+        write_paragraph(&mut out, "before", &[], &[], false).unwrap();
         write_image(
             &mut out,
             ImageRef {
@@ -544,7 +648,7 @@ mod tests {
             },
         )
         .unwrap();
-        write_paragraph(&mut out, "after", &[], false).unwrap();
+        write_paragraph(&mut out, "after", &[], &[], false).unwrap();
 
         let mut storage = MemStorage::default();
         storage.seed("/c.fbk", &out);
@@ -580,7 +684,7 @@ mod tests {
     #[test]
     fn heading_level_is_preserved() {
         let mut out = Vec::new();
-        write_heading(&mut out, 2, "Subsection", &[], false).unwrap();
+        write_heading(&mut out, 2, "Subsection", &[], &[], false).unwrap();
         assert_eq!(decode_all(&out)[0].kind, "h2");
     }
 
@@ -597,7 +701,7 @@ mod tests {
     fn a_truncated_record_reads_as_end_of_document() {
         // A record header claiming a longer payload than the bytes present.
         let mut out = Vec::new();
-        write_paragraph(&mut out, "hello", &[], false).unwrap();
+        write_paragraph(&mut out, "hello", &[], &[], false).unwrap();
         out.truncate(out.len() - 2); // chop the tail of the run text
         assert!(decode_all(&out).is_empty());
     }
@@ -615,6 +719,7 @@ mod tests {
             out.extend_from_slice(&(text.len() as u16).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
         }
+        out.push(0); // inline_count (v6 text payload)
 
         assert_eq!(
             styled_runs(&out),
@@ -649,7 +754,7 @@ mod tests {
             (6, InlineStyle::PLAIN),
         ];
         let mut out = Vec::new();
-        write_paragraph(&mut out, text, &marks, false).unwrap();
+        write_paragraph(&mut out, text, &marks, &[], false).unwrap();
         assert_eq!(
             styled_runs(&out),
             std::vec![
@@ -663,7 +768,14 @@ mod tests {
     #[test]
     fn marks_not_starting_at_zero_get_a_leading_plain_run() {
         let mut out = Vec::new();
-        write_paragraph(&mut out, "hi there", &[(3, InlineStyle::ITALIC)], false).unwrap();
+        write_paragraph(
+            &mut out,
+            "hi there",
+            &[(3, InlineStyle::ITALIC)],
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(
             styled_runs(&out),
             std::vec![
@@ -676,7 +788,7 @@ mod tests {
     #[test]
     fn no_marks_is_one_plain_run() {
         let mut out = Vec::new();
-        write_paragraph(&mut out, "just plain", &[], false).unwrap();
+        write_paragraph(&mut out, "just plain", &[], &[], false).unwrap();
         assert_eq!(
             styled_runs(&out),
             std::vec![("just plain".to_string(), InlineStyle::PLAIN)]
@@ -700,7 +812,7 @@ mod tests {
             })
             .collect();
         let mut out = Vec::new();
-        write_paragraph(&mut out, &text, &marks, false).unwrap();
+        write_paragraph(&mut out, &text, &marks, &[], false).unwrap();
         let runs = styled_runs(&out);
         assert!(
             runs.len() <= MAX_RUNS,
@@ -710,5 +822,126 @@ mod tests {
         // No text is lost to the clamp: the runs still concatenate to the source.
         let joined: std::string::String = runs.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(joined, text);
+    }
+
+    /// Decode the first block of `bytes` into its inline images as
+    /// `(at, id, width, height)` tuples.
+    fn decode_inline(bytes: &[u8]) -> Vec<(u32, u32, u16, u16)> {
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", bytes);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut buf = std::vec![0u8; 8192];
+        let read = doc.block_at(0, &mut storage, &mut buf).unwrap().unwrap();
+        read.block
+            .text()
+            .expect("a text block")
+            .inline_images()
+            .iter()
+            .map(|i| (i.at, i.image.id, i.image.width, i.image.height))
+            .collect()
+    }
+
+    fn inline(at: u32, id: u32, width: u16, height: u16) -> InlineImage {
+        InlineImage {
+            at,
+            image: ImageRef { id, width, height },
+        }
+    }
+
+    #[test]
+    fn write_paragraph_round_trips_its_inline_images() {
+        // "ab" with a sentinel-anchored image after each character.
+        let text = "a\u{FFFC}b\u{FFFC}";
+        let images = [inline(1, 0xAAAA, 20, 18), inline(5, 0xBBBB, 30, 34)];
+        let mut out = Vec::new();
+        write_paragraph(&mut out, text, &[], &images, false).unwrap();
+        assert_eq!(
+            decode_inline(&out),
+            std::vec![(1, 0xAAAA, 20, 18), (5, 0xBBBB, 30, 34)],
+        );
+        // The runs still carry the whole text (the sentinel included).
+        let runs = styled_runs(&out);
+        let joined: std::string::String = runs.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn a_block_with_no_inline_images_writes_an_empty_table() {
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "plain body", &[], &[], false).unwrap();
+        assert_eq!(decode_inline(&out), std::vec![]);
+    }
+
+    #[test]
+    fn the_max_inline_images_round_trip() {
+        let text = "\u{FFFC}".repeat(MAX_INLINE_IMAGES);
+        let images: Vec<InlineImage> = (0..MAX_INLINE_IMAGES)
+            .map(|i| inline((i * 3) as u32, (i as u32) + 1, 10, 10))
+            .collect();
+        let mut out = Vec::new();
+        write_paragraph(&mut out, &text, &[], &images, false).unwrap();
+        assert_eq!(decode_inline(&out).len(), MAX_INLINE_IMAGES);
+    }
+
+    #[test]
+    fn an_inline_count_over_max_reads_as_end_of_document() {
+        // A record claiming more inline images than a block can hold is corrupt;
+        // it must decode as end-of-document, not read past the buffer.
+        // kind=Paragraph, flags=0, run_count=0, inline_count too large.
+        let out = std::vec![KIND_PARAGRAPH, 0, 0, (MAX_INLINE_IMAGES + 1) as u8];
+        let mut storage = MemStorage::default();
+        storage.seed("/c.fbk", &out);
+        let mut doc = StructuredDocument::new("/c.fbk".to_string());
+        let mut buf = std::vec![0u8; 8192];
+        assert!(doc.block_at(0, &mut storage, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_zero_id_inline_entry_is_a_skipped_tombstone() {
+        // An image that failed to decode is written as a zeroed slot; the reader
+        // skips it so the prose flows unbroken with no phantom image.
+        let text = "x\u{FFFC}y\u{FFFC}";
+        let images = [inline(1, 0, 0, 0), inline(5, 0x1234, 12, 14)];
+        let mut out = Vec::new();
+        write_paragraph(&mut out, text, &[], &images, false).unwrap();
+        assert_eq!(decode_inline(&out), std::vec![(5, 0x1234, 12, 14)]);
+    }
+
+    #[test]
+    fn an_inline_anchor_past_the_text_is_skipped() {
+        let images = [inline(999, 0x1234, 12, 14)];
+        let mut out = Vec::new();
+        write_paragraph(&mut out, "short", &[], &images, false).unwrap();
+        assert_eq!(decode_inline(&out), std::vec![]);
+    }
+
+    #[test]
+    fn a_heading_carries_inline_images_too() {
+        let text = "H\u{FFFC}";
+        let images = [inline(1, 0x9, 40, 40)];
+        let mut out = Vec::new();
+        write_heading(&mut out, 2, text, &[], &images, false).unwrap();
+        assert_eq!(decode_inline(&out), std::vec![(1, 0x9, 40, 40)]);
+    }
+
+    #[test]
+    fn inline_slot_dims_patch_in_place() {
+        // The builder writes zeroed placeholder slots, then patches resolved
+        // dimensions once each image decodes — the two-phase inline write.
+        let text = "a\u{FFFC}";
+        let placeholder = [inline(1, 0, 0, 0)];
+        let mut out = Vec::new();
+        write_paragraph(&mut out, text, &[], &placeholder, false).unwrap();
+        let id_field = inline_id_field_offset(out.len(), 1, 0);
+        patch_inline_dims(
+            &mut out,
+            id_field,
+            ImageRef {
+                id: 0xC0FFEE,
+                width: 22,
+                height: 26,
+            },
+        );
+        assert_eq!(decode_inline(&out), std::vec![(1, 0xC0FFEE, 22, 26)]);
     }
 }

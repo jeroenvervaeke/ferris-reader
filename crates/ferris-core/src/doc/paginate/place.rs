@@ -6,10 +6,12 @@
 
 use alloc::vec::Vec;
 
-use crate::doc::{Block, ImageRef, InlineStyle, Position};
+use crate::doc::{
+    Block, ImageRef, InlineImage, InlineStyle, Position, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
+};
 use crate::typography::{char_width, Font, Slant, Weight};
 
-use super::{Items, Placed, Placement, StyleMark};
+use super::{ImageAnchor, Items, Placed, Placement, StyleMark};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
@@ -87,11 +89,13 @@ pub fn place_spacer(
 /// percent wider, so a heavily-emphasised line can overhang the content width by
 /// a handful of pixels (into the page margin, never off-screen). Measure per span
 /// if that ever reads wrong on glass.
+#[allow(clippy::too_many_arguments)]
 pub fn place_text(
     pack: &mut Packer,
     page: &mut Vec<u8>,
     items: &mut Items,
     marks: &mut Vec<StyleMark>,
+    image_anchors: &mut Vec<ImageAnchor>,
     block: &Block<'_>,
     metrics: Metrics,
     from: Position,
@@ -99,6 +103,15 @@ pub fn place_text(
     let within = from.within as usize;
     let font = block_font(block, metrics.body);
     let base = page.len();
+    let cw = metrics.content_width;
+    let adv = font.line_advance();
+    // Inline images anchored in this block, copied out (each is `Copy`) so the
+    // wrapping loop below borrows only `page`. Their `at` is a byte offset into
+    // the block text, i.e. into `page` from `base`.
+    let anchors: heapless::Vec<InlineImage, MAX_INLINE_IMAGES> = block
+        .text()
+        .map(|t| t.inline_images().iter().copied().collect())
+        .unwrap_or_default();
     if let Some(text) = block.text() {
         for run in &text.runs {
             push_mark(marks, page.len() as u32, run.style);
@@ -108,33 +121,93 @@ pub fn place_text(
         }
     }
     let block_len = page.len() - base;
-    // `page` is filtered UTF-8 and `within` is a line boundary, so this is valid.
-    let tail = page
-        .get(base + within..)
-        .and_then(|b| core::str::from_utf8(b).ok())
-        .unwrap_or("");
-
-    let adv = font.line_advance();
-    let mut pos = 0;
-    while pos < tail.len() {
-        if !pack.fits(adv) || items.is_full() {
+    // Whether an inline image at block offset `o` is oversized — it takes its own
+    // row rather than flowing in a line.
+    let is_own_row = |image: ImageRef| {
+        crate::layout::inline_image_size(image.width as u32, image.height as u32, cw, adv).is_none()
+    };
+    // `pos` is a byte offset into the block text, always at a line boundary.
+    let mut pos = within;
+    while pos < block_len {
+        // An oversized inline image anchored here gets its own row: the invisible
+        // sentinel is not drawn, the image is (scaled to the content width).
+        if let Some(anchor) = anchors.iter().find(|a| a.at as usize == pos) {
+            if is_own_row(anchor.image) {
+                let h = crate::layout::scaled_image_height(
+                    anchor.image.width as u32,
+                    anchor.image.height as u32,
+                    cw,
+                );
+                if !pack.fits(h) || items.is_full() {
+                    return Placement::Full(Position {
+                        block: from.block,
+                        within: pos as u32,
+                    });
+                }
+                let _ = items.push(Placed::Image(anchor.image));
+                pack.advance(h);
+                pos += OBJECT_REPLACEMENT.len_utf8();
+                continue;
+            }
+        }
+        // Pack an in-line line from `pos`, up to the next own-row image (which
+        // starts a fresh row). Small inline images flow within the line and grow
+        // its height. `limit`/`pos` stay on char boundaries.
+        let limit = anchors
+            .iter()
+            .filter(|a| a.at as usize > pos && is_own_row(a.image))
+            .map(|a| a.at as usize)
+            .min()
+            .unwrap_or(block_len);
+        // Inline images inside this slice, at offsets relative to `pos`.
+        let mut line_anchors: heapless::Vec<(usize, u32, u32), MAX_INLINE_IMAGES> =
+            heapless::Vec::new();
+        for a in &anchors {
+            let o = a.at as usize;
+            if o >= pos && o < limit {
+                if let Some((iw, ih)) = crate::layout::inline_image_size(
+                    a.image.width as u32,
+                    a.image.height as u32,
+                    cw,
+                    adv,
+                ) {
+                    let _ = line_anchors.push((o - pos, iw, ih));
+                }
+            }
+        }
+        let Some(rest) = page
+            .get(base + pos..base + limit)
+            .and_then(|b| core::str::from_utf8(b).ok())
+        else {
+            break;
+        };
+        let (visible, consumed, height) = measure_line(rest, cw, font, adv, &line_anchors);
+        if !pack.fits(height) || items.is_full() {
             return Placement::Full(Position {
                 block: from.block,
-                within: (within + pos) as u32,
+                within: pos as u32,
             });
         }
-        // `pos` is a line boundary within `tail` (advanced only by `measure_line`).
-        let Some(rest) = tail.get(pos..) else { break };
-        let (visible, consumed) = measure_line(rest, metrics.content_width, font);
         let _ = items.push(Placed::Line {
-            start: (base + within + pos) as u32,
+            start: (base + pos) as u32,
             len: visible as u32,
             font,
         });
-        pack.advance(adv);
+        // Record the inline images that actually landed on this line so the
+        // reader can interleave them with the line's text.
+        for a in &anchors {
+            let o = a.at as usize;
+            if o >= pos && o < pos + visible && !is_own_row(a.image) {
+                image_anchors.push(ImageAnchor {
+                    at: (base + o) as u32,
+                    image: a.image,
+                });
+            }
+        }
+        pack.advance(height);
         pos += consumed;
     }
-    debug_assert_eq!(within + pos, block_len, "whole block consumed");
+    debug_assert_eq!(pos, block_len, "whole block consumed");
     Placement::Placed
 }
 
@@ -199,34 +272,69 @@ fn block_font(block: &Block<'_>, body: Font) -> Font {
     }
 }
 
-/// Take one display line off the front of `s`: characters up to `max_width`
-/// pixels in `font`, broken at the last space where possible, else hard-broken
-/// inside an over-long word. A `\n` ends the line and is consumed. Returns the
-/// line's visible byte length and the bytes of `s` consumed (including any
-/// trailing break character). `s` is tab/CR-free.
-fn measure_line(s: &str, max_width: u32, font: Font) -> (usize, usize) {
-    // Last soft break: (visible bytes to keep, bytes to consume through the space).
+/// Take one display line off the front of `s`: characters (and any inline
+/// images, given as `anchors` of `(offset in s, draw_w, draw_h)`) up to
+/// `max_width` pixels, broken at the last space or after an image where
+/// possible, else hard-broken inside an over-long word. A `\n` ends the line and
+/// is consumed. Returns `(visible byte length, bytes consumed, line height)` —
+/// the height grows to the tallest inline image on the line (`line_advance`
+/// otherwise). `s` is tab/CR-free; an image sentinel measures its image's width,
+/// not zero. Images that landed on the line are all *before* the break, so the
+/// height is exactly the tallest of them.
+fn measure_line(
+    s: &str,
+    max_width: u32,
+    font: Font,
+    line_advance: u32,
+    anchors: &[(usize, u32, u32)],
+) -> (usize, usize, u32) {
+    // Last soft break: (visible bytes to keep, bytes to consume through the space
+    // or past the image).
     let mut soft: Option<(usize, usize)> = None;
     // Running width of the chars kept so far — accumulated one advance at a time
     // (bitmap-font advances are additive, no kerning) instead of re-measuring the
     // whole prefix per char, which was `O(n²)` and, for a line with a face-missing
     // glyph, `O(n³)` under the per-char measurement fallback.
     let mut width = 0u32;
+    let mut height = line_advance;
+    let sentinel = OBJECT_REPLACEMENT.len_utf8();
 
-    for (i, ch) in s.char_indices() {
+    let mut i = 0;
+    while i < s.len() {
+        // An inline image occupies its display width and can break after it.
+        if let Some(&(_, draw_w, draw_h)) = anchors.iter().find(|&&(o, _, _)| o == i) {
+            if i > 0 && width + draw_w > max_width {
+                return with_height(soft.unwrap_or((i, i)), height);
+            }
+            width += draw_w;
+            height = height.max(draw_h);
+            let after = i + sentinel;
+            soft = Some((after, after));
+            i = after;
+            continue;
+        }
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         if ch == '\n' {
-            return (i, i + 1);
+            return (i, i + 1, height);
         }
         let advance = char_width(font, Weight::Regular, Slant::Regular, ch);
-        // The first char always fits (guarantees forward progress); after that,
+        // The first unit always fits (guarantees forward progress); after that,
         // break before a char that would overflow.
         if i > 0 && width + advance > max_width {
-            return soft.unwrap_or((i, i));
+            return with_height(soft.unwrap_or((i, i)), height);
         }
         width += advance;
         if ch == ' ' {
             soft = Some((i, i + ch.len_utf8()));
         }
+        i += ch.len_utf8();
     }
-    (s.len(), s.len())
+    (s.len(), s.len(), height)
+}
+
+/// Attach the line height to a `(visible, consumed)` break.
+fn with_height(break_at: (usize, usize), height: u32) -> (usize, usize, u32) {
+    (break_at.0, break_at.1, height)
 }

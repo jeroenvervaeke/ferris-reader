@@ -168,6 +168,133 @@ fn a_pages_picture_fills_in_when_its_background_decode_finishes() {
     );
 }
 
+/// The visible text lines of the current page, in order.
+fn scene_texts(emu: &Emulator) -> Vec<String> {
+    emu.scene()
+        .iter()
+        .filter_map(|e| match e {
+            Element::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_mid_paragraph_image_flows_inline_without_splitting_the_prose() {
+    // The equation sits mid-sentence: the whole pipeline (decode → inline table
+    // → paginate → render) must keep the prose one continuous paragraph with the
+    // picture flowing in it, not split it into blocks around a block-level image.
+    let emu = open_book(&common::epub_bytes_with_images(
+        &[(
+            "s",
+            "<p>The value <img src=\"eq.png\"/> is well within the bound and the \
+             argument continues past it to the end of the paragraph.</p>",
+        )],
+        &[("eq.png", &common::four_tone_png(44, 28))],
+    ));
+    // The equation is on the glass as an image with real pixels.
+    let (_, _, w, h, has_data) = image_box(&emu);
+    assert!(has_data, "the reader preloaded the equation pixels");
+    assert_eq!(
+        (w, h),
+        (44, 28),
+        "inline-sized, kept 1:1 under content width"
+    );
+    // The prose flows continuously across the image: both the text before the
+    // equation and the text after it are on the page, in order.
+    let joined = scene_texts(&emu).join(" ");
+    let value = joined.find("The value").expect("prose before the equation");
+    let after = joined
+        .find("is well within")
+        .expect("prose after the equation");
+    assert!(
+        value < after,
+        "the paragraph reads in order around the image"
+    );
+    assert!(
+        joined.contains("end of the paragraph"),
+        "the whole paragraph fits one continuous block: {joined:?}"
+    );
+}
+
+#[test]
+fn a_small_inline_image_shares_its_text_line() {
+    // The equation is line-sized: it must flow *within* a text line, so prose
+    // sits both to its left and to its right on the same row — not on its own
+    // row. Verified against the laid-out element geometry.
+    let emu = open_book(&common::epub_bytes_with_images(
+        &[(
+            "s",
+            "<p>Before <img src=\"eq.png\"/> after the equation the sentence keeps \
+             running on for a good while.</p>",
+        )],
+        &[("eq.png", &common::four_tone_png(40, 26))],
+    ));
+    let (ix, iy, iw, ih, has_data) = image_box(&emu);
+    assert!(has_data);
+    let mid_y = iy + ih as i32 / 2;
+    // A text element sits to the right of the image, on the image's own row
+    // (its baseline within a line-height of the image's centre).
+    let right_of_image = emu.scene().iter().any(|e| match e {
+        Element::Text { x, y, .. } => *x >= ix + iw as i32 && (*y - mid_y).abs() < 40,
+        _ => false,
+    });
+    assert!(
+        right_of_image,
+        "text must continue to the right of the inline image on its row"
+    );
+}
+
+#[test]
+fn an_inline_gray_image_still_pays_the_gray_pass() {
+    // The gray-refresh economics must follow the picture, not the block kind: an
+    // inline gray equation flags its page for the gray pass just like a figure.
+    let emu = open_book(&common::epub_bytes_with_images(
+        &[(
+            "s",
+            "<p>text <img src=\"eq.png\"/> and more prose after the equation.</p>",
+        )],
+        &[("eq.png", &common::four_tone_png(40, 26))],
+    ));
+    let (.., has_data) = image_box(&emu);
+    assert!(has_data);
+    assert!(
+        emu.gray_refreshes() >= 1,
+        "an inline gray equation flags its page for the gray refresh"
+    );
+}
+
+#[test]
+fn an_inline_image_does_not_erase_its_neighbouring_text() {
+    // draw_image overprints its whole box (white included); the line height and
+    // box geometry must keep that box off the surrounding glyphs. With the image
+    // early on a long line, the black text pixels to its right must survive.
+    let emu = open_book(&common::epub_bytes_with_images(
+        &[(
+            "s",
+            "<p>x<img src=\"eq.png\"/>iiiiiiiiiiiiiiiiiiiiiiiiiiiiii</p>",
+        )],
+        &[("eq.png", &common::four_tone_png(40, 26))],
+    ));
+    let (ix, _, iw, _, _) = image_box(&emu);
+    let (screen_w, screen_h) = emu.screen_size();
+    // Some black ink exists to the right of the image (the run of 'i's was not
+    // knocked out by the image box overprinting white).
+    let right_edge = (ix + iw as i32).max(0) as u32;
+    let mut black_to_right = false;
+    for y in 0..screen_h {
+        for x in (right_edge + 2)..screen_w {
+            if emu.gray_pixel(x, y) == 0 {
+                black_to_right = true;
+            }
+        }
+    }
+    assert!(
+        black_to_right,
+        "text to the right of the inline image must not be erased"
+    );
+}
+
 #[test]
 fn a_wide_image_lays_out_scaled_to_the_content_width() {
     // Wider than the stored cap (the content width): stored pre-scaled, and

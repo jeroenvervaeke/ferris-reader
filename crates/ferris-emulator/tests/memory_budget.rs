@@ -189,9 +189,12 @@ fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
     // disk *before* the baseline snapshot, so fixture bytes are not counted.
     let tiny = common::bw_png(24, 16);
     let chart = common::noise_png(1200, 1600);
+    // Mid-paragraph images (inline flow): the builder holds each paragraph's
+    // record unflushed while it paces the inline-dimension probes, so this also
+    // guards that records-holding against the heap budget.
     let mut dense = String::from("<p>intro</p>");
     for i in 0..40 {
-        dense.push_str(&format!("<p>eq {i}</p><img src=\"t{i}.png\"/>"));
+        dense.push_str(&format!("<p>eq {i} <img src=\"t{i}.png\"/> tail {i}</p>"));
     }
     let mut images: Vec<(String, &[u8])> = (0..40)
         .map(|i| (format!("t{i}.png"), tiny.as_slice()))

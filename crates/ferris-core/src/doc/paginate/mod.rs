@@ -23,7 +23,10 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
-use super::{Block, Document, ImageRef, InlineStyle, Position, MAX_RUNS};
+use super::{
+    Block, Document, ImageRef, InlineStyle, Position, MAX_INLINE_IMAGES, MAX_RUNS,
+    OBJECT_REPLACEMENT,
+};
 use crate::typography::Font;
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
 
@@ -62,6 +65,29 @@ pub(super) struct StyleMark {
     pub style: InlineStyle,
 }
 
+/// An inline image placed *within* a display line, at the byte offset into the
+/// page buffer where its invisible sentinel sits. Built as lines are placed,
+/// read back by [`Pager::line_fragments`] to interleave images with the line's
+/// text. (Own-row / figure images are [`Placed::Image`] instead.)
+#[derive(Clone, Copy)]
+pub(super) struct ImageAnchor {
+    pub at: u32,
+    pub image: ImageRef,
+}
+
+/// One piece of a display line in reading order: a styled text span or an inline
+/// image. A line with no inline images is all [`LineFragment::Text`] — the same
+/// spans [`Pager::line_spans`] yields.
+pub enum LineFragment<'a> {
+    Text(Span<'a>),
+    Image(ImageRef),
+}
+
+/// Most pieces one wrapped display line splits into: its style spans plus inline
+/// images, with headroom for images splitting a span in two. A line that would
+/// exceed this drops the tail (graceful; only pathological markup reaches it).
+const MAX_LINE_FRAGMENTS: usize = MAX_RUNS + 2 * MAX_INLINE_IMAGES;
+
 /// A laid-out page of a book, plus the cursor and history to move through it.
 pub struct Pager {
     // `Send` so the emulator can drive the app from request threads (matching
@@ -85,6 +111,10 @@ pub struct Pager {
     /// [`line_spans`](Self::line_spans) recovers a line's styled spans without
     /// copying its text.
     marks: Vec<StyleMark>,
+    /// Inline images placed within lines this page, by page-buffer offset —
+    /// reused every page; how [`line_fragments`](Self::line_fragments) interleaves
+    /// images with a line's text.
+    image_anchors: Vec<ImageAnchor>,
     /// One-block read scratch, reused.
     scratch: Vec<u8>,
     /// The current page's laid-out components, reused every page.
@@ -141,6 +171,7 @@ impl Pager {
             body_font,
             page: Vec::new(),
             marks: Vec::new(),
+            image_anchors: Vec::new(),
             scratch: alloc::vec![0u8; SCRATCH_BYTES],
             items: heapless::Vec::new(),
             position: Position::default(),
@@ -344,6 +375,84 @@ impl Pager {
         spans
     }
 
+    /// The `index`-th component's pieces in reading order — styled text spans and
+    /// inline images interleaved by position. A line with no inline images is the
+    /// same styled spans as [`line_spans`](Self::line_spans), wrapped in
+    /// [`LineFragment::Text`]; empty for a spacer or non-text item. The reader
+    /// lowers these to a single row that flows text and pictures together.
+    #[must_use]
+    pub fn line_fragments(
+        &self,
+        index: usize,
+    ) -> heapless::Vec<LineFragment<'_>, MAX_LINE_FRAGMENTS> {
+        let mut frags = heapless::Vec::new();
+        let Some(&Placed::Line { start, len, .. }) = self.items.get(index) else {
+            return frags;
+        };
+        if len == 0 {
+            return frags; // blank spacer
+        }
+        let (lo, hi) = (start, start + len);
+        let sentinel = OBJECT_REPLACEMENT.len_utf8() as u32;
+        // Walk the line, cutting at each inline image; between images, the text is
+        // split into styled spans exactly as `line_spans` does. Anchors are stored
+        // ascending as lines are placed, so those in `[lo, hi)` are in order.
+        let mut cursor = lo;
+        for anchor in self
+            .image_anchors
+            .iter()
+            .filter(|a| a.at >= lo && a.at < hi)
+        {
+            self.push_line_text(cursor, anchor.at, &mut frags);
+            if frags.push(LineFragment::Image(anchor.image)).is_err() {
+                return frags;
+            }
+            cursor = anchor.at + sentinel;
+        }
+        self.push_line_text(cursor, hi, &mut frags);
+        frags
+    }
+
+    /// Push the styled text spans of the page-buffer range `[lo, hi)` onto `out`
+    /// as [`LineFragment::Text`], clipped to the marks that overlap it. Shared by
+    /// [`line_fragments`](Self::line_fragments) across each inline-image gap.
+    fn push_line_text<'a>(
+        &'a self,
+        lo: u32,
+        hi: u32,
+        out: &mut heapless::Vec<LineFragment<'a>, MAX_LINE_FRAGMENTS>,
+    ) {
+        if lo >= hi {
+            return;
+        }
+        for (i, mark) in self.marks.iter().enumerate() {
+            let region_end = self
+                .marks
+                .get(i + 1)
+                .map_or(self.page.len() as u32, |next| next.at);
+            let (a, b) = (mark.at.max(lo), region_end.min(hi));
+            if a >= b {
+                continue;
+            }
+            let Some(text) = self
+                .page
+                .get(a as usize..b as usize)
+                .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
+            if out
+                .push(LineFragment::Text(Span {
+                    text,
+                    style: mark.style,
+                }))
+                .is_err()
+            {
+                return; // more fragments than the cap: drop the tail, stay total
+            }
+        }
+    }
+
     /// Advance to the next page; a no-op on the last page.
     pub fn next_page(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(next) = self.next else {
@@ -428,6 +537,7 @@ impl Pager {
         self.position = from;
         self.page.clear();
         self.marks.clear();
+        self.image_anchors.clear();
         self.items.clear();
         self.error = None;
         self.next = None;
@@ -491,6 +601,7 @@ impl Pager {
                     &mut self.page,
                     &mut self.items,
                     &mut self.marks,
+                    &mut self.image_anchors,
                     block,
                     metrics,
                     Position {
@@ -907,12 +1018,119 @@ mod tests {
     ) -> (Pager, MemStorage) {
         use crate::doc::structured::{write_paragraph, StructuredDocument};
         let mut records = std::vec::Vec::new();
-        write_paragraph(&mut records, text, marks, false).unwrap();
+        write_paragraph(&mut records, text, marks, &[], false).unwrap();
         let mut storage = MemStorage::default();
         storage.seed("/b.fbk", &records);
         let doc = Box::new(StructuredDocument::new("/b.fbk".to_string()));
         let pager = Pager::open(doc, width, budget(rows), Font::Body, &mut storage);
         (pager, storage)
+    }
+
+    /// A pager over a single paragraph carrying inline images, built straight
+    /// from a cache record so the whole decode + placement path runs.
+    fn inline_pager(
+        text: &str,
+        images: &[crate::doc::InlineImage],
+        width: u32,
+        rows: u32,
+    ) -> (Pager, MemStorage) {
+        use crate::doc::structured::{write_paragraph, StructuredDocument};
+        let mut records = std::vec::Vec::new();
+        write_paragraph(&mut records, text, &[], images, false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/b.fbk".to_string()));
+        let pager = Pager::open(doc, width, budget(rows), Font::Body, &mut storage);
+        (pager, storage)
+    }
+
+    fn inline_image(at: u32, width: u16, height: u16) -> crate::doc::InlineImage {
+        crate::doc::InlineImage {
+            at,
+            image: ImageRef {
+                id: 1,
+                width,
+                height,
+            },
+        }
+    }
+
+    /// The item kinds of the current page ("line"/"spacer"/"image"/"rule").
+    fn item_kinds(p: &Pager) -> std::vec::Vec<&'static str> {
+        (0..p.item_count())
+            .map(|i| match p.item(i).unwrap() {
+                PageItem::Line { text: "", .. } => "spacer",
+                PageItem::Line { .. } => "line",
+                PageItem::Image(_) => "image",
+                PageItem::Rule => "rule",
+            })
+            .collect()
+    }
+
+    /// The fragments of line `index` as `"text:<s>"` / `"image"` strings.
+    fn fragment_kinds(p: &Pager, index: usize) -> std::vec::Vec<String> {
+        p.line_fragments(index)
+            .iter()
+            .map(|f| match f {
+                crate::doc::paginate::LineFragment::Text(span) => {
+                    std::format!("text:{}", span.text)
+                }
+                crate::doc::paginate::LineFragment::Image(_) => "image".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_inline_image_flows_within_the_line() {
+        // "a<img>b" with a line-sized image: the picture flows in the line, not on
+        // its own row — one line item whose fragments interleave text and image.
+        let images = [inline_image(1, 40, 30)];
+        let (p, _) = inline_pager("a\u{FFFC}b", &images, 100_000, 20);
+        assert_eq!(
+            item_kinds(&p),
+            ["line"],
+            "one continuous line, image within"
+        );
+        assert_eq!(fragment_kinds(&p, 0), ["text:a", "image", "text:b"]);
+        assert!(p.at_end());
+    }
+
+    #[test]
+    fn an_oversized_inline_image_takes_its_own_row() {
+        // Taller than three text lines (28 * 3): demoted to its own row, with the
+        // prose flowing continuously above and below it (no blank spacer).
+        let images = [inline_image(1, 40, 200)];
+        let (p, _) = inline_pager("a\u{FFFC}b", &images, 100_000, 20);
+        assert_eq!(item_kinds(&p), ["line", "image", "line"]);
+        assert_eq!(p.line(0), Some("a"));
+        assert_eq!(p.line(2), Some("b"));
+        assert!(p.at_end());
+    }
+
+    #[test]
+    fn a_page_break_at_an_own_row_image_resumes_on_the_image() {
+        // A budget holding one component with an own-row (oversized) image: the
+        // page breaks right at the sentinel, the next page resumes on the image,
+        // and the trailing text follows on a third — nothing lost across breaks.
+        let images = [inline_image(1, 40, 200)];
+        let (mut p, mut storage) = inline_pager("a\u{FFFC}b", &images, 100_000, 1);
+        assert_eq!(item_kinds(&p), ["line"]);
+        assert_eq!(p.line(0), Some("a"));
+        assert!(!p.at_end(), "the image does not fit this page");
+
+        assert!(p.next_page(&mut storage));
+        assert_eq!(item_kinds(&p), ["image"], "resumes on the image row");
+
+        assert!(p.next_page(&mut storage));
+        assert_eq!(item_kinds(&p), ["line"]);
+        assert_eq!(p.line(0), Some("b"));
+        assert!(p.at_end());
+
+        // The whole block is recoverable backwards too (Position round-trips).
+        assert!(p.prev_page(&mut storage));
+        assert_eq!(item_kinds(&p), ["image"]);
+        assert!(p.prev_page(&mut storage));
+        assert_eq!(p.line(0), Some("a"));
     }
 
     /// The `(text, style)` spans of display line `index`.
