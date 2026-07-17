@@ -219,7 +219,18 @@ scope, not a checklist to replicate one-to-one.
    reopened — and shows them in the reader's (truncating) title strip and the
    Recent Books rows, with the file name as the fallback.
 
-   Still remaining for EPUB: images, tables, navigation/TOC, markdown styling,
+   **Images** now render: the cache build decodes each `<img>`/SVG `<image>`
+   reference — baseline JPEG (luma-only, streaming one MCU-row at a time) and
+   non-interlaced PNG (streaming inflate + unfilter) via `book::image` — box-
+   downscales it to the content width, ordered-dithers it to the four `Ink`
+   levels, and stores packed 2-bit pixel files (`.fim`, FNV-keyed and deduped)
+   next to the block cache, splicing an `Image` record into the block stream.
+   The reader preloads the visible page's pixels (byte-budgeted; over-budget
+   images draw as placeholder boxes) and the renderer blits them through the
+   same three-pass gray lowering as every other element, so only image pages
+   pay the ~230ms gray refresh — text pages keep the BW cadence.
+
+   Still remaining for EPUB: tables, navigation/TOC, markdown styling,
    and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
    supported/unsupported feature matrix.
 6. ✅ **E-ink driver** — UC8253 driver landed (OEM init, LUT
@@ -233,7 +244,8 @@ scope, not a checklist to replicate one-to-one.
    measured). The refresh that follows a gray present upgrades to the Half
    scrub — the nudge waveform leaves charge a Fast diff can't clear. The
    `gray` serial command opens a four-band test card as the built-in
-   consumer; images and AA text ride the same pipeline later. The OEM
+   calibration consumer; EPUB images now ride the same pipeline (dithered
+   to the four tones at cache-build time), with AA text later. The OEM
    windowed preconditioning path is deliberately unported (CrossPoint
    production doesn't fire it). Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.

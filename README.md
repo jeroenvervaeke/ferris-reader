@@ -150,13 +150,17 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   levels; `<code>` renders in the regular reading face (no monospace); lists,
   blockquotes/`<pre>`, and tables keep their text but lose structure (tables
   are flattened, not columnar).
-- **Not supported** — CSS beyond the emphasis properties, images (cover and
-  inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
+- **Images** — covers and inline figures (baseline JPEG and non-interlaced
+  PNG) decode on-device to 4-level grayscale: luminance → ordered dither →
+  packed pixel files next to the block cache, rendered through the panel's
+  grayscale pipeline. Text-only pages keep the plain BW refresh cadence.
+- **Not supported** — CSS beyond the emphasis properties, GIF/WebP/SVG images,
+  progressive JPEG, embedded fonts, MathML, columnar tables, TOC/navigation and
   internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (cover then inline images, rendered through the 4-level grayscale
-pipeline that now runs end-to-end, a navigable TOC) and IMU-driven auto-rotate
-are the next milestones — see the [roadmap](docs/ARCHITECTURE.md).
+Richer EPUB (a navigable TOC, anti-aliased reading text on the grayscale
+pipeline) and IMU-driven auto-rotate are the next milestones — see the
+[roadmap](docs/ARCHITECTURE.md).
 
 ## License
 
