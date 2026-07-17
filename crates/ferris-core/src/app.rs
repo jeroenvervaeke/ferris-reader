@@ -202,6 +202,30 @@ impl App {
         }
     }
 
+    /// Push the grayscale test card (see
+    /// [`GrayCardActivity`](crate::activities::GrayCardActivity)) — the serial
+    /// debug channel's `gray` command and the emulator API land here; no menu
+    /// reaches it. A navigation like any push (Fast, counting, presented
+    /// immediately); dropped while asleep, like every other input, and if the
+    /// card is already on top (so a repeated `gray` doesn't stack copies).
+    pub fn open_gray_card(&mut self, storage: &mut dyn Storage) {
+        if self.sleeping || matches!(self.top(), ActivityState::GrayCard(_)) {
+            return;
+        }
+        let pushed = self.overlay.push(ActivityState::create(
+            ActivityKind::GrayCard,
+            self.model,
+            &self.settings,
+            self.clock,
+            storage,
+        ));
+        debug_assert!(pushed.is_ok(), "activity stack overflow: gray card dropped");
+        if pushed.is_ok() {
+            self.navigated = true;
+            self.refresh.request(Some(RefreshMode::Fast));
+        }
+    }
+
     /// If settings changed since the last call, hand them over for
     /// persistence. Shells call this after each event; writes are
     /// change-guarded by construction because activities only emit
@@ -551,6 +575,32 @@ impl App {
         execute(&elements, fb);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;
+        }
+        // A scene with gray ink gets the grayscale pass on top of the BW base
+        // just pushed: the two nudge planes are rendered *into the same
+        // framebuffer* one after the other (no second buffer on a 400KB MCU),
+        // then the gray refresh lifts the flagged pixels. The final BW
+        // re-render restores the framebuffer to what the base frame showed, so
+        // `content_hash`/`shot` keep describing the pushed base, and hands the
+        // panel the bits it needs to re-sync its RAM (`rebase_gray`) for the
+        // next differential.
+        if crate::render::uses_gray(&elements) {
+            use crate::render::{execute_pass, RenderPass};
+            use ferris_hal::GrayPlane;
+            execute_pass(&elements, fb, RenderPass::GrayLsb);
+            if let Some(frame) = fb.packed() {
+                panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
+            }
+            execute_pass(&elements, fb, RenderPass::GrayMsb);
+            if let Some(frame) = fb.packed() {
+                panel.push_gray_plane(GrayPlane::Msb, frame).await?;
+            }
+            panel.refresh_gray().await?;
+            execute(&elements, fb);
+            if let Some(frame) = fb.packed() {
+                panel.rebase_gray(frame).await?;
+            }
+            self.refresh.note_gray_presented();
         }
         Ok(Some(mode))
     }

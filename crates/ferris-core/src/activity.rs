@@ -82,6 +82,10 @@ pub enum ActivityKind {
     /// `ButtonRemapActivity`).
     ButtonRemap,
     About,
+    /// The grayscale test card — four labelled tone bands driving the 4-level
+    /// grayscale pipeline. Reached from the serial debug channel (`gray`) and
+    /// the emulator API, not from any menu.
+    GrayCard,
     /// The wall-clock setter (RTC-capable models only), reached from Settings.
     SetClock,
     /// The TXT reader, opened on the book at this absolute path.

@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::layout::Widget;
 use crate::render::{Dimensions, Element};
@@ -55,7 +55,7 @@ pub fn progress_banner(message: String, dims: Dimensions) -> Widget<'static> {
             // Mono anchors at its baseline; +5 centers its 20px cell on the
             // pill's centerline (the same offset `layout` uses for Mono rows).
             y: y + h as i32 / 2 + 5,
-            color: BinaryColor::Off,
+            color: Ink::White,
         },
     ];
     Widget::Absolute(elements)

@@ -154,9 +154,9 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
   internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (cover then inline images, a navigable TOC), grayscale rendering,
-and IMU-driven auto-rotate are the next milestones — see the
-[roadmap](docs/ARCHITECTURE.md).
+Richer EPUB (cover then inline images, rendered through the 4-level grayscale
+pipeline that now runs end-to-end, a navigable TOC) and IMU-driven auto-rotate
+are the next milestones — see the [roadmap](docs/ARCHITECTURE.md).
 
 ## License
 

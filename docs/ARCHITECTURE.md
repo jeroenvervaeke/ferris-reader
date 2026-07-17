@@ -121,9 +121,12 @@ simulation of it.
 1. **Now**: geometry, refresh modes, busy-time accounting, X3/X4 capabilities.
 2. **Ghosting model**: accumulate residue on partial refreshes, clear on full —
    lets tests assert the refresh policy keeps screens clean.
-3. **Grayscale**: the stock firmware does chunked grayscale with temporary
-   buffers (`GfxRenderer.cpp` storeBwBuffer/restoreBwBuffer); model the same
-   constraint.
+3. ✅ **Grayscale**: `EmulatedPanel` models the CrossPoint plane protocol
+   *strictly* (LSB before MSB, both before the gray refresh, LSB ⊆ MSB,
+   rebase or pay a scrub revert — misuse panics where hardware would no-op),
+   composes the nudged pixels into 4-level `GrayFrame`s/PNGs, and accounts
+   gray refresh busy time. Like the firmware, the planes re-render through
+   the single framebuffer — no second frame buffer exists to model.
 4. ✅ **SD card**: `DirStorage` mounts a host directory as the `Storage`
    trait (`--sd DIR`), and `MemoryStorage` backs deterministic tests —
    library flows already run end-to-end; EPUB follows with the reader.
@@ -219,9 +222,20 @@ scope, not a checklist to replicate one-to-one.
    Still remaining for EPUB: images, tables, navigation/TOC, markdown styling,
    and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
    supported/unsupported feature matrix.
-6. ✅(BW) **E-ink driver** — UC8253 driver landed (OEM init, LUT
-   banks, DTM plane discipline, busy-timeout errors); grayscale banks and
-   the windowed preconditioning path remain. Trigger for extracting a
+6. ✅ **E-ink driver** — UC8253 driver landed (OEM init, LUT
+   banks, DTM plane discipline, busy-timeout errors), including 4-level
+   grayscale: screens declare `Ink` tones (white/light/dark/black), the
+   render lowers gray ink to *black* in the BW base frame plus two 1bpp
+   nudge planes re-rendered through the same framebuffer (LSB flags dark
+   gray, MSB flags both — no second buffer), and the panel fires the
+   community `gc` bank over the displayed base
+   (`EinkPanel::push_gray_plane`/`refresh_gray`/`rebase_gray`, ~230ms
+   measured). The refresh that follows a gray present upgrades to the Half
+   scrub — the nudge waveform leaves charge a Fast diff can't clear. The
+   `gray` serial command opens a four-band test card as the built-in
+   consumer; images and AA text ride the same pipeline later. The OEM
+   windowed preconditioning path is deliberately unported (CrossPoint
+   production doesn't fire it). Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
 7. ✅ **Device services** — battery (✅ BQ27220 readout polled by a firmware task
    into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right

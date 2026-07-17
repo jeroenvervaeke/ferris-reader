@@ -28,7 +28,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::render::Element;
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
@@ -73,7 +73,7 @@ pub enum Widget<'a> {
         font: Font,
         weight: Weight,
         align: Align,
-        color: BinaryColor,
+        color: Ink,
     },
     /// A single reading line of horizontally-flowed styled segments — inline
     /// emphasis within body/heading text. Every segment shares the row's `font`
@@ -87,6 +87,11 @@ pub enum Widget<'a> {
     /// A full-width horizontal rule of the given thickness, at the top of its
     /// rect (the header underline).
     Rule { weight: u32 },
+    /// A fill of its whole rect in the given ink — the back layer of a
+    /// [`Widget::Stack`] (the gray card's tone bands). Like
+    /// [`Widget::Highlight`] it decorates a rect rather than claiming flow
+    /// height.
+    Band { color: Ink },
     /// A 1-bit image, scaled down to fit the content width if it is wider.
     Image { id: u32, w: u32, h: u32 },
     /// Empty vertical space.
@@ -148,7 +153,7 @@ impl<'a> Widget<'a> {
             Widget::Rule { weight } => *weight,
             Widget::Image { w, h, .. } => scaled_image_height(*w, *h, width),
             Widget::Spacer { height } => *height,
-            Widget::Highlight { .. } | Widget::Absolute(_) => 0,
+            Widget::Highlight { .. } | Widget::Band { .. } | Widget::Absolute(_) => 0,
             Widget::Column {
                 spacing, children, ..
             } => {
@@ -205,7 +210,7 @@ impl<'a> Widget<'a> {
                         align: Align::Left,
                         x,
                         y,
-                        color: BinaryColor::On,
+                        color: Ink::Black,
                     });
                     x += text_width_styled(*font, segment.weight, segment.slant, &segment.text)
                         as i32;
@@ -216,7 +221,14 @@ impl<'a> Widget<'a> {
                 y: rect.y,
                 w: rect.w,
                 h: *weight,
-                color: BinaryColor::On,
+                color: Ink::Black,
+            }),
+            Widget::Band { color } => out.push(Element::Fill {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                color: *color,
             }),
             Widget::Image { id, w, h } => {
                 let draw_w = (*w).min(rect.w);
@@ -366,7 +378,7 @@ mod tests {
             font,
             weight: Weight::Regular,
             align: Align::Left,
-            color: BinaryColor::On,
+            color: Ink::Black,
         }
     }
 
@@ -437,7 +449,7 @@ mod tests {
                 font: Font::Body,
                 weight: Weight::Regular,
                 align,
-                color: BinaryColor::On,
+                color: Ink::Black,
             };
             let mut out = Vec::new();
             w.layout(Rect::new(10, 0, 200, 28), &mut out);
@@ -517,7 +529,7 @@ mod tests {
             y: 2,
             w: 3,
             h: 4,
-            color: BinaryColor::On,
+            color: Ink::Black,
         }]);
         let mut out = Vec::new();
         w.layout(Rect::new(0, 0, 10, 10), &mut out);

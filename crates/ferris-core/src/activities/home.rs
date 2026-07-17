@@ -5,7 +5,7 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
@@ -132,11 +132,7 @@ impl Activity for HomeActivity {
 
         for item in MenuItem::ALL {
             let selected = item == self.selected;
-            let ink = if selected {
-                BinaryColor::Off
-            } else {
-                BinaryColor::On
-            };
+            let ink = if selected { Ink::White } else { Ink::Black };
             let mut cell = Vec::new();
             if selected {
                 // Highlight bar; the label draws inverted over it.
@@ -216,7 +212,7 @@ mod tests {
             .filter_map(|c| match c {
                 Element::Text {
                     text,
-                    color: BinaryColor::Off,
+                    color: Ink::White,
                     ..
                 } => Some(text.as_ref()),
                 _ => None,

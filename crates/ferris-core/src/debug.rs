@@ -51,6 +51,11 @@ pub enum DebugCommand {
     /// clock indicator and its minute-rollover repaint can be driven without
     /// waiting on (or being able to set) the on-board chip.
     Clock(Clock),
+    /// Open the grayscale test card
+    /// ([`App::open_gray_card`](crate::App::open_gray_card)) — four labelled
+    /// tone bands exercising the 4-level grayscale pipeline on glass. `press
+    /// back` leaves it.
+    Gray,
 }
 
 impl DebugCommand {
@@ -92,6 +97,9 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("time") {
             return Ok(DebugCommand::Clock(parse_time(arg)?));
+        }
+        if verb.eq_ignore_ascii_case("gray") {
+            return no_arg(arg, DebugCommand::Gray);
         }
         Err("unknown command")
     }
@@ -161,6 +169,7 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             writeln!(w)
         }
         Widget::Rule { weight } => writeln!(w, "Rule h={h} weight={weight}"),
+        Widget::Band { color } => writeln!(w, "Band {color:?}"),
         Widget::Image { id, w: iw, h: ih } => writeln!(w, "Image h={h} id={id} src={iw}x{ih}"),
         Widget::Spacer { height } => writeln!(w, "Spacer h={height}"),
         Widget::Highlight {
@@ -338,7 +347,7 @@ mod tests {
     use alloc::borrow::Cow;
     use alloc::string::String;
 
-    use embedded_graphics::pixelcolor::BinaryColor;
+    use crate::render::Ink;
 
     use crate::typography::{Align, Font, Slant, Weight};
 
@@ -422,6 +431,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_gray_with_no_argument() {
+        assert_eq!(DebugCommand::parse("gray"), Ok(DebugCommand::Gray));
+        assert_eq!(
+            DebugCommand::parse("gray on"),
+            Err("command takes no argument")
+        );
+    }
+
+    #[test]
     fn verb_matching_is_case_insensitive() {
         assert_eq!(
             DebugCommand::parse("PRESS Left"),
@@ -469,7 +487,7 @@ mod tests {
                 y: 1,
                 w: 2,
                 h: 3,
-                color: BinaryColor::On,
+                color: Ink::Black,
             },
             Element::Text {
                 text: Cow::Borrowed("Hi"),
@@ -479,7 +497,7 @@ mod tests {
                 align: Align::Left,
                 x: 4,
                 y: 5,
-                color: BinaryColor::On,
+                color: Ink::Black,
             },
         ];
         let mut out = String::new();
@@ -505,7 +523,7 @@ mod tests {
                     font: Font::Title,
                     weight: Weight::Regular,
                     align: Align::Center,
-                    color: BinaryColor::On,
+                    color: Ink::Black,
                 },
                 Widget::Spacer { height: 10 },
             ],

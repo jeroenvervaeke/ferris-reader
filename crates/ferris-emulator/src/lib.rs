@@ -32,7 +32,7 @@ use ferris_hal::{
 };
 
 pub use paced::PacedEmulator;
-pub use panel::{EmulatedPanel, RecordedFrame, SleepingEmulatedPanel};
+pub use panel::{EmulatedPanel, GrayOverlay, RecordedFrame, SleepingEmulatedPanel};
 pub use profile::{DeviceProfile, RefreshTimings};
 pub use storage::{DirStorage, MemoryStorage};
 
@@ -72,6 +72,11 @@ pub struct GrayFrame {
     pub height: u32,
     pub pixels: Vec<u8>,
 }
+
+/// The 8-bit value of a light-gray pixel in a composed [`GrayFrame`].
+pub const LIGHT_GRAY: u8 = 170;
+/// The 8-bit value of a dark-gray pixel in a composed [`GrayFrame`].
+pub const DARK_GRAY: u8 = 85;
 
 impl GrayFrame {
     /// Extract the logical (rotation-applied) screen from a framebuffer:
@@ -212,6 +217,14 @@ impl Emulator {
     /// Long-press a button.
     pub fn long_press(&mut self, button: Button) {
         self.dispatch(InputEvent::LongPress(button).into());
+    }
+
+    /// Open the grayscale test card — the emulator twin of the serial `gray`
+    /// debug command (see [`ferris_core::App::open_gray_card`]). Presents the
+    /// full gray sequence at once; `press(Button::Back)` leaves the card.
+    pub fn open_gray_card(&mut self) {
+        self.app.open_gray_card(&mut *self.storage);
+        self.settle();
     }
 
     /// Rotate the logical screen — the emulator's stand-in for physically
@@ -459,8 +472,71 @@ impl Emulator {
     }
 
     /// The screen as the reader sees it — for encoders and pixel diffing.
+    /// If a grayscale refresh is on glass, its nudged pixels compose over the
+    /// BW base at their 4-level values ([`LIGHT_GRAY`] / [`DARK_GRAY`]), so a
+    /// PNG of the emulated screen shows what the panel would.
     pub fn gray_frame(&self) -> GrayFrame {
-        GrayFrame::from_framebuffer(&self.fb)
+        let mut frame = GrayFrame::from_framebuffer(&self.fb);
+        let Some((lsb, msb)) = self.gray_overlay_buffers() else {
+            return frame;
+        };
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                if msb.pixel(x, y) {
+                    let value = if lsb.pixel(x, y) {
+                        DARK_GRAY
+                    } else {
+                        LIGHT_GRAY
+                    };
+                    if let Some(pixel) = frame.pixels.get_mut((y * frame.width + x) as usize) {
+                        *pixel = value;
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    /// The displayed tone of a logical pixel: 0 black, [`DARK_GRAY`],
+    /// [`LIGHT_GRAY`], or 255 white — [`Self::pixel`]'s 4-level sibling for
+    /// grayscale assertions.
+    pub fn gray_pixel(&self, x: u32, y: u32) -> u8 {
+        if let Some((lsb, msb)) = self.gray_overlay_buffers() {
+            if msb.pixel(x, y) {
+                return if lsb.pixel(x, y) {
+                    DARK_GRAY
+                } else {
+                    LIGHT_GRAY
+                };
+            }
+        }
+        if self.fb.pixel(x, y) {
+            0
+        } else {
+            255
+        }
+    }
+
+    /// How many grayscale refreshes the panel has fired.
+    pub fn gray_refreshes(&self) -> u32 {
+        self.recorder().gray_refreshes()
+    }
+
+    /// How many BW pushes needed a scrub revert because the gray sequence
+    /// skipped its rebase — an extra flash on hardware, so tests pin it at 0.
+    pub fn gray_reverts(&self) -> u32 {
+        self.recorder().gray_reverts()
+    }
+
+    /// The gray overlay planes as logical-readable framebuffers, if a gray
+    /// refresh is on glass.
+    fn gray_overlay_buffers(&self) -> Option<(FrameBuffer, FrameBuffer)> {
+        let overlay = self.recorder().gray_overlay()?;
+        let geometry = self.fb.geometry();
+        let rotation = self.fb.rotation();
+        let lsb = FrameBuffer::from_packed(geometry, rotation, overlay.lsb.clone())?;
+        let msb = FrameBuffer::from_packed(geometry, rotation, overlay.msb.clone())?;
+        Some((lsb, msb))
     }
 
     /// The current scene as structured elements (activity body + chrome) — lets

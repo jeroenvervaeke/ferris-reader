@@ -10,7 +10,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 
 use crate::activity::SideButtons;
 use crate::render::{Dimensions, Element, RoundedCorners};
@@ -68,7 +68,7 @@ fn tab<'a>(elements: &mut Vec<Element<'a>>, screen_w: i32, edge: Edge, label: &'
         align: Align::Center,
         x: symbol_cx,
         y: side_button_center_y(),
-        color: BinaryColor::On,
+        color: Ink::Black,
     });
 }
 

@@ -1,8 +1,15 @@
 //! Emulated e-ink panel: records every frame the app pushes, with its
 //! refresh mode, and accounts emulated display-busy time from the device
 //! profile's timings.
+//!
+//! Grayscale is modelled the way the UC8253 driver behaves, but *strictly*:
+//! where the hardware driver defensively no-ops a misordered grayscale call
+//! (SDK behaviour), the emulator panics — a wrong sequence out of the core is
+//! a bug a deterministic test should catch, not silently survive. The modelled
+//! protocol is the one `ferris_hal::EinkPanel` documents: base `push_frame`,
+//! LSB plane, MSB plane, `refresh_gray`, `rebase_gray`.
 
-use ferris_hal::{EinkPanel, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
+use ferris_hal::{EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
 
 use crate::profile::DeviceProfile;
 
@@ -14,9 +21,37 @@ pub struct RecordedFrame {
     pub mode: RefreshMode,
 }
 
+/// The gray nudge planes currently *on glass* — written, fired with
+/// [`EinkPanel::refresh_gray`], and not yet overwritten by a BW frame. Both
+/// are packed native-orientation 1bpp, bit set = pixel was nudged gray.
+#[derive(Clone)]
+pub struct GrayOverlay {
+    /// Flags dark-gray pixels (subset of `msb`).
+    pub lsb: Vec<u8>,
+    /// Flags both grays.
+    pub msb: Vec<u8>,
+}
+
+/// Grayscale plane RAM bookkeeping, mirroring the UC8253 driver's state: which
+/// planes have been written since the last refresh, and whether the controller
+/// still has the gray waveform state loaded (`in_gray_mode`).
+#[derive(Default)]
+struct GrayState {
+    pending_lsb: Option<Vec<u8>>,
+    pending_msb: Option<Vec<u8>>,
+    /// Set by `refresh_gray`, cleared by `rebase_gray` (clean exit) or by the
+    /// next `push_frame` (which models the driver's scrub revert).
+    in_gray_mode: bool,
+    /// What the glass shows on top of the last BW frame.
+    displayed: Option<GrayOverlay>,
+}
+
 pub struct EmulatedPanel {
     profile: DeviceProfile,
     frames: Vec<RecordedFrame>,
+    gray: GrayState,
+    gray_refreshes: u32,
+    gray_reverts: u32,
     busy_ms: u32,
     sleeps: u32,
 }
@@ -26,6 +61,9 @@ impl EmulatedPanel {
         Self {
             profile,
             frames: Vec::new(),
+            gray: GrayState::default(),
+            gray_refreshes: 0,
+            gray_reverts: 0,
             busy_ms: 0,
             sleeps: 0,
         }
@@ -43,6 +81,24 @@ impl EmulatedPanel {
     /// shell wiring actually drove the typestate, not just the app flag.
     pub fn sleeps(&self) -> u32 {
         self.sleeps
+    }
+
+    /// The gray nudge planes currently on glass, if the last refresh was a
+    /// grayscale one (cleared by the next BW frame).
+    pub fn gray_overlay(&self) -> Option<&GrayOverlay> {
+        self.gray.displayed.as_ref()
+    }
+
+    /// Total grayscale refreshes fired.
+    pub fn gray_refreshes(&self) -> u32 {
+        self.gray_refreshes
+    }
+
+    /// How many BW pushes had to scrub-revert first because the core skipped
+    /// [`EinkPanel::rebase_gray`] — each costs an extra visible white flash on
+    /// hardware, so a well-behaved core keeps this at zero.
+    pub fn gray_reverts(&self) -> u32 {
+        self.gray_reverts
     }
 }
 
@@ -81,11 +137,84 @@ impl EinkPanel for EmulatedPanel {
             self.geometry(),
             "frame rendered for a different device than this panel emulates"
         );
+        if self.gray.in_gray_mode {
+            // The driver scrubs the panel white before it can display a BW
+            // frame over stale gray waveform state — an extra flash the core
+            // avoids by calling rebase_gray. Account it like a Half scrub.
+            self.gray_reverts += 1;
+            self.busy_ms += self.profile.timings.half_ms;
+            self.gray.in_gray_mode = false;
+        }
+        // Any BW refresh overwrites the nudged pixels: the overlay is gone.
+        self.gray.displayed = None;
+        self.gray.pending_lsb = None;
+        self.gray.pending_msb = None;
         self.busy_ms += self.profile.timings.for_mode(mode);
         self.frames.push(RecordedFrame {
             bits: frame.bits().to_vec(),
             mode,
         });
+        Ok(())
+    }
+
+    async fn push_gray_plane(
+        &mut self,
+        plane: GrayPlane,
+        frame: PackedFrame<'_>,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(
+            frame.geometry(),
+            self.geometry(),
+            "gray plane rendered for a different device than this panel emulates"
+        );
+        assert!(
+            !self.frames.is_empty(),
+            "gray planes must follow a displayed BW base frame"
+        );
+        match plane {
+            GrayPlane::Lsb => self.gray.pending_lsb = Some(frame.bits().to_vec()),
+            GrayPlane::Msb => {
+                assert!(
+                    self.gray.pending_lsb.is_some(),
+                    "MSB gray plane pushed before the LSB plane"
+                );
+                self.gray.pending_msb = Some(frame.bits().to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    async fn refresh_gray(&mut self) -> Result<(), Self::Error> {
+        let (Some(lsb), Some(msb)) = (self.gray.pending_lsb.take(), self.gray.pending_msb.take())
+        else {
+            panic!("refresh_gray fired without both gray planes written");
+        };
+        // The LSB plane flags dark-gray pixels, the MSB plane flags both grays
+        // — so LSB must be a subset of MSB. A stray LSB-only bit selects an
+        // undefined waveform cell on the real controller.
+        for (l, m) in lsb.iter().zip(&msb) {
+            assert_eq!(l & !m, 0, "LSB gray plane flags a pixel the MSB doesn't");
+        }
+        self.busy_ms += self.profile.timings.gray_ms;
+        self.gray_refreshes += 1;
+        self.gray.in_gray_mode = true;
+        self.gray.displayed = Some(GrayOverlay { lsb, msb });
+        Ok(())
+    }
+
+    async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
+        assert_eq!(
+            frame.geometry(),
+            self.geometry(),
+            "rebase frame rendered for a different device than this panel emulates"
+        );
+        assert!(
+            self.gray.in_gray_mode,
+            "rebase_gray without a preceding refresh_gray"
+        );
+        // RAM-only: re-syncs the controller planes for the next differential.
+        // The glass is untouched, so the displayed overlay stays.
+        self.gray.in_gray_mode = false;
         Ok(())
     }
 

@@ -10,6 +10,7 @@
 
 mod about;
 mod boot;
+mod gray_card;
 mod home;
 mod library;
 mod reader;
@@ -29,6 +30,7 @@ use crate::settings::Settings;
 
 pub use about::AboutActivity;
 pub use boot::BootActivity;
+pub use gray_card::GrayCardActivity;
 pub use home::HomeActivity;
 pub use library::LibraryActivity;
 pub use reader::ReaderActivity;
@@ -50,6 +52,7 @@ pub enum ActivityState {
     Settings(SettingsActivity),
     ButtonRemap(ButtonRemapActivity),
     About(AboutActivity),
+    GrayCard(GrayCardActivity),
     SetClock(SetClockActivity),
     Reader(Box<ReaderActivity>),
 }
@@ -81,6 +84,7 @@ impl ActivityState {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }
             ActivityKind::About => ActivityState::About(AboutActivity),
+            ActivityKind::GrayCard => ActivityState::GrayCard(GrayCardActivity),
             ActivityKind::SetClock => ActivityState::SetClock(SetClockActivity::new(clock)),
             ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
                 path,
@@ -101,6 +105,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::GrayCard(a) => a,
             ActivityState::SetClock(a) => a,
             ActivityState::Reader(a) => a.as_ref(),
         }
@@ -115,6 +120,7 @@ impl ActivityState {
             ActivityState::Settings(a) => a,
             ActivityState::ButtonRemap(a) => a,
             ActivityState::About(a) => a,
+            ActivityState::GrayCard(a) => a,
             ActivityState::SetClock(a) => a,
             ActivityState::Reader(a) => a.as_mut(),
         }

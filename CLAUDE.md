@@ -57,9 +57,12 @@ cargo run -p ferris-debug -- --port /dev/ttyACM1 long back         # inject a lo
 
 The X3's USB-Serial-JTAG usually enumerates as `/dev/ttyACM1` (verify with
 `lsusb` for `303a:1001`); commands are `press|long <btn>`, `tilt fwd|back`,
-`scene`, `tree`, `shot`, `trace on|off`. `scene` shows the lowered,
+`gray`, `scene`, `tree`, `shot`, `trace on|off`. `scene` shows the lowered,
 positioned draw primitives; `tree` shows the widget tree before layout
-(structure, spacing, per-node measured height).
+(structure, spacing, per-node measured height); `gray` opens the grayscale
+test card (`press back` leaves it) — note `shot` dumps the 1bpp *base*
+frame, where gray content reads black; the 4 tones exist only on the glass
+(emulator `gray_frame()`/PNGs compose them for assertions).
 
 ### Verify pixels, not state
 

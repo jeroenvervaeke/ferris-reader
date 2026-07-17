@@ -4,7 +4,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use embedded_graphics::pixelcolor::BinaryColor;
+use crate::render::Ink;
 use ferris_hal::Clock;
 
 use crate::render::{Dimensions, Element};
@@ -37,7 +37,7 @@ pub fn clock_indicator(elements: &mut Vec<Element<'_>>, clock: Clock, dims: Dime
         align: Align::Left,
         x: INSET,
         y: BASELINE,
-        color: BinaryColor::On,
+        color: Ink::Black,
     });
 }
 
