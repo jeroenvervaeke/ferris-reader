@@ -24,6 +24,12 @@ use ferris_hal::{Storage, StorageError};
 /// paragraph is usually one run — several only when styling changes mid-line.
 pub const MAX_RUNS: usize = 32;
 
+/// Most inline images one text block can carry (an `<img>` that flows inside a
+/// paragraph rather than breaking it — an equation on the text baseline). A
+/// block that references more forces a `continues` split so the overflow lands
+/// in the next record; unlike a run overflow, an inline image is never dropped.
+pub const MAX_INLINE_IMAGES: usize = 16;
+
 /// A stream of positioned blocks. Formats implement this; everything above it
 /// (paginator, reader) is format-agnostic.
 pub trait Document {
@@ -111,11 +117,23 @@ impl<'a> Block<'a> {
     }
 }
 
-/// Shared flowing text: a sequence of styled runs. (Paragraph continuation is
+/// Shared flowing text: a sequence of styled runs, plus any images that flow
+/// *inside* the text (inline equations and symbols). (Paragraph continuation is
 /// carried by [`Read::ends_paragraph`], not here, so it can be computed while
 /// streaming forward.)
+///
+/// Each inline image is anchored at a byte offset into the concatenated run
+/// text where an invisible [`OBJECT_REPLACEMENT`] sentinel sits — a zero-width,
+/// no-draw character (see [`crate::doc::paginate`]). The paginator flows the
+/// runs as usual and places each image at its anchor; a runs-only consumer sees
+/// only the invisible sentinel. Kept in a **separate** bounded vector, never
+/// woven into `runs`, so a run overflow (which merges and drops style) can never
+/// drop an image.
 pub struct Text<'a> {
     pub runs: heapless::Vec<Run<'a>, MAX_RUNS>,
+    /// Inline images anchored by byte offset into the run text, in ascending
+    /// order. Empty for the overwhelming majority of blocks.
+    pub inline_images: heapless::Vec<InlineImage, MAX_INLINE_IMAGES>,
 }
 
 impl<'a> Text<'a> {
@@ -128,7 +146,16 @@ impl<'a> Text<'a> {
             style: InlineStyle::PLAIN,
             text,
         });
-        Self { runs }
+        Self {
+            runs,
+            inline_images: heapless::Vec::new(),
+        }
+    }
+
+    /// The inline images anchored in this text, in ascending byte order.
+    #[must_use]
+    pub fn inline_images(&self) -> &[InlineImage] {
+        &self.inline_images
     }
 }
 
@@ -194,6 +221,25 @@ pub struct ImageRef {
     pub width: u16,
     pub height: u16,
 }
+
+/// An image that flows *inside* a text block, anchored at a byte offset into the
+/// block's concatenated run text (where an [`OBJECT_REPLACEMENT`] sentinel
+/// sits). Carries no lifetime — [`ImageRef`] is `Copy` — so it never extends the
+/// read-buffer borrow the runs hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineImage {
+    /// Byte offset of the sentinel in the block's run text.
+    pub at: u32,
+    pub image: ImageRef,
+}
+
+/// The Unicode OBJECT REPLACEMENT CHARACTER (U+FFFC), used as the placeholder a
+/// [`InlineImage`] anchors to. It carries no glyph in the reading faces, so it
+/// measures zero width and paints nothing (see
+/// [`crate::typography::char_width`]) — the image is drawn separately at the
+/// anchor. Three bytes in UTF-8, giving the image a real span so a page break
+/// can resume immediately after it.
+pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
 #[cfg(test)]
 mod tests {

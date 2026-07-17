@@ -44,7 +44,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
-use crate::doc::InlineStyle;
+use crate::doc::{ImageRef, InlineImage, InlineStyle, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
 use tokenize::{tag_span, RawTag};
@@ -95,14 +95,22 @@ pub struct BlockEmitter {
     error: Option<alloc::collections::TryReserveError>,
 }
 
-/// One `<img>`/`<image>` the emitter passed over: where its record belongs in
-/// the output buffer, and the (still-relative) href naming its pixels.
+/// One `<img>`/`<image>` the emitter passed over, for the cache builder to
+/// decode and place. A **figure** (an image between blocks) becomes its own
+/// [`KIND_IMAGE`](crate::doc::structured) record spliced at `at`; an **inline**
+/// image (one mid-paragraph, flowing on the text baseline) is a placeholder slot
+/// already written into its paragraph record, and `at` points at that slot's
+/// id-field so the builder can patch resolved dimensions in place once decoded.
 pub struct PendingImage {
-    /// Byte offset into the caller's record buffer at the tag's position.
+    /// Byte offset into the caller's record buffer: a record boundary (figure)
+    /// or an inline slot's id-field (inline).
     pub at: usize,
     /// The tag's `src` / `xlink:href`, exactly as written (resolved later
     /// against the section's directory).
     pub href: String,
+    /// Whether this is an inline slot to patch in place (`true`) rather than a
+    /// figure record to splice (`false`).
+    pub inline: bool,
 }
 
 impl BlockEmitter {
@@ -367,10 +375,12 @@ impl BlockEmitter {
         }
     }
 
-    /// If this open tag is an image (`<img src=…>`, or SVG `<image
-    /// xlink:href=…>`), end the current block and remember the image's place in
-    /// the record stream for the builder to splice a record into. The image
-    /// acts as a block boundary — prose never wraps around it.
+    /// Record an `<img src=…>` (or SVG `<image xlink:href=…>`) seen in the
+    /// markup. A **mid-paragraph** image (visible text already emitted in this
+    /// block) flows *inline* — an invisible sentinel is woven into the text and
+    /// the prose reads continuously around it. An image **between blocks** (no
+    /// text yet) stays a block-level *figure* with its own record, ending the
+    /// current block as before.
     fn note_image(&mut self, name: &str, attrs: &str, out: &mut Vec<u8>) {
         let href = if name.eq_ignore_ascii_case("img") {
             super::attr(attrs, "src")
@@ -382,7 +392,21 @@ impl BlockEmitter {
         let Some(href) = href else {
             return;
         };
-        if href.is_empty() || self.images.try_reserve(1).is_err() {
+        if href.is_empty() {
+            return; // dropping the image is the graceful failure
+        }
+        if self.cur.started {
+            self.note_inline_image(href, out);
+        } else {
+            self.note_figure_image(href, out);
+        }
+    }
+
+    /// A block-level figure: end the current block and remember the image's
+    /// place in the record stream for the builder to splice a `KIND_IMAGE`
+    /// record into.
+    fn note_figure_image(&mut self, href: &str, out: &mut Vec<u8>) {
+        if self.images.try_reserve(1).is_err() {
             return; // dropping the image is the graceful failure
         }
         let href: String = href.into();
@@ -390,7 +414,49 @@ impl BlockEmitter {
         self.images.push(PendingImage {
             at: out.len(),
             href,
+            inline: false,
         });
+    }
+
+    /// An inline image: weave an invisible [`OBJECT_REPLACEMENT`] sentinel into
+    /// the block text at the image's position and record its href, so the prose
+    /// flows continuously and the builder can splice the resolved image into the
+    /// paragraph's inline table. The block is *not* ended.
+    fn note_inline_image(&mut self, href: &str, out: &mut Vec<u8>) {
+        // The sentinel stands in for a visible char, so flush any pending
+        // space/break first (in its own emphasis) — word-spacing around the
+        // image must survive, exactly as `push_char` does before a real glyph.
+        self.flush_pending_separator(out);
+        // One record holds at most `MAX_INLINE_IMAGES`; on overflow emit the
+        // head as a `continues` record so the extra image lands in the next
+        // record's table rather than being dropped (unlike a run overflow).
+        if self.cur.inline.len() >= MAX_INLINE_IMAGES {
+            self.emit_continuation(out);
+        }
+        if self.cur.inline.try_reserve(1).is_err() {
+            return; // dropping the image is the graceful failure
+        }
+        let at = self.cur.text.len() as u32;
+        self.cur.inline.push((at, href.into()));
+        // Append the invisible anchor. `append` may `split` at the size cap; the
+        // entry just pushed is rebased alongside `marks` by `split`.
+        self.append(OBJECT_REPLACEMENT, self.styles.current(), out);
+        self.cur.started = true;
+    }
+
+    /// Emit the accumulated text as a `continues` record and continue the same
+    /// block with an empty buffer — used when the inline-image table for one
+    /// record is full. The current inline emphasis is re-established by the next
+    /// appended char's [`record_mark`](Self::record_mark).
+    fn emit_continuation(&mut self, out: &mut Vec<u8>) {
+        if self.cur.text.is_empty() {
+            return;
+        }
+        self.emit_current(true, out);
+        self.cur.text.clear();
+        self.cur.marks.clear();
+        self.cur.inline.clear();
+        self.cur.started = false;
     }
 
     /// Accumulate `<style>` text for CSS parsing, bounded: past [`MAX_STYLE_TEXT`]
@@ -418,8 +484,15 @@ impl BlockEmitter {
             }
             return;
         }
-        // Flush the pending break/space (in its own emphasis) before the visible
-        // char — but never as a leading one (nothing visible emitted yet).
+        self.flush_pending_separator(out);
+        self.append(ch, self.styles.current(), out);
+        self.cur.started = true;
+    }
+
+    /// Emit any pending collapsed space or `<br>` break (in the emphasis in
+    /// force when it was seen) before the next visible char or inline-image
+    /// sentinel — but never as a leading separator (nothing visible yet).
+    fn flush_pending_separator(&mut self, out: &mut Vec<u8>) {
         if self.cur.started {
             if self.cur.newline {
                 self.append('\n', self.cur.pending_style, out);
@@ -429,8 +502,6 @@ impl BlockEmitter {
         }
         self.cur.space = false;
         self.cur.newline = false;
-        self.append(ch, self.styles.current(), out);
-        self.cur.started = true;
     }
 
     /// Append one styled char to the current block, splitting off a `continues`
@@ -487,15 +558,46 @@ impl BlockEmitter {
         }
         // Rebase the style marks around the same seam as the text: the emitted
         // head keeps marks before `cut`; the retained tail re-bases marks past
-        // `keep` to zero and leads with the style in force at the seam.
+        // `keep` to zero and leads with the style in force at the seam. Inline
+        // images are rebased the same way, so an image never crosses the seam.
         let tail_marks = self.tail_marks(keep);
+        let tail_inline = self.partition_tail_inline(cut, keep);
         let tail = self.cur.text.split_off(keep);
         self.cur.text.truncate(cut);
         self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
         self.emit_current(true, out);
         self.cur.text = tail;
         self.cur.marks = tail_marks;
+        self.cur.inline = tail_inline;
         self.cur.started = !self.cur.text.is_empty();
+    }
+
+    /// Split the block's inline images around a [`split`](Self::split) seam:
+    /// retain the head's images (anchored before `cut`) in `cur.inline` and
+    /// return the tail's (anchored at or after `keep`), each re-based to the
+    /// tail's start. An image in the dropped `cut..keep` whitespace seam cannot
+    /// occur — a sentinel is never whitespace — but is dropped defensively.
+    fn partition_tail_inline(&mut self, cut: usize, keep: usize) -> Vec<(u32, String)> {
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        // Bounded at `MAX_INLINE_IMAGES` each; on OOM drop the images (graceful:
+        // the sentinels stay in the text as invisible zero-width gaps).
+        if head.try_reserve(MAX_INLINE_IMAGES).is_err()
+            || tail.try_reserve(MAX_INLINE_IMAGES).is_err()
+        {
+            self.cur.inline.clear();
+            return Vec::new();
+        }
+        for (off, href) in core::mem::take(&mut self.cur.inline) {
+            let o = off as usize;
+            if o < cut {
+                head.push((off, href));
+            } else if o >= keep {
+                tail.push((off - keep as u32, href));
+            }
+        }
+        self.cur.inline = head;
+        tail
     }
 
     /// Build the retained tail's style marks after a [`split`] at `keep`: the
@@ -554,22 +656,62 @@ impl BlockEmitter {
         }
         self.cur.text.clear();
         self.cur.marks.clear();
+        self.cur.inline.clear();
         self.cur.started = false;
         self.cur.space = false;
         self.cur.newline = false;
     }
 
     fn emit_current(&mut self, continues: bool, out: &mut Vec<u8>) {
+        // Placeholder inline entries — dimensions resolved later by the cache
+        // builder, which patches each slot in place once its image decodes.
+        // `cur.inline` is bounded at `MAX_INLINE_IMAGES`, the Vec's capacity.
+        let mut inline: heapless::Vec<InlineImage, MAX_INLINE_IMAGES> = heapless::Vec::new();
+        for &(at, _) in &self.cur.inline {
+            let _ = inline.push(InlineImage {
+                at,
+                image: ImageRef {
+                    id: 0,
+                    width: 0,
+                    height: 0,
+                },
+            });
+        }
         let res = match self.cur.kind {
-            BlockKind::Paragraph => {
-                structured::write_paragraph(out, &self.cur.text, &self.cur.marks, continues)
-            }
-            BlockKind::Heading(level) => {
-                structured::write_heading(out, level, &self.cur.text, &self.cur.marks, continues)
-            }
+            BlockKind::Paragraph => structured::write_paragraph(
+                out,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
+            BlockKind::Heading(level) => structured::write_heading(
+                out,
+                level,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
         };
         if let Err(e) = res {
             self.error = Some(e);
+            return;
+        }
+        // Record a pending inline image at each placeholder slot's id-field, so
+        // the builder patches resolved dimensions in place once decoded. The
+        // record was just appended, so `out.len()` is exactly its end.
+        let count = self.cur.inline.len();
+        for (index, (_, href)) in self.cur.inline.iter().enumerate() {
+            if self.images.try_reserve(1).is_err() {
+                return; // losing a later patch is the graceful failure
+            }
+            let at = structured::inline_id_field_offset(out.len(), count, index);
+            self.images.push(PendingImage {
+                at,
+                href: href.clone(),
+                inline: true,
+            });
         }
     }
 
@@ -663,6 +805,11 @@ struct CurBlock {
     pending_style: InlineStyle,
     /// Some visible char has been emitted (leading breaks/spaces are swallowed).
     started: bool,
+    /// Inline images anchored in this block: `(byte offset of the sentinel in
+    /// `text`, raw href)`, ascending. Bounded at [`MAX_INLINE_IMAGES`]; an
+    /// overflow forces a `continues` split so the extra image lands in the next
+    /// record rather than being dropped. Rebased alongside `marks` at a split.
+    inline: Vec<(u32, String)>,
 }
 
 impl CurBlock {
@@ -675,6 +822,7 @@ impl CurBlock {
             newline: false,
             pending_style: InlineStyle::PLAIN,
             started: false,
+            inline: Vec::new(),
         }
     }
 }
@@ -1081,20 +1229,19 @@ mod tests {
     }
 
     #[test]
-    fn a_void_img_between_styled_text_does_not_unbalance_emphasis() {
-        use crate::doc::InlineStyle;
-        // `<img>` opens no span — and now also ends the current block (the
-        // image is a block of its own) — so the surrounding italic must hold
-        // across it: both halves stay italic, in separate blocks.
+    fn a_mid_paragraph_img_flows_inline_and_keeps_emphasis() {
+        use crate::doc::{InlineStyle, OBJECT_REPLACEMENT};
+        // A mid-paragraph `<img>` opens no span and no longer ends the block —
+        // it flows inline, an invisible sentinel woven into the text at its
+        // position. The paragraph stays one block and the surrounding italic
+        // holds across the image (one coalesced italic run through the sentinel).
+        let text = std::format!("before{OBJECT_REPLACEMENT}after");
         assert_eq!(
             styled_css(
                 ".i { font-style: italic }",
                 "<p><span class=\"i\">before<img src=\"x.png\">after</span></p>"
             ),
-            std::vec![
-                std::vec![run("before", InlineStyle::ITALIC)],
-                std::vec![run("after", InlineStyle::ITALIC)],
-            ]
+            std::vec![std::vec![run(&text, InlineStyle::ITALIC)]]
         );
     }
 
@@ -1118,6 +1265,98 @@ mod tests {
         assert!(images[1].at < out.len());
         // Draining twice yields nothing new.
         assert!(emitter.take_images().is_empty());
+    }
+
+    /// Emit `input` in one chunk and return `(decoded blocks, all pending
+    /// images)`, draining the per-push image cap via `resume` so every image is
+    /// collected regardless of how the cap paces them.
+    fn blocks_and_images(input: &str) -> (Vec<Blk>, Vec<PendingImage>) {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(input, &mut out);
+        let mut images = emitter.take_images();
+        let mut guard = 0;
+        while emitter.backlog() {
+            emitter.resume(&mut out);
+            images.extend(emitter.take_images());
+            guard += 1;
+            assert!(guard < 1000, "resume loop did not terminate");
+        }
+        emitter.finish(&mut out);
+        images.extend(emitter.take_images());
+        assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
+        (decode(&out), images)
+    }
+
+    #[test]
+    fn a_mid_paragraph_image_flows_inline_in_one_block() {
+        // The `<img>` sits between visible text, so it flows inline: one
+        // paragraph with an invisible sentinel where the image goes, and the
+        // pending image is marked inline (a slot to patch, not a figure record).
+        let (blocks, images) = blocks_and_images("<p>a<img src=\"x.png\">b</p>");
+        assert_eq!(blocks, std::vec![blk("p", "a\u{FFFC}b")]);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].inline, "a mid-paragraph image is inline");
+        assert_eq!(images[0].href, "x.png");
+    }
+
+    #[test]
+    fn an_image_between_paragraphs_is_a_figure() {
+        // No visible text is open when the `<img>` arrives, so it is a
+        // block-level figure: the two paragraphs stay separate and carry no
+        // sentinel, and the image is not inline.
+        let (blocks, images) = blocks_and_images("<p>a</p><img src=\"x.png\"><p>b</p>");
+        assert_eq!(blocks, std::vec![blk("p", "a"), blk("p", "b")]);
+        assert_eq!(images.len(), 1);
+        assert!(!images[0].inline, "a between-blocks image is a figure");
+    }
+
+    #[test]
+    fn an_image_at_paragraph_start_is_a_figure() {
+        // Leading image, no text emitted yet: a figure, and the following text
+        // is a plain paragraph with no sentinel.
+        let (blocks, images) = blocks_and_images("<p><img src=\"x.png\">text</p>");
+        assert_eq!(blocks, std::vec![blk("p", "text")]);
+        assert_eq!(images.len(), 1);
+        assert!(!images[0].inline);
+    }
+
+    #[test]
+    fn a_heading_flows_an_inline_image() {
+        let (blocks, images) = blocks_and_images("<h2>Ch<img src=\"x.png\">apter</h2>");
+        assert_eq!(blocks, std::vec![blk("h2", "Ch\u{FFFC}apter")]);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].inline);
+    }
+
+    #[test]
+    fn a_space_before_an_inline_image_survives_as_a_word_break() {
+        // "a <img>b" keeps the space before the image (word-spacing must not be
+        // swallowed by the sentinel), and none after (the source has none).
+        let (blocks, images) = blocks_and_images("<p>a <img src=\"x.png\">b</p>");
+        assert_eq!(blocks, std::vec![blk("p", "a \u{FFFC}b")]);
+        assert!(images[0].inline);
+    }
+
+    #[test]
+    fn too_many_inline_images_split_records_without_dropping_any() {
+        // More inline images than one record holds: the block splits into
+        // `continues` records so the overflow lands in the next table — every
+        // image is preserved (unlike a run-style overflow, which merges).
+        let n = MAX_INLINE_IMAGES + 3;
+        let mut html = std::string::String::from("<p>");
+        for i in 0..n {
+            html.push_str(&std::format!("w{i}<img src=\"{i}.png\">"));
+        }
+        html.push_str("z</p>");
+        let (blocks, images) = blocks_and_images(&html);
+        let inline_count = images.iter().filter(|i| i.inline).count();
+        assert_eq!(inline_count, n, "no inline image dropped on overflow");
+        assert!(
+            blocks.len() > 1,
+            "overflow splits the paragraph into continues records"
+        );
+        assert!(blocks.iter().all(|b| b.kind == "p"));
     }
 
     #[test]

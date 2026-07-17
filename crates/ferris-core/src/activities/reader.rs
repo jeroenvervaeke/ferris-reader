@@ -19,11 +19,11 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, Prepared};
-use crate::doc::paginate::{PageItem, Pager};
+use crate::doc::paginate::{LineFragment, PageItem, Pager};
 use crate::doc::structured::SectionedDocument;
 use crate::doc::text::TextDocument;
 use crate::doc::{Document, InlineStyle, Position};
-use crate::layout::{MainAlign, Segment, Widget};
+use crate::layout::{LineFrag, MainAlign, Segment, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font, ReadSize, Slant, Weight};
@@ -329,11 +329,24 @@ impl ReaderActivity {
             return false;
         };
         let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let want = |id: u32, wanted: &mut alloc::vec::Vec<u32>| {
+            if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
+                wanted.push(id);
+            }
+        };
         for i in 0..pager.item_count() {
-            if let Some(PageItem::Image(image)) = pager.item(i) {
-                if !wanted.contains(&image.id) && wanted.try_reserve(1).is_ok() {
-                    wanted.push(image.id);
+            match pager.item(i) {
+                // A block-level figure or own-row image.
+                Some(PageItem::Image(image)) => want(image.id, &mut wanted),
+                // Inline images flowing within a line need preloading too.
+                Some(PageItem::Line { .. }) => {
+                    for frag in pager.line_fragments(i) {
+                        if let LineFragment::Image(image) = frag {
+                            want(image.id, &mut wanted);
+                        }
+                    }
                 }
+                _ => {}
             }
         }
         self.page_images.retain(|(id, _)| wanted.contains(id));
@@ -483,7 +496,7 @@ impl Activity for ReaderActivity {
                     });
                 }
                 Some(PageItem::Line { text, font }) => {
-                    children.push(reading_line(pager, i, text, font));
+                    children.push(reading_line(pager, i, text, font, |id| self.page_image(id)));
                 }
                 Some(PageItem::Image(image)) => children.push(Widget::Image {
                     id: image.id,
@@ -641,22 +654,41 @@ impl Activity for ReaderActivity {
 
 /// Build the widget for one display line, borrowing the pager's page buffer.
 /// A wholly-plain line (the common case) stays a single [`Widget::Text`] with no
-/// per-segment allocation; a line carrying inline emphasis becomes a
-/// [`Widget::Line`] of styled segments.
-fn reading_line<'a>(pager: &'a Pager, index: usize, text: &'a str, font: Font) -> Widget<'a> {
-    let spans = pager.line_spans(index);
-    if spans.iter().all(|span| span.style == InlineStyle::PLAIN) {
+/// per-segment allocation; a line carrying inline emphasis or an inline image
+/// becomes a [`Widget::Line`] of styled segments and pictures. `image_data`
+/// resolves each inline image's preloaded pixels (a placeholder box otherwise).
+fn reading_line<'a>(
+    pager: &'a Pager,
+    index: usize,
+    text: &'a str,
+    font: Font,
+    image_data: impl Fn(u32) -> Option<&'a crate::render::GrayImage>,
+) -> Widget<'a> {
+    let fragments = pager.line_fragments(index);
+    // Fast path: a plain line with no inline images renders as one Text widget.
+    let plain_text_only = fragments
+        .iter()
+        .all(|f| matches!(f, LineFragment::Text(s) if s.style == InlineStyle::PLAIN));
+    if plain_text_only {
         return widgets::text(Cow::Borrowed(text), font, Align::Left);
     }
-    let segments = spans
+    let fragments = fragments
         .iter()
-        .map(|span| Segment {
-            text: Cow::Borrowed(span.text),
-            weight: emphasis_weight(span.style),
-            slant: emphasis_slant(span.style),
+        .map(|frag| match frag {
+            LineFragment::Text(span) => LineFrag::Text(Segment {
+                text: Cow::Borrowed(span.text),
+                weight: emphasis_weight(span.style),
+                slant: emphasis_slant(span.style),
+            }),
+            LineFragment::Image(image) => LineFrag::Image {
+                id: image.id,
+                w: image.width as u32,
+                h: image.height as u32,
+                data: image_data(image.id),
+            },
         })
         .collect();
-    Widget::Line { font, segments }
+    Widget::Line { font, fragments }
 }
 
 /// Map an inline style to the draw weight: bold emphasis draws bold, everything

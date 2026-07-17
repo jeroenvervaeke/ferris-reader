@@ -109,6 +109,26 @@ impl Font {
         }
     }
 
+    /// How far *below* a line's vertical centre the text baseline sits, in
+    /// pixels — the metric an inline image aligns its bottom edge to so it rests
+    /// on the baseline rather than floating in the line's centre (u8g2 draws the
+    /// reading glyphs centred, so the baseline is offset down from centre by the
+    /// half-descent). A calibration knob against the real panel, tuned on glass
+    /// across the reading ladder, not a value derived from font tables; `0` for
+    /// the UI/plain roles, where inline images do not occur.
+    #[must_use]
+    pub fn baseline_drop(self) -> i32 {
+        match self {
+            Font::Reading(ReadSize::Small) => 3,
+            Font::Reading(ReadSize::Medium) => 4,
+            Font::Reading(ReadSize::Large) => 5,
+            Font::Reading(ReadSize::ExtraLarge) => 6,
+            Font::ReadingHeading(ReadSize::Small | ReadSize::Medium) => 5,
+            Font::ReadingHeading(ReadSize::Large | ReadSize::ExtraLarge) => 7,
+            _ => 0,
+        }
+    }
+
     /// The heading role that pairs with this body role: [`Font::Reading`] →
     /// [`Font::ReadingHeading`] at the same size, so a book's headings share the
     /// body's typeface a step larger. Any non-reading body falls back to the UI

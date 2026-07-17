@@ -208,6 +208,13 @@ pub struct Builder {
     /// dir (~200 ms with hundreds of `.fim`s) — this makes each unique image
     /// pay that at most once per session.
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
+    /// Inline-image slots awaiting a dimension probe: `(id-field byte offset in
+    /// `records`, raw href)`, in document order. Each is a placeholder already
+    /// written into a paragraph record; [`resolve_inline`](Builder::resolve_inline)
+    /// probes one per step (so a probe burst can't stall the loop) and patches
+    /// its dimensions in place. A record with any unresolved slot is held back
+    /// from flushing, so a zeroed tombstone never reaches disk.
+    pending_inline: alloc::collections::VecDeque<(usize, String)>,
 }
 
 impl Builder {
@@ -235,6 +242,7 @@ impl Builder {
             image_width,
             image_jobs: alloc::collections::VecDeque::new(),
             resolved_images: alloc::vec::Vec::new(),
+            pending_inline: alloc::collections::VecDeque::new(),
         })
     }
 
@@ -263,17 +271,39 @@ impl Builder {
                 finished: true,
             });
         }
-        // An image decode in flight takes priority: advance it one bounded
-        // slice and yield, so a multi-megabyte figure costs many short steps
-        // instead of one input-starving monster step. A failure abandons that
-        // image (its partial `.fim` fails the reuse probe, so a later rebuild
-        // retries) — an image never fails a book.
+        // An inline image's dimensions take priority: probe one per step (a probe
+        // is a ~150 ms storage cost) and patch its slot, so an equation-dense
+        // paragraph can't burst dozens of probes into one loop iteration. A held
+        // record's zeroed slots keep it from flushing, so a tombstone (below)
+        // never reaches disk before its dims are known.
+        if !self.pending_inline.is_empty() {
+            self.resolve_inline(storage);
+            return Ok(Step {
+                revealed: false,
+                finished: false,
+            });
+        }
+        // An image pixel decode in flight takes next priority: advance it one
+        // bounded slice and yield, so a multi-megabyte figure costs many short
+        // steps instead of one input-starving monster step. A failure abandons
+        // that image (its partial `.fim` fails the reuse probe, so a later
+        // rebuild retries) — an image never fails a book.
         if !self.image_jobs.is_empty() {
             self.step_front_image(storage);
             return Ok(Step {
                 revealed: false,
                 finished: false,
             });
+        }
+        // Reaching here, `pending_inline` is empty: `records` holds only
+        // resolved slots. Flush the resolved backlog *before* pumping more, so
+        // it stays bounded even when every pump chunk queues fresh inline slots
+        // (the flush after `embed_images` below is otherwise skipped whenever
+        // this step's chunk queues any). Uses `self.next`/`section_written` of
+        // the in-flight section; a no-op at a fresh section (records empty).
+        let mut revealed = false;
+        if self.records.len() >= FLUSH_BYTES {
+            revealed |= self.flush_records(storage)?;
         }
         let section = if let Some(section) = self.section.as_mut() {
             section
@@ -283,12 +313,15 @@ impl Builder {
             self.section.insert(fresh)
         };
         let more = section.pump(storage, &mut self.records)?;
-        // Splice a record for (and enqueue the pixel decode of) any images this
-        // step's markup referenced — before any flush, while the recorded
-        // offsets still address this buffer.
+        // Splice a record for (and enqueue the pixel decode of) any figures, and
+        // queue any inline-image slots for dimension probing — before any flush,
+        // while the recorded offsets still address this buffer.
         self.embed_images(storage);
-        let mut revealed = false;
-        if self.records.len() >= FLUSH_BYTES {
+        // Flush only when no inline dims are pending — a zeroed tombstone slot
+        // must never reach disk. When this chunk queued inline slots the flush
+        // waits: they drain over the next steps, then the pre-pump flush above
+        // carries the resolved records to the frontier.
+        if self.pending_inline.is_empty() && self.records.len() >= FLUSH_BYTES {
             revealed |= self.flush_records(storage)?;
         }
         if more {
@@ -297,20 +330,24 @@ impl Builder {
                 finished: false,
             });
         }
-        // Section text done: flush its tail and guarantee its file exists.
-        // `revealed` tracks whether *content* was written, so an empty section
-        // (an image-only cover, say) doesn't count as the first page — the
-        // eager open keeps going until there is something to read.
-        revealed |= self.flush_records(storage)?;
-        if !self.section_written {
-            storage.write_file(&section_file(&self.dir, self.next), b"")?;
-            self.section_written = true;
+        // Section text done: flush its tail (once inline dims are resolved) and
+        // guarantee its file exists. `revealed` tracks whether *content* was
+        // written, so an empty section (an image-only cover, say) doesn't count
+        // as the first page — the eager open keeps going until there is
+        // something to read.
+        if self.pending_inline.is_empty() {
+            revealed |= self.flush_records(storage)?;
+            if !self.section_written {
+                storage.write_file(&section_file(&self.dir, self.next), b"")?;
+                self.section_written = true;
+            }
         }
-        if !self.image_jobs.is_empty() {
-            // The section's image pixels are still decoding: keep the section
-            // open (pumping a finished section is a cheap no-op) and hold the
-            // marker, so an interrupted build re-decodes this section — and
-            // its images — instead of trusting half-written `.fim`s.
+        if !self.image_jobs.is_empty() || !self.pending_inline.is_empty() {
+            // The section's image pixels are still decoding, or its inline dims
+            // are still resolving: keep the section open (pumping a finished
+            // section is a cheap no-op) and hold the marker, so an interrupted
+            // build re-decodes this section — and its images — instead of
+            // trusting half-written `.fim`s or unresolved records.
             return Ok(Step {
                 revealed,
                 finished: false,
@@ -340,12 +377,14 @@ impl Builder {
         }
     }
 
-    /// Decode the images the in-flight section's markup referenced since the
-    /// last step and splice a [`Block::Image`](crate::doc::Block) record into
-    /// the record buffer at each one's position. Wholly best-effort: an image
-    /// that fails to decode (unsupported format, missing entry, out of memory)
-    /// contributes no record and the prose flows on without it — an image
-    /// never fails a book.
+    /// Place the images the in-flight section's markup referenced since the last
+    /// step: splice a block-level [`Block::Image`](crate::doc::Block) record for
+    /// each **figure** at its position (probing dims now, decoding pixels in the
+    /// background), and queue each **inline** slot for a paced dimension probe
+    /// (see [`resolve_inline`](Builder::resolve_inline)). Wholly best-effort: an
+    /// image that fails to decode contributes no record / a zeroed tombstone the
+    /// reader skips, and the prose flows on without it — an image never fails a
+    /// book.
     fn embed_images(&mut self, storage: &mut dyn Storage) {
         let Some(section) = &mut self.section else {
             return;
@@ -355,29 +394,98 @@ impl Builder {
             return;
         }
         let base = String::from(section.base());
+        // Figures splice new variable-length records; inline slots are already
+        // written into their paragraph records and only need a deferred dim
+        // patch. Each stays in ascending `at` order (document order).
+        let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
+        let mut inline: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
+        for image in pending {
+            if image.inline {
+                inline.push((image.at, image.href));
+            } else {
+                figures.push((image.at, image.href));
+            }
+        }
+        // Splice figures first; each insertion shifts the offsets of the inline
+        // slots that follow it, so map every inline offset through the shifts.
+        let shifts = self.splice_figures(&base, figures, storage);
+        for (off, href) in inline {
+            let shift: usize = shifts
+                .iter()
+                .filter(|&&(at, _)| at <= off)
+                .map(|&(_, len)| len)
+                .sum();
+            if self.pending_inline.try_reserve(1).is_ok() {
+                self.pending_inline.push_back((off + shift, href));
+            }
+            // On OOM the slot stays a zeroed tombstone — the image is dropped,
+            // the prose keeps flowing.
+        }
+    }
+
+    /// Splice a block-level image record for each figure into `records` at its
+    /// recorded boundary, in ascending order. Returns `(boundary, inserted_len)`
+    /// pairs so the caller can shift the offsets of inline slots that followed a
+    /// splice. An image that fails to resolve contributes no record (and no
+    /// shift), matching the best-effort contract.
+    fn splice_figures(
+        &mut self,
+        base: &str,
+        figures: alloc::vec::Vec<(usize, String)>,
+        storage: &mut dyn Storage,
+    ) -> alloc::vec::Vec<(usize, usize)> {
+        let mut shifts = alloc::vec::Vec::new();
+        if figures.is_empty() {
+            return shifts;
+        }
         let mut spliced = alloc::vec::Vec::new();
         if spliced
-            .try_reserve(self.records.len() + pending.len() * 10)
+            .try_reserve(self.records.len() + figures.len() * 10)
             .is_err()
         {
-            return; // keep the text; drop the images
+            return shifts; // keep the text; drop the figures (no offsets shift)
         }
         let mut copied = 0usize;
-        for image in pending {
-            if let Some(prefix) = self.records.get(copied..image.at.min(self.records.len())) {
+        for (at, href) in figures {
+            let end = at.min(self.records.len());
+            if let Some(prefix) = self.records.get(copied..end) {
                 spliced.extend_from_slice(prefix);
-                copied = image.at.min(self.records.len());
             }
-            if let Some(reference) = self.image_ref(&base, &image.href, storage) {
-                // A reservation failure inside write_image only loses this
-                // image record, matching the best-effort contract.
+            copied = end;
+            let before = spliced.len();
+            if let Some(reference) = self.image_ref(base, &href, storage) {
+                // A reservation failure inside write_image only loses this image
+                // record, matching the best-effort contract.
                 let _ = crate::doc::structured::write_image(&mut spliced, reference);
+            }
+            let inserted = spliced.len() - before;
+            if inserted > 0 {
+                shifts.push((end, inserted));
             }
         }
         if let Some(tail) = self.records.get(copied..) {
             spliced.extend_from_slice(tail);
         }
         self.records = spliced;
+        shifts
+    }
+
+    /// Resolve one queued inline-image slot: probe its dimensions and patch them
+    /// into its placeholder in `records`, enqueuing the pixel decode. A failed
+    /// probe leaves the slot a zeroed tombstone the reader skips. One per step,
+    /// so a probe burst can't stall the loop.
+    fn resolve_inline(&mut self, storage: &mut dyn Storage) {
+        let Some((off, href)) = self.pending_inline.pop_front() else {
+            return;
+        };
+        // The section is held open while inline slots are pending, so its base
+        // for href resolution is available.
+        let Some(base) = self.section.as_ref().map(|s| String::from(s.base())) else {
+            return;
+        };
+        if let Some(reference) = self.image_ref(&base, &href, storage) {
+            crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
+        }
     }
 
     /// Advance the front image job one bounded slice — constructing its
@@ -511,8 +619,12 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// `style` emphasis, so a v3 cache — which saw only semantic `<b>`/`<i>` tags —
 /// must rebuild to pick up class-styled bold/italic; v5 decodes images into
 /// `.fim` pixel files and emits image records, so a v4 cache — which dropped
-/// `<img>` tags entirely — must rebuild for its pictures to appear.)
-const CACHE_FORMAT: u8 = 5;
+/// `<img>` tags entirely — must rebuild for its pictures to appear; v6 flows a
+/// mid-paragraph `<img>` inside its paragraph as an inline image (an equation on
+/// the text baseline) rather than splitting the prose around it, adding the
+/// `inline_count` + inline-image table to the text payload — a v5 cache splits
+/// paragraphs around every inline image and must rebuild to read continuously.)
+const CACHE_FORMAT: u8 = 6;
 
 /// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
 /// three small integers.
@@ -828,8 +940,8 @@ mod tests {
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
         let restamped = storage.files.get(&marker).expect("marker");
         assert!(
-            restamped.starts_with(b"5 "),
-            "marker re-stamped at v5: {restamped:?}"
+            restamped.starts_with(b"6 "),
+            "marker re-stamped at v6: {restamped:?}"
         );
     }
 
@@ -1063,6 +1175,181 @@ mod tests {
             storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
             0
         );
+    }
+
+    /// One decoded block flattened for asserting: kind, text, and its inline
+    /// images as `(at, id, width, height)`.
+    type DecodedBlock = (String, String, std::vec::Vec<(u32, u32, u16, u16)>);
+
+    /// Every decoded block, flattened — so inline-image resolution can be
+    /// asserted alongside block structure.
+    fn decoded_blocks_inline(
+        storage: &mut MemStorage,
+        prepared: &Prepared,
+    ) -> std::vec::Vec<DecodedBlock> {
+        let mut doc =
+            SectionedDocument::new(prepared.cache_dir.clone(), prepared.marker.clone(), storage);
+        let mut out = std::vec::Vec::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, storage, &mut buf).expect("decode") {
+            let (kind, text, inline) = match &read.block {
+                crate::doc::Block::Paragraph(t) => (
+                    "p",
+                    t.runs.iter().map(|r| r.text).collect::<String>(),
+                    t.inline_images()
+                        .iter()
+                        .map(|i| (i.at, i.image.id, i.image.width, i.image.height))
+                        .collect(),
+                ),
+                crate::doc::Block::Image(image) => (
+                    "image",
+                    std::format!("{}x{}", image.width, image.height),
+                    std::vec::Vec::new(),
+                ),
+                _ => ("other", String::new(), std::vec::Vec::new()),
+            };
+            out.push((kind.to_string(), text, inline));
+            at = read.next;
+        }
+        out
+    }
+
+    #[test]
+    fn a_mid_paragraph_image_flows_inline_in_the_cache() {
+        // The `<img>` stays inside its paragraph (one block, a sentinel where
+        // the image goes) rather than splitting the prose into three blocks —
+        // and its dimensions resolve into the inline table.
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>before<img src=\"pic.png\">after</p>")],
+                &[("pic.png", &png)],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks_inline(&mut storage, &prepared);
+        assert_eq!(blocks.len(), 1, "one paragraph, not split: {blocks:?}");
+        assert_eq!(blocks[0].0, "p");
+        assert_eq!(blocks[0].1, "before\u{FFFC}after");
+        assert_eq!(blocks[0].2.len(), 1, "one resolved inline image");
+        let (at, _id, w, h) = blocks[0].2[0];
+        assert_eq!(at, "before".len() as u32, "anchored at the sentinel");
+        assert_eq!((w, h), (4, 2), "resolved to the source size");
+        assert_eq!(
+            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_figure_before_an_inline_paragraph_both_resolve() {
+        // The figure splices a record *before* the paragraph, shifting the
+        // inline slot's byte offset. The builder must patch the shifted slot —
+        // an off-by-one here would corrupt the paragraph record.
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<img src=\"fig.png\"><p>a<img src=\"inl.png\">b</p>")],
+                &[("fig.png", &png), ("inl.png", &png)],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks_inline(&mut storage, &prepared);
+        assert_eq!(blocks.len(), 2, "a figure then a paragraph: {blocks:?}");
+        assert_eq!(blocks[0].0, "image", "the figure is its own record");
+        assert_eq!(blocks[1].0, "p");
+        assert_eq!(blocks[1].1, "a\u{FFFC}b", "paragraph intact, not corrupted");
+        assert_eq!(blocks[1].2.len(), 1, "the inline slot resolved");
+        assert_eq!(blocks[1].2[0].0, 1, "anchored after 'a'");
+        assert_eq!((blocks[1].2[0].2, blocks[1].2[0].3), (4, 2));
+    }
+
+    #[test]
+    fn an_undecodable_inline_image_is_a_tombstone() {
+        // A mid-paragraph image that fails to decode leaves the paragraph whole
+        // with no resolved inline entry — the sentinel is an invisible gap, the
+        // prose flows on, and no pixel file is written.
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>a<img src=\"bad.jpg\">b</p>")],
+                &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks_inline(&mut storage, &prepared);
+        assert_eq!(blocks.len(), 1, "paragraph not split: {blocks:?}");
+        assert_eq!(blocks[0].1, "a\u{FFFC}b");
+        assert!(blocks[0].2.is_empty(), "the failed image is a tombstone");
+        assert_eq!(
+            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn inline_image_probes_stay_within_the_per_step_io_budget() {
+        // Pacing: an equation-dense paragraph must probe at most one inline image
+        // per step. Each probe is a couple of FAT directory scans on device, so
+        // bursting eight of them into the paragraph's flush step would freeze the
+        // loop; the budget below catches that. The dense paragraph lives in a
+        // later section so the *builder* decodes it (the open only reveals the
+        // small first section).
+        const MAX_OPENS_PER_STEP: u64 = 12;
+        let png = tiny_png();
+        let names: std::vec::Vec<String> = (0..8).map(|i| std::format!("e{i}.png")).collect();
+        let mut body = std::string::String::from("<p>");
+        for (i, name) in names.iter().enumerate() {
+            body.push_str(&std::format!("w{i}<img src=\"{name}\">"));
+        }
+        body.push_str("z</p>");
+        let images: std::vec::Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), png.as_slice())).collect();
+        let epub = epub::tests::build_epub_with_images(
+            &[("cover", "<p>cover</p>"), ("dense", &body)],
+            &images,
+        );
+
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", &epub);
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        storage.take(); // the open has its own budget, asserted elsewhere
+        let builder = prepared
+            .build
+            .as_mut()
+            .expect("the dense section still decodes");
+        let mut worst_opens = 0u64;
+        let mut steps = 0u32;
+        loop {
+            let step = builder.step(&mut storage).expect("step");
+            worst_opens = worst_opens.max(storage.take().opens);
+            steps += 1;
+            assert!(steps < 100_000, "must terminate");
+            if step.finished {
+                break;
+            }
+        }
+        assert!(
+            worst_opens <= MAX_OPENS_PER_STEP,
+            "a step performed {worst_opens} path-opens (budget {MAX_OPENS_PER_STEP}) — \
+             inline-image probes are not paced one per step"
+        );
+        // Every inline image still resolved.
+        let blocks = decoded_blocks_inline(&mut storage.inner, &prepared);
+        let inline_total: usize = blocks.iter().map(|b| b.2.len()).sum();
+        assert_eq!(inline_total, 8, "every inline image resolved: {blocks:?}");
     }
 
     /// A `w`×`h` 8-bit grayscale PNG of incompressible noise — a stand-in for

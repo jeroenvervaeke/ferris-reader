@@ -157,14 +157,26 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             w,
             "Text h={h} {font:?} {weight:?} {align:?} {color:?} {text:?}"
         ),
-        Widget::Line { font, segments } => {
-            write!(w, "Line h={h} {font:?} segments={}", segments.len())?;
-            for segment in segments {
-                write!(
-                    w,
-                    " {:?}/{:?}:{:?}",
-                    segment.weight, segment.slant, segment.text
-                )?;
+        Widget::Line { font, fragments } => {
+            write!(w, "Line h={h} {font:?} fragments={}", fragments.len())?;
+            for frag in fragments {
+                match frag {
+                    crate::layout::LineFrag::Text(segment) => write!(
+                        w,
+                        " {:?}/{:?}:{:?}",
+                        segment.weight, segment.slant, segment.text
+                    )?,
+                    crate::layout::LineFrag::Image {
+                        id,
+                        w: iw,
+                        h: ih,
+                        data,
+                    } => write!(
+                        w,
+                        " img#{id:08x}:{iw}x{ih}{}",
+                        if data.is_some() { "" } else { "(pending)" }
+                    )?,
+                }
             }
             writeln!(w)
         }
