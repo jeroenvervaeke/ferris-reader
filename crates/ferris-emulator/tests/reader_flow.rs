@@ -1065,6 +1065,80 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
 }
 
 #[test]
+fn a_legacy_flat_bookmark_past_the_decoded_prefix_restores_once_decode_reaches_it() {
+    // A bookmark saved by pre-tag firmware is a flat byte offset over the
+    // concatenated section files. When the cache must rebuild (here: a stale
+    // format stamp) the offset can't be translated at open — the prefix hasn't
+    // decoded yet — but the rebuild reproduces identical section lengths, so
+    // the reader must keep the flat place pending, re-translate it as sections
+    // complete, and land exactly on it. Losing it (restoring from the start and
+    // then overwriting the bookmark) is the failure this guards against.
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = read_deep_and_save(&store);
+
+    // Recover the tagged place the session saved, and flatten it: the global
+    // byte offset = the lengths of the sections before it + the local offset.
+    let progress = store.file(PROGRESS_PATH).expect("progress file");
+    let progress = String::from_utf8(progress).expect("utf8");
+    let (pos, _path) = progress
+        .lines()
+        .next()
+        .and_then(|l| l.split_once(' '))
+        .expect("a saved place");
+    let block: u64 = pos
+        .split_once('.')
+        .expect("block.within")
+        .0
+        .parse()
+        .unwrap();
+    let (section, local) =
+        ferris_core::doc::structured::split_section_position(block).expect("tagged place");
+    let cache_dir = {
+        let fbk = store
+            .paths()
+            .into_iter()
+            .find(|p| p.ends_with(".fbk"))
+            .expect("section files exist");
+        fbk.rsplit_once('/').expect("dir").0.to_string()
+    };
+    let flat: u64 = (0..section)
+        .map(|s| {
+            store
+                .file(&format!("{cache_dir}/{s}.fbk"))
+                .map_or(0, |b| b.len() as u64)
+        })
+        .sum::<u64>()
+        + local;
+    store.seed(PROGRESS_PATH, format!("{flat}.0 /novel.epub\n").as_bytes());
+    assert!(section > 0, "the saved place must be past section 0");
+
+    // Force a rebuild the way a format bump does: restamp the marker stale.
+    let marker_path = store
+        .paths()
+        .into_iter()
+        .find(|p| p.ends_with(".don"))
+        .expect("marker exists");
+    let marker = store.file(&marker_path).expect("marker bytes");
+    let counts = marker
+        .iter()
+        .position(|&b| b == b' ')
+        .and_then(|space| marker.get(space..))
+        .expect("marker holds counts");
+    let mut restamped = b"3".to_vec();
+    restamped.extend_from_slice(counts);
+    store.seed(&marker_path, &restamped);
+
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        deep_page,
+        "the flat bookmark translates as the rebuild passes it and restores exactly"
+    );
+}
+
+#[test]
 fn after_a_deep_restore_prev_pages_back_into_the_backfilled_sections() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;

@@ -2070,7 +2070,7 @@ mod tests {
             let mut guard = 0;
             while read_marker(&prepared.marker, &mut storage)
                 .and_then(|m| m.extra)
-                .map_or(true, |(_, len)| len < 1)
+                .is_none_or(|(_, len)| len < 1)
             {
                 builder.step(&mut storage).expect("step");
                 guard += 1;

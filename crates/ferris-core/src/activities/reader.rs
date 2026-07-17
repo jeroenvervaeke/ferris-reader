@@ -97,6 +97,10 @@ pub struct ReaderActivity {
     /// (`<dir>/<id>.fim`). `None` for a `.txt` or a notice — nothing to load
     /// images from.
     image_dir: Option<String>,
+    /// The EPUB cache's completion marker path — what a pending legacy (flat)
+    /// place is re-translated against as the rebuild progresses. `None` for a
+    /// `.txt` or a notice.
+    marker: Option<String>,
     /// Decoded pixels for the images on the *visible* page, loaded on each page
     /// change and budgeted by [`MAX_PAGE_IMAGE_BYTES`]. An image missing here
     /// (not decoded yet, load failed, over budget) draws as a placeholder box.
@@ -108,6 +112,14 @@ pub struct ReaderActivity {
     /// moment its content decodes; until then the place is *not* overwritten on
     /// exit, so an interrupted restore never loses the bookmark. `None` once
     /// reached, or when the user navigates away first.
+    ///
+    /// Usually section-encoded; a **legacy flat offset** (saved by firmware
+    /// before positions were tagged, and past the decoded prefix at open) is
+    /// kept here untranslated and re-translated as sections complete — the
+    /// rebuild reproduces the same section lengths, so the offset maps exactly
+    /// once decode passes it (see [`retranslate_pending`]).
+    ///
+    /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
 }
 
@@ -173,6 +185,7 @@ impl ReaderActivity {
         let mut map_ctx = None;
         let mut have_map = false;
         let mut image_dir = None;
+        let mut marker_path = None;
         let mut pager = content.map(|content| {
             let doc: Box<dyn Document + Send> = match content {
                 Content::Text(p) => Box::new(TextDocument::new(p)),
@@ -185,22 +198,27 @@ impl ReaderActivity {
                     } = *prepared;
                     build = remaining;
                     image_dir = Some(cache_dir.clone());
+                    marker_path = Some(marker.clone());
                     if let Some(book_title) = meta.title {
                         title = book_title;
                     }
                     // A legacy saved place (a flat byte offset from a session
                     // before positions became section-encoded) is translated
-                    // exactly against the decoded prefix — or dropped when the
-                    // cache no longer holds the bytes it indexed (the book then
-                    // restores from the start, once).
+                    // exactly against the decoded prefix. An offset the prefix
+                    // doesn't cover yet stays *untranslated*: the rebuild
+                    // reproduces the same section lengths, so it is re-tried as
+                    // sections complete (see `retranslate_pending`) — never
+                    // silently dropped.
                     if let Some(pos) = saved_pos {
                         if structured::split_section_position(pos.block).is_none() {
-                            saved_pos =
+                            if let Some(block) =
                                 structured::translate_flat(&cache_dir, &marker, pos.block, storage)
-                                    .map(|block| Position {
-                                        block,
-                                        within: pos.within,
-                                    });
+                            {
+                                saved_pos = Some(Position {
+                                    block,
+                                    within: pos.within,
+                                });
+                            }
                         }
                     }
                     // The page-map is a card-cache artifact: with the cache
@@ -321,6 +339,7 @@ impl ReaderActivity {
             map_ctx,
             have_map,
             image_dir,
+            marker: marker_path,
             page_images: alloc::vec::Vec::new(),
             pending_resume,
         };
@@ -427,6 +446,30 @@ impl ReaderActivity {
             }
         }
         gained
+    }
+
+    /// Re-translate a pending **legacy flat** place against the decoded prefix.
+    /// The rebuild decodes the same content with the same code, so section
+    /// lengths reproduce exactly — the flat offset maps to its true section the
+    /// moment the prefix grows past it. Called only when a section completed
+    /// (the prefix is a handful of `len` calls, not free), and only while the
+    /// pending place is still untranslated.
+    fn retranslate_pending(&mut self, storage: &mut dyn Storage) {
+        let Some(pos) = self.pending_resume else {
+            return;
+        };
+        if structured::split_section_position(pos.block).is_some() {
+            return; // already section-encoded
+        }
+        let (Some(dir), Some(marker)) = (self.image_dir.as_deref(), self.marker.as_deref()) else {
+            return;
+        };
+        if let Some(block) = structured::translate_flat(dir, marker, pos.block, storage) {
+            self.pending_resume = Some(Position {
+                block,
+                within: pos.within,
+            });
+        }
     }
 
     /// [`Pager::seek`]: crate::doc::paginate::Pager::seek
@@ -650,6 +693,12 @@ impl Activity for ReaderActivity {
             // e-ink panel (and rapid repaints can't hold up input). New content is
             // picked up on the next page turn instead.
             let mut repaint = false;
+            // A pending legacy flat place becomes translatable as the prefix
+            // grows — re-try on each completed section, before the resume
+            // attempt below can use the result.
+            if done_after != done_before {
+                self.retranslate_pending(storage);
+            }
             // Restore-across-a-decode: the moment the saved place's content is
             // reachable, slide onto it. Only attempted when new content actually
             // appeared, and it re-lays a single page (see `try_resume_pending`).
