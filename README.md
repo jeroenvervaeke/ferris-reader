@@ -99,7 +99,10 @@ tests and exercised on real hardware:
   stack. Reading position is saved per book and restored on open. EPUB opens
   fast: the first page shows at once while the rest of the book keeps decoding
   in the background as you read, into a bounded, resumable on-card cache — so
-  reopening is instant.
+  reopening is instant. Restoring a deeply-read book on a cold cache decodes
+  the saved place's *section* first, out of order (its pictures
+  saved-page-first), then the rest — so even a full rebuild restores in one
+  section's decode time, not the whole prefix's.
 - **Concurrent & responsive** — an [Embassy](https://embassy.dev/) async
   runtime runs input, the battery/RTC sensor poll, and the render loop as
   independent tasks. Input keeps registering during the multi-second e-ink
