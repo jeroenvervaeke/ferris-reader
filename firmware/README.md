@@ -40,6 +40,7 @@ What it does on real hardware:
   | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
   | `rotate <pose>` | set the screen rotation (`pose` ∈ portrait/inverted/cw/ccw) |
   | `time HH:MM` | inject a wall-clock reading, as the DS3231 sensor poll would (drives the clock indicator) |
+  | `gray` | open the grayscale test card (four labelled tone bands driving the 4-level pipeline); `press back` leaves it. Note `shot` shows the 1bpp *base* frame — gray bands read black in it; the tones live on the glass |
   | `scene` | dump the screen as a structured `[SCENE]` element list (positioned draw primitives). Answered *after* any pending frame presents; the header's `fb=0x<hash>` fingerprints the panel content (it equals the last `rendered` trace's hash exactly when the dump matches the glass) |
   | `tree` | dump the active screen's `[TREE]` widget tree *before* layout (nesting, spacing, per-node measure) |
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
@@ -64,8 +65,14 @@ What it does on real hardware:
   production driver (`Uc8253X3Driver.cpp` + `EpdBus.cpp`): verbatim OEM init
   and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST
   banks with the X3's DTM1/DTM2 plane bookkeeping, two initial full syncs
-  with the conditioning pass, two-phase BUSY waits. Grayscale banks are not
-  ported yet.
+  with the conditioning pass, two-phase BUSY waits. 4-level grayscale via
+  the community `gc` nudge bank (~230ms measured): nudge planes into
+  DTM1/DTM2 (transmitted un-inverted — plane bits are update flags, not
+  ink), gray refresh over the displayed BW base, plane rebase afterwards so
+  the next differential stays valid, and a scrub revert as the recovery for
+  an interrupted sequence. The OEM `preBwMid` preconditioning bank is
+  deliberately not ported (CrossPoint's production grayscale paths don't
+  fire it).
 - **Buttons** via the Xteink ADC ladder (freeink-sdk `InputManager`):
   Back/Confirm/Left/Right on GPIO1, Up/Down on GPIO2 (11dB, band tables from
   the SDK), power on GPIO3 active-low; 5ms debounce at a 15ms poll. The
@@ -120,10 +127,13 @@ waking re-inits the controller and repaints with a Full flash. The serial
 debug channel stays live while sleeping (`scene`/`shot` dump the held
 frame).
 
-Not ported yet: IMU tilt input, grayscale, MCU deep sleep.
+Not ported yet: IMU tilt input, MCU deep sleep.
 
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
 (clean screen, no ghosting), I2C probe 3/3, battery readout, all seven
-buttons, and sleep/wake (sleep badge painted then panel deep sleep on Power
+buttons, sleep/wake (sleep badge painted then panel deep sleep on Power
 press, input swallowed while asleep, wake re-init + Full flash back to the
-same screen with the button sheet restored).
+same screen with the button sheet restored), and 4-level grayscale (the
+`gray` test card's base + gray-refresh sequence runs clean — gray refresh
+~230ms — and the first refresh after it is the residue-clearing Half
+scrub, leaving the next screen artifact-free).
