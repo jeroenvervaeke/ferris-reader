@@ -40,6 +40,19 @@ const TITLE_GAP: u32 = 24;
 /// page plus the marker still clears the button sheet.
 const END_ROOM: u32 = 28;
 
+/// Byte budget for the visible page's decoded image pixels once the book is
+/// fully decoded. A full-page chart at the X3's content width is ~118 KB of
+/// packed 2bpp (480×~984), so this holds one full-page figure with headroom
+/// for small inline ones; images past the budget draw as placeholder boxes
+/// instead of exhausting the device's 256 KB heap.
+const MAX_PAGE_IMAGE_BYTES: usize = 128 * 1024;
+
+/// The tighter budget while the background decode is running — its inflate
+/// windows and row buffers own that headroom then. Small and mid-size figures
+/// still show; a full-page chart fills in when the decode finishes (the
+/// per-slice image sync repaints it).
+const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 32 * 1024;
+
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
@@ -80,6 +93,14 @@ pub struct ReaderActivity {
     /// A valid page-map is already cached for how the book is being read, so no
     /// background build is needed this session.
     have_map: bool,
+    /// The EPUB's cache directory, where decoded image pixel files live
+    /// (`<dir>/<id>.fim`). `None` for a `.txt` or a notice — nothing to load
+    /// images from.
+    image_dir: Option<String>,
+    /// Decoded pixels for the images on the *visible* page, loaded on each page
+    /// change and budgeted by [`MAX_PAGE_IMAGE_BYTES`]. An image missing here
+    /// (not decoded yet, load failed, over budget) draws as a placeholder box.
+    page_images: alloc::vec::Vec<(u32, crate::render::GrayImage)>,
     /// The saved reading place the reader has not been able to reach yet — set
     /// when a book is opened mid-decode (a fresh install or a `CACHE_FORMAT` bump
     /// re-decodes every book) and the place is past the decoded edge. The reader
@@ -135,15 +156,18 @@ impl ReaderActivity {
         storage: &mut dyn Storage,
     ) -> Self {
         let mut title = display_name(&path).to_string();
-        let (content, notice) = resolve_content(&path, disable_cache, storage);
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
         let body_font = Font::Reading(font_size);
         let (content_width, page_height) = geometry(model, body_font);
+        // Images are stored at most content-width wide, so the common case
+        // blits 1:1 with no per-render resampling.
+        let (content, notice) = resolve_content(&path, disable_cache, content_width, storage);
         let mut build = None;
         let mut map_ctx = None;
         let mut have_map = false;
         let mut saved_pos = None;
+        let mut image_dir = None;
         let mut pager = content.map(|content| {
             let doc: Box<dyn Document + Send> = match content {
                 Content::Text(p) => Box::new(TextDocument::new(p)),
@@ -155,6 +179,7 @@ impl ReaderActivity {
                         meta,
                     } = *prepared;
                     build = remaining;
+                    image_dir = Some(cache_dir.clone());
                     if let Some(book_title) = meta.title {
                         title = book_title;
                     }
@@ -240,12 +265,15 @@ impl ReaderActivity {
             map_build: None,
             map_ctx,
             have_map,
+            image_dir,
+            page_images: alloc::vec::Vec::new(),
             pending_resume,
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
         // that normally does is already finished).
         activity.ensure_map_build(storage);
+        let _ = activity.sync_page_images(storage);
         activity
     }
 
@@ -276,6 +304,63 @@ impl ReaderActivity {
     /// otherwise the reader is put back on the page it was showing. `O(1)`: one
     /// layout, no re-pagination. Returns whether the visible page changed.
     ///
+    /// The preloaded pixels for image `id` on the visible page, if any.
+    fn page_image(&self, id: u32) -> Option<&crate::render::GrayImage> {
+        self.page_images
+            .iter()
+            .find(|(image_id, _)| *image_id == id)
+            .map(|(_, image)| image)
+    }
+
+    /// Reload [`page_images`](Self::page_images) to match the visible page:
+    /// keep the still-visible ones, load the missing ones from the cache
+    /// directory, and stop once the byte budget is spent (later images draw as
+    /// placeholders rather than exhausting the heap). Called wherever the
+    /// visible page changes — open, a page turn, a background repaint — and on
+    /// every background slice, because a picture's pixels can finish decoding
+    /// *after* its page is already showing (the record precedes the pixels).
+    /// Returns whether a previously-missing image was loaded, so the caller
+    /// can repaint the placeholder into the real picture.
+    fn sync_page_images(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(dir) = &self.image_dir else {
+            return false;
+        };
+        let Some(pager) = &self.pager else {
+            return false;
+        };
+        let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        for i in 0..pager.item_count() {
+            if let Some(PageItem::Image(image)) = pager.item(i) {
+                if !wanted.contains(&image.id) && wanted.try_reserve(1).is_ok() {
+                    wanted.push(image.id);
+                }
+            }
+        }
+        self.page_images.retain(|(id, _)| wanted.contains(id));
+        let cap = if self.build.is_some() {
+            MAX_PAGE_IMAGE_BYTES_DECODING
+        } else {
+            MAX_PAGE_IMAGE_BYTES
+        };
+        let mut budget =
+            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
+        let mut gained = false;
+        for id in wanted {
+            if self.page_image(id).is_some() {
+                continue;
+            }
+            let Some(image) = crate::book::image::load(dir, id, budget, storage) else {
+                continue; // not decoded yet, unreadable, or over budget
+            };
+            budget = budget.saturating_sub(image.byte_len());
+            if self.page_images.try_reserve(1).is_ok() {
+                self.page_images.push((id, image));
+                gained = true;
+            }
+        }
+        gained
+    }
+
     /// [`Pager::seek`]: crate::doc::paginate::Pager::seek
     fn try_resume_pending(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(target) = self.pending_resume else {
@@ -352,6 +437,7 @@ impl Activity for ReaderActivity {
         // let exit persist where they are.
         if turned {
             self.pending_resume = None;
+            let _ = self.sync_page_images(storage);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
         // real turn swaps the whole page — a Navigate, so page turns are what
@@ -403,6 +489,7 @@ impl Activity for ReaderActivity {
                     id: image.id,
                     w: image.width as u32,
                     h: image.height as u32,
+                    data: self.page_image(image.id),
                 }),
                 Some(PageItem::Rule) => children.push(Widget::Rule { weight: 2 }),
                 None => {}
@@ -511,6 +598,10 @@ impl Activity for ReaderActivity {
                 }
                 self.ensure_map_build(storage);
             }
+            // Keep the visible page's pictures current every slice: a page can
+            // show before its images finish decoding (the placeholder box), and
+            // the moment the pixels land the page deserves a repaint.
+            repaint |= self.sync_page_images(storage);
             return Background {
                 repaint,
                 more: self.build.is_some() || self.map_build.is_some(),
@@ -661,12 +752,13 @@ enum Content {
 fn resolve_content(
     path: &str,
     disable_cache: bool,
+    image_width: u32,
     storage: &mut dyn Storage,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
-        Format::Epub => match crate::book::open_epub(path, storage, disable_cache) {
+        Format::Epub => match crate::book::open_epub(path, storage, disable_cache, image_width) {
             Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
             // A decode that ran out of heap gets its own message; everything
             // else (bad zip, malformed EPUB) is one generic notice.

@@ -131,3 +131,91 @@ impl Storage for MemStorage {
         !self.broken && (self.files.contains_key(path) || self.dirs.contains(path))
     }
 }
+
+/// Storage-operation counters for asserting I/O *budgets* — the host-side
+/// proxy for device SD time that [`MemStorage`]'s O(1) ops make invisible.
+/// On the device every operation costs real milliseconds (directory scans,
+/// cluster walks), so a regression that multiplies op counts multiplies
+/// background-step latency — exactly the class of bug budget tests pin down.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StorageOps {
+    /// Total operations (any kind).
+    pub ops: u64,
+    /// Operations that open a file by path (`read_file`, `len`, `write_file`,
+    /// `append_file`) — the expensive kind on FAT (a directory scan each).
+    pub opens: u64,
+    /// Bytes moved in either direction.
+    pub bytes: u64,
+}
+
+impl StorageOps {
+    fn count(&mut self, opens: u64, bytes: usize) {
+        self.ops += 1;
+        self.opens += opens;
+        self.bytes += bytes as u64;
+    }
+}
+
+/// A [`MemStorage`] that counts every operation, for I/O-budget assertions.
+#[derive(Default)]
+pub struct CountingStorage {
+    pub inner: MemStorage,
+    pub counts: StorageOps,
+}
+
+impl CountingStorage {
+    /// Counters since the last call, resetting them.
+    pub fn take(&mut self) -> StorageOps {
+        core::mem::take(&mut self.counts)
+    }
+}
+
+impl Storage for CountingStorage {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        self.counts.count(1, 0);
+        self.inner.read_dir(path, visit)
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let n = self.inner.read_file(path, buf);
+        self.counts.count(1, n.as_ref().copied().unwrap_or(0));
+        n
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let n = self.inner.read_at(path, offset, buf);
+        // Sticky handles make repeated same-file `read_at` cheap on device, so
+        // it counts as an op, not an open.
+        self.counts.count(0, n.as_ref().copied().unwrap_or(0));
+        n
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        self.counts.count(1, 0);
+        self.inner.len(path)
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.counts.count(1, bytes.len());
+        self.inner.write_file(path, bytes)
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.counts.count(1, bytes.len());
+        self.inner.append_file(path, bytes)
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        self.counts.count(1, 0);
+        self.inner.create_dir(path)
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        self.counts.count(1, 0);
+        self.inner.exists(path)
+    }
+}

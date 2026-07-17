@@ -27,7 +27,10 @@ use ferris_hal::{Storage, StorageError};
 
 use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
-use self::zip::{Archive, EntryReader, ZipError};
+use self::zip::{Archive, EntryReader, RawEntry, ZipError};
+use super::image;
+
+pub use self::xhtml::PendingImage;
 
 /// Book identity from the OPF `<metadata>` block: the Dublin Core title and
 /// creator (author). A field is `None` when the book doesn't declare one — the
@@ -197,13 +200,44 @@ impl Epub {
         let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
         let reader = self.archive.open_entry_at(entry_index, storage)?;
         Ok(SectionText {
-            reader,
+            reader: Some(reader),
             // Each section decodes against its own copy of the book-wide emphasis
             // map, so its in-document `<style>` rules stay local to it.
             emitter: BlockEmitter::with_css(self.emphasis.clone()),
             utf8: Utf8Reassembler::new(),
+            base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
             finished: false,
         })
+    }
+
+    /// The archive entry name an image `href` (relative to a section's
+    /// directory `base`) resolves to — pure string work, no storage. What the
+    /// cache builder keys its per-image bookkeeping on.
+    #[must_use]
+    pub fn image_name(&self, base: &str, href: &str) -> String {
+        resolve(base, href)
+    }
+
+    /// Open the raw bytes of the image entry `name` (from
+    /// [`image_name`](Epub::image_name)) for the decoder. `None` when the
+    /// entry doesn't exist or can't be read — the caller then simply emits no
+    /// image block.
+    pub fn image_source(&self, name: &str, storage: &mut dyn Storage) -> Option<image::Source> {
+        // Either way the decoder gets a streaming byte window — a DEFLATEd
+        // multi-megabyte chart is inflated as it is pulled, never buffered.
+        let source = match self.archive.raw_entry(name, storage).ok()? {
+            RawEntry::Stored(w) => image::Source::File {
+                path: w.path,
+                offset: w.offset,
+                len: w.len,
+            },
+            RawEntry::Deflated(w) => image::Source::Deflated {
+                path: w.path,
+                offset: w.offset,
+                len: w.len,
+            },
+        };
+        Some(source)
     }
 }
 
@@ -214,13 +248,31 @@ impl Epub {
 ///
 /// [`pump`]: SectionText::pump
 pub struct SectionText {
-    reader: EntryReader,
+    /// `None` once the section's text is fully pumped: the reader's ~44 KB
+    /// inflate window is released *before* the section's image decodes run,
+    /// so their windows never stack on top of it.
+    reader: Option<EntryReader>,
     emitter: BlockEmitter,
     utf8: Utf8Reassembler,
+    /// The section document's directory in the archive — what its image hrefs
+    /// resolve against.
+    base: String,
     finished: bool,
 }
 
 impl SectionText {
+    /// The directory image hrefs from this section resolve against.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Drain the images the emitter has seen since the last call (offsets into
+    /// the same `out` buffer the pumps have been filling).
+    pub fn take_images(&mut self) -> alloc::vec::Vec<PendingImage> {
+        self.emitter.take_images()
+    }
+
     /// Decode one step, appending completed block records to `out`. Returns
     /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
     /// `Err(OutOfMemory)` if a record could not be allocated.
@@ -232,15 +284,30 @@ impl SectionText {
         if self.finished {
             return Ok(false);
         }
+        // A previous pump stopped at the emitter's per-push image cap: consume
+        // the parked markup instead of pulling new input (which would overflow
+        // the carry) — one bounded resume per pump, mirroring an inflate step.
+        if self.emitter.backlog() {
+            self.emitter.resume(out);
+            if self.emitter.out_of_memory() {
+                return Err(EpubError::OutOfMemory);
+            }
+            return Ok(true);
+        }
         // Split the borrow so the sink can touch the other fields while
         // `reader` is borrowed by `pump`.
         let Self {
             reader,
             emitter,
             utf8,
+            base: _,
             finished,
         } = self;
-        let more = reader.pump(storage, &mut |bytes| {
+        let Some(entry_reader) = reader.as_mut() else {
+            *finished = true;
+            return Ok(false);
+        };
+        let more = entry_reader.pump(storage, &mut |bytes| {
             utf8.feed(bytes, &mut |text| emitter.push(text, out));
             true
         })?;
@@ -248,6 +315,8 @@ impl SectionText {
             utf8.finish(&mut |text| emitter.push(text, out));
             emitter.finish(out);
             *finished = true;
+            // Free the ~44 KB inflate window before the image decodes start.
+            *reader = None;
         }
         if emitter.out_of_memory() {
             return Err(EpubError::OutOfMemory);
@@ -740,7 +809,16 @@ pub(crate) mod tests {
     /// directory) with the given content documents in spine order. Shared with
     /// the cache-builder tests in [`super::super`].
     pub(crate) fn build_epub(sections: &[(&str, &str)]) -> Vec<u8> {
-        build_epub_with_metadata("", sections)
+        build_epub_with_entries("", sections, &[])
+    }
+
+    /// Like [`build_epub`], with extra binary entries (images) stored under
+    /// `OPS/` alongside the content documents.
+    pub(crate) fn build_epub_with_images(
+        sections: &[(&str, &str)],
+        images: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        build_epub_with_entries("", sections, images)
     }
 
     /// Like [`build_epub`], with an OPF `<metadata>` block declaring the
@@ -754,11 +832,16 @@ pub(crate) mod tests {
             "<metadata><dc:title>{title}</dc:title>\
              <dc:creator>{author}</dc:creator></metadata>"
         );
-        build_epub_with_metadata(&metadata, sections)
+        build_epub_with_entries(&metadata, sections, &[])
     }
 
-    /// The shared EPUB builder: `metadata` is a raw OPF block (or empty).
-    fn build_epub_with_metadata(metadata: &str, sections: &[(&str, &str)]) -> Vec<u8> {
+    /// The shared EPUB builder: `metadata` is a raw OPF block (or empty),
+    /// `images` are extra binary entries stored under `OPS/`.
+    fn build_epub_with_entries(
+        metadata: &str,
+        sections: &[(&str, &str)],
+        images: &[(&str, &[u8])],
+    ) -> Vec<u8> {
         let mut manifest = String::new();
         let mut spine = String::new();
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -770,6 +853,9 @@ pub(crate) mod tests {
             "META-INF/container.xml".into(),
             container.as_bytes().to_vec(),
         ));
+        for (name, bytes) in images {
+            entries.push((std::format!("OPS/{name}"), bytes.to_vec()));
+        }
 
         for (i, (_title, body)) in sections.iter().enumerate() {
             let href = std::format!("s{i}.xhtml");

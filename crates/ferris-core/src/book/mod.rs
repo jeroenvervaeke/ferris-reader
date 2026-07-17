@@ -20,6 +20,7 @@
 //! stays entirely in the reader, which is unaware EPUB exists.
 
 mod epub;
+pub mod image;
 pub mod pagemap;
 
 use alloc::string::{String, ToString};
@@ -49,11 +50,14 @@ pub struct Prepared {
 /// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
 /// partial one, or start a fresh build — decoding just the first section so the
 /// reader can show a page at once. `force` (the "disable cache" debug setting)
-/// ignores any existing cache and re-decodes from the start.
+/// ignores any existing cache and re-decodes from the start. `image_width` is
+/// the widest the build stores an image's pixels (the reader's content width —
+/// wider sources are downscaled at decode time, not on every render).
 pub fn open_epub(
     epub_path: &str,
     storage: &mut dyn Storage,
     force: bool,
+    image_width: u32,
 ) -> Result<Prepared, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -120,7 +124,14 @@ pub fn open_epub(
         });
     }
 
-    let mut builder = Builder::new(epub, dir.clone(), marker.clone(), total, resume_from)?;
+    let mut builder = Builder::new(
+        epub,
+        dir.clone(),
+        marker.clone(),
+        total,
+        resume_from,
+        image_width,
+    )?;
     // A fresh open decodes just enough for the first page (the first flush), so
     // the reader shows content at once even when the first section is one big
     // chapter — the rest, including the rest of that section, streams in the
@@ -158,6 +169,14 @@ pub struct Step {
     pub finished: bool,
 }
 
+/// One queued image decode: the resolved archive entry, its `.fim` path, and
+/// — only while it is the front job — the live decoder state.
+struct ImageJob {
+    name: String,
+    path: String,
+    build: Option<image::ImageBuild>,
+}
+
 /// A resumable EPUB decoder: streams spine sections to per-section cache files,
 /// one bounded slice ([`step`](Builder::step)) at a time, so the shell can
 /// interleave it with the UI. Cheap to hold; drop it to stop decoding.
@@ -173,6 +192,22 @@ pub struct Builder {
     /// leftover partial) — the first write truncates, the rest append.
     section_written: bool,
     records: alloc::vec::Vec<u8>,
+    /// Widest stored image (the reader's content width) — see [`open_epub`].
+    image_width: u32,
+    /// Image decodes queued for the in-flight section, oldest first. Their
+    /// records are already spliced (dimensions probed from the headers), but a
+    /// queued job is just the entry/file names — its decoder state (inflate
+    /// windows, row buffers) is built only when it reaches the front, so a
+    /// figure-dense section queues strings, not windows, on the 256 KB heap.
+    /// Each background step advances one bounded slice of the front job; the
+    /// section's completion marker is not committed until the queue drains.
+    image_jobs: alloc::collections::VecDeque<ImageJob>,
+    /// Dims of images already resolved this session, by id. Books re-reference
+    /// the same pictures across sections (decorations, repeated figures), and
+    /// on the device every on-disk probe costs a directory scan of the cache
+    /// dir (~200 ms with hundreds of `.fim`s) — this makes each unique image
+    /// pay that at most once per session.
+    resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
 }
 
 impl Builder {
@@ -182,6 +217,7 @@ impl Builder {
         marker: String,
         total: usize,
         next: usize,
+        image_width: u32,
     ) -> Result<Self, EpubError> {
         let mut records = alloc::vec::Vec::new();
         records
@@ -196,6 +232,9 @@ impl Builder {
             section: None,
             section_written: false,
             records,
+            image_width,
+            image_jobs: alloc::collections::VecDeque::new(),
+            resolved_images: alloc::vec::Vec::new(),
         })
     }
 
@@ -224,6 +263,18 @@ impl Builder {
                 finished: true,
             });
         }
+        // An image decode in flight takes priority: advance it one bounded
+        // slice and yield, so a multi-megabyte figure costs many short steps
+        // instead of one input-starving monster step. A failure abandons that
+        // image (its partial `.fim` fails the reuse probe, so a later rebuild
+        // retries) — an image never fails a book.
+        if !self.image_jobs.is_empty() {
+            self.step_front_image(storage);
+            return Ok(Step {
+                revealed: false,
+                finished: false,
+            });
+        }
         let section = if let Some(section) = self.section.as_mut() {
             section
         } else {
@@ -232,6 +283,10 @@ impl Builder {
             self.section.insert(fresh)
         };
         let more = section.pump(storage, &mut self.records)?;
+        // Splice a record for (and enqueue the pixel decode of) any images this
+        // step's markup referenced — before any flush, while the recorded
+        // offsets still address this buffer.
+        self.embed_images(storage);
         let mut revealed = false;
         if self.records.len() >= FLUSH_BYTES {
             revealed |= self.flush_records(storage)?;
@@ -242,16 +297,27 @@ impl Builder {
                 finished: false,
             });
         }
-        // Section done: flush its tail, guarantee its file exists, advance, and
-        // only then commit the marker (bytes before count). `revealed` tracks
-        // whether *content* was written, so an empty section (an image-only
-        // cover, say) doesn't count as the first page — the eager open keeps
-        // going until there is something to read.
+        // Section text done: flush its tail and guarantee its file exists.
+        // `revealed` tracks whether *content* was written, so an empty section
+        // (an image-only cover, say) doesn't count as the first page — the
+        // eager open keeps going until there is something to read.
         revealed |= self.flush_records(storage)?;
         if !self.section_written {
             storage.write_file(&section_file(&self.dir, self.next), b"")?;
             self.section_written = true;
         }
+        if !self.image_jobs.is_empty() {
+            // The section's image pixels are still decoding: keep the section
+            // open (pumping a finished section is a cheap no-op) and hold the
+            // marker, so an interrupted build re-decodes this section — and
+            // its images — instead of trusting half-written `.fim`s.
+            return Ok(Step {
+                revealed,
+                finished: false,
+            });
+        }
+        // Now the section is durable in full — commit the marker (bytes
+        // before count).
         self.section = None;
         self.next += 1;
         write_marker(&self.marker, self.next, self.total, storage)?;
@@ -271,6 +337,132 @@ impl Builder {
             if step.revealed || step.finished {
                 return Ok(());
             }
+        }
+    }
+
+    /// Decode the images the in-flight section's markup referenced since the
+    /// last step and splice a [`Block::Image`](crate::doc::Block) record into
+    /// the record buffer at each one's position. Wholly best-effort: an image
+    /// that fails to decode (unsupported format, missing entry, out of memory)
+    /// contributes no record and the prose flows on without it — an image
+    /// never fails a book.
+    fn embed_images(&mut self, storage: &mut dyn Storage) {
+        let Some(section) = &mut self.section else {
+            return;
+        };
+        let pending = section.take_images();
+        if pending.is_empty() {
+            return;
+        }
+        let base = String::from(section.base());
+        let mut spliced = alloc::vec::Vec::new();
+        if spliced
+            .try_reserve(self.records.len() + pending.len() * 10)
+            .is_err()
+        {
+            return; // keep the text; drop the images
+        }
+        let mut copied = 0usize;
+        for image in pending {
+            if let Some(prefix) = self.records.get(copied..image.at.min(self.records.len())) {
+                spliced.extend_from_slice(prefix);
+                copied = image.at.min(self.records.len());
+            }
+            if let Some(reference) = self.image_ref(&base, &image.href, storage) {
+                // A reservation failure inside write_image only loses this
+                // image record, matching the best-effort contract.
+                let _ = crate::doc::structured::write_image(&mut spliced, reference);
+            }
+        }
+        if let Some(tail) = self.records.get(copied..) {
+            spliced.extend_from_slice(tail);
+        }
+        self.records = spliced;
+    }
+
+    /// Advance the front image job one bounded slice — constructing its
+    /// decoder state first if it just reached the front. Any failure drops
+    /// the job (the prose already flows; the image renders as a placeholder).
+    fn step_front_image(&mut self, storage: &mut dyn Storage) {
+        let Some(job) = self.image_jobs.front_mut() else {
+            return;
+        };
+        if job.build.is_none() {
+            let built = self
+                .epub
+                .image_source(&job.name, storage)
+                .and_then(|source| {
+                    image::ImageBuild::new(source, storage, self.image_width, &job.path).ok()
+                });
+            match built {
+                Some(build) => job.build = Some(build),
+                None => {
+                    self.image_jobs.pop_front();
+                    return;
+                }
+            }
+        }
+        let done = match job.build.as_mut() {
+            Some(build) => !matches!(build.step(storage), Ok(true)),
+            None => true,
+        };
+        if done {
+            self.image_jobs.pop_front();
+        }
+    }
+
+    /// The [`ImageRef`](crate::doc::ImageRef) for `href`: reuse the already-
+    /// decoded `.fim` in the cache directory (same image referenced twice, or a
+    /// resumed build), else decode and persist it now.
+    fn image_ref(
+        &mut self,
+        base: &str,
+        href: &str,
+        storage: &mut dyn Storage,
+    ) -> Option<crate::doc::ImageRef> {
+        // Resolve the href to its archive entry name *without* touching
+        // storage, so the session cache below can skip both on-device costs of
+        // a repeated reference: the cache-dir probe and the archive's
+        // central-directory scan.
+        let name = self.epub.image_name(base, href);
+        // ponytail: 32-bit FNV of the entry name, like the cache key — a
+        // collision between two images in one book would show the wrong
+        // picture; widen if that ever bites.
+        let id = fnv32(name.as_bytes());
+        if let Some(&(_, width, height)) = self
+            .resolved_images
+            .iter()
+            .find(|&&(known, _, _)| known == id)
+        {
+            return Some(crate::doc::ImageRef { id, width, height });
+        }
+        let path = image::fim_path(&self.dir, id);
+        if let Some((width, height)) = image::stored_dims(&path, storage) {
+            self.remember_image(id, width, height);
+            return Some(crate::doc::ImageRef { id, width, height });
+        }
+        // Probe the headers for the record's dimensions (no decoder state
+        // built); the pixel decode runs later as bounded background slices,
+        // one job's state alive at a time.
+        let source = self.epub.image_source(&name, storage)?;
+        let (width, height) = image::probe_dims(source, storage, self.image_width).ok()?;
+        if self.image_jobs.try_reserve(1).is_err() {
+            return None; // skip the image, keep the book
+        }
+        self.image_jobs.push_back(ImageJob {
+            name,
+            path,
+            build: None,
+        });
+        self.remember_image(id, width, height);
+        Some(crate::doc::ImageRef { id, width, height })
+    }
+
+    /// Record a resolved image's dims for the rest of the session (fallible
+    /// growth: on OOM the next reference just re-probes storage).
+    fn remember_image(&mut self, id: u32, width: u16, height: u16) {
+        if self.resolved_images.try_reserve(1).is_ok() {
+            self.resolved_images.push((id, width, height));
         }
     }
 
@@ -317,8 +509,10 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// files under `<CACHE_DIR>/<key>/`; v3 emits styled inline runs — a v2 cache is
 /// all-plain and must rebuild to show emphasis; v4 resolves CSS class / inline
 /// `style` emphasis, so a v3 cache — which saw only semantic `<b>`/`<i>` tags —
-/// must rebuild to pick up class-styled bold/italic.)
-const CACHE_FORMAT: u8 = 4;
+/// must rebuild to pick up class-styled bold/italic; v5 decodes images into
+/// `.fim` pixel files and emits image records, so a v4 cache — which dropped
+/// `<img>` tags entirely — must rebuild for its pictures to appear.)
+const CACHE_FORMAT: u8 = 5;
 
 /// Upper bound on the marker's size — it holds `"<format> <complete> <total>"`,
 /// three small integers.
@@ -449,16 +643,10 @@ fn cache_file(key: &str, ext: &str) -> String {
 /// for a personal library; widen the key if a huge shared library ever needs
 /// it, and add a content sample if same-length edits must invalidate.
 fn cache_key(path: &str, len: u64) -> String {
-    let mut hash: u32 = 0x811c_9dc5; // FNV-1a offset basis
-    let mix = |byte: u8, h: &mut u32| {
-        *h ^= byte as u32;
-        *h = h.wrapping_mul(0x0100_0193);
-    };
-    for byte in path.bytes() {
-        mix(byte, &mut hash);
-    }
+    let mut hash = fnv32(path.as_bytes());
     for byte in len.to_le_bytes() {
-        mix(byte, &mut hash);
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
     }
     let mut key = String::new();
     for shift in (0..8).rev() {
@@ -470,6 +658,17 @@ fn cache_key(path: &str, len: u64) -> String {
     key
 }
 
+/// FNV-1a over `bytes` — the cache key's hash, shared with the per-image
+/// `.fim` ids.
+fn fnv32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5; // offset basis
+    for &byte in bytes {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -479,7 +678,7 @@ mod tests {
     use super::*;
     use crate::doc::structured::SectionedDocument;
     use crate::doc::Document;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage, StorageOps};
 
     /// A real EPUB fixture with two spine sections.
     fn sample_epub() -> std::vec::Vec<u8> {
@@ -530,7 +729,7 @@ mod tests {
 
         // A fresh open decodes only section 0 (the first chapter) — enough to
         // page — and hands back a builder for the rest.
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         assert!(prepared.build.is_some(), "more sections remain to decode");
         let after_open = decoded(&mut storage, &prepared);
         assert!(
@@ -553,11 +752,11 @@ mod tests {
     fn a_complete_cache_is_reused_without_rebuilding() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
 
         // Reopening a fully-decoded book needs no builder and re-reads nothing.
-        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
         let full = decoded(&mut storage, &reopened);
         assert!(full.contains("Chapter One"));
@@ -571,7 +770,7 @@ mod tests {
 
         // Open + decode section 0 only (leave the builder mid-book), then "close"
         // by dropping the prepared build.
-        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         assert!(prepared.build.is_some());
         let section0_path = section_file(&prepared.cache_dir, 0);
         let section0_before = storage
@@ -582,7 +781,7 @@ mod tests {
         drop(prepared); // close mid-decode
 
         // Reopen: resumes from the marker (section 1), leaving section 0 untouched.
-        let mut reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
         assert!(reopened.build.is_some(), "still has section 1 to decode");
         assert_eq!(
             storage.files.get(&section0_path),
@@ -599,11 +798,11 @@ mod tests {
     fn force_re_decodes_from_the_start() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
 
         // `force` ignores the complete cache and rebuilds from section 0.
-        let mut forced = open_epub("/book.epub", &mut storage, true).expect("forced");
+        let mut forced = open_epub("/book.epub", &mut storage, true, 480).expect("forced");
         assert!(forced.build.is_some(), "force re-decodes, so work remains");
         drain(&mut forced, &mut storage);
         let full = decoded(&mut storage, &forced);
@@ -621,7 +820,7 @@ mod tests {
         // A marker from an older cache format (v1 stored just the version).
         storage.seed(&marker, b"1");
 
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         // Rebuilt from scratch: builder present, marker re-stamped at the current
         // format.
         assert!(prepared.build.is_some());
@@ -629,8 +828,8 @@ mod tests {
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
         let restamped = storage.files.get(&marker).expect("marker");
         assert!(
-            restamped.starts_with(b"4 "),
-            "marker re-stamped at v4: {restamped:?}"
+            restamped.starts_with(b"5 "),
+            "marker re-stamped at v5: {restamped:?}"
         );
     }
 
@@ -646,7 +845,7 @@ mod tests {
             &epub::tests::build_epub(&[("cover", "<p>Cover page.</p>"), ("body", &big)]),
         );
 
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         let builder = prepared
             .build
             .as_mut()
@@ -684,7 +883,7 @@ mod tests {
                 ("body", "<p>Real reading content here.</p>"),
             ]),
         );
-        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         let text = decoded(&mut storage, &prepared);
         assert!(
             text.contains("Real reading content here."),
@@ -705,7 +904,7 @@ mod tests {
                 ("three", "<p>Gamma.</p>"),
             ]),
         );
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
         // The empty section's file exists but is zero bytes.
         let empty = section_file(&prepared.cache_dir, 1);
@@ -715,11 +914,465 @@ mod tests {
         assert!(text.contains("Gamma."), "{text:?}");
     }
 
+    /// A 4×2 8-bit grayscale PNG: top row black, bottom row white.
+    fn tiny_png() -> std::vec::Vec<u8> {
+        let raw = [0u8, 0, 0, 0, 0, 0u8, 255, 255, 255, 255];
+        let mut out = std::vec::Vec::new();
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']);
+        let chunk = |out: &mut std::vec::Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]);
+        };
+        let mut ihdr = std::vec::Vec::new();
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(
+            &mut out,
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+        );
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Every decoded block of the cache, flattened to `(kind, text)`.
+    fn decoded_blocks(
+        storage: &mut MemStorage,
+        prepared: &Prepared,
+    ) -> std::vec::Vec<(String, String)> {
+        let mut doc =
+            SectionedDocument::new(prepared.cache_dir.clone(), prepared.marker.clone(), storage);
+        let mut out = std::vec::Vec::new();
+        let mut at = 0u64;
+        let mut buf = std::vec![0u8; 8192];
+        while let Some(read) = doc.block_at(at, storage, &mut buf).expect("decode") {
+            let (kind, text) = match &read.block {
+                crate::doc::Block::Paragraph(t) => {
+                    ("p", t.runs.iter().map(|r| r.text).collect::<String>())
+                }
+                crate::doc::Block::Image(image) => (
+                    "image",
+                    std::format!("{}x{} id={:08x}", image.width, image.height, image.id),
+                ),
+                _ => ("other", String::new()),
+            };
+            out.push((kind.to_string(), text));
+            at = read.next;
+        }
+        out
+    }
+
+    #[test]
+    fn an_epub_image_becomes_a_record_between_its_paragraphs_and_a_fim_file() {
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>before</p><img src=\"pic.png\"/><p>after</p>")],
+                &[("pic.png", &png)],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0], ("p".to_string(), "before".to_string()));
+        assert_eq!(blocks[1].0, "image");
+        assert!(
+            blocks[1].1.starts_with("4x2 "),
+            "stored at source size: {}",
+            blocks[1].1
+        );
+        assert_eq!(blocks[2], ("p".to_string(), "after".to_string()));
+
+        // The pixel file exists in the cache directory and loads.
+        let fims: std::vec::Vec<&String> = storage
+            .files
+            .keys()
+            .filter(|k| k.ends_with(".fim"))
+            .collect();
+        assert_eq!(fims.len(), 1, "{fims:?}");
+        let id =
+            u32::from_str_radix(blocks[1].1.rsplit_once("id=").expect("id").1, 16).expect("hex id");
+        let image =
+            image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
+        assert_eq!((image.width(), image.height()), (4, 2));
+        assert_eq!(image.level(0, 0), 0, "top row black");
+        assert_eq!(image.level(0, 1), 3, "bottom row white");
+    }
+
+    #[test]
+    fn the_same_image_referenced_twice_is_decoded_once() {
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[
+                    ("one", "<p>a</p><img src=\"pic.png\"/>"),
+                    ("two", "<img src=\"pic.png\"/><p>b</p>"),
+                ],
+                &[("pic.png", &png)],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        let images: std::vec::Vec<_> = blocks.iter().filter(|(k, _)| k == "image").collect();
+        assert_eq!(images.len(), 2, "both references page: {blocks:?}");
+        assert_eq!(images[0], images[1], "same id and dims");
+        let fims = storage.files.keys().filter(|k| k.ends_with(".fim")).count();
+        assert_eq!(fims, 1, "one pixel file for both references");
+    }
+
+    #[test]
+    fn a_missing_or_undecodable_image_is_skipped_without_failing_the_book() {
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[(
+                    "s",
+                    "<p>start</p><img src=\"gone.png\"/>\
+                     <img src=\"bad.jpg\"/><p>end</p>",
+                )],
+                // `bad.jpg` exists but is not a decodable image.
+                &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        assert_eq!(
+            blocks,
+            std::vec![
+                ("p".to_string(), "start".to_string()),
+                ("p".to_string(), "end".to_string()),
+            ],
+            "text flows on with no image records"
+        );
+        assert_eq!(
+            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            0
+        );
+    }
+
+    /// A `w`×`h` 8-bit grayscale PNG of incompressible noise — a stand-in for
+    /// the multi-megabyte charts real books carry.
+    fn noise_png(w: u32, h: u32) -> std::vec::Vec<u8> {
+        let mut raw = std::vec::Vec::new();
+        let mut lcg = 0x1234_5678u32;
+        for _ in 0..h {
+            raw.extend_from_slice(&[0u8]); // filter: None
+            for _ in 0..w {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                raw.push((lcg >> 24) as u8);
+            }
+        }
+        let mut png = std::vec::Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']);
+        let chunk = |out: &mut std::vec::Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]);
+        };
+        let mut ihdr = std::vec::Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(
+            &mut png,
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1),
+        );
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn a_multi_megabyte_deflated_chart_streams_through_the_build() {
+        // Chart-heavy real books DEFLATE multi-MB PNGs inside the ZIP; the
+        // decode must stream them (never buffer compressed or raw whole) and
+        // still produce the scaled record. Regression: a 1 MiB buffered-entry
+        // cap used to skip these images silently.
+        let png = noise_png(1200, 1600);
+        assert!(png.len() > 1024 * 1024, "fixture must exceed the old cap");
+
+        let mut storage = MemStorage::default();
+        let small = tiny_png();
+        // `build_zip` DEFLATEs odd entries; the dummy first image parks the
+        // big one on an odd index so it takes the streamed-inflate path.
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>a</p><img src=\"big.png\"/><p>b</p>")],
+                &[("dummy.png", &small), ("big.png", &png)],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        let image = blocks
+            .iter()
+            .find(|(k, _)| k == "image")
+            .unwrap_or_else(|| panic!("big chart must produce a record: {blocks:?}"));
+        assert!(
+            image.1.starts_with("480x640 "),
+            "scaled to the content width: {}",
+            image.1
+        );
+        let id = u32::from_str_radix(image.1.rsplit_once("id=").expect("id").1, 16).expect("hex");
+        let loaded =
+            image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
+        assert_eq!((loaded.width(), loaded.height()), (480, 640));
+    }
+
+    /// A book shaped like the ones that hurt on hardware: many tiny inline
+    /// images (equations) plus multi-megabyte DEFLATEd charts.
+    fn hostile_image_epub() -> std::vec::Vec<u8> {
+        let tiny = tiny_png();
+        let chart = noise_png(1200, 1600);
+        let mut dense = std::string::String::from("<p>intro</p>");
+        for i in 0..30 {
+            dense.push_str(&std::format!("<p>eq {i}</p><img src=\"t{i}.png\"/>"));
+        }
+        let mut images: std::vec::Vec<(std::string::String, &[u8])> = (0..30)
+            .map(|i| (std::format!("t{i}.png"), tiny.as_slice()))
+            .collect();
+        images.push(("c1.png".to_string(), chart.as_slice()));
+        images.push(("c2.png".to_string(), chart.as_slice()));
+        let image_refs: std::vec::Vec<(&str, &[u8])> =
+            images.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        epub::tests::build_epub_with_images(
+            &[
+                ("dense", &dense),
+                (
+                    "charts",
+                    "<p>a</p><img src=\"c1.png\"/><p>b</p><img src=\"c2.png\"/><p>c</p>",
+                ),
+            ],
+            &image_refs,
+        )
+    }
+
+    /// Per-background-step storage I/O ceilings. On the device every *open*
+    /// (path lookup) is a FAT directory scan costing ~100–200 ms, so opens per
+    /// step is the direct proxy for how long a step blocks input — the bug
+    /// class where whole-image decode steps froze the reader for seconds.
+    /// Budgets carry headroom over the measured maxima (~2×); a regression
+    /// that multiplies per-step I/O trips them long before hardware does.
+    #[test]
+    fn background_steps_stay_within_the_storage_io_budget() {
+        const MAX_OPENS_PER_STEP: u64 = 12;
+        const MAX_OPS_PER_STEP: u64 = 40;
+        const MAX_BYTES_PER_STEP: u64 = 192 * 1024;
+
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", &hostile_image_epub());
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        storage.take(); // the open has its own (coarser) budget below
+
+        let builder = prepared.build.as_mut().expect("build in progress");
+        let mut worst = StorageOps::default();
+        let mut steps = 0u32;
+        loop {
+            let step = builder.step(&mut storage).expect("step");
+            let used = storage.take();
+            worst.ops = worst.ops.max(used.ops);
+            worst.opens = worst.opens.max(used.opens);
+            worst.bytes = worst.bytes.max(used.bytes);
+            steps += 1;
+            assert!(steps < 100_000, "must terminate");
+            if step.finished {
+                break;
+            }
+        }
+        assert!(
+            worst.opens <= MAX_OPENS_PER_STEP,
+            "a step performed {} path-opens (budget {MAX_OPENS_PER_STEP}) — \
+             each is a FAT directory scan on device",
+            worst.opens
+        );
+        assert!(
+            worst.ops <= MAX_OPS_PER_STEP,
+            "a step performed {} storage ops (budget {MAX_OPS_PER_STEP})",
+            worst.ops
+        );
+        assert!(
+            worst.bytes <= MAX_BYTES_PER_STEP,
+            "a step moved {} bytes (budget {MAX_BYTES_PER_STEP})",
+            worst.bytes
+        );
+    }
+
+    /// The open itself (archive walk + first readable page) gets a coarser
+    /// ceiling: it may decode a cover, but must never degenerate into
+    /// per-image directory storms.
+    #[test]
+    fn opening_a_chart_heavy_book_stays_within_the_storage_io_budget() {
+        const MAX_OPENS_ON_OPEN: u64 = 60;
+
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", &hostile_image_epub());
+        let _prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let used = storage.take();
+        assert!(
+            used.opens <= MAX_OPENS_ON_OPEN,
+            "open performed {} path-opens (budget {MAX_OPENS_ON_OPEN})",
+            used.opens
+        );
+    }
+
+    #[test]
+    fn a_resumed_build_reuses_the_decoded_image_of_a_committed_section() {
+        let mut storage = MemStorage::default();
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[
+                    ("one", "<p>a</p><img src=\"pic.png\"/>"),
+                    ("two", "<p>b</p>"),
+                ],
+                &[("pic.png", &png)],
+            ),
+        );
+        // Open, then drive the build until section 0 commits — which now
+        // requires its image pixels to be fully written, not just its text.
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let marker = prepared.marker.clone();
+        {
+            let builder = prepared.build.as_mut().expect("build in progress");
+            let mut guard = 0;
+            while cached_section_count(&marker, &mut storage) < 1 {
+                builder.step(&mut storage).expect("step");
+                guard += 1;
+                assert!(guard < 10_000, "section 0 must commit");
+            }
+        }
+        let fim_path = storage
+            .files
+            .keys()
+            .find(|k| k.ends_with(".fim"))
+            .cloned()
+            .expect("image decoded before the section committed");
+        let fim_before = storage.files.get(&fim_path).cloned().expect("fim");
+        drop(prepared); // close mid-book
+
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        drain(&mut reopened, &mut storage);
+        assert_eq!(
+            storage.files.get(&fim_path),
+            Some(&fim_before),
+            "resume must not re-decode the image of a committed section"
+        );
+        let blocks = decoded_blocks(&mut storage, &reopened);
+        assert!(
+            blocks.iter().any(|(k, _)| k == "image"),
+            "the image still pages after the resume: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn a_large_image_decodes_across_many_bounded_steps() {
+        // The input-responsiveness contract: a multi-megabyte figure must cost
+        // many short background steps, not one monster step (which starved
+        // button input for seconds on device).
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>a</p><img src=\"big.png\"/><p>b</p>")],
+                &[
+                    ("dummy.png", &tiny_png()),
+                    ("big.png", &noise_png(1200, 1600)),
+                ],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        let builder = prepared.build.as_mut().expect("build in progress");
+        let mut steps = 0u32;
+        loop {
+            let step = builder.step(&mut storage).expect("step");
+            steps += 1;
+            assert!(steps < 100_000, "must terminate");
+            if step.finished {
+                break;
+            }
+        }
+        // The chart's raw stream is ~1.9 MB against an 8 KB-output slice bound:
+        // it alone must account for hundreds of steps.
+        assert!(steps > 100, "one bounded slice per step, got {steps} steps");
+    }
+
+    #[test]
+    fn an_image_decode_interrupted_mid_slices_is_redone_on_resume() {
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>a</p><img src=\"big.png\"/><p>b</p>")],
+                &[
+                    ("dummy.png", &tiny_png()),
+                    ("big.png", &noise_png(1200, 1600)),
+                ],
+            ),
+        );
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
+        {
+            let builder = prepared.build.as_mut().expect("build in progress");
+            // Step until the image's first batches hit storage, then stop —
+            // a partial `.fim` with a valid header but missing rows.
+            let mut guard = 0;
+            while !storage.files.keys().any(|k| k.ends_with(".fim")) {
+                builder.step(&mut storage).expect("step");
+                guard += 1;
+                assert!(guard < 10_000, "the image must start flushing");
+            }
+        }
+        let fim_path = storage
+            .files
+            .keys()
+            .find(|k| k.ends_with(".fim"))
+            .cloned()
+            .expect("partial fim");
+        assert_eq!(
+            image::stored_dims(&fim_path, &mut storage),
+            None,
+            "a partial file must not pass the reuse probe"
+        );
+        drop(prepared); // close mid-image; the marker never advanced
+
+        let mut reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
+        drain(&mut reopened, &mut storage);
+        assert_eq!(
+            image::stored_dims(&fim_path, &mut storage),
+            Some((480, 640)),
+            "the resume re-decodes the interrupted image in full"
+        );
+        let blocks = decoded_blocks(&mut storage, &reopened);
+        assert!(
+            blocks.iter().any(|(k, _)| k == "image"),
+            "the image pages after the resume: {blocks:?}"
+        );
+    }
+
     #[test]
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");
-        assert!(open_epub("/bad.epub", &mut storage, false).is_err());
+        assert!(open_epub("/bad.epub", &mut storage, false, 480).is_err());
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
     }
 
@@ -742,7 +1395,7 @@ mod tests {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
 
-        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         assert_eq!(prepared.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(prepared.meta.author.as_deref(), Some("Ann Author"));
         assert_eq!(
@@ -756,14 +1409,14 @@ mod tests {
     fn a_complete_cache_serves_meta_from_the_sidecar_without_the_archive() {
         let mut storage = MemStorage::default();
         seed_titled_epub(&mut storage);
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
 
         // Clobber the EPUB (same length, so the cache key still matches): a
         // fast-path reopen must not touch the archive, only the sidecar.
         let len = storage.len("/book.epub").expect("len") as usize;
         storage.seed("/book.epub", &std::vec![0u8; len]);
-        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
         assert_eq!(reopened.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(reopened.meta.author.as_deref(), Some("Ann Author"));
@@ -773,12 +1426,12 @@ mod tests {
     fn a_missing_sidecar_on_a_complete_cache_is_backfilled() {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
         // A cache built by firmware that predates the sidecar.
         storage.files.remove(&met);
 
-        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
         assert_eq!(
             reopened.meta.title.as_deref(),
@@ -793,7 +1446,7 @@ mod tests {
         let mut storage = MemStorage::default();
         let met = seed_titled_epub(&mut storage);
         let original = storage.files.get("/book.epub").cloned().expect("epub");
-        let mut prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let mut prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         drain(&mut prepared, &mut storage);
         storage.files.remove(&met);
 
@@ -801,7 +1454,7 @@ mod tests {
         // length): the open still succeeds, but no blank sidecar is cached —
         // "no metadata" must never be recorded from a failed read.
         storage.seed("/book.epub", &std::vec![0u8; original.len()]);
-        let reopened = open_epub("/book.epub", &mut storage, false).expect("reopen");
+        let reopened = open_epub("/book.epub", &mut storage, false, 480).expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
         assert_eq!(reopened.meta, BookMeta::default());
         assert!(
@@ -811,7 +1464,7 @@ mod tests {
 
         // Once the archive reads again, the next open backfills for real.
         storage.seed("/book.epub", &original);
-        let healed = open_epub("/book.epub", &mut storage, false).expect("heal");
+        let healed = open_epub("/book.epub", &mut storage, false, 480).expect("heal");
         assert_eq!(healed.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert!(storage.files.contains_key(&met), "sidecar backfilled");
     }
@@ -823,7 +1476,7 @@ mod tests {
         let len = storage.len("/book.epub").expect("len");
         let met = cache_file(&cache_key("/book.epub", len), "met");
 
-        let prepared = open_epub("/book.epub", &mut storage, false).expect("open");
+        let prepared = open_epub("/book.epub", &mut storage, false, 480).expect("open");
         assert_eq!(prepared.meta, BookMeta::default());
         assert_eq!(
             storage.files.get(&met).map(|v| v.as_slice()),
@@ -842,7 +1495,7 @@ mod tests {
             "no sidecar before the first open"
         );
 
-        open_epub("/book.epub", &mut storage, false).expect("open");
+        open_epub("/book.epub", &mut storage, false, 480).expect("open");
         let meta = book_meta("/book.epub", &mut storage).expect("sidecar");
         assert_eq!(meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(meta.author.as_deref(), Some("Ann Author"));

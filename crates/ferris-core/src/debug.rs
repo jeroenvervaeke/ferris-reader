@@ -170,7 +170,16 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
         }
         Widget::Rule { weight } => writeln!(w, "Rule h={h} weight={weight}"),
         Widget::Band { color } => writeln!(w, "Band {color:?}"),
-        Widget::Image { id, w: iw, h: ih } => writeln!(w, "Image h={h} id={id} src={iw}x{ih}"),
+        Widget::Image {
+            id,
+            w: iw,
+            h: ih,
+            data,
+        } => writeln!(
+            w,
+            "Image h={h} id={id} src={iw}x{ih} pixels={}",
+            if data.is_some() { "loaded" } else { "none" }
+        ),
         Widget::Spacer { height } => writeln!(w, "Spacer h={height}"),
         Widget::Highlight {
             radius,

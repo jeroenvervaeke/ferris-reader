@@ -105,6 +105,114 @@ pub struct RenderCtx {
     pub dimensions: Dimensions,
 }
 
+/// A decoded book image as 4-level gray pixels: one 2-bit level per pixel,
+/// row-major, 4 pixels per byte (MSB-first). Levels are quantised luminance —
+/// `0` black … `3` white — mapped to [`Ink`] at draw time, so the same buffer
+/// renders through all three passes of the gray lowering. Produced by the
+/// decode/dither stage ([`crate::book::image`]) and loaded whole by the reader
+/// for the images on the visible page.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GrayImage {
+    width: u16,
+    height: u16,
+    /// Any pixel is level 1 or 2 — presenting this image needs the gray passes.
+    /// Derived once at construction so [`uses_gray`] never rescans the buffer.
+    has_gray: bool,
+    /// Packed rows, `ceil(width / 4)` bytes each.
+    bits: alloc::vec::Vec<u8>,
+}
+
+impl GrayImage {
+    /// Wrap packed 2bpp rows. Returns `None` unless `bits` holds exactly
+    /// `row_stride(width) * height` bytes, so a truncated cache file can never
+    /// become an out-of-bounds sample.
+    #[must_use]
+    pub fn new(width: u16, height: u16, bits: alloc::vec::Vec<u8>) -> Option<Self> {
+        if bits.len() != Self::stride(width) * height as usize {
+            return None;
+        }
+        let has_gray = bits
+            .iter()
+            .any(|&byte| (0..4).any(|shift| matches!((byte >> (shift * 2)) & 0b11, 1 | 2)));
+        Some(Self {
+            width,
+            height,
+            has_gray,
+            bits,
+        })
+    }
+
+    /// Packed bytes per row for a given pixel width (4 pixels per byte).
+    #[must_use]
+    pub fn stride(width: u16) -> usize {
+        (width as usize).div_ceil(4)
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// Whether any pixel needs the grayscale pass (level 1 or 2).
+    #[must_use]
+    pub fn has_gray(&self) -> bool {
+        self.has_gray
+    }
+
+    /// Heap bytes the pixel buffer holds — the reader budgets its per-page
+    /// image cache with this.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// The 2-bit level (0 black … 3 white) at `(x, y)`; white outside bounds.
+    #[must_use]
+    pub fn level(&self, x: u16, y: u16) -> u8 {
+        if x >= self.width || y >= self.height {
+            return LEVEL_WHITE;
+        }
+        let idx = y as usize * Self::stride(self.width) + x as usize / 4;
+        let shift = (3 - (x as usize % 4)) * 2;
+        self.bits
+            .get(idx)
+            .map_or(LEVEL_WHITE, |byte| (byte >> shift) & 0b11)
+    }
+
+    /// The [`Ink`] a level renders as: the 4-level palette in luminance order.
+    #[must_use]
+    pub fn ink_at(&self, x: u16, y: u16) -> Ink {
+        match self.level(x, y) {
+            0 => Ink::Black,
+            1 => Ink::DarkGray,
+            2 => Ink::LightGray,
+            _ => Ink::White,
+        }
+    }
+}
+
+/// The 2-bit level for white paper (the clamp value outside an image's bounds).
+pub const LEVEL_WHITE: u8 = 3;
+
+/// The scene dump prints elements via `Debug`; a full pixel buffer would bury
+/// it, so print the shape and whether the gray passes fire.
+impl core::fmt::Debug for GrayImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "GrayImage({}x{}{})",
+            self.width,
+            self.height,
+            if self.has_gray { " gray" } else { "" }
+        )
+    }
+}
+
 /// Which two corners of a [`Element::TabOutline`] are rounded — the side its
 /// rounded cap faces (the opposite, flat side sits flush on a screen edge).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,16 +278,18 @@ pub enum Element<'a> {
         y: i32,
         color: Ink,
     },
-    /// A 1-bit image blitted into the box `(x, y, w, h)`, identified by its
-    /// cache id. The pixel decode/dither pipeline is a separate stage, so
-    /// until it lands `execute` draws a bordered placeholder of the right size
-    /// rather than book pixels — layout is real, the fill is a stand-in.
+    /// A 4-level gray image blitted into the box `(x, y, w, h)`, identified by
+    /// its cache id. `data` borrows the decoded pixels the reader preloaded for
+    /// the visible page; when it is absent (pixels not cached yet, load failed,
+    /// or over the page's image budget) `execute` draws a bordered placeholder
+    /// of the laid-out size instead, so the page geometry stays truthful.
     Image {
         x: i32,
         y: i32,
         w: u32,
         h: u32,
         id: u32,
+        data: Option<&'a GrayImage>,
     },
 }
 
@@ -198,7 +308,8 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
 pub fn uses_gray(elements: &[Element<'_>]) -> bool {
     elements.iter().any(|element| match element {
         Element::Fill { color, .. } | Element::Text { color, .. } => color.is_gray(),
-        Element::FillRounded { .. } | Element::TabOutline { .. } | Element::Image { .. } => false,
+        Element::Image { data, .. } => data.is_some_and(|image| image.has_gray()),
+        Element::FillRounded { .. } | Element::TabOutline { .. } => false,
     })
 }
 
@@ -265,10 +376,25 @@ pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: Render
                 *y,
                 color.for_pass(pass),
             ),
-            Element::Image { x, y, w, h, .. } => {
-                // Placeholder until the image pipeline lands: an outlined box of
-                // the laid-out size, so pages that reserve image space read
-                // correctly on glass.
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
+                data: Some(image),
+                ..
+            } => draw_image(fb, image, *x, *y, *w, *h, pass),
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
+                data: None,
+                ..
+            } => {
+                // No pixels available (not preloaded, load failed, or over the
+                // page's image budget): an outlined box of the laid-out size, so
+                // pages that reserve image space read correctly on glass.
                 let style = PrimitiveStyleBuilder::new()
                     .fill_color(Ink::White.for_pass(pass))
                     .stroke_color(Ink::Black.for_pass(pass))
@@ -278,6 +404,45 @@ pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: Render
                     .into_styled(style)
                     .draw(fb);
             }
+        }
+    }
+}
+
+/// Blit a [`GrayImage`] into the box `(x, y, w, h)` for one render pass:
+/// nearest-neighbour sample each destination pixel's source level, lower it to
+/// this pass's 1-bit colour via [`Ink::for_pass`], and write it. Every pixel of
+/// the box is written (white included), so the image region overprints whatever
+/// lies under it — and, in the plane passes, unflags what its white covers —
+/// exactly like the other filled elements.
+fn draw_image(
+    fb: &mut FrameBuffer,
+    image: &GrayImage,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pass: RenderPass,
+) {
+    if w == 0 || h == 0 || image.width() == 0 || image.height() == 0 {
+        return;
+    }
+    for dy in 0..h {
+        let py = y + dy as i32;
+        if py < 0 {
+            continue;
+        }
+        // Nearest source row for this destination row (dy * src_h / h).
+        let sy = ((dy as u64 * image.height() as u64) / h as u64).min(u64::from(image.height() - 1))
+            as u16;
+        for dx in 0..w {
+            let px = x + dx as i32;
+            if px < 0 {
+                continue;
+            }
+            let sx = ((dx as u64 * image.width() as u64) / w as u64)
+                .min(u64::from(image.width() - 1)) as u16;
+            let color = image.ink_at(sx, sy).for_pass(pass);
+            fb.set_pixel(px as u32, py as u32, color == BinaryColor::On);
         }
     }
 }
@@ -812,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn image_draws_a_placeholder_border_of_its_size() {
+    fn image_without_data_draws_a_placeholder_border_of_its_size() {
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
         execute(
             &[Element::Image {
@@ -821,6 +986,7 @@ mod tests {
                 w: 20,
                 h: 12,
                 id: 7,
+                data: None,
             }],
             &mut fb,
         );
@@ -831,5 +997,154 @@ mod tests {
             "bottom-right corner of the border is inked"
         );
         assert!(!fb.pixel(20, 15), "the placeholder interior stays white");
+    }
+
+    /// A 4x1 image holding all four levels in order: black, dark, light, white.
+    fn four_level_strip() -> GrayImage {
+        // Packed MSB-first: levels 0,1,2,3 -> 0b00_01_10_11.
+        GrayImage::new(4, 1, alloc::vec![0b0001_1011]).expect("well-sized")
+    }
+
+    #[test]
+    fn gray_image_levels_unpack_in_msb_first_order() {
+        let img = four_level_strip();
+        assert_eq!(
+            (0..4)
+                .map(|x| img.level(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![0, 1, 2, 3]
+        );
+        // Out of bounds clamps to white paper.
+        assert_eq!(img.level(4, 0), LEVEL_WHITE);
+        assert_eq!(img.level(0, 1), LEVEL_WHITE);
+    }
+
+    #[test]
+    fn gray_image_rejects_a_wrong_sized_buffer() {
+        assert!(GrayImage::new(4, 2, alloc::vec![0u8; 1]).is_none());
+        assert!(
+            GrayImage::new(5, 1, alloc::vec![0u8; 1]).is_none(),
+            "5px needs 2 bytes"
+        );
+        assert!(GrayImage::new(5, 1, alloc::vec![0u8; 2]).is_some());
+    }
+
+    #[test]
+    fn gray_image_detects_gray_levels_once() {
+        let bw = GrayImage::new(4, 1, alloc::vec![0b0000_1111]).expect("bw"); // black,black,white,white
+        assert!(!bw.has_gray());
+        assert!(four_level_strip().has_gray());
+    }
+
+    #[test]
+    fn image_with_data_blits_each_level_through_the_pass_scheme() {
+        let img = four_level_strip();
+        let element = [Element::Image {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 1,
+            id: 1,
+            data: Some(&img),
+        }];
+        // BW base: black + both grays ink; white does not.
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(&element, &mut fb);
+        assert_eq!(
+            (0..4)
+                .map(|x| fb.pixel(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![true, true, true, false]
+        );
+        // LSB plane: dark gray only.
+        execute_pass(&element, &mut fb, RenderPass::GrayLsb);
+        assert_eq!(
+            (0..4)
+                .map(|x| fb.pixel(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![false, true, false, false]
+        );
+        // MSB plane: both grays.
+        execute_pass(&element, &mut fb, RenderPass::GrayMsb);
+        assert_eq!(
+            (0..4)
+                .map(|x| fb.pixel(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn image_blit_scales_down_by_nearest_sampling() {
+        // An 8x2 image, left half black, right half white, drawn into 4x1:
+        // the samples must keep the halves.
+        let mut bits = alloc::vec::Vec::new();
+        for _ in 0..2 {
+            bits.push(0b0000_0000); // 4 black
+            bits.push(0b1111_1111); // 4 white
+        }
+        let img = GrayImage::new(8, 2, bits).expect("sized");
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &[Element::Image {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 1,
+                id: 1,
+                data: Some(&img),
+            }],
+            &mut fb,
+        );
+        assert_eq!(
+            (0..4)
+                .map(|x| fb.pixel(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn image_white_pixels_knock_out_what_they_cover() {
+        // A white image over a black fill must whiten (and unflag) its region.
+        let img = GrayImage::new(4, 1, alloc::vec![0b1111_1111]).expect("white");
+        let elements = [
+            Element::Fill {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 1,
+                color: Ink::Black,
+            },
+            Element::Image {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 1,
+                id: 1,
+                data: Some(&img),
+            },
+        ];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(&elements, &mut fb);
+        assert!(!fb.pixel(0, 0), "white image pixel knocks out the fill");
+        assert!(fb.pixel(4, 0), "the fill outside the image stays black");
+    }
+
+    #[test]
+    fn uses_gray_spots_a_gray_image_and_ignores_a_bw_one() {
+        let gray = four_level_strip();
+        let bw = GrayImage::new(4, 1, alloc::vec![0b0000_1111]).expect("bw");
+        let element = |data| Element::Image {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 1,
+            id: 1,
+            data,
+        };
+        assert!(uses_gray(&[element(Some(&gray))]));
+        assert!(!uses_gray(&[element(Some(&bw))]));
+        assert!(!uses_gray(&[element(None)]), "a placeholder is pure BW");
     }
 }
