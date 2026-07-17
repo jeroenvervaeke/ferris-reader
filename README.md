@@ -152,8 +152,7 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   are flattened, not columnar).
 - **Not supported** — CSS beyond the emphasis properties, images (cover and
   inline), embedded fonts, MathML/SVG, columnar tables, TOC/navigation and
-  internal links, OPF metadata beyond title/author (language, series,
-  identifiers), fixed-layout EPUB, audio/video, scripting, and DRM.
+  internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
 Richer EPUB (cover then inline images, a navigable TOC), grayscale rendering,
 and IMU-driven auto-rotate are the next milestones — see the

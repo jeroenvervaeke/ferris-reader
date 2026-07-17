@@ -38,7 +38,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Manifest `<item>` (id → href) | ✅ | Only content documents are kept; images/fonts/CSS entries are filtered out. |
 | Spine `<itemref>` reading order | ✅ | Drives the order text is concatenated in. |
 | `spine` `linear="no"` | ◐ | Ignored — non-linear items are still included in the flow. |
-| `<metadata>` (title, author) | ◐ | The first `dc:title` and `dc:creator` are extracted (entities decoded, whitespace collapsed) and shown in the reader's title strip and the Recent Books rows, persisted next to the book cache as a `.met` sidecar. Language/identifier/series and further `dc:` elements are unused. |
+| `<metadata>` (title, author) | ◐ | The first `dc:title` and `dc:creator` are extracted (entities decoded, whitespace collapsed) and shown in the reader's title strip and the Recent Books rows, persisted next to the book cache as a `.met` sidecar. |
 | `<guide>` (EPUB 2 structural refs) | ❌ | Ignored. |
 | Manifest `fallback` chains | ❌ | Ignored. |
 | Collections / multiple-rendition metadata | ❌ | Ignored. |
