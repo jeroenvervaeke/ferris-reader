@@ -363,10 +363,12 @@ fn epub_resume_uses_a_persisted_page_map() {
     };
 
     // Second session: the book is fully decoded and a valid map exists, so the
-    // reader resumes straight from the map — it schedules no background work at
-    // all (a missing map would kick off a rebuild here).
+    // reader resumes straight from the map. The only background work owed is
+    // the single neighbour-image prefetch slice every page change schedules —
+    // a missing map would instead kick off a many-slice rebuild here.
     let mut emu = open_book(store);
     assert_eq!(emu.activity(), "reader");
+    emu.step_background();
     assert!(
         !emu.has_background_work(),
         "a cached page-map is reused, not rebuilt"

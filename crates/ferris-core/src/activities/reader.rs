@@ -101,10 +101,21 @@ pub struct ReaderActivity {
     /// place is re-translated against as the rebuild progresses. `None` for a
     /// `.txt` or a notice.
     marker: Option<String>,
-    /// Decoded pixels for the images on the *visible* page, loaded on each page
-    /// change and budgeted by [`MAX_PAGE_IMAGE_BYTES`]. An image missing here
-    /// (not decoded yet, load failed, over budget) draws as a placeholder box.
+    /// Decoded pixels for the images on the *visible* page — plus the
+    /// neighbouring pages' images kept warm around them, all sharing the
+    /// [`MAX_PAGE_IMAGE_BYTES`] budget. On the device every cold image load
+    /// costs two FAT path walks (~450 ms), which made turning onto an
+    /// equation-dense page take a second — so images are loaded off-turn where
+    /// possible ([`prefetch_neighbor_images`]) and kept when the page turns
+    /// away. An image missing here (not decoded yet, load failed, over budget)
+    /// draws as a placeholder box.
+    ///
+    /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
     page_images: alloc::vec::Vec<(u32, crate::render::GrayImage)>,
+    /// The page whose prev/next neighbours have already been prefetched into
+    /// [`page_images`](Self::page_images) — `None` (or stale, after any page
+    /// change) means the background loop owes a prefetch pass.
+    prefetched_at: Option<Position>,
     /// The saved reading place the reader has not been able to reach yet — set
     /// when a book is opened mid-decode (a fresh install or a `CACHE_FORMAT` bump
     /// re-decodes every book) and the place is past the decoded edge. The reader
@@ -331,6 +342,7 @@ impl ReaderActivity {
             image_dir,
             marker: marker_path,
             page_images: alloc::vec::Vec::new(),
+            prefetched_at: None,
             pending_resume,
         };
         // If the book is already fully decoded and lacks a valid map, start the
@@ -377,14 +389,18 @@ impl ReaderActivity {
     }
 
     /// Reload [`page_images`](Self::page_images) to match the visible page:
-    /// keep the still-visible ones, load the missing ones from the cache
-    /// directory, and stop once the byte budget is spent (later images draw as
-    /// placeholders rather than exhausting the heap). Called wherever the
-    /// visible page changes — open, a page turn, a background repaint — and on
-    /// every background slice, because a picture's pixels can finish decoding
-    /// *after* its page is already showing (the record precedes the pixels).
-    /// Returns whether a previously-missing image was loaded, so the caller
-    /// can repaint the placeholder into the real picture.
+    /// serve the still-loaded ones (including prefetched neighbours — the fast
+    /// path where a turn touches no storage), load the missing ones from the
+    /// cache directory, and stop once the byte budget is spent (later images
+    /// draw as placeholders rather than exhausting the heap). Off-page entries
+    /// are *kept* while everything visible is present; they are dropped only
+    /// to make room when a visible image actually needs loading. Called
+    /// wherever the visible page changes — open, a page turn, a background
+    /// repaint — and on every background slice, because a picture's pixels can
+    /// finish decoding *after* its page is already showing (the record
+    /// precedes the pixels). Returns whether a previously-missing image was
+    /// loaded, so the caller can repaint the placeholder into the real
+    /// picture.
     fn sync_page_images(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(dir) = &self.image_dir else {
             return false;
@@ -392,33 +408,15 @@ impl ReaderActivity {
         let Some(pager) = &self.pager else {
             return false;
         };
-        let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-        let want = |id: u32, wanted: &mut alloc::vec::Vec<u32>| {
-            if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
-                wanted.push(id);
-            }
-        };
-        for i in 0..pager.item_count() {
-            match pager.item(i) {
-                // A block-level figure or own-row image.
-                Some(PageItem::Image(image)) => want(image.id, &mut wanted),
-                // Inline images flowing within a line need preloading too.
-                Some(PageItem::Line { .. }) => {
-                    for frag in pager.line_fragments(i) {
-                        if let LineFragment::Image(image) = frag {
-                            want(image.id, &mut wanted);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let wanted = page_image_ids(pager);
+        if wanted.iter().all(|&id| self.page_image(id).is_some()) {
+            return false; // every visible image is loaded; keep the warm spares
         }
+        // A visible image needs a cold load: give it the whole budget by
+        // evicting the off-page spares first (they are RAM-only — the coming
+        // load pays the storage walk either way).
         self.page_images.retain(|(id, _)| wanted.contains(id));
-        let cap = if self.build.is_some() {
-            MAX_PAGE_IMAGE_BYTES_DECODING
-        } else {
-            MAX_PAGE_IMAGE_BYTES
-        };
+        let cap = self.image_bytes_cap();
         let mut budget =
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
@@ -436,6 +434,83 @@ impl ReaderActivity {
             }
         }
         gained
+    }
+
+    /// The shared byte cap for [`page_images`](Self::page_images) right now.
+    fn image_bytes_cap(&self) -> usize {
+        if self.build.is_some() {
+            MAX_PAGE_IMAGE_BYTES_DECODING
+        } else {
+            MAX_PAGE_IMAGE_BYTES
+        }
+    }
+
+    /// The background loop owes a prefetch pass: the book is fully decoded and
+    /// the visible page's neighbours haven't been warmed since the last page
+    /// change. (While decoding, the tight image budget belongs to the visible
+    /// page and the heap to the inflate windows — no prefetch.)
+    fn wants_prefetch(&self) -> bool {
+        self.build.is_none()
+            && self.image_dir.is_some()
+            && self
+                .pager
+                .as_ref()
+                .is_some_and(|p| !p.errored() && self.prefetched_at != Some(p.position()))
+    }
+
+    /// Warm the prev/next pages' images into [`page_images`](Self::page_images)
+    /// so the coming page turn touches no storage — each cold image load is two
+    /// FAT path walks (~450 ms on device), which is most of a slow turn. Runs
+    /// as one background slice after every page change: peeks at both
+    /// neighbouring pages, then loads whatever is missing within what the
+    /// shared budget has left after the visible page.
+    ///
+    /// The peeks use paired page turns, never [`Pager::seek`] — a seek clears
+    /// the Prev history, which would put the bounded history rebuild back
+    /// inside the user's next Prev press (the exact latency this prefetch
+    /// exists to remove). Forward: turn, then pop straight back (`O(1)` — the
+    /// turn just pushed the stack entry the pop consumes). Backward: a real
+    /// Prev — whose first run after an open absorbs the one-off history
+    /// rebuild into this background slice, making the user's own first Prev a
+    /// pop — then the pinned Next returns exactly to the visible page.
+    fn prefetch_neighbor_images(&mut self, storage: &mut dyn Storage) {
+        let Some(pager) = &mut self.pager else {
+            return;
+        };
+        // Mark up front: even a partial pass (budget exhausted, images not yet
+        // decoded) shouldn't re-run until the page changes again.
+        self.prefetched_at = Some(pager.position());
+        let mut wanted = alloc::vec::Vec::new();
+        if pager.next_page(storage) {
+            wanted = page_image_ids(pager);
+            pager.prev_page(storage);
+        }
+        if pager.prev_page(storage) {
+            for id in page_image_ids(pager) {
+                if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
+                    wanted.push(id);
+                }
+            }
+            pager.next_page(storage);
+        }
+        let Some(dir) = &self.image_dir else {
+            return;
+        };
+        let cap = self.image_bytes_cap();
+        let mut budget =
+            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
+        for id in wanted {
+            if self.page_image(id).is_some() {
+                continue;
+            }
+            let Some(image) = crate::book::image::load(dir, id, budget, storage) else {
+                continue; // not decoded yet, unreadable, or doesn't fit
+            };
+            budget = budget.saturating_sub(image.byte_len());
+            if self.page_images.try_reserve(1).is_ok() {
+                self.page_images.push((id, image));
+            }
+        }
     }
 
     /// Re-translate a pending **legacy flat** place against the decoded prefix.
@@ -694,7 +769,7 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        self.build.is_some() || self.map_build.is_some()
+        self.build.is_some() || self.map_build.is_some() || self.wants_prefetch()
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
@@ -775,7 +850,18 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 2 — build and persist the page-map. Invisible (no repaint): it only
+        // Phase 2 — warm the neighbouring pages' images so the next turn costs
+        // no storage walks. One slice per page change, ahead of the map build:
+        // it improves the *current* session, the map only the next open.
+        if self.wants_prefetch() {
+            self.prefetch_neighbor_images(storage);
+            return Background {
+                repaint: false,
+                more: self.map_build.is_some(),
+            };
+        }
+
+        // Phase 3 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
             let done = self.map_build.as_mut().is_none_or(|b| b.step(storage));
@@ -804,6 +890,33 @@ impl Activity for ReaderActivity {
 
         Background::default()
     }
+}
+
+/// Every image id the pager's current page shows — block-level figures and
+/// inline images alike, deduplicated, in page order.
+fn page_image_ids(pager: &Pager) -> alloc::vec::Vec<u32> {
+    let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let want = |id: u32, wanted: &mut alloc::vec::Vec<u32>| {
+        if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
+            wanted.push(id);
+        }
+    };
+    for i in 0..pager.item_count() {
+        match pager.item(i) {
+            // A block-level figure or own-row image.
+            Some(PageItem::Image(image)) => want(image.id, &mut wanted),
+            // Inline images flowing within a line need preloading too.
+            Some(PageItem::Line { .. }) => {
+                for frag in pager.line_fragments(i) {
+                    if let LineFragment::Image(image) = frag {
+                        want(image.id, &mut wanted);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    wanted
 }
 
 /// Build the widget for one display line, borrowing the pager's page buffer.
