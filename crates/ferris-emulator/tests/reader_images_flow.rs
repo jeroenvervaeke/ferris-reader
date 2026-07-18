@@ -6,8 +6,28 @@
 mod common;
 
 use ferris_core::render::Element;
+use ferris_core::settings::{ImageTones, Settings};
+use ferris_core::state_paths::SETTINGS_PATH;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage, DARK_GRAY, LIGHT_GRAY};
 use ferris_hal::{Button, RefreshMode};
+
+/// [`open_book`], with the image-tones setting persisted before boot.
+fn open_book_with_tones(bytes: &[u8], tones: ImageTones) -> Emulator {
+    let store = MemoryStorage::new();
+    store.seed("/pictures.epub", bytes);
+    let settings = Settings {
+        image_tones: tones,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Confirm); // Home -> Library
+    emu.press(Button::Confirm); // the book -> reader
+    assert_eq!(emu.activity(), "reader");
+    emu.run_background_to_idle();
+    emu
+}
 
 /// Open a seeded EPUB as the library's only book and fully decode it.
 fn open_book(bytes: &[u8]) -> Emulator {
@@ -91,6 +111,84 @@ fn text_pages_keep_the_bw_cadence_and_returning_pays_gray_again() {
     // Back to the image page: the gray pass fires again.
     emu.press(Button::Up);
     assert_eq!(emu.gray_refreshes(), 2);
+}
+
+#[test]
+fn bw_all_collapses_a_four_tone_figure_into_a_single_pass() {
+    let emu = open_book_with_tones(
+        &common::epub_bytes_with_images(
+            &[(
+                "s",
+                "<img src=\"tones.png\"/><p>Prose after the picture.</p>",
+            )],
+            &[("tones.png", &common::four_tone_png(200, 120))],
+        ),
+        ImageTones::BwAll,
+    );
+    let (x, y, w, h, has_data) = image_box(&emu);
+    assert!(has_data);
+    assert_eq!(
+        emu.gray_refreshes(),
+        0,
+        "a collapsed figure never fires the gray pass"
+    );
+    // Each tone band snaps to its nearer extreme.
+    let probe_x = (x + w as i32 / 2) as u32;
+    let band_y = |band: u32| (y + (h as i32 * (band as i32 * 2 + 1)) / 8) as u32;
+    assert_eq!(emu.gray_pixel(probe_x, band_y(0)), 0, "black stays black");
+    assert_eq!(emu.gray_pixel(probe_x, band_y(1)), 0, "dark gray -> black");
+    assert_eq!(
+        emu.gray_pixel(probe_x, band_y(2)),
+        255,
+        "light gray -> white"
+    );
+    assert_eq!(emu.gray_pixel(probe_x, band_y(3)), 255, "white stays white");
+}
+
+#[test]
+fn bw_small_collapses_inline_size_images_but_keeps_figure_tones() {
+    // Page 0: an equation-sized four-tone image; later page: a real figure.
+    let long_tail: String = (0..40).map(|i| format!("<p>Paragraph {i}.</p>")).collect();
+    let mut emu = open_book_with_tones(
+        &common::epub_bytes_with_images(
+            &[
+                ("s0", &format!("<img src=\"eq.png\"/>{long_tail}")),
+                (
+                    "s1",
+                    "<img src=\"fig.png\"/><p>The figure keeps its tones.</p>",
+                ),
+            ],
+            &[
+                ("eq.png", &common::four_tone_png(44, 28)),
+                ("fig.png", &common::four_tone_png(200, 120)),
+            ],
+        ),
+        ImageTones::BwSmall,
+    );
+    let (.., has_data) = image_box(&emu);
+    assert!(has_data);
+    assert_eq!(
+        emu.gray_refreshes(),
+        0,
+        "the equation-sized image collapsed to BW - no gray pass"
+    );
+    // Page forward to the figure: it keeps the four tones and pays the pass.
+    for _ in 0..30 {
+        emu.press(Button::Down);
+        if emu
+            .scene()
+            .iter()
+            .any(|e| matches!(e, Element::Image { .. }))
+        {
+            break;
+        }
+    }
+    let (.., figure_loaded) = image_box(&emu);
+    assert!(figure_loaded, "walked forward to the figure page");
+    assert!(
+        emu.gray_refreshes() >= 1,
+        "a real figure still renders in four tones"
+    );
 }
 
 #[test]

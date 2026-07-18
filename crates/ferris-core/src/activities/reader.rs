@@ -26,6 +26,7 @@ use crate::doc::{Document, InlineStyle, Position};
 use crate::layout::{LineFrag, MainAlign, Segment, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
+use crate::settings::ImageTones;
 use crate::typography::{Align, Font, ReadSize, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
@@ -132,6 +133,10 @@ pub struct ReaderActivity {
     ///
     /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
+    /// How images render this session (see [`ImageTones`]): the B&W modes
+    /// collapse grays as each image loads, so affected pages present in a
+    /// single refresh instead of paying the second (grayscale) pass.
+    image_tones: ImageTones,
 }
 
 /// Where a book's page-map lives and the parameters it is valid for. Page
@@ -169,7 +174,8 @@ impl ReaderActivity {
     /// the progress banner until the first slice reveals content. The reader
     /// pages the cache through a [`SectionedDocument`], a `.txt` through a
     /// [`TextDocument`]. `disable_cache` (the debug setting) forces the EPUB to
-    /// re-decode instead of reusing its cache.
+    /// re-decode instead of reusing its cache; `image_tones` picks between the
+    /// panel's four tones and B&W-collapsed images (see [`ImageTones`]).
     ///
     /// [`run_background`]: Activity::run_background
     pub fn open(
@@ -177,6 +183,7 @@ impl ReaderActivity {
         model: DeviceModel,
         disable_cache: bool,
         font_size: ReadSize,
+        image_tones: ImageTones,
         storage: &mut dyn Storage,
     ) -> Self {
         let mut title = display_name(&path).to_string();
@@ -344,6 +351,7 @@ impl ReaderActivity {
             page_images: alloc::vec::Vec::new(),
             prefetched_at: None,
             pending_resume,
+            image_tones,
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -424,9 +432,10 @@ impl ReaderActivity {
             if self.page_image(id).is_some() {
                 continue;
             }
-            let Some(image) = crate::book::image::load(dir, id, budget, storage) else {
+            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
                 continue; // not decoded yet, unreadable, or over budget
             };
+            apply_tones(self.image_tones, &mut image);
             budget = budget.saturating_sub(image.byte_len());
             if self.page_images.try_reserve(1).is_ok() {
                 self.page_images.push((id, image));
@@ -503,9 +512,10 @@ impl ReaderActivity {
             if self.page_image(id).is_some() {
                 continue;
             }
-            let Some(image) = crate::book::image::load(dir, id, budget, storage) else {
+            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
                 continue; // not decoded yet, unreadable, or doesn't fit
             };
+            apply_tones(self.image_tones, &mut image);
             budget = budget.saturating_sub(image.byte_len());
             if self.page_images.try_reserve(1).is_ok() {
                 self.page_images.push((id, image));
@@ -889,6 +899,26 @@ impl Activity for ReaderActivity {
         }
 
         Background::default()
+    }
+}
+
+/// Tallest image the "B&W small" tones mode collapses: inline equation strips
+/// and symbols run ~12–30 px at the stored size, so this catches them all
+/// with headroom while every real figure stays comfortably above it.
+const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
+
+/// Apply the image-tones setting to a freshly loaded image: collapse its
+/// grays to pure black/white when the mode says so for this image's size, so
+/// the page presents in one refresh (see [`ImageTones`] and
+/// [`GrayImage::collapse_to_bw`](crate::render::GrayImage::collapse_to_bw)).
+fn apply_tones(tones: ImageTones, image: &mut crate::render::GrayImage) {
+    match tones {
+        ImageTones::Gray => {}
+        ImageTones::BwAll => image.collapse_to_bw(),
+        ImageTones::BwSmall if image.height() <= SMALL_IMAGE_BW_MAX_HEIGHT => {
+            image.collapse_to_bw();
+        }
+        ImageTones::BwSmall => {}
     }
 }
 

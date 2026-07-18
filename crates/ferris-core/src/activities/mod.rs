@@ -91,6 +91,7 @@ impl ActivityState {
                 model,
                 settings.disable_cache,
                 settings.font_size,
+                settings.image_tones,
                 storage,
             ))),
         }
