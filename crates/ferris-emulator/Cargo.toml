@@ -28,3 +28,8 @@ path = "src/bin/profile_pagination.rs"
 [[bench]]
 name = "pagination"
 harness = false
+
+# EPUB decode & deep-restore benchmarks through the real app core.
+[[bench]]
+name = "decode"
+harness = false

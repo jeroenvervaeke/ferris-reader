@@ -233,11 +233,20 @@ impl Pager {
     ) {
         let key = |p: &Position| (p.block, p.within);
         let Ok(idx) = starts.binary_search_by(|s| key(s).cmp(&key(&target))) else {
-            // `target` is not a page start in this map: re-paginate from scratch,
-            // which snaps to the real page containing it and rebuilds a correct
-            // history. (The map is canonical for the fully-decoded book; a saved
-            // position that isn't in it predates that pagination.)
-            self.resume(storage, target);
+            // `target` is not a page start in this map — a place saved against a
+            // page grid the map doesn't describe (e.g. a break forced by the
+            // decode frontier). It is still a real record boundary, so jump
+            // straight to it: `O(1)`, history rebuilds lazily on the first Prev.
+            // (The previous fallback re-laid every page from the start of the
+            // book to rebuild canonical history — an unbounded synchronous
+            // replay that froze the open for minutes on a large book.) Only a
+            // target that lays out empty (shrunk or rewritten cache) falls back
+            // to the full replay, which snaps to real content and cannot be
+            // wrong.
+            self.seek(storage, target);
+            if self.items.is_empty() && target != Position::default() {
+                self.resume(storage, target);
+            }
             return;
         };
         self.back.clear();
@@ -486,7 +495,13 @@ impl Pager {
             push_bounded(&mut self.back, previous);
             true
         } else {
-            self.layout(storage, previous); // not a full page yet: stay put
+            // Not a full page yet: stay put — restoring the *whole* state,
+            // including the forward boundary we tried (which may be a
+            // [`prev_page`](Self::prev_page) pin the re-layout would otherwise
+            // replace with `previous`'s natural, possibly drifted, boundary —
+            // silently skipping the pinned page on the next press).
+            self.layout(storage, previous);
+            self.next = Some(next);
             false
         }
     }
@@ -502,18 +517,31 @@ impl Pager {
         let Some(previous) = self.back.pop_back() else {
             return false;
         };
+        let came_from = self.position;
         self.layout(storage, previous);
+        // Turning forward again must land exactly on the page we just left —
+        // not on the laid-out page's natural boundary, which can drift from it
+        // when the history was rebuilt over a partially-decoded range (the
+        // restore window) whose page grid differs from the canonical one.
+        self.next = Some(came_from);
         true
     }
 
-    /// Rebuild the Prev back-stack: replay page boundaries from the start of the
-    /// book up to the current page, recording each page start, then re-lay the
-    /// current page (the replay overwrote it). `O(pages-to-here)` of SD reads, paid
-    /// once when Prev is first pressed after a [`seek`](Self::seek).
+    /// Rebuild the Prev back-stack: replay page boundaries from as far back as
+    /// the document can walk (the start of the book, or — mid an out-of-order
+    /// decode — the start of the contiguous readable range holding the current
+    /// page) up to the current page, recording each page start, then re-lay the
+    /// current page (the replay overwrote it). `O(pages-to-here)` of SD reads,
+    /// paid once when Prev is first pressed after a [`seek`](Self::seek). A
+    /// partial-range history exhausts at the range's first page; the next Prev
+    /// there rebuilds again, reaching further once more has decoded.
     fn rebuild_back(&mut self, storage: &mut dyn Storage) {
         let current = self.position;
         self.back.clear();
-        let mut start = Position::default();
+        let mut start = Position {
+            block: self.doc.walk_origin(current.block, storage),
+            within: 0,
+        };
         while before(start, current) {
             self.layout(storage, start);
             match self.next {
@@ -839,11 +867,14 @@ mod tests {
     }
 
     #[test]
-    fn resume_from_starts_falls_back_when_target_is_off_the_map() {
-        // Regression: a saved position can fall *between* the map's page starts
-        // (e.g. a page break forced by the decode frontier before the book was
-        // fully decoded). Trusting the map there desynced Prev; the resume must
-        // instead re-paginate and behave exactly like a plain resume.
+    fn resume_from_starts_seeks_when_target_is_off_the_map() {
+        // A saved position can fall *between* the map's page starts (e.g. a
+        // page break forced by the decode frontier before the book was fully
+        // decoded). Trusting the map there desynced Prev; and the original
+        // fallback — re-paginating the whole book — froze the open for minutes
+        // on a large one. The resume now jumps straight to the place (`O(1)`)
+        // and lets Prev rebuild history lazily, retracing onto real earlier
+        // pages rather than off into the void.
         let body: String = (0..40)
             .map(|i| std::format!("Paragraph {i} with enough words to fill several lines.\n\n"))
             .collect();
@@ -869,24 +900,61 @@ mod tests {
             &mut s,
         );
         mapped.resume_from_starts(&mut s, off_map, &starts);
-        let mut plain = Pager::open(
-            Box::new(TextDocument::new("/b.txt".to_string())),
-            200,
-            budget(6),
-            Font::Body,
-            &mut s,
-        );
-        plain.resume(&mut s, off_map);
-
         assert_eq!(
             mapped.position(),
-            plain.position(),
-            "off-map resume snaps to the same page a plain resume would"
+            off_map,
+            "an off-map place is landed on directly, not re-paginated to"
         );
-        assert_eq!(page(&mapped), page(&plain));
-        // And Prev retraces identically to the plain path, not off into the void.
-        assert_eq!(mapped.prev_page(&mut s), plain.prev_page(&mut s));
-        assert_eq!(page(&mapped), page(&plain), "Prev lands on the same page");
+        assert!(mapped.item_count() > 0, "the landed page has content");
+
+        // Prev walks back onto a canonical earlier page — the previous
+        // *distinct* one (the page at `anchor` overlaps the landed page in all
+        // but two bytes, so history holds the page before it) — and Next
+        // returns exactly to the place we left.
+        let landed = page(&mapped);
+        assert!(mapped.prev_page(&mut s), "Prev turns back");
+        assert_eq!(
+            mapped.position(),
+            starts[2],
+            "Prev lands on the previous distinct canonical page"
+        );
+        mapped.next_page(&mut s);
+        assert_eq!(mapped.position(), off_map, "Next returns to the place");
+        assert_eq!(page(&mapped), landed);
+    }
+
+    #[test]
+    fn a_refused_advance_keeps_the_pinned_forward_boundary() {
+        // Prev pins the forward boundary to the page it came from. A Next that
+        // is *refused* (require_complete and the candidate is the ragged
+        // frontier / short last page) must keep that pin when it re-lays the
+        // current page — recomputing the natural boundary instead silently
+        // replaced the pin, and the next successful Next skipped the pinned
+        // page.
+        let body: String = (0..12)
+            .map(|i| std::format!("Paragraph {i} with enough words to wrap lines.\n\n"))
+            .collect();
+        let (mut p, mut s) = pager(body.as_bytes(), 200, 6);
+        // Walk to the last page (its layout has no `next`).
+        while p.next_page(&mut s) {}
+        assert!(p.at_end());
+        let last = p.position();
+
+        // Prev pins `next` to the last page; a require_complete advance onto
+        // the (short) last page is refused — and must keep the pin.
+        assert!(p.prev_page(&mut s));
+        assert!(
+            !p.advance_if_complete(&mut s, true),
+            "short last page refused"
+        );
+        assert_eq!(
+            p.next,
+            Some(last),
+            "the refusal must not clobber the pinned boundary"
+        );
+        // Once completeness is no longer required, Next lands exactly there.
+        assert!(p.advance_if_complete(&mut s, false));
+        assert_eq!(p.position(), last);
     }
 
     #[test]
