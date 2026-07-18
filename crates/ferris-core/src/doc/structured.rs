@@ -1070,9 +1070,11 @@ mod tests {
         assert_eq!(split_section_position(12_345), None);
     }
 
-    /// Seed a marker of the given shape plus one record file per section body.
+    /// Seed a marker of the given shape (current format stamp prepended) plus
+    /// one record file per section body.
     fn seed_sections(storage: &mut MemStorage, marker_body: &str, sections: &[(usize, &[&str])]) {
-        storage.seed("/cache.don", marker_body.as_bytes());
+        let marker = std::format!("{} {}", crate::book::CACHE_FORMAT, marker_body);
+        storage.seed("/cache.don", marker.as_bytes());
         for &(index, paragraphs) in sections {
             let mut bytes = Vec::new();
             for text in paragraphs {
@@ -1109,7 +1111,7 @@ mod tests {
         let mut storage = MemStorage::default();
         seed_sections(
             &mut storage,
-            "6 0 5 2 2",
+            "0 5 2 2",
             &[(2, &["two-a", "two-b"]), (3, &["three"])],
         );
         // Paging from the run's start crosses 2 → 3, then stops at the gap
@@ -1128,7 +1130,7 @@ mod tests {
         // the prefix must stop at undecoded section 1, not leap the gap into 2
         // (which would silently show text from the wrong chapter).
         let mut storage = MemStorage::default();
-        seed_sections(&mut storage, "6 1 4 2 1", &[(0, &["zero"]), (2, &["two"])]);
+        seed_sections(&mut storage, "1 4 2 1", &[(0, &["zero"]), (2, &["two"])]);
         assert_eq!(walk(&mut storage, 0), std::vec!["zero"]);
         assert_eq!(walk(&mut storage, section_position(2, 0)), std::vec!["two"]);
     }
@@ -1138,7 +1140,7 @@ mod tests {
         // The reader holds one SectionedDocument across the whole background
         // build: content decoded after the document was created must appear.
         let mut storage = MemStorage::default();
-        seed_sections(&mut storage, "6 1 2", &[(0, &["zero"])]);
+        seed_sections(&mut storage, "1 2", &[(0, &["zero"])]);
         let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
         let mut buf = std::vec![0u8; 8192];
         let end = doc
@@ -1152,7 +1154,10 @@ mod tests {
         let mut bytes = Vec::new();
         write_paragraph(&mut bytes, "one", &[], &[], false).unwrap();
         storage.seed(&crate::book::section_file("/cache", 1), &bytes);
-        storage.seed("/cache.don", b"6 2 2");
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 2 2", crate::book::CACHE_FORMAT).as_bytes(),
+        );
         let read = doc.block_at(end, &mut storage, &mut buf).unwrap();
         let text: std::string::String = read
             .expect("newly decoded section pages")
@@ -1174,7 +1179,7 @@ mod tests {
         let mut storage = MemStorage::default();
         seed_sections(
             &mut storage,
-            "6 1 5 2 2",
+            "1 5 2 2",
             &[(0, &["zero"]), (2, &["two"]), (3, &["three"])],
         );
         let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
@@ -1188,7 +1193,10 @@ mod tests {
         assert_eq!(doc.walk_origin(section_position(0, 4), &mut storage), 0);
 
         // Once the gap fills (prefix meets the run), the same call reaches 0.
-        storage.seed("/cache.don", b"6 4 5");
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 4 5", crate::book::CACHE_FORMAT).as_bytes(),
+        );
         assert_eq!(doc.walk_origin(section_position(3, 7), &mut storage), 0);
     }
 
@@ -1205,7 +1213,7 @@ mod tests {
         let mut storage = MemStorage::default();
         seed_sections(
             &mut storage,
-            "6 3 3",
+            "3 3",
             &[(0, &paragraphs), (1, &paragraphs), (2, &paragraphs)],
         );
         let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
@@ -1221,7 +1229,7 @@ mod tests {
         let mut storage = MemStorage::default();
         seed_sections(
             &mut storage,
-            "6 2 2",
+            "2 2",
             &[(0, &["alpha"]), (1, &["beta", "gamma"])],
         );
         let len0 = storage
@@ -1254,7 +1262,7 @@ mod tests {
     #[test]
     fn snap_to_record_lands_on_the_nearest_boundary_at_or_before() {
         let mut storage = MemStorage::default();
-        seed_sections(&mut storage, "6 1 1", &[(0, &["first", "second", "third"])]);
+        seed_sections(&mut storage, "1 1", &[(0, &["first", "second", "third"])]);
         // Record boundaries of the section, by decoding it.
         let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
         let mut buf = std::vec![0u8; 8192];

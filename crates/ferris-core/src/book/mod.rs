@@ -345,9 +345,8 @@ struct Run {
     image_jobs: alloc::collections::VecDeque<ImageJob>,
     /// Dims of images already resolved this session, by id. Books re-reference
     /// the same pictures across sections (decorations, repeated figures), and
-    /// on the device every on-disk probe costs a directory scan of the cache
-    /// dir (~200 ms with hundreds of `.fim`s) — this makes each unique image
-    /// pay that at most once per session.
+    /// on the device every on-disk probe still costs a FAT walk to the bucket —
+    /// this makes each unique image pay that at most once per session.
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
     /// Image slots awaiting a dimension probe — inline entries *and* block-level
     /// figures — as `(id-field byte offset in `records`, raw href)`, in document
@@ -358,6 +357,10 @@ struct Run {
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
     pending_probes: alloc::collections::VecDeque<(usize, String)>,
+    /// Bit `n` set = `.fim` bucket directory `n` ([`image::bucket_dir`]) was
+    /// already created this session, so queueing further images for it skips
+    /// the `create_dir` (a directory scan on device).
+    created_buckets: u16,
 }
 
 /// What steers a [`Builder`]'s schedule: the decoded set to resume from, and
@@ -408,6 +411,7 @@ impl Builder {
             image_jobs: alloc::collections::VecDeque::new(),
             resolved_images: alloc::vec::Vec::new(),
             pending_probes: alloc::collections::VecDeque::new(),
+            created_buckets: 0,
         };
         Ok(Self {
             machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
@@ -1072,6 +1076,19 @@ impl Run {
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
         }
+        // The job's decode writes into the id's bucket directory — make sure it
+        // exists (once per bucket per session; `create_dir` is succeed-if-exists,
+        // so a resumed build just re-confirms).
+        let bucket = 1u16 << (id & 0xF);
+        if self.created_buckets & bucket == 0 {
+            if storage
+                .create_dir(&image::bucket_dir(&self.dir, id))
+                .is_err()
+            {
+                return None; // skip the image, keep the book
+            }
+            self.created_buckets |= bucket;
+        }
         self.image_jobs.push_back(ImageJob { name, path, at });
         self.remember_image(id, width, height);
         Some(crate::doc::ImageRef { id, width, height })
@@ -1135,12 +1152,16 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 /// mid-paragraph `<img>` inside its paragraph as an inline image (an equation on
 /// the text baseline) rather than splitting the prose around it, adding the
 /// `inline_count` + inline-image table to the text payload — a v5 cache splits
-/// paragraphs around every inline image and must rebuild to read continuously.)
+/// paragraphs around every inline image and must rebuild to read continuously;
+/// v7 buckets the `.fim` pixel files into 16 subdirectories
+/// ([`image::bucket_dir`]) so a chart-heavy book's hundreds of images never
+/// pile into one FAT directory — a v6 cache's flat `.fim`s sit at paths the
+/// bucketed lookups never touch and must rebuild.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-const CACHE_FORMAT: u8 = 6;
+pub(crate) const CACHE_FORMAT: u8 = 7;
 
 /// Upper bound on the marker's size — it holds
 /// `"<format> <complete> <total> [<extra_start> <extra_len>]"`, five small
@@ -1604,8 +1625,8 @@ mod tests {
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
         let restamped = storage.files.get(&marker).expect("marker");
         assert!(
-            restamped.starts_with(b"6 "),
-            "marker re-stamped at v6: {restamped:?}"
+            restamped.starts_with(std::format!("{CACHE_FORMAT} ").as_bytes()),
+            "marker re-stamped at the current format: {restamped:?}"
         );
     }
 
@@ -2188,15 +2209,18 @@ mod tests {
     }
 
     /// A book shaped like the ones that hurt on hardware: many tiny inline
-    /// images (equations) plus multi-megabyte DEFLATEd charts.
+    /// images (equations) plus multi-megabyte DEFLATEd charts. Image count is
+    /// sized so the scan-cost guard discriminates layouts: flat, 120 `.fim`s
+    /// in one directory put every late image op past ~130 scanned entries;
+    /// bucketed they stay under the budget.
     fn hostile_image_epub() -> std::vec::Vec<u8> {
         let tiny = tiny_png();
         let chart = noise_png(1200, 1600);
         let mut dense = std::string::String::from("<p>intro</p>");
-        for i in 0..30 {
+        for i in 0..120 {
             dense.push_str(&std::format!("<p>eq {i}</p><img src=\"t{i}.png\"/>"));
         }
-        let mut images: std::vec::Vec<(std::string::String, &[u8])> = (0..30)
+        let mut images: std::vec::Vec<(std::string::String, &[u8])> = (0..120)
             .map(|i| (std::format!("t{i}.png"), tiny.as_slice()))
             .collect();
         images.push(("c1.png".to_string(), chart.as_slice()));
@@ -2221,11 +2245,17 @@ mod tests {
     /// class where whole-image decode steps froze the reader for seconds.
     /// Budgets carry headroom over the measured maxima (~2×); a regression
     /// that multiplies per-step I/O trips them long before hardware does.
+    ///
+    /// The `scanned` budget is the scan-*length* model on top of the open
+    /// count: it is what pins the bucketed `.fim` layout (#36). Measured on
+    /// this fixture: 44 entries worst-step bucketed, 130 flat — a change
+    /// that piles the pixel files back into one directory fails it outright.
     #[test]
     fn background_steps_stay_within_the_storage_io_budget() {
         const MAX_OPENS_PER_STEP: u64 = 12;
         const MAX_OPS_PER_STEP: u64 = 40;
         const MAX_BYTES_PER_STEP: u64 = 192 * 1024;
+        const MAX_SCANNED_PER_STEP: u64 = 88;
 
         let mut storage = CountingStorage::default();
         storage.inner.seed("/book.epub", &hostile_image_epub());
@@ -2249,6 +2279,7 @@ mod tests {
             worst.ops = worst.ops.max(used.ops);
             worst.opens = worst.opens.max(used.opens);
             worst.bytes = worst.bytes.max(used.bytes);
+            worst.scanned = worst.scanned.max(used.scanned);
             steps += 1;
             assert!(steps < 100_000, "must terminate");
             if step.finished {
@@ -2270,6 +2301,13 @@ mod tests {
             worst.bytes <= MAX_BYTES_PER_STEP,
             "a step moved {} bytes (budget {MAX_BYTES_PER_STEP})",
             worst.bytes
+        );
+        assert!(
+            worst.scanned <= MAX_SCANNED_PER_STEP,
+            "a step scanned {} directory entries (budget {MAX_SCANNED_PER_STEP}) — \
+             the flat pre-bucketing cache layout blows this: every op on a \
+             `.fim` re-scanned a directory holding all of them",
+            worst.scanned
         );
     }
 
@@ -2496,7 +2534,7 @@ mod tests {
             })
         );
         // The pre-run three-field marker still parses (no format break).
-        storage.seed("/m.don", b"6 2 5");
+        storage.seed("/m.don", std::format!("{CACHE_FORMAT} 2 5").as_bytes());
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
@@ -2511,8 +2549,11 @@ mod tests {
     fn a_nonsense_extra_run_is_dropped_but_the_prefix_is_kept() {
         let mut storage = MemStorage::default();
         // Run overlapping the prefix, and one past the total: both dropped.
-        for bad in [b"6 3 10 2 4".as_slice(), b"6 3 10 8 5".as_slice()] {
-            storage.seed("/m.don", bad);
+        for bad in [
+            std::format!("{CACHE_FORMAT} 3 10 2 4"),
+            std::format!("{CACHE_FORMAT} 3 10 8 5"),
+        ] {
+            storage.seed("/m.don", bad.as_bytes());
             assert_eq!(
                 read_marker("/m.don", &mut storage),
                 Some(CacheState {
@@ -2520,8 +2561,7 @@ mod tests {
                     total: 10,
                     extra: None,
                 }),
-                "for marker {:?}",
-                core::str::from_utf8(bad)
+                "for marker {bad:?}"
             );
         }
     }
@@ -2598,7 +2638,10 @@ mod tests {
         // cursor's file, but decoded nothing (#48); the first reveal decodes
         // the target section (and only it) so the reader lands there.
         let marker = storage.files.get(&prepared.marker).expect("marker");
-        assert_eq!(marker.as_slice(), b"6 0 4 2 0");
+        assert_eq!(
+            marker.as_slice(),
+            std::format!("{CACHE_FORMAT} 0 4 2 0").as_bytes()
+        );
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
         assert_eq!(
             storage
@@ -2611,7 +2654,10 @@ mod tests {
         reveal_first_page(&mut prepared, &mut storage);
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
         let marker = storage.files.get(&prepared.marker).expect("marker");
-        assert_eq!(marker.as_slice(), b"6 0 4 2 1");
+        assert_eq!(
+            marker.as_slice(),
+            std::format!("{CACHE_FORMAT} 0 4 2 1").as_bytes()
+        );
 
         // The build then continues forward (section 3) before backfilling 0–1.
         let builder = prepared.build.as_mut().expect("build in progress");
@@ -2637,7 +2683,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            b"6 4 4",
+            std::format!("{CACHE_FORMAT} 4 4").as_bytes(),
             "the finished backfill absorbs the run"
         );
         let full = decoded(&mut storage, &prepared);
@@ -2708,7 +2754,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            b"6 6 6"
+            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
         );
     }
 
@@ -2740,7 +2786,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            b"6 6 6"
+            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
         );
     }
 
@@ -2813,7 +2859,7 @@ mod tests {
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
-            b"6 6 6"
+            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
         );
     }
 
@@ -2878,7 +2924,7 @@ mod tests {
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
-            b"6 6 6"
+            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
         );
         let full = decoded(&mut storage, &reopened);
         assert!(full.contains("S0."), "{full:.60?}");
@@ -2974,7 +3020,11 @@ mod tests {
         .expect("reopen");
         drain(&mut reopened, &mut storage);
         let marker = storage.files.get(&reopened.marker).expect("marker");
-        assert_eq!(marker.as_slice(), b"6 4 4", "no run was ever recorded");
+        assert_eq!(
+            marker.as_slice(),
+            std::format!("{CACHE_FORMAT} 4 4").as_bytes(),
+            "no run was ever recorded"
+        );
     }
 
     #[test]

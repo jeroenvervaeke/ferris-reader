@@ -94,8 +94,8 @@ pub struct ReaderActivity {
     /// background build is needed this session.
     have_map: bool,
     /// The EPUB's cache directory, where decoded image pixel files live
-    /// (`<dir>/<id>.fim`). `None` for a `.txt` or a notice — nothing to load
-    /// images from.
+    /// (`<dir>/<n>/<id>.fim`, bucketed — see `book::image::bucket_dir`). `None`
+    /// for a `.txt` or a notice — nothing to load images from.
     image_dir: Option<String>,
     /// The EPUB cache's completion marker path — what a pending legacy (flat)
     /// place is re-translated against as the rebuild progresses. `None` for a

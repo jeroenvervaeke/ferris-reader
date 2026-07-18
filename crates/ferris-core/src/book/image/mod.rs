@@ -21,8 +21,9 @@
 //! [`ImageError::Unsupported`], which the cache builder treats as "no image
 //! block", never as a failed book.
 //!
-//! On-disk, a decoded image is a `.fim` file in the book's cache directory
-//! (`<CACHE_DIR>/<key>/<id>.fim`): a 6-byte header (`b"F"`, version, width,
+//! On-disk, a decoded image is a `.fim` file in a bucket of the book's cache
+//! directory (`<CACHE_DIR>/<key>/<n>/<id>.fim`, see [`bucket_dir`]): a 6-byte
+//! header (`b"F"`, version, width,
 //! height, little-endian u16s) followed by the packed rows — exactly the buffer
 //! [`GrayImage::new`] wraps.
 
@@ -193,11 +194,12 @@ impl ImageBuild {
     }
 }
 
-/// The `.fim` path for image `id` in cache directory `dir` — 8 hex chars plus
-/// the extension, 8.3-clean for the SD card's FAT filesystem.
+/// The `.fim` path for image `id` in cache directory `dir` — its
+/// [bucket](bucket_dir), then 8 hex chars plus the extension, 8.3-clean for
+/// the SD card's FAT filesystem.
 #[must_use]
 pub fn fim_path(dir: &str, id: u32) -> String {
-    let mut s = String::from(dir);
+    let mut s = bucket_dir(dir, id);
     s.push('/');
     for shift in (0..8).rev() {
         let nibble = (id >> (shift * 4)) & 0xF;
@@ -205,6 +207,20 @@ pub fn fim_path(dir: &str, id: u32) -> String {
         s.push(char::from_digit(nibble, 16).unwrap_or('0'));
     }
     s.push_str(".fim");
+    s
+}
+
+/// The bucket directory holding image `id`'s `.fim`: the cache directory split
+/// 16 ways by the id's low nibble. On FAT every open scans the whole parent
+/// directory, so a chart-heavy book's hundreds of pixel files must not pile
+/// into one directory — bucketed, no directory grows past a few dozen entries.
+/// The build creates the bucket before queueing the decode.
+#[must_use]
+pub fn bucket_dir(dir: &str, id: u32) -> String {
+    let mut s = String::from(dir);
+    s.push('/');
+    // Masked to 0..16, so `from_digit` always succeeds.
+    s.push(char::from_digit(id & 0xF, 16).unwrap_or('0'));
     s
 }
 
@@ -886,7 +902,7 @@ mod tests {
         let fim = writer_output(6, 3, 100, 0);
         let mut storage = MemStorage::default();
         let path = fim_path("/cache/ab", 0xDEAD_BEEF);
-        assert_eq!(path, "/cache/ab/deadbeef.fim");
+        assert_eq!(path, "/cache/ab/f/deadbeef.fim", "bucketed by low nibble");
         storage.seed(&path, &fim);
         assert_eq!(
             stored_dims(&path, &mut storage),
