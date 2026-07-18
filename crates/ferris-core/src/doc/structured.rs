@@ -209,9 +209,15 @@ pub const SECTION_POS_TAG: u64 = 1 << 63;
 /// Mask of the section-local byte offset within a tagged position.
 const LOCAL_MASK: u64 = u32::MAX as u64;
 
-/// Encode `(section, local byte offset)` as a tagged position `block` value.
+/// Encode `(section, local byte offset)` as a position `block` value. The
+/// start of the book — `(0, 0)` — encodes as the untagged `0`
+/// ([`Position::default`](super::Position)): the two spellings would compare
+/// unequal while naming the same page, so only one canonical form ever exists.
 #[must_use]
 pub fn section_position(section: usize, local: u64) -> u64 {
+    if section == 0 && local == 0 {
+        return 0;
+    }
     SECTION_POS_TAG | ((section as u64) << 32) | (local & LOCAL_MASK)
 }
 
@@ -1049,14 +1055,18 @@ mod tests {
     #[test]
     fn section_positions_round_trip_and_legacy_offsets_split_as_none() {
         // Tagged coordinates survive the round trip exactly.
-        for (section, local) in [(0usize, 0u64), (0, 7), (3, 0), (511, 0xFFFF_0000)] {
+        for (section, local) in [(0usize, 7u64), (3, 0), (511, 0xFFFF_0000)] {
             let block = section_position(section, local);
             assert_ne!(block & SECTION_POS_TAG, 0, "tag bit set");
             assert_eq!(split_section_position(block), Some((section, local)));
         }
-        // Untagged 0 is the canonical book start; any other untagged value is a
-        // legacy flat offset that must not be misread as coordinates.
+        // The book start has exactly one spelling: `(0, 0)` encodes as the
+        // untagged 0 (`Position::default()`), so the two can never coexist and
+        // compare unequal for the same page.
+        assert_eq!(section_position(0, 0), 0);
         assert_eq!(split_section_position(0), Some((0, 0)));
+        // Any other untagged value is a legacy flat offset that must not be
+        // misread as coordinates.
         assert_eq!(split_section_position(12_345), None);
     }
 

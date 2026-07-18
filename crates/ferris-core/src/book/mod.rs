@@ -476,10 +476,22 @@ impl Builder {
         let Some((start, len)) = self.run else {
             return self.complete; // sequential decode, or pure backfill
         };
+        let run_end = start + len;
+        // A run from a previous session with no saved place steering *this* one
+        // (the bookmark was evicted or lost, or it points into the prefix): the
+        // reader is at the book start, so the prefix must decode first — the
+        // run's sections are skipped when the backfill absorbs them. Marching
+        // the run first here left the open synchronously decoding away from
+        // page 1 before it could show.
+        let target_in_run = self.target.is_some_and(|(section, _)| {
+            section >= start && (section < run_end || (len == 0 && section == start))
+        });
+        if !target_in_run {
+            return self.complete;
+        }
         if len == 0 {
             return start; // a fresh run: the target section comes first
         }
-        let run_end = start + len;
         self.ensure_window_budgets(storage);
         let (after, before) = self.window_budgets.unwrap_or((0, 0));
         if after > 0 && run_end < self.total {
@@ -2572,6 +2584,71 @@ mod tests {
                 .as_slice(),
             b"6 6 6"
         );
+    }
+
+    #[test]
+    fn a_leftover_run_with_no_saved_place_backfills_the_start_first() {
+        // Reopening a book whose marker still holds an out-of-order run when
+        // the bookmark is gone (evicted / torn progress write): the reader sits
+        // at page 1, so section 0 must decode first — marching the run's tail
+        // first left the open synchronously decoding the rest of the book
+        // before any page showed.
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &six_chunky_sections_epub());
+        // First session: a targeted open that only covers its window, leaving
+        // the run unabsorbed.
+        let prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            Some((3, 0)),
+            RestoreWindow::default(),
+        )
+        .expect("open");
+        let cache_dir = prepared.cache_dir.clone();
+        drop(prepared); // close mid-build, marker keeps the run
+
+        // Second session: no saved place. The open's eager first-page decode
+        // must produce section 0 — not resume the leftover run.
+        let stale_run_bytes = storage
+            .files
+            .get(&section_file(&cache_dir, 3))
+            .cloned()
+            .expect("session 1 flushed its target section");
+        let mut reopened = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+        )
+        .expect("reopen");
+        assert!(
+            storage.files.contains_key(&section_file(&cache_dir, 0)),
+            "section 0 flushes during the open, so page 1 shows at once"
+        );
+        assert_eq!(
+            storage.files.get(&section_file(&cache_dir, 3)),
+            Some(&stale_run_bytes),
+            "the open must not march the stale run before the start"
+        );
+        assert!(
+            !storage.files.contains_key(&section_file(&cache_dir, 5)),
+            "the book's tail must not decode before the start"
+        );
+        drain(&mut reopened, &mut storage);
+        assert_eq!(
+            storage
+                .files
+                .get(&reopened.marker)
+                .expect("marker")
+                .as_slice(),
+            b"6 6 6"
+        );
+        let full = decoded(&mut storage, &reopened);
+        assert!(full.contains("S0."), "{full:.60?}");
     }
 
     #[test]

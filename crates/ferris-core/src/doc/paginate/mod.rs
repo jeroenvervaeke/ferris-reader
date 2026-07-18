@@ -495,7 +495,13 @@ impl Pager {
             push_bounded(&mut self.back, previous);
             true
         } else {
-            self.layout(storage, previous); // not a full page yet: stay put
+            // Not a full page yet: stay put — restoring the *whole* state,
+            // including the forward boundary we tried (which may be a
+            // [`prev_page`](Self::prev_page) pin the re-layout would otherwise
+            // replace with `previous`'s natural, possibly drifted, boundary —
+            // silently skipping the pinned page on the next press).
+            self.layout(storage, previous);
+            self.next = Some(next);
             false
         }
     }
@@ -915,6 +921,40 @@ mod tests {
         mapped.next_page(&mut s);
         assert_eq!(mapped.position(), off_map, "Next returns to the place");
         assert_eq!(page(&mapped), landed);
+    }
+
+    #[test]
+    fn a_refused_advance_keeps_the_pinned_forward_boundary() {
+        // Prev pins the forward boundary to the page it came from. A Next that
+        // is *refused* (require_complete and the candidate is the ragged
+        // frontier / short last page) must keep that pin when it re-lays the
+        // current page — recomputing the natural boundary instead silently
+        // replaced the pin, and the next successful Next skipped the pinned
+        // page.
+        let body: String = (0..12)
+            .map(|i| std::format!("Paragraph {i} with enough words to wrap lines.\n\n"))
+            .collect();
+        let (mut p, mut s) = pager(body.as_bytes(), 200, 6);
+        // Walk to the last page (its layout has no `next`).
+        while p.next_page(&mut s) {}
+        assert!(p.at_end());
+        let last = p.position();
+
+        // Prev pins `next` to the last page; a require_complete advance onto
+        // the (short) last page is refused — and must keep the pin.
+        assert!(p.prev_page(&mut s));
+        assert!(
+            !p.advance_if_complete(&mut s, true),
+            "short last page refused"
+        );
+        assert_eq!(
+            p.next,
+            Some(last),
+            "the refusal must not clobber the pinned boundary"
+        );
+        // Once completeness is no longer required, Next lands exactly there.
+        assert!(p.advance_if_complete(&mut s, false));
+        assert_eq!(p.position(), last);
     }
 
     #[test]
