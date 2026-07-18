@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
+use super::coro::{Io, Polled, StepMachine};
 use super::CACHE_FORMAT;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::SectionedDocument;
@@ -193,18 +194,21 @@ pub fn save(
 /// (fully decoded) block cache from start to end, recording each page start, a
 /// bounded slice per [`step`](MapBuilder::step). Independent of the reader's own
 /// pager, so it never disturbs the visible page.
+///
+/// The build itself is the [`run_map`] `async fn`, driven one slice per `step`
+/// by a [`StepMachine`] — the same shape as the block-cache decode (see
+/// [`super::Builder`]).
 pub struct MapBuilder {
-    pager: Pager,
+    machine: StepMachine<(), MapOutcome>,
+    /// The finished build, once `step` has returned `true`.
+    outcome: Option<MapOutcome>,
+}
+
+/// What a finished [`run_map`] hands back: the collected page starts, and
+/// whether they cover the whole book (only then is the map worth persisting).
+struct MapOutcome {
     starts: Vec<Position>,
-    done: bool,
-    /// Set if the book has more pages than [`MAX_MAP_PAGES`]: the map is abandoned
-    /// (a partial one would mis-resume past the cap), leaving the plain resume.
-    overflowed: bool,
-    /// Set if a read failed mid-build (the card was pulled): the collected starts
-    /// cover only a prefix of the book, so the map must be abandoned rather than
-    /// persisted as if complete — otherwise it loads fine next session and is
-    /// never rebuilt.
-    failed: bool,
+    complete: bool,
 }
 
 impl MapBuilder {
@@ -231,55 +235,85 @@ impl MapBuilder {
         let mut starts = Vec::new();
         starts.try_reserve(PAGES_PER_STEP).ok()?;
         starts.push(pager.position()); // the first page
-        Some(MapBuilder {
-            pager,
-            starts,
-            done: false,
-            overflowed: false,
-            failed: false,
-        })
+        Some(Self::from_pager(pager, starts))
+    }
+
+    /// Wrap an already-open pager (and the page starts collected so far) in a
+    /// build machine — the tail of [`new`](MapBuilder::new), separate so tests
+    /// can drive a custom pager.
+    fn from_pager(pager: Pager, starts: Vec<Position>) -> MapBuilder {
+        MapBuilder {
+            machine: StepMachine::new(move |io| run_map(io, pager, starts)),
+            outcome: None,
+        }
     }
 
     /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
     /// finished (reached the end of the book, overflowed the page cap, or hit a
     /// read error).
     pub fn step(&mut self, storage: &mut dyn Storage) -> bool {
-        for _ in 0..PAGES_PER_STEP {
-            if !self.pager.next_page(storage) {
-                // End of the book — unless a read error ended the layout early,
-                // in which case the map is only a truncated prefix.
-                self.failed = self.pager.errored();
-                self.done = true;
-                break;
+        match self.machine.step(storage) {
+            Polled::Yielded(()) => false,
+            Polled::Done(outcome) => {
+                self.outcome = Some(outcome);
+                true
             }
-            if self.pager.errored() {
-                // The page turned but its layout hit a read error mid-block: the
-                // start just reached is unreliable, so abandon the build.
-                self.failed = true;
-                self.done = true;
-                break;
-            }
-            if self.starts.try_reserve(1).is_err() || self.starts.len() >= MAX_MAP_PAGES {
-                self.overflowed = true;
-                self.done = true;
-                break;
-            }
-            self.starts.push(self.pager.position());
+            Polled::Idle => true,
         }
-        self.done
     }
 
     /// Whether the build finished with a full, correct map (reached the end within
     /// the cap, with no read error) — only then is it worth persisting.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.done && !self.overflowed && !self.failed
+        self.outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.complete)
     }
 
-    /// The page starts collected so far.
+    /// The collected page starts. Empty until [`step`](MapBuilder::step) has
+    /// returned `true` (the callers only read them then).
     #[must_use]
     pub fn starts(&self) -> &[Position] {
-        &self.starts
+        self.outcome
+            .as_ref()
+            .map_or(&[], |outcome| outcome.starts.as_slice())
+    }
+}
+
+/// The page-map build: record each page start until the end of the book, one
+/// [`PAGES_PER_STEP`] slice per [`MapBuilder::step`]. An abandoned build
+/// (overflow past [`MAX_MAP_PAGES`], a read error mid-book) still returns its
+/// starts, flagged incomplete — a partial map would mis-resume, so only a
+/// complete one is ever persisted.
+async fn run_map(io: Io<()>, mut pager: Pager, mut starts: Vec<Position>) -> MapOutcome {
+    loop {
+        for _ in 0..PAGES_PER_STEP {
+            if !io.with(|storage| pager.next_page(storage)) {
+                // End of the book — unless a read error ended the layout early,
+                // in which case the map is only a truncated prefix.
+                let complete = !pager.errored();
+                return MapOutcome { starts, complete };
+            }
+            if pager.errored() {
+                // The page turned but its layout hit a read error mid-block: the
+                // start just reached is unreliable, so abandon the build.
+                return MapOutcome {
+                    starts,
+                    complete: false,
+                };
+            }
+            if starts.try_reserve(1).is_err() || starts.len() >= MAX_MAP_PAGES {
+                // Overflowed the page cap: a partial map would mis-resume past
+                // it, so the map is abandoned, leaving the plain resume.
+                return MapOutcome {
+                    starts,
+                    complete: false,
+                };
+            }
+            starts.push(pager.position());
+        }
+        io.pause(()).await;
     }
 }
 
@@ -519,13 +553,7 @@ mod tests {
         // The builder, driven over the same file, must record exactly those.
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
         let pager = Pager::open(doc, width, height, Font::Body, &mut storage);
-        let mut builder = MapBuilder {
-            pager,
-            starts: std::vec![Position::default()],
-            done: false,
-            overflowed: false,
-            failed: false,
-        };
+        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
         while !builder.step(&mut storage) {}
         assert!(builder.is_complete(), "a small book maps fully");
         assert_eq!(builder.starts(), expected.as_slice());
@@ -607,13 +635,7 @@ mod tests {
             Font::Body,
             &mut storage,
         );
-        let mut builder = MapBuilder {
-            pager,
-            starts: std::vec![Position::default()],
-            done: false,
-            overflowed: false,
-            failed: false,
-        };
+        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
         let mut guard = 0;
         while !builder.step(&mut storage) {
             guard += 1;

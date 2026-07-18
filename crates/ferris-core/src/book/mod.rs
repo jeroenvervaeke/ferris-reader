@@ -19,6 +19,7 @@
 //! All parsing (ZIP, XHTML, the OPF spine) lives here and in [`epub`]; rendering
 //! stays entirely in the reader, which is unaware EPUB exists.
 
+mod coro;
 mod epub;
 pub mod image;
 pub mod pagemap;
@@ -193,15 +194,15 @@ pub struct Step {
     pub finished: bool,
 }
 
-/// One queued image decode: the resolved archive entry, its `.fim` path, the
-/// section-local byte offset of the record referencing it (what the target-page
-/// priority rotation sorts by), and — only while it is the front job — the live
-/// decoder state.
+/// One queued image decode: the resolved archive entry, its `.fim` path, and
+/// the section-local byte offset of the record referencing it (what the
+/// target-page priority rotation sorts by). Just names — the front job's live
+/// decoder state is a local of [`run_build`], built when the job reaches the
+/// front.
 struct ImageJob {
     name: String,
     path: String,
     at: u64,
-    build: Option<image::ImageBuild>,
 }
 
 /// How much of the book around a restored place decodes ahead of the far
@@ -248,10 +249,45 @@ const APPROX_PAGE_BYTES: usize = 1024;
 /// earlier ones. The out-of-order part stays one contiguous run `(start, len)`
 /// in the marker (the backward step grows it downward), so an interrupted
 /// build resumes without re-decoding any of it.
+///
+/// **Shape.** The decode itself is the [`run_build`] `async fn` — the compiler
+/// generates the continuation state that a hand-rolled `step()` dispatcher
+/// used to carry — driven one bounded slice per [`step`](Builder::step) by a
+/// [`coro::StepMachine`]. This facade holds only what the reader observes
+/// between slices: the last slice's schedule snapshot (yielded by the future
+/// alongside each [`Step`]), plus what the eager open needs before the first
+/// poll.
 pub struct Builder {
-    epub: epub::Epub,
-    dir: String,
+    machine: coro::StepMachine<BuildYield, Result<BuildYield, EpubError>>,
     marker: String,
+    total: usize,
+    /// Fully-cached contiguous prefix (sections `0..complete`), as of the last
+    /// slice (state only changes inside a slice, so this is exact between
+    /// steps — the same moments the old live fields were read).
+    complete: usize,
+    /// The out-of-order run of cached sections `(start, len)` beyond the
+    /// prefix, as of the last slice.
+    run: Option<(usize, usize)>,
+    /// Whether the cursor section had nothing cached at construction — the
+    /// eager-open signal, fixed before the first poll.
+    fresh_start: bool,
+}
+
+/// What each bounded slice of [`run_build`] yields: the slice outcome the
+/// caller of [`Builder::step`] sees, plus the schedule snapshot the facade
+/// serves [`progress`](Builder::progress) / [`is_decoded`](Builder::is_decoded)
+/// from between slices.
+struct BuildYield {
+    step: Step,
+    complete: usize,
+    run: Option<(usize, usize)>,
+}
+
+/// The build schedule: which sections are durable and which one decodes next.
+/// Plain synchronous bookkeeping (it is what the marker persists and resumes),
+/// separate from the decode continuation the compiler generates in
+/// [`run_build`].
+struct Schedule {
     total: usize,
     /// Fully-cached contiguous prefix (sections `0..complete`).
     complete: usize,
@@ -271,6 +307,17 @@ pub struct Builder {
     /// target section is durable (`None` until then, and for untargeted
     /// builds). `<= 0` means that side of the window is covered.
     window_budgets: Option<(i64, i64)>,
+}
+
+/// The decode's working state, owned by the [`run_build`] future: the schedule
+/// plus everything about the in-flight section. The interleaving that used to
+/// be hand-carried continuation fields (which phase the section is in, which
+/// image job is live) is now [`run_build`]'s control flow.
+struct Run {
+    epub: epub::Epub,
+    dir: String,
+    marker: String,
+    sched: Schedule,
     section: Option<epub::SectionText>,
     /// Whether the current section's file has been created (truncating any
     /// leftover partial) — the first write truncates, the rest append.
@@ -302,8 +349,8 @@ pub struct Builder {
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
     /// Inline-image slots awaiting a dimension probe: `(id-field byte offset in
     /// `records`, raw href)`, in document order. Each is a placeholder already
-    /// written into a paragraph record; [`resolve_inline`](Builder::resolve_inline)
-    /// probes one per step (so a probe burst can't stall the loop) and patches
+    /// written into a paragraph record; [`resolve_inline`](Run::resolve_inline)
+    /// probes one per slice (so a probe burst can't stall the loop) and patches
     /// its dimensions in place. A record with any unresolved slot is held back
     /// from flushing, so a zeroed tombstone never reaches disk.
     pending_inline: alloc::collections::VecDeque<(usize, String)>,
@@ -327,45 +374,18 @@ impl Builder {
         image_width: u32,
         storage: &mut dyn Storage,
     ) -> Result<Self, EpubError> {
-        let BuildPlan {
-            resume,
-            target,
-            window,
-        } = plan;
         let mut records = alloc::vec::Vec::new();
         records
             .try_reserve(RECORD_CAPACITY)
             .map_err(|_| EpubError::OutOfMemory)?;
-        let complete = resume.complete.min(total);
-        // Resume any recorded out-of-order run (clamped defensively — a marker
-        // from a shrunk book must not seed a cursor past the end).
-        let mut run = resume
-            .extra
-            .filter(|&(start, len)| start > complete && start + len <= total);
-        // A saved place in a section the cache doesn't hold yet (and that the
-        // schedule isn't already about to decode) starts a fresh run there,
-        // replacing any stale one — its sections stay on disk and simply
-        // re-decode when the backfill passes them.
-        let target = target.filter(|&(section, _)| section < total);
-        if let Some((section, _)) = target {
-            let already = section < complete
-                || run.is_some_and(|(start, len)| section >= start && section < start + len);
-            let resumes_here = run.is_none() && section == complete;
-            if !already && !resumes_here {
-                run = Some((section, 0));
-            }
-        }
-        let mut builder = Self {
+        let sched = Schedule::new(total, plan, &dir, storage);
+        let (complete, run) = (sched.complete, sched.run);
+        let fresh_start = sched.cursor_is_fresh_start();
+        let run_state = Run {
             epub,
             dir,
-            marker,
-            total,
-            complete,
-            run,
-            cursor: 0,
-            target,
-            window,
-            window_budgets: None,
+            marker: marker.clone(),
+            sched,
             section: None,
             section_written: false,
             section_flushed: 0,
@@ -377,10 +397,37 @@ impl Builder {
             resolved_images: alloc::vec::Vec::new(),
             pending_inline: alloc::collections::VecDeque::new(),
         };
-        // Derive where the (possibly resumed) schedule stands — including a
-        // window left half-covered by an interrupted build.
-        builder.cursor = builder.schedule_next(storage);
-        Ok(builder)
+        Ok(Self {
+            machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
+            marker,
+            total,
+            complete,
+            run,
+            fresh_start,
+        })
+    }
+
+    /// Advance the decode by one bounded slice (one inflate block). Completing a
+    /// section writes its cache file and bumps the marker *after* the bytes are
+    /// durable, so the marker never over-counts.
+    pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
+        let yielded = match self.machine.step(storage) {
+            coro::Polled::Yielded(y) | coro::Polled::Done(Ok(y)) => y,
+            // The decode died mid-book. The caller drops the builder on the
+            // first error (see the reader's background loop); the machine
+            // stays idle if stepped again.
+            coro::Polled::Done(Err(e)) => return Err(e),
+            // Stepped after completion: nothing left, same answer as before.
+            coro::Polled::Idle => {
+                return Ok(Step {
+                    revealed: false,
+                    finished: true,
+                })
+            }
+        };
+        self.complete = yielded.complete;
+        self.run = yielded.run;
+        Ok(yielded.step)
     }
 
     /// Whether all spine sections are decoded.
@@ -408,9 +455,95 @@ impl Builder {
                 .is_some_and(|(start, len)| section >= start && section < start + len)
     }
 
+    /// Whether the cursor section had nothing cached yet at open — a fresh
+    /// build at section 0, or a fresh out-of-order run at the target: the open
+    /// should eagerly decode its first flush so the reader has a page to show.
+    fn cursor_is_fresh_start(&self) -> bool {
+        self.fresh_start
+    }
+
+    /// Persist the schedule (prefix count plus any out-of-order run) to the
+    /// marker. Called once at the start of a fresh run — before the first
+    /// slice, so the reader's document can address the run's frontier
+    /// immediately. (Section completions inside [`run_build`] commit their own
+    /// marker updates.)
+    fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        write_marker(&self.marker, self.complete, self.total, self.run, storage)
+    }
+
+    /// Drive [`step`](Builder::step) until the first content is readable — the
+    /// first flush of the first section (several pages' worth), or the whole book
+    /// if it is tiny. Used on open so the reader shows a page at once regardless
+    /// of how the book is split into sections.
+    fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
+        loop {
+            let step = self.step(storage)?;
+            if step.revealed || step.finished {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Schedule {
+    /// Derive the starting schedule from the persisted decode state and the
+    /// saved place steering this build. `dir` is the cache directory the
+    /// window-budget probes read.
+    fn new(total: usize, plan: BuildPlan, dir: &str, storage: &mut dyn Storage) -> Self {
+        let BuildPlan {
+            resume,
+            target,
+            window,
+        } = plan;
+        let complete = resume.complete.min(total);
+        // Resume any recorded out-of-order run (clamped defensively — a marker
+        // from a shrunk book must not seed a cursor past the end).
+        let mut run = resume
+            .extra
+            .filter(|&(start, len)| start > complete && start + len <= total);
+        // A saved place in a section the cache doesn't hold yet (and that the
+        // schedule isn't already about to decode) starts a fresh run there,
+        // replacing any stale one — its sections stay on disk and simply
+        // re-decode when the backfill passes them.
+        let target = target.filter(|&(section, _)| section < total);
+        if let Some((section, _)) = target {
+            let already = section < complete
+                || run.is_some_and(|(start, len)| section >= start && section < start + len);
+            let resumes_here = run.is_none() && section == complete;
+            if !already && !resumes_here {
+                run = Some((section, 0));
+            }
+        }
+        let mut sched = Self {
+            total,
+            complete,
+            run,
+            cursor: 0,
+            target,
+            window,
+            window_budgets: None,
+        };
+        // Derive where the (possibly resumed) schedule stands — including a
+        // window left half-covered by an interrupted build.
+        sched.cursor = sched.schedule_next(dir, storage);
+        sched
+    }
+
+    /// Whether all spine sections are decoded.
+    fn is_finished(&self) -> bool {
+        self.complete >= self.total
+    }
+
+    /// Whether the cache already holds section `section` in full.
+    fn is_decoded(&self, section: usize) -> bool {
+        section < self.complete
+            || self
+                .run
+                .is_some_and(|(start, len)| section >= start && section < start + len)
+    }
+
     /// Whether the cursor section has nothing cached yet — a fresh build at
-    /// section 0, or a fresh out-of-order run at the target: the open should
-    /// eagerly decode its first flush so the reader has a page to show.
+    /// section 0, or a fresh out-of-order run at the target.
     fn cursor_is_fresh_start(&self) -> bool {
         !self.is_decoded(self.cursor)
             && (self.cursor == 0
@@ -419,23 +552,16 @@ impl Builder {
                     .is_some_and(|(start, len)| len == 0 && start == self.cursor))
     }
 
-    /// Persist the schedule (prefix count plus any out-of-order run) to the
-    /// marker. Called after a section's bytes are durable — and once at the
-    /// start of a fresh run, so the reader's document can address the run's
-    /// frontier immediately.
-    fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        write_marker(&self.marker, self.complete, self.total, self.run, storage)
-    }
-
     /// Advance the schedule past the just-completed cursor section: record it
     /// in the run (appended at its end, or prepended below its start — the
     /// restore window's backward step) or in the prefix, charge it against the
     /// window budgets, absorb the run when the prefix meets it, and pick the
-    /// next section to decode.
-    fn advance_cursor(&mut self, storage: &mut dyn Storage) {
-        // How many record bytes the finished section holds — what it consumed
-        // of a window budget. Tracked while flushing, so no storage probe.
-        let flushed = self.section_flushed as i64;
+    /// next section to decode. `flushed` is how many record bytes the finished
+    /// section holds — what it consumed of a window budget (tracked while
+    /// flushing, so no storage probe); `dir` is the cache directory the budget
+    /// probes read.
+    fn advance_cursor(&mut self, flushed: u64, dir: &str, storage: &mut dyn Storage) {
+        let flushed = flushed as i64;
         match &mut self.run {
             Some((start, len)) if self.cursor == *start + *len => {
                 *len += 1;
@@ -464,7 +590,7 @@ impl Builder {
                 self.run = None;
             }
         }
-        self.cursor = self.schedule_next(storage);
+        self.cursor = self.schedule_next(dir, storage);
     }
 
     /// The next section the schedule decodes, given the current decoded set:
@@ -472,7 +598,7 @@ impl Builder {
     /// backward window, the forward march to the end, and finally the prefix
     /// backfill. Pure over the builder's state, so a resumed build derives the
     /// exact same order.
-    fn schedule_next(&mut self, storage: &mut dyn Storage) -> usize {
+    fn schedule_next(&mut self, dir: &str, storage: &mut dyn Storage) -> usize {
         let Some((start, len)) = self.run else {
             return self.complete; // sequential decode, or pure backfill
         };
@@ -492,7 +618,7 @@ impl Builder {
         if len == 0 {
             return start; // a fresh run: the target section comes first
         }
-        self.ensure_window_budgets(storage);
+        self.ensure_window_budgets(dir, storage);
         let (after, before) = self.window_budgets.unwrap_or((0, 0));
         if after > 0 && run_end < self.total {
             return run_end;
@@ -512,7 +638,7 @@ impl Builder {
     /// durable: `pages × APPROX_PAGE_BYTES`, less what the run already covers
     /// on each side of the saved place — so a resumed build never re-widens a
     /// window it had already covered. A handful of `len` probes, run once.
-    fn ensure_window_budgets(&mut self, storage: &mut dyn Storage) {
+    fn ensure_window_budgets(&mut self, dir: &str, storage: &mut dyn Storage) {
         if self.window_budgets.is_some() {
             return;
         }
@@ -523,7 +649,7 @@ impl Builder {
             return; // the run doesn't cover the place (e.g. a stale marker run)
         }
         let section_len = |storage: &mut dyn Storage, s: usize| {
-            storage.len(&section_file(&self.dir, s)).unwrap_or(0) as i64
+            storage.len(&section_file(dir, s)).unwrap_or(0) as i64
         };
         let page = APPROX_PAGE_BYTES as i64;
         let mut after = self.window.pages_after as i64 * page
@@ -537,119 +663,192 @@ impl Builder {
         }
         self.window_budgets = Some((after, before));
     }
+}
 
-    /// Advance the decode by one bounded slice (one inflate block). Completing a
-    /// section writes its cache file and bumps the marker *after* the bytes are
-    /// durable, so the marker never over-counts.
-    pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
-        if self.is_finished() {
-            return Ok(Step {
-                revealed: false,
-                finished: true,
-            });
-        }
-        // An inline image's dimensions take priority: probe one per step (a probe
-        // is a ~150 ms storage cost) and patch its slot, so an equation-dense
-        // paragraph can't burst dozens of probes into one loop iteration. A held
-        // record's zeroed slots keep it from flushing, so a tombstone (below)
-        // never reaches disk before its dims are known.
-        if !self.pending_inline.is_empty() {
-            self.resolve_inline(storage);
-            return Ok(Step {
-                revealed: false,
-                finished: false,
-            });
-        }
-        // An image pixel decode in flight takes next priority: advance it one
-        // bounded slice and yield, so a multi-megabyte figure costs many short
-        // steps instead of one input-starving monster step. A failure abandons
-        // that image (its partial `.fim` fails the reuse probe, so a later
-        // rebuild retries) — an image never fails a book. In the **target
-        // section** the pixel decodes are instead held until its text has fully
-        // pumped (the queue carries only names, not decoder state), then run
-        // saved-page-first — so the words of the page being restored to never
-        // wait behind a chapter's earlier figures.
-        if !self.image_jobs.is_empty() && !self.defer_images() {
-            self.step_front_image(storage);
-            return Ok(Step {
-                revealed: false,
-                finished: false,
-            });
-        }
-        // Reaching here, `pending_inline` is empty: `records` holds only
-        // resolved slots. Flush the resolved backlog *before* pumping more, so
-        // it stays bounded even when every pump chunk queues fresh inline slots
-        // (the flush after `embed_images` below is otherwise skipped whenever
-        // this step's chunk queues any). Uses `self.next`/`section_written` of
-        // the in-flight section; a no-op at a fresh section (records empty).
-        let mut revealed = false;
-        if self.records.len() >= FLUSH_BYTES {
-            revealed |= self.flush_records(storage)?;
-        }
-        let section = if let Some(section) = self.section.as_mut() {
-            section
-        } else {
-            let fresh = self.epub.section_text(self.cursor, storage)?;
-            self.section_written = false;
-            self.section_flushed = 0;
-            self.text_done = false;
-            self.jobs_rotated = false;
-            self.section.insert(fresh)
+/// The decode pipeline, as one `async fn` the compiler turns into a resumable
+/// state machine. Each `io.pause(...)` is a bounded-slice boundary — exactly
+/// where the hand-rolled `step()` dispatcher used to return — so the caller of
+/// [`Builder::step`] sees the same slices, the same I/O per slice, and the
+/// same marker/resume semantics as before.
+///
+/// Per slice, in priority order (matching the old dispatcher):
+/// - an inline image's dimension probe (one per slice — a probe is a ~150 ms
+///   storage cost, so an equation-dense paragraph must not burst dozens into
+///   one slice);
+/// - one bounded slice of the front image pixel decode (a failure abandons
+///   that image — its partial `.fim` fails the reuse probe, so a later rebuild
+///   retries; an image never fails a book);
+/// - otherwise a text slice: flush the resolved backlog, pump one chunk,
+///   splice/queue its images, flush if no inline dims are pending (a zeroed
+///   tombstone slot must never reach disk).
+///
+/// Completing a section writes its cache file and bumps the marker *after*
+/// the bytes are durable, so the marker never over-counts.
+async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield, EpubError> {
+    loop {
+        // Decode the cursor section until it is durable in full, one bounded
+        // slice at a time.
+        let revealed = loop {
+            // Inline dimension probes take priority: one per slice. A held
+            // record's zeroed slots keep it from flushing, so a tombstone
+            // never reaches disk before its dims are known.
+            while !run.pending_inline.is_empty() {
+                io.with(|storage| run.resolve_inline(storage));
+                io.pause(run.quiet()).await;
+            }
+            // An image pixel decode in flight takes next priority: one bounded
+            // slice each, so a multi-megabyte figure costs many short slices
+            // instead of one input-starving monster. In the **target section**
+            // the pixel decodes are instead held until its text has fully
+            // pumped (the queue carries only names, not decoder state), then
+            // run saved-page-first — so the words of the page being restored
+            // to never wait behind a chapter's earlier figures.
+            while !run.image_jobs.is_empty() && !run.defer_images() {
+                // The front job's decoder state lives here, across pauses,
+                // while it decodes; a failed init abandons the job (costing
+                // the slice, like any other slice).
+                let Some(mut build) = io.with(|storage| run.init_front_image(storage)) else {
+                    run.image_jobs.pop_front();
+                    io.pause(run.quiet()).await;
+                    continue;
+                };
+                loop {
+                    let more = matches!(io.with(|storage| build.step(storage)), Ok(true));
+                    if !more {
+                        run.image_jobs.pop_front();
+                    }
+                    io.pause(run.quiet()).await;
+                    if !more {
+                        break;
+                    }
+                }
+            }
+            // A text slice. `pending_inline` is empty here, so `records` holds
+            // only resolved slots: flush the backlog *before* pumping more, so
+            // it stays bounded even when every pump chunk queues fresh inline
+            // slots (the post-pump flush below is skipped whenever this
+            // slice's chunk queues any). A no-op at a fresh section.
+            let mut revealed = false;
+            if run.records.len() >= FLUSH_BYTES {
+                revealed |= io.with(|storage| run.flush_records(storage))?;
+            }
+            if run.section.is_none() {
+                io.with(|storage| run.open_section(storage))?;
+            }
+            let more = io.with(|storage| run.pump(storage))?;
+            // Splice a record for (and enqueue the pixel decode of) any
+            // figures, and queue any inline-image slots for dimension probing
+            // — before any flush, while the recorded offsets still address
+            // this buffer.
+            io.with(|storage| run.embed_images(storage));
+            if run.pending_inline.is_empty() && run.records.len() >= FLUSH_BYTES {
+                revealed |= io.with(|storage| run.flush_records(storage))?;
+            }
+            if more {
+                io.pause(run.slice(revealed, false)).await;
+                continue;
+            }
+            // Section text done: flush its tail (once inline dims are
+            // resolved) and guarantee its file exists. `revealed` tracks
+            // whether *content* was written, so an empty section (an
+            // image-only cover, say) doesn't count as the first page — the
+            // eager open keeps going until there is something to read.
+            run.text_done = true;
+            if run.pending_inline.is_empty() {
+                revealed |= io.with(|storage| run.flush_records(storage))?;
+                if !run.section_written {
+                    let path = section_file(&run.dir, run.sched.cursor);
+                    io.with(|storage| storage.write_file(&path, b""))?;
+                    run.section_written = true;
+                }
+            }
+            if !run.image_jobs.is_empty() || !run.pending_inline.is_empty() {
+                // The section's image pixels are still decoding, or its inline
+                // dims are still resolving: keep the section open (pumping a
+                // finished section is a cheap no-op) and hold the marker, so
+                // an interrupted build re-decodes this section — and its
+                // images — instead of trusting half-written `.fim`s or
+                // unresolved records.
+                if run.pending_inline.is_empty() {
+                    run.rotate_jobs_to_target();
+                }
+                io.pause(run.slice(revealed, false)).await;
+                continue;
+            }
+            break revealed;
         };
-        let more = section.pump(storage, &mut self.records)?;
-        // Splice a record for (and enqueue the pixel decode of) any figures, and
-        // queue any inline-image slots for dimension probing — before any flush,
-        // while the recorded offsets still address this buffer.
-        self.embed_images(storage);
-        // Flush only when no inline dims are pending — a zeroed tombstone slot
-        // must never reach disk. When this chunk queued inline slots the flush
-        // waits: they drain over the next steps, then the pre-pump flush above
-        // carries the resolved records to the frontier.
-        if self.pending_inline.is_empty() && self.records.len() >= FLUSH_BYTES {
-            revealed |= self.flush_records(storage)?;
-        }
-        if more {
-            return Ok(Step {
-                revealed,
-                finished: false,
-            });
-        }
-        // Section text done: flush its tail (once inline dims are resolved) and
-        // guarantee its file exists. `revealed` tracks whether *content* was
-        // written, so an empty section (an image-only cover, say) doesn't count
-        // as the first page — the eager open keeps going until there is
-        // something to read.
-        self.text_done = true;
-        if self.pending_inline.is_empty() {
-            revealed |= self.flush_records(storage)?;
-            if !self.section_written {
-                storage.write_file(&section_file(&self.dir, self.cursor), b"")?;
-                self.section_written = true;
-            }
-        }
-        if !self.image_jobs.is_empty() || !self.pending_inline.is_empty() {
-            // The section's image pixels are still decoding, or its inline dims
-            // are still resolving: keep the section open (pumping a finished
-            // section is a cheap no-op) and hold the marker, so an interrupted
-            // build re-decodes this section — and its images — instead of
-            // trusting half-written `.fim`s or unresolved records.
-            if self.pending_inline.is_empty() {
-                self.rotate_jobs_to_target();
-            }
-            return Ok(Step {
-                revealed,
-                finished: false,
-            });
-        }
         // Now the section is durable in full — commit the marker (bytes
         // before count).
-        self.section = None;
-        self.advance_cursor(storage);
-        self.commit_marker(storage)?;
-        Ok(Step {
-            revealed,
-            finished: self.is_finished(),
-        })
+        run.section = None;
+        let flushed = run.section_flushed;
+        io.with(|storage| run.sched.advance_cursor(flushed, &run.dir, storage));
+        io.with(|storage| run.commit_marker(storage))?;
+        let finished = run.sched.is_finished();
+        let yielded = run.slice(revealed, finished);
+        if finished {
+            return Ok(yielded);
+        }
+        io.pause(yielded).await;
+    }
+}
+
+impl Run {
+    /// The yield for a slice that made no visible progress (an inline probe or
+    /// an image slice).
+    fn quiet(&self) -> BuildYield {
+        self.slice(false, false)
+    }
+
+    /// The yield for a slice: the caller-visible [`Step`] plus the schedule
+    /// snapshot the [`Builder`] facade serves its progress queries from.
+    fn slice(&self, revealed: bool, finished: bool) -> BuildYield {
+        BuildYield {
+            step: Step { revealed, finished },
+            complete: self.sched.complete,
+            run: self.sched.run,
+        }
+    }
+
+    /// Persist the schedule (prefix count plus any out-of-order run) to the
+    /// marker. Called after a section's bytes are durable, so the marker never
+    /// over-counts.
+    fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        write_marker(
+            &self.marker,
+            self.sched.complete,
+            self.sched.total,
+            self.sched.run,
+            storage,
+        )
+    }
+
+    /// Open the cursor section for decoding, resetting the per-section state.
+    fn open_section(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
+        let fresh = self.epub.section_text(self.sched.cursor, storage)?;
+        self.section_written = false;
+        self.section_flushed = 0;
+        self.text_done = false;
+        self.jobs_rotated = false;
+        self.section = Some(fresh);
+        Ok(())
+    }
+
+    /// Pump one bounded chunk of the open section's text into `records` — a
+    /// cheap no-op once the section has finished (`Ok(false)`).
+    fn pump(&mut self, storage: &mut dyn Storage) -> Result<bool, EpubError> {
+        let Some(section) = self.section.as_mut() else {
+            return Ok(false);
+        };
+        section.pump(storage, &mut self.records)
+    }
+
+    /// Build the front image job's decoder state (resolving its archive entry
+    /// and parsing its headers). `None` abandons the job — the record already
+    /// flows without pixels, and the reader shows a placeholder.
+    fn init_front_image(&mut self, storage: &mut dyn Storage) -> Option<image::ImageBuild> {
+        let job = self.image_jobs.front()?;
+        let source = self.epub.image_source(&job.name, storage)?;
+        image::ImageBuild::new(source, storage, self.image_width, &job.path).ok()
     }
 
     /// Whether image pixel decodes should wait: only while the **target
@@ -658,8 +857,9 @@ impl Builder {
     fn defer_images(&self) -> bool {
         !self.text_done
             && self
+                .sched
                 .target
-                .is_some_and(|(section, _)| section == self.cursor)
+                .is_some_and(|(section, _)| section == self.sched.cursor)
     }
 
     /// Rotate the current section's image queue so the first job at or past the
@@ -671,10 +871,10 @@ impl Builder {
             return;
         }
         self.jobs_rotated = true;
-        let Some((section, local)) = self.target else {
+        let Some((section, local)) = self.sched.target else {
             return;
         };
-        if section != self.cursor {
+        if section != self.sched.cursor {
             return;
         }
         let first_at_or_past = self.image_jobs.iter().position(|job| job.at >= local);
@@ -683,24 +883,11 @@ impl Builder {
         }
     }
 
-    /// Drive [`step`](Builder::step) until the first content is readable — the
-    /// first flush of the first section (several pages' worth), or the whole book
-    /// if it is tiny. Used on open so the reader shows a page at once regardless
-    /// of how the book is split into sections.
-    fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
-        loop {
-            let step = self.step(storage)?;
-            if step.revealed || step.finished {
-                return Ok(());
-            }
-        }
-    }
-
     /// Place the images the in-flight section's markup referenced since the last
     /// step: splice a block-level [`Block::Image`](crate::doc::Block) record for
     /// each **figure** at its position (probing dims now, decoding pixels in the
     /// background), and queue each **inline** slot for a paced dimension probe
-    /// (see [`resolve_inline`](Builder::resolve_inline)). Wholly best-effort: an
+    /// (see [`resolve_inline`](Run::resolve_inline)). Wholly best-effort: an
     /// image that fails to decode contributes no record / a zeroed tombstone the
     /// reader skips, and the prose flows on without it — an image never fails a
     /// book.
@@ -809,37 +996,6 @@ impl Builder {
         }
     }
 
-    /// Advance the front image job one bounded slice — constructing its
-    /// decoder state first if it just reached the front. Any failure drops
-    /// the job (the prose already flows; the image renders as a placeholder).
-    fn step_front_image(&mut self, storage: &mut dyn Storage) {
-        let Some(job) = self.image_jobs.front_mut() else {
-            return;
-        };
-        if job.build.is_none() {
-            let built = self
-                .epub
-                .image_source(&job.name, storage)
-                .and_then(|source| {
-                    image::ImageBuild::new(source, storage, self.image_width, &job.path).ok()
-                });
-            match built {
-                Some(build) => job.build = Some(build),
-                None => {
-                    self.image_jobs.pop_front();
-                    return;
-                }
-            }
-        }
-        let done = match job.build.as_mut() {
-            Some(build) => !matches!(build.step(storage), Ok(true)),
-            None => true,
-        };
-        if done {
-            self.image_jobs.pop_front();
-        }
-    }
-
     /// The [`ImageRef`](crate::doc::ImageRef) for `href`: reuse the already-
     /// decoded `.fim` in the cache directory (same image referenced twice, or a
     /// resumed build), else decode and persist it now. `at` is the section-local
@@ -880,12 +1036,7 @@ impl Builder {
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
         }
-        self.image_jobs.push_back(ImageJob {
-            name,
-            path,
-            at,
-            build: None,
-        });
+        self.image_jobs.push_back(ImageJob { name, path, at });
         self.remember_image(id, width, height);
         Some(crate::doc::ImageRef { id, width, height })
     }
@@ -906,7 +1057,7 @@ impl Builder {
         if self.records.is_empty() {
             return Ok(false);
         }
-        let path = section_file(&self.dir, self.cursor);
+        let path = section_file(&self.dir, self.sched.cursor);
         if self.section_written {
             storage.append_file(&path, &self.records)?;
         } else {
