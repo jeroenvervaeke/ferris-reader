@@ -44,7 +44,9 @@ fn frame(emu: &Emulator) -> Vec<u8> {
 }
 
 /// Boot X4 on `store`, open the Library, and select the single book at the
-/// root (index 0), landing in the reader.
+/// root (index 0), landing in the reader — settled to its first content, as
+/// the device's idle slices do right after the sliced open (#48). Tests that
+/// need the unsettled just-opened state drive the emulator by hand.
 fn open_book(store: MemoryStorage) -> Emulator {
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
     emu.finish_boot();
@@ -52,6 +54,7 @@ fn open_book(store: MemoryStorage) -> Emulator {
     assert_eq!(emu.activity(), "library");
     emu.press(Button::Confirm); // the one book -> reader
     assert_eq!(emu.activity(), "reader");
+    common::settle_open(&mut emu);
     emu
 }
 
@@ -252,7 +255,8 @@ fn opens_an_epub_and_pages_its_decoded_text() {
         ]),
     );
     let mut emu = open_book(store.clone());
-    // The first section renders immediately — before the whole book is decoded.
+    // The first section renders after the open's first slices — before the
+    // whole book is decoded.
     assert!(
         emu.ink_coverage() > 0.0,
         "an epub must render its first section"
@@ -523,7 +527,7 @@ fn background_decode_pauses_while_sleeping_and_resumes_on_wake() {
 #[test]
 fn does_not_open_on_a_blank_cover_page() {
     // An image-only cover decodes to an empty section; the reader must skip it
-    // and open on real text, not a blank "· Decoding… ·" page.
+    // and settle on real text, not a blank "· Decoding… ·" page.
     let store = MemoryStorage::new();
     let body = format!(
         "<p>{}</p>",
@@ -532,8 +536,12 @@ fn does_not_open_on_a_blank_cover_page() {
     store.seed("/book.epub", &epub_bytes(&[("cover", ""), ("body", &body)]));
     let emu = open_book(store);
     assert!(
+        common::page_has_content(&emu),
+        "the settled open must show reading content, not just the banner"
+    );
+    assert!(
         emu.ink_coverage() > 0.03,
-        "must open on a page of content, not a near-blank marker: {}",
+        "must settle on a page of content, not a near-blank marker: {}",
         emu.ink_coverage()
     );
 }
@@ -1061,6 +1069,55 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
         frame(&emu),
         deep_page,
         "leaving mid-restore must not overwrite the bookmark with the first page"
+    );
+}
+
+#[test]
+fn back_during_a_cold_open_cancels_promptly_and_keeps_the_place() {
+    // #48 acceptance: while a cold open's first slices are still decoding, a
+    // Back press must cancel the open at once (the builder drops, resumable
+    // via the marker) instead of waiting out the decode — without losing the
+    // saved place, and without the reader ever showing a bare blank page (the
+    // progress banner is up until content lands).
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = read_deep_and_save(&store);
+    // Cold cache: what a fresh install or a CACHE_FORMAT bump leaves behind.
+    for path in store.paths() {
+        if path.starts_with("/ferris/cache") {
+            store.delete(&path);
+        }
+    }
+
+    // Open, and press Back before a single background slice has run.
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    assert!(emu.has_background_work(), "the cold open decodes in slices");
+    assert!(
+        emu.scene()
+            .iter()
+            .any(|e| matches!(e, Element::Text { text, .. } if text.contains("Restoring"))),
+        "the just-opened page wears the restore banner, not a bare blank"
+    );
+    let progress_before = store.file(PROGRESS_PATH).expect("saved place");
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "library", "Back cancels the open at once");
+    assert_eq!(
+        store.file(PROGRESS_PATH),
+        Some(progress_before),
+        "cancelling the open must not touch the saved place"
+    );
+
+    // Reopen: the marker resumes the decode and the place restores.
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+    assert_eq!(
+        frame(&emu),
+        deep_page,
+        "the place survives the cancelled open"
     );
 }
 

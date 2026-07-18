@@ -1,5 +1,31 @@
 //! Shared test fixtures for the emulator flow tests.
 
+use ferris_core::render::Element;
+use ferris_core::typography::Font;
+use ferris_emulator::Emulator;
+
+/// Whether the reader's visible page shows book content — reading-face text or
+/// a figure — as opposed to the sliced open's empty page (#48), which carries
+/// only the title strip, chrome, and the progress banner.
+#[allow(dead_code)] // each test binary compiles its own copy of this module
+pub fn page_has_content(emu: &Emulator) -> bool {
+    emu.scene().iter().any(|e| match e {
+        Element::Text { font, .. } => {
+            matches!(font, Font::Reading(_) | Font::ReadingHeading(_))
+        }
+        Element::Image { .. } => true,
+        _ => false,
+    })
+}
+
+/// Run background slices until the sliced open's first content lands — what
+/// the device's idle loop does right after an open (#48). Stops if the work
+/// runs out first (a broken decode leaves nothing to land on).
+#[allow(dead_code)]
+pub fn settle_open(emu: &mut Emulator) {
+    while !page_has_content(emu) && emu.step_background() {}
+}
+
 /// Build a minimal, valid EPUB in memory (STORE/uncompressed entries): a
 /// container pointing at an OPF whose spine lists one XHTML document per
 /// `(_, body)` section, in order. The DEFLATE decode path is covered by

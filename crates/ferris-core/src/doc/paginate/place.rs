@@ -220,6 +220,12 @@ pub fn place_image(
     metrics: Metrics,
     at: u64,
 ) -> Placement {
+    // A zeroed tombstone — a figure whose dimension probe failed (see the cache
+    // builder's paced probes) — lays out as nothing, like an inline tombstone:
+    // it must never count as page content.
+    if image.width == 0 || image.height == 0 {
+        return Placement::Placed;
+    }
     let h = crate::layout::scaled_image_height(
         image.width as u32,
         image.height as u32,

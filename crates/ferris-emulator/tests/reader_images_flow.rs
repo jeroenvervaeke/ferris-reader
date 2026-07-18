@@ -154,10 +154,13 @@ fn a_pages_picture_fills_in_when_its_background_decode_finishes() {
     emu.press(Button::Confirm);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "reader");
+    // The open decodes nothing (#48): the first slices reveal the page's text
+    // and its correctly-sized records — with the chart's pixels still pending.
+    common::settle_open(&mut emu);
     let (.., has_data) = image_box(&emu);
     assert!(
         !has_data,
-        "right after open the pixels are still decoding: placeholder"
+        "right after the open settles the pixels are still decoding: placeholder"
     );
     emu.run_background_to_idle();
     let (.., has_data) = image_box(&emu);

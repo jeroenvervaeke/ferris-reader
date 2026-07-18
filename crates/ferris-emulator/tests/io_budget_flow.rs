@@ -39,14 +39,17 @@ const TURN: Budget = Budget {
     bytes: 160 * 1024,
 };
 
-/// Coarser ceiling for the *open* turn (library Confirm -> reader on screen):
-/// it may parse the archive and decode one section — the saved place's, out of
-/// order, on a cold deep resume — but never march through the rest of the book.
+/// Ceiling for the *open* turn (library Confirm -> reader on screen). The open
+/// parses the archive and seeks the pager, but decodes **nothing** (#48) — the
+/// first page arrives via background slices — so its ceiling sits just above
+/// the archive-walk cost (worst measured: 20 opens / 31 ops / ~14 KB on the
+/// cold deep resume). A regression that pulls a section decode back into the
+/// open turn blows the bytes and ops ceilings on this fixture.
 const OPEN: Budget = Budget {
     name: "open turn",
-    opens: 40,
-    ops: 100,
-    bytes: 256 * 1024,
+    opens: 30,
+    ops: 64,
+    bytes: 32 * 1024,
 };
 
 #[derive(Clone, Copy)]
