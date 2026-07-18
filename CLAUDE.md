@@ -105,9 +105,10 @@ Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`
 An EPUB is decoded into a structured block cache on the SD card — one file per
 spine section (`/ferris/cache/<hash>/N.fbk`), streaming and bounded-memory —
 and paged from there (`ferris-core::doc::structured`). Decoding is **incremental
-and resumable**: `open_epub` decodes only the first section (so the first page
-shows at once) and hands back a `Builder` the reader steps in the background
-while reading; the marker (`/ferris/cache/<hash>.don`,
+and resumable**: `open_epub` decodes nothing itself (#48 — the open turn stays
+bounded; on a cold cache the reader shows the progress banner until the first
+background slice reveals content) and hands back a `Builder` the reader steps
+in the background; the marker (`/ferris/cache/<hash>.don`,
 `"<CACHE_FORMAT> <complete> <total> [<extra_start> <extra_len>]"`) records how
 many sections are done, so a close stops decoding and the next open resumes. A
 marker whose format stamp differs from the running firmware rebuilds the book

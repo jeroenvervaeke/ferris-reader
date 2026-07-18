@@ -1076,6 +1076,48 @@ mod tests {
         assert!(p.at_end(), "the whole mixed document fits one page");
     }
 
+    /// A single zero-dimension image record — the tombstone a failed figure
+    /// probe leaves in the cache (see the book builder's paced probes).
+    struct TombstoneDoc;
+
+    impl Document for TombstoneDoc {
+        fn block_at<'b>(
+            &mut self,
+            at: u64,
+            _storage: &mut dyn Storage,
+            _buf: &'b mut [u8],
+        ) -> Result<Option<super::super::Read<'b>>, super::super::DocError> {
+            use super::super::{Block, ImageRef, Read};
+            Ok((at == 0).then_some(Read {
+                block: Block::Image(ImageRef {
+                    id: 0,
+                    width: 0,
+                    height: 0,
+                }),
+                next: 1,
+                ends_paragraph: false,
+            }))
+        }
+    }
+
+    #[test]
+    fn a_zero_dim_image_tombstone_lays_out_as_nothing() {
+        let mut storage = MemStorage::default();
+        let p = Pager::open(
+            Box::new(TombstoneDoc),
+            400,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
+        assert_eq!(
+            p.item_count(),
+            0,
+            "a tombstone must not count as page content"
+        );
+        assert!(p.at_end());
+    }
+
     /// A pager over a single styled paragraph, built straight from a cache record
     /// so the style marks flow through the real decode + placement path.
     fn styled_pager(

@@ -8,13 +8,14 @@
 //! [`SectionedDocument`](crate::doc::structured::SectionedDocument).
 //!
 //! **Incremental & resumable.** The cache is one file *per spine section*
-//! (`<CACHE_DIR>/<key>/N.fbk`), built in spine order. [`open_epub`] decodes just
-//! the first section (a page's worth) and hands back a [`Builder`] for the rest;
-//! the reader drives [`Builder::step`] one bounded slice at a time in the
-//! background while the user reads, so the first page appears without waiting for
-//! the whole book. A per-section file is atomic (rewritten whole), so closing
-//! mid-decode simply stops — the next open resumes from the completion marker's
-//! section count, re-decoding at most the one section that was in flight.
+//! (`<CACHE_DIR>/<key>/N.fbk`), built in spine order. [`open_epub`] decodes
+//! nothing itself — it opens the archive and hands back a [`Builder`]; the
+//! reader drives [`Builder::step`] one bounded slice at a time in the
+//! background, revealing the first page within the first few slices and the
+//! rest while the user reads, so no event turn ever blocks on a decode. A
+//! per-section file is atomic (rewritten whole), so closing mid-decode simply
+//! stops — the next open resumes from the completion marker's section count,
+//! re-decoding at most the one section that was in flight.
 //!
 //! All parsing (ZIP, XHTML, the OPF spine) lives here and in [`epub`]; rendering
 //! stays entirely in the reader, which is unaware EPUB exists.
@@ -49,11 +50,13 @@ pub struct Prepared {
 }
 
 /// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
-/// partial one, or start a fresh build — decoding just the first section so the
-/// reader can show a page at once. `force` (the "disable cache" debug setting)
-/// ignores any existing cache and re-decodes from the start. `image_width` is
-/// the widest the build stores an image's pixels (the reader's content width —
-/// wider sources are downscaled at decode time, not on every render).
+/// partial one, or start a fresh build. The open itself decodes nothing — the
+/// returned [`Builder`] is stepped in the caller's background slices, and its
+/// first slices reveal the first page (#48). `force` (the "disable cache" debug
+/// setting) ignores any existing cache and re-decodes from the start.
+/// `image_width` is the widest the build stores an image's pixels (the reader's
+/// content width — wider sources are downscaled at decode time, not on every
+/// render).
 ///
 /// `target` is the saved reading place as `(section, local byte offset)`, if
 /// one exists past the decoded set: the build then decodes **that section
@@ -141,7 +144,7 @@ pub fn open_epub(
         });
     }
 
-    let mut builder = Builder::new(
+    let builder = Builder::new(
         epub,
         dir.clone(),
         marker.clone(),
@@ -154,16 +157,15 @@ pub fn open_epub(
         image_width,
         storage,
     )?;
-    // Decode just enough for the first page the reader will show (the first
-    // flush of the cursor section — the saved place's section on a targeted
-    // open, section 0 on a fresh one), so content appears at once even when
-    // that section is one big chapter — the rest streams in the background as
-    // a pageable frontier. A plain resume (readable content already cached)
-    // skips this. Starting a fresh out-of-order run also commits the marker
-    // now, so the reader's document can see the run's frontier immediately.
+    // A fresh run (nothing cached at the cursor yet) commits the marker now,
+    // so the reader's document can address the run's frontier immediately.
+    // Deliberately *no* decoding happens inside the open (#48): the first
+    // page's decode — the first flush of the cursor section, the saved
+    // place's section on a targeted open — runs as the caller's first
+    // background slices, so the open turn stays bounded and input keeps
+    // flowing while a cold book comes up.
     if builder.cursor_is_fresh_start() {
         builder.commit_marker(storage)?;
-        builder.decode_first_page(storage)?;
     }
     let build = (!builder.is_finished()).then_some(builder);
     Ok(Prepared {
@@ -185,10 +187,10 @@ pub fn book_meta(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
 /// One bounded outcome of [`Builder::step`].
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
-    /// This step wrote content bytes to a section file (a flush). Used on open to
-    /// decode just far enough for the first page of *content* — an empty section
-    /// (e.g. an image-only cover) does not count, so the reader never opens on a
-    /// blank page.
+    /// This step wrote content bytes to a section file (a flush). The reader's
+    /// background loop uses it to land the first page of *content* — an empty
+    /// section (e.g. an image-only cover) does not count, so the reader never
+    /// settles on a blank page.
     pub revealed: bool,
     /// The whole book is now decoded (no more work).
     pub finished: bool,
@@ -347,13 +349,15 @@ struct Run {
     /// dir (~200 ms with hundreds of `.fim`s) — this makes each unique image
     /// pay that at most once per session.
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
-    /// Inline-image slots awaiting a dimension probe: `(id-field byte offset in
-    /// `records`, raw href)`, in document order. Each is a placeholder already
-    /// written into a paragraph record; [`resolve_inline`](Run::resolve_inline)
-    /// probes one per slice (so a probe burst can't stall the loop) and patches
-    /// its dimensions in place. A record with any unresolved slot is held back
-    /// from flushing, so a zeroed tombstone never reaches disk.
-    pending_inline: alloc::collections::VecDeque<(usize, String)>,
+    /// Image slots awaiting a dimension probe — inline entries *and* block-level
+    /// figures — as `(id-field byte offset in `records`, raw href)`, in document
+    /// order. Each is a zeroed placeholder already written into its record;
+    /// [`resolve_probe`](Run::resolve_probe) probes one per slice (a probe costs
+    /// a directory scan on device, so an equation- or chart-dense chunk must not
+    /// burst dozens into one slice) and patches the dimensions in place. A
+    /// record with any unresolved slot is held back from flushing; a slot whose
+    /// probe fails stays a zeroed tombstone the reader skips.
+    pending_probes: alloc::collections::VecDeque<(usize, String)>,
 }
 
 /// What steers a [`Builder`]'s schedule: the decoded set to resume from, and
@@ -381,6 +385,14 @@ impl Builder {
         let sched = Schedule::new(total, plan, &dir, storage);
         let (complete, run) = (sched.complete, sched.run);
         let fresh_start = sched.cursor_is_fresh_start();
+        // A fresh start's cursor file may hold stale bytes from an older build
+        // (a force re-decode, a format-bump rebuild, a replaced run). The
+        // in-flight frontier is readable as it grows, and the open decodes
+        // nothing (#48) — so without this truncate the reader could page a
+        // dead cache's leftovers before the build's first flush replaces them.
+        if fresh_start {
+            storage.write_file(&section_file(&dir, sched.cursor), b"")?;
+        }
         let run_state = Run {
             epub,
             dir,
@@ -395,7 +407,7 @@ impl Builder {
             image_width,
             image_jobs: alloc::collections::VecDeque::new(),
             resolved_images: alloc::vec::Vec::new(),
-            pending_inline: alloc::collections::VecDeque::new(),
+            pending_probes: alloc::collections::VecDeque::new(),
         };
         Ok(Self {
             machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
@@ -473,8 +485,10 @@ impl Builder {
 
     /// Drive [`step`](Builder::step) until the first content is readable — the
     /// first flush of the first section (several pages' worth), or the whole book
-    /// if it is tiny. Used on open so the reader shows a page at once regardless
-    /// of how the book is split into sections.
+    /// if it is tiny. In production the reader reaches this state via its
+    /// background slices (#48 — the open decodes nothing synchronously); tests
+    /// use it to stand a book up to the same point in one call.
+    #[cfg(test)]
     fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
         loop {
             let step = self.step(storage)?;
@@ -672,15 +686,15 @@ impl Schedule {
 /// same marker/resume semantics as before.
 ///
 /// Per slice, in priority order (matching the old dispatcher):
-/// - an inline image's dimension probe (one per slice — a probe is a ~150 ms
-///   storage cost, so an equation-dense paragraph must not burst dozens into
-///   one slice);
+/// - an image's dimension probe, inline or figure (one per slice — a probe is
+///   a ~150 ms storage cost, so an equation- or chart-dense chunk must not
+///   burst dozens into one slice);
 /// - one bounded slice of the front image pixel decode (a failure abandons
 ///   that image — its partial `.fim` fails the reuse probe, so a later rebuild
 ///   retries; an image never fails a book);
 /// - otherwise a text slice: flush the resolved backlog, pump one chunk,
-///   splice/queue its images, flush if no inline dims are pending (a zeroed
-///   tombstone slot must never reach disk).
+///   splice/queue its images, flush if no image dims are pending (an
+///   unresolved slot must never reach disk).
 ///
 /// Completing a section writes its cache file and bumps the marker *after*
 /// the bytes are durable, so the marker never over-counts.
@@ -689,11 +703,12 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
         // Decode the cursor section until it is durable in full, one bounded
         // slice at a time.
         let revealed = loop {
-            // Inline dimension probes take priority: one per slice. A held
-            // record's zeroed slots keep it from flushing, so a tombstone
-            // never reaches disk before its dims are known.
-            while !run.pending_inline.is_empty() {
-                io.with(|storage| run.resolve_inline(storage));
+            // Image dimension probes (inline entries and figures) take
+            // priority: one per slice. A held record's zeroed slots keep it
+            // from flushing, so a tombstone only ever reaches disk when its
+            // probe actually failed — never merely unresolved.
+            while !run.pending_probes.is_empty() {
+                io.with(|storage| run.resolve_probe(storage));
                 io.pause(run.quiet()).await;
             }
             // An image pixel decode in flight takes next priority: one bounded
@@ -702,8 +717,21 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             // the pixel decodes are instead held until its text has fully
             // pumped (the queue carries only names, not decoder state), then
             // run saved-page-first — so the words of the page being restored
-            // to never wait behind a chapter's earlier figures.
-            while !run.image_jobs.is_empty() && !run.defer_images() {
+            // to never wait behind a chapter's earlier figures. A finished
+            // section's unflushed tail also goes first (`records` drains
+            // below before the jobs run): the section's *words* must reveal
+            // before its pictures start decoding, not after.
+            while !run.image_jobs.is_empty()
+                && !run.defer_images()
+                && (!run.text_done || run.records.is_empty())
+            {
+                // In the target section the queue is only complete once its
+                // text has pumped and every dim probe has resolved (the probe
+                // loop above drains first) — rotate to the saved page's first
+                // figure before the first pixel decode, not earlier.
+                if run.text_done {
+                    run.rotate_jobs_to_target();
+                }
                 // The front job's decoder state lives here, across pauses,
                 // while it decodes; a failed init abandons the job (costing
                 // the slice, like any other slice).
@@ -723,7 +751,7 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     }
                 }
             }
-            // A text slice. `pending_inline` is empty here, so `records` holds
+            // A text slice. `pending_probes` is empty here, so `records` holds
             // only resolved slots: flush the backlog *before* pumping more, so
             // it stays bounded even when every pump chunk queues fresh inline
             // slots (the post-pump flush below is skipped whenever this
@@ -736,12 +764,12 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                 io.with(|storage| run.open_section(storage))?;
             }
             let more = io.with(|storage| run.pump(storage))?;
-            // Splice a record for (and enqueue the pixel decode of) any
-            // figures, and queue any inline-image slots for dimension probing
-            // — before any flush, while the recorded offsets still address
+            // Splice a placeholder record for any figures and queue every
+            // image slot (figure and inline) for its paced dimension probe —
+            // before any flush, while the recorded offsets still address
             // this buffer.
-            io.with(|storage| run.embed_images(storage));
-            if run.pending_inline.is_empty() && run.records.len() >= FLUSH_BYTES {
+            run.embed_images();
+            if run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES {
                 revealed |= io.with(|storage| run.flush_records(storage))?;
             }
             if more {
@@ -752,9 +780,10 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             // resolved) and guarantee its file exists. `revealed` tracks
             // whether *content* was written, so an empty section (an
             // image-only cover, say) doesn't count as the first page — the
-            // eager open keeps going until there is something to read.
+            // reader keeps sliding its landing until there is something to
+            // read.
             run.text_done = true;
-            if run.pending_inline.is_empty() {
+            if run.pending_probes.is_empty() {
                 revealed |= io.with(|storage| run.flush_records(storage))?;
                 if !run.section_written {
                     let path = section_file(&run.dir, run.sched.cursor);
@@ -762,16 +791,14 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     run.section_written = true;
                 }
             }
-            if !run.image_jobs.is_empty() || !run.pending_inline.is_empty() {
-                // The section's image pixels are still decoding, or its inline
+            if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
+                // The section's image pixels are still decoding, or its image
                 // dims are still resolving: keep the section open (pumping a
                 // finished section is a cheap no-op) and hold the marker, so
                 // an interrupted build re-decodes this section — and its
                 // images — instead of trusting half-written `.fim`s or
-                // unresolved records.
-                if run.pending_inline.is_empty() {
-                    run.rotate_jobs_to_target();
-                }
+                // unresolved records. (The pixel-decode loop above rotates the
+                // queue to the saved page once every probe has resolved.)
                 io.pause(run.slice(revealed, false)).await;
                 continue;
             }
@@ -884,14 +911,15 @@ impl Run {
     }
 
     /// Place the images the in-flight section's markup referenced since the last
-    /// step: splice a block-level [`Block::Image`](crate::doc::Block) record for
-    /// each **figure** at its position (probing dims now, decoding pixels in the
-    /// background), and queue each **inline** slot for a paced dimension probe
-    /// (see [`resolve_inline`](Run::resolve_inline)). Wholly best-effort: an
-    /// image that fails to decode contributes no record / a zeroed tombstone the
-    /// reader skips, and the prose flows on without it — an image never fails a
-    /// book.
-    fn embed_images(&mut self, storage: &mut dyn Storage) {
+    /// step: splice a placeholder [`Block::Image`](crate::doc::Block) record for
+    /// each **figure** at its position, and queue every slot — figure and
+    /// **inline** alike — for a paced dimension probe (see
+    /// [`resolve_probe`](Run::resolve_probe)): a probe costs a directory scan on
+    /// device, so a chart- or equation-dense chunk must never burst them into
+    /// one slice. Wholly best-effort: an image that fails to resolve stays a
+    /// zeroed tombstone the reader skips, and the prose flows on without it —
+    /// an image never fails a book.
+    fn embed_images(&mut self) {
         let Some(section) = &mut self.section else {
             return;
         };
@@ -899,10 +927,9 @@ impl Run {
         if pending.is_empty() {
             return;
         }
-        let base = String::from(section.base());
-        // Figures splice new variable-length records; inline slots are already
-        // written into their paragraph records and only need a deferred dim
-        // patch. Each stays in ascending `at` order (document order).
+        // Figures splice new records; inline slots are already written into
+        // their paragraph records and only need a deferred dim patch. Each
+        // stays in ascending `at` order (document order).
         let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
         let mut inline: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
         for image in pending {
@@ -914,31 +941,31 @@ impl Run {
         }
         // Splice figures first; each insertion shifts the offsets of the inline
         // slots that follow it, so map every inline offset through the shifts.
-        let shifts = self.splice_figures(&base, figures, storage);
+        let shifts = self.splice_figures(figures);
         for (off, href) in inline {
             let shift: usize = shifts
                 .iter()
                 .filter(|&&(at, _)| at <= off)
                 .map(|&(_, len)| len)
                 .sum();
-            if self.pending_inline.try_reserve(1).is_ok() {
-                self.pending_inline.push_back((off + shift, href));
+            if self.pending_probes.try_reserve(1).is_ok() {
+                self.pending_probes.push_back((off + shift, href));
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
         }
     }
 
-    /// Splice a block-level image record for each figure into `records` at its
-    /// recorded boundary, in ascending order. Returns `(boundary, inserted_len)`
-    /// pairs so the caller can shift the offsets of inline slots that followed a
-    /// splice. An image that fails to resolve contributes no record (and no
-    /// shift), matching the best-effort contract.
+    /// Splice a zeroed placeholder image record for each figure into `records`
+    /// at its recorded boundary, in ascending order, queueing each slot for the
+    /// paced probe that patches its dims in place. Returns
+    /// `(boundary, inserted_len)` pairs so the caller can shift the offsets of
+    /// inline slots that followed a splice. A figure whose record or queue slot
+    /// cannot be reserved is dropped (no record / a tombstone), matching the
+    /// best-effort contract.
     fn splice_figures(
         &mut self,
-        base: &str,
         figures: alloc::vec::Vec<(usize, String)>,
-        storage: &mut dyn Storage,
     ) -> alloc::vec::Vec<(usize, usize)> {
         let mut shifts = alloc::vec::Vec::new();
         if figures.is_empty() {
@@ -959,11 +986,19 @@ impl Run {
             }
             copied = end;
             let before = spliced.len();
-            let at = self.section_flushed + end as u64;
-            if let Some(reference) = self.image_ref(base, &href, at, storage) {
-                // A reservation failure inside write_image only loses this image
-                // record, matching the best-effort contract.
-                let _ = crate::doc::structured::write_image(&mut spliced, reference);
+            // A reservation failure inside write_image only loses this image
+            // record, matching the best-effort contract.
+            let placeholder = crate::doc::ImageRef {
+                id: 0,
+                width: 0,
+                height: 0,
+            };
+            if crate::doc::structured::write_image(&mut spliced, placeholder).is_ok() {
+                // The patchable id/width/height triple sits after the record's
+                // kind and flags bytes (see `structured::write_image`).
+                if self.pending_probes.try_reserve(1).is_ok() {
+                    self.pending_probes.push_back((before + 2, href));
+                }
             }
             let inserted = spliced.len() - before;
             if inserted > 0 {
@@ -977,15 +1012,16 @@ impl Run {
         shifts
     }
 
-    /// Resolve one queued inline-image slot: probe its dimensions and patch them
-    /// into its placeholder in `records`, enqueuing the pixel decode. A failed
-    /// probe leaves the slot a zeroed tombstone the reader skips. One per step,
-    /// so a probe burst can't stall the loop.
-    fn resolve_inline(&mut self, storage: &mut dyn Storage) {
-        let Some((off, href)) = self.pending_inline.pop_front() else {
+    /// Resolve one queued image slot — an inline entry or a figure record:
+    /// probe its dimensions and patch them into its placeholder in `records`,
+    /// enqueuing the pixel decode. A failed probe leaves the slot a zeroed
+    /// tombstone the reader skips. One per step, so a probe burst can't stall
+    /// the loop.
+    fn resolve_probe(&mut self, storage: &mut dyn Storage) {
+        let Some((off, href)) = self.pending_probes.pop_front() else {
             return;
         };
-        // The section is held open while inline slots are pending, so its base
+        // The section is held open while image slots are pending, so its base
         // for href resolution is available.
         let Some(base) = self.section.as_ref().map(|s| String::from(s.base())) else {
             return;
@@ -1347,6 +1383,18 @@ mod tests {
         ])
     }
 
+    /// Drive a prepared build to the first content reveal — what the reader's
+    /// first background slices do after the sliced open (#48), which decodes
+    /// nothing itself.
+    fn reveal_first_page(prepared: &mut Prepared, storage: &mut MemStorage) {
+        if let Some(builder) = &mut prepared.build {
+            builder.decode_first_page(storage).expect("first page");
+            if builder.is_finished() {
+                prepared.build = None;
+            }
+        }
+    }
+
     /// Drive a prepared build to completion (the "read until the whole book is
     /// decoded" path).
     fn drain(prepared: &mut Prepared, storage: &mut MemStorage) {
@@ -1383,8 +1431,9 @@ mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &sample_epub());
 
-        // A fresh open decodes only section 0 (the first chapter) — enough to
-        // page — and hands back a builder for the rest.
+        // A fresh open decodes nothing itself (#48 — the open turn stays
+        // bounded); the first background slices reveal section 0 (the first
+        // chapter) — enough to page — with a builder held for the rest.
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1394,11 +1443,17 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("open");
-        assert!(prepared.build.is_some(), "more sections remain to decode");
+        assert!(prepared.build.is_some(), "the whole book remains to decode");
+        assert_eq!(
+            decoded(&mut storage, &prepared),
+            "",
+            "the open itself must decode nothing"
+        );
+        reveal_first_page(&mut prepared, &mut storage);
         let after_open = decoded(&mut storage, &prepared);
         assert!(
             after_open.contains("Chapter One"),
-            "first section pages at once: {after_open:?}"
+            "the first slices reveal the first section: {after_open:?}"
         );
         assert!(
             !after_open.contains("second chapter"),
@@ -1450,7 +1505,7 @@ mod tests {
 
         // Open + decode section 0 only (leave the builder mid-book), then "close"
         // by dropping the prepared build.
-        let prepared = open_epub(
+        let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
             false,
@@ -1459,6 +1514,7 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("open");
+        reveal_first_page(&mut prepared, &mut storage);
         assert!(prepared.build.is_some());
         let section0_path = section_file(&prepared.cache_dir, 0);
         let section0_before = storage
@@ -1574,6 +1630,8 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("open");
+        // First reveal: the cover (the sliced open's first landing).
+        reveal_first_page(&mut prepared, &mut storage);
         let builder = prepared
             .build
             .as_mut()
@@ -1600,9 +1658,10 @@ mod tests {
 
     #[test]
     fn an_empty_first_section_is_skipped_so_the_first_page_has_content() {
-        // An image-only cover decodes to an empty section; the eager open must
-        // skip past it and decode into the first section that has text, so the
-        // reader never opens on a blank "· Decoding… ·" page.
+        // An image-only cover decodes to an empty section; the first reveal
+        // (the reader's landing after the sliced open) must skip past it and
+        // decode into the first section that has text, so the reader never
+        // settles on a blank "· Decoding… ·" page.
         let mut storage = MemStorage::default();
         storage.seed(
             "/book.epub",
@@ -1611,7 +1670,7 @@ mod tests {
                 ("body", "<p>Real reading content here.</p>"),
             ]),
         );
-        let prepared = open_epub(
+        let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
             false,
@@ -1620,10 +1679,11 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("open");
+        reveal_first_page(&mut prepared, &mut storage);
         let text = decoded(&mut storage, &prepared);
         assert!(
             text.contains("Real reading content here."),
-            "open must decode past the empty cover: {text:?}"
+            "the first reveal must decode past the empty cover: {text:?}"
         );
     }
 
@@ -1819,13 +1879,19 @@ mod tests {
         drain(&mut prepared, &mut storage);
 
         let blocks = decoded_blocks(&mut storage, &prepared);
+        // A figure whose probe fails stays a zeroed tombstone record (its
+        // placeholder was spliced before the paced probe could tell — see
+        // `splice_figures`); the paginator lays a zero-dim image out as
+        // nothing, so the page reads as text only.
         assert_eq!(
             blocks,
             std::vec![
                 ("p".to_string(), "start".to_string()),
+                ("image".to_string(), "0x0 id=00000000".to_string()),
+                ("image".to_string(), "0x0 id=00000000".to_string()),
                 ("p".to_string(), "end".to_string()),
             ],
-            "text flows on with no image records"
+            "text flows on around the zeroed tombstones"
         );
         assert_eq!(
             storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
@@ -2207,12 +2273,13 @@ mod tests {
         );
     }
 
-    /// The open itself (archive walk + first readable page) gets a coarser
-    /// ceiling: it may decode a cover, but must never degenerate into
-    /// per-image directory storms.
+    /// The open itself is the archive walk only — it decodes nothing (#48), so
+    /// its ceiling is tight: a regression that pulls a cover decode (or a
+    /// per-image directory storm) back into the open trips it at once.
+    /// Measured: 9 path-opens on this fixture.
     #[test]
     fn opening_a_chart_heavy_book_stays_within_the_storage_io_budget() {
-        const MAX_OPENS_ON_OPEN: u64 = 60;
+        const MAX_OPENS_ON_OPEN: u64 = 20;
 
         let mut storage = CountingStorage::default();
         storage.inner.seed("/book.epub", &hostile_image_epub());
@@ -2527,8 +2594,21 @@ mod tests {
         )
         .expect("open");
 
-        // The open decoded the target section (and only it) so the reader can
-        // land there at once, and the marker already records the run.
+        // The open committed the run to the marker and truncated the fresh
+        // cursor's file, but decoded nothing (#48); the first reveal decodes
+        // the target section (and only it) so the reader lands there.
+        let marker = storage.files.get(&prepared.marker).expect("marker");
+        assert_eq!(marker.as_slice(), b"6 0 4 2 0");
+        assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
+        assert_eq!(
+            storage
+                .files
+                .get(&section_file(&prepared.cache_dir, 2))
+                .map(|bytes| bytes.len()),
+            Some(0),
+            "the fresh cursor's file is truncated, not decoded"
+        );
+        reveal_first_page(&mut prepared, &mut storage);
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
         let marker = storage.files.get(&prepared.marker).expect("marker");
         assert_eq!(marker.as_slice(), b"6 0 4 2 1");
@@ -2746,9 +2826,9 @@ mod tests {
         // before any page showed.
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &six_chunky_sections_epub());
-        // First session: a targeted open that only covers its window, leaving
-        // the run unabsorbed.
-        let prepared = open_epub(
+        // First session: a targeted open revealing only its target section,
+        // leaving the run unabsorbed.
+        let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
             false,
@@ -2757,10 +2837,11 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("open");
+        reveal_first_page(&mut prepared, &mut storage);
         let cache_dir = prepared.cache_dir.clone();
         drop(prepared); // close mid-build, marker keeps the run
 
-        // Second session: no saved place. The open's eager first-page decode
+        // Second session: no saved place. The first reveal after the reopen
         // must produce section 0 — not resume the leftover run.
         let stale_run_bytes = storage
             .files
@@ -2776,9 +2857,10 @@ mod tests {
             RestoreWindow::default(),
         )
         .expect("reopen");
+        reveal_first_page(&mut reopened, &mut storage);
         assert!(
             storage.files.contains_key(&section_file(&cache_dir, 0)),
-            "section 0 flushes during the open, so page 1 shows at once"
+            "section 0 flushes on the first reveal, so page 1 shows first"
         );
         assert_eq!(
             storage.files.get(&section_file(&cache_dir, 3)),

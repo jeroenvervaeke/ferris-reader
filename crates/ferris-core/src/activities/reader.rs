@@ -152,12 +152,13 @@ impl MapCtx {
 
 impl ReaderActivity {
     /// Open `path`, resuming at its saved place (or the start). `model` fixes
-    /// the wrap geometry for the session. An EPUB has just its first section
-    /// decoded here (so a page shows at once); the rest streams in the background
-    /// via [`run_background`]. The reader pages the cache through a
-    /// [`SectionedDocument`], a `.txt` through a [`TextDocument`]. `disable_cache`
-    /// (the debug setting) forces the EPUB to re-decode instead of reusing its
-    /// cache.
+    /// the wrap geometry for the session. The open is bounded: nothing decodes
+    /// here (#48) — an EPUB's whole decode, first page included, streams via
+    /// [`run_background`] slices, and on a cold cache the reader briefly shows
+    /// the progress banner until the first slice reveals content. The reader
+    /// pages the cache through a [`SectionedDocument`], a `.txt` through a
+    /// [`TextDocument`]. `disable_cache` (the debug setting) forces the EPUB to
+    /// re-decode instead of reusing its cache.
     ///
     /// [`run_background`]: Activity::run_background
     pub fn open(
@@ -186,7 +187,7 @@ impl ReaderActivity {
         let mut have_map = false;
         let mut image_dir = None;
         let mut marker_path = None;
-        let mut pager = content.map(|content| {
+        let pager = content.map(|content| {
             let doc: Box<dyn Document + Send> = match content {
                 Content::Text(p) => Box::new(TextDocument::new(p)),
                 Content::Epub(prepared) => {
@@ -303,23 +304,12 @@ impl ReaderActivity {
             }
             pager
         });
-        // Never open on a blank page: if the page the reader lands on has no
-        // content yet — an empty leading cover section, or a resume position in a
-        // section still being decoded — decode (synchronously, bounded to this
-        // page) until it does, so the first thing shown is real text.
-        if let Some(pager) = &mut pager {
-            while pager.item_count() == 0 && build.is_some() {
-                let done = match build.as_mut() {
-                    // A decode error stops the loop but keeps whatever is cached.
-                    Some(builder) => builder.step(storage).map_or(true, |step| step.finished),
-                    None => true,
-                };
-                if done {
-                    build = None;
-                }
-                pager.refresh_tail(storage);
-            }
-        }
+        // The open decodes nothing (#48): on a cold cache the page is empty here
+        // and the scene shows the progress banner instead. The first background
+        // slices reveal the first content and `land_first_content` puts the
+        // reader on it — so the open turn stays bounded to what is already on
+        // disk, and a Back press cancels a cold open instead of waiting it out.
+        //
         // A saved place past the decoded edge of a still-decoding book: the reader
         // couldn't land on it (it fell back to the first available page). Remember
         // it so the background decode slides onto it as its content arrives, and so
@@ -470,6 +460,40 @@ impl ReaderActivity {
                 within: pos.within,
             });
         }
+    }
+
+    /// The sliced open can leave the reader on an empty page — a cold cache
+    /// decodes its first content in background slices (#48). Once a slice
+    /// reveals content, land on it: re-lay the current page, and if that still
+    /// shows nothing while a restore is pending, park on the place's section
+    /// start (the decoder brings that section in first) so the wait shows real
+    /// text. A no-op whenever the visible page already has content; an empty
+    /// leading section (an image-only cover) keeps the page empty until a later
+    /// slice reveals real text, exactly like the old eager open. Returns
+    /// whether content appeared.
+    fn land_first_content(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(pager) = &mut self.pager else {
+            return false;
+        };
+        if pager.item_count() > 0 {
+            return false;
+        }
+        pager.refresh_tail(storage);
+        if pager.item_count() == 0 {
+            if let Some((section, _)) = self
+                .pending_resume
+                .and_then(|pos| structured::split_section_position(pos.block))
+            {
+                pager.seek(
+                    storage,
+                    Position {
+                        block: structured::section_position(section, 0),
+                        within: 0,
+                    },
+                );
+            }
+        }
+        pager.item_count() > 0
     }
 
     /// [`Pager::seek`]: crate::doc::paginate::Pager::seek
@@ -682,9 +706,14 @@ impl Activity for ReaderActivity {
                 Ok(step) => step,
                 Err(_) => {
                     // Decode failed mid-book (e.g. the card was pulled): stop, but
-                    // keep the already-cached prefix readable.
+                    // keep the already-cached prefix readable — including landing
+                    // an open that was still waiting on its first content.
                     self.build = None;
-                    return Background::default();
+                    let repaint = self.land_first_content(storage);
+                    return Background {
+                        repaint,
+                        more: false,
+                    };
                 }
             };
             let (done_after, _) = builder.progress();
@@ -704,6 +733,10 @@ impl Activity for ReaderActivity {
             // appeared, and it re-lays a single page (see `try_resume_pending`).
             if step.revealed || step.finished {
                 repaint |= self.try_resume_pending(storage);
+                // A cold open parks on an empty page until its first content
+                // decodes (#48) — land on it now. After the exact-place attempt
+                // above, so a restore that just landed is never overridden.
+                repaint |= self.land_first_content(storage);
             }
             // The screen may be wearing a progress marker ("Restoring your
             // place — N%" while parked, "Decoding N%" at the decoded edge). A
