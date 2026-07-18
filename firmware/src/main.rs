@@ -55,6 +55,12 @@ use esp_backtrace as _;
 /// Input events flow from the input/tick tasks into the app loop through here.
 static EVENTS: EventChannel = EventChannel::new();
 
+/// The input sampler's own executor (see the spawn site in [`main`] for why it
+/// is not on the thread-mode executor). Static because `start` needs
+/// `&'static mut self`.
+static INPUT_EXECUTOR: static_cell::StaticCell<esp_rtos::embassy::InterruptExecutor<1>> =
+    static_cell::StaticCell::new();
+
 /// A time set in Settings flows from the app loop to the sensor task (which owns
 /// the I2C bus) to be written to the RTC.
 static CLOCK_SET: ClockSetSignal = ClockSetSignal::new();
@@ -176,7 +182,23 @@ async fn main(spawner: Spawner) {
         group2,
         power: power_btn,
     };
-    spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
+    // The sampler runs on its own *interrupt* executor, not the thread-mode
+    // one: the ladder is poll-only (an ADC has no edge interrupts), presses
+    // are classified press-on-release, and the app loop runs long synchronous
+    // event turns (a cold book open is ~0.5 s of blocking SD + decode work).
+    // On the shared thread executor those turns starved the 15 ms sampling
+    // cadence, so a quick physical tap that went down *and* up inside one was
+    // never observed at all — "press Back right after opening a book, nothing
+    // happens". At Priority2 the sampler preempts the app loop (and esp-rtos's
+    // own Priority1 tick/scheduler interrupts), so a press can queue on the
+    // event channel no matter what the main loop is chewing on. The samples
+    // are microseconds of ADC + GPIO reads every 15 ms — negligible jitter for
+    // everything below.
+    let input_executor = INPUT_EXECUTOR.init(esp_rtos::embassy::InterruptExecutor::new(
+        software_interrupt.software_interrupt1,
+    ));
+    let input_spawner = input_executor.start(esp_hal::interrupt::Priority::Priority2);
+    input_spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
 
     // ---- Shared SPI bus: UC8253 display + SD card --------------------------
     // Pins from the shared Xteink pin map (freeink-sdk BoardConfig.h);
