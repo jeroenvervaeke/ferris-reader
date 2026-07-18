@@ -913,7 +913,14 @@ fn resolve_content(
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
         Format::Epub => {
-            match crate::book::open_epub(path, storage, disable_cache, image_width, target) {
+            match crate::book::open_epub(
+                path,
+                storage,
+                disable_cache,
+                image_width,
+                target,
+                crate::book::RestoreWindow::default(),
+            ) {
                 Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
                 // A decode that ran out of heap gets its own message; everything
                 // else (bad zip, malformed EPUB) is one generic notice.

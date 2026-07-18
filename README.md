@@ -101,8 +101,9 @@ tests and exercised on real hardware:
   in the background as you read, into a bounded, resumable on-card cache — so
   reopening is instant. Restoring a deeply-read book on a cold cache decodes
   the saved place's *section* first, out of order (its pictures
-  saved-page-first), then the rest — so even a full rebuild restores in one
-  section's decode time, not the whole prefix's.
+  saved-page-first), then a few pages around the place — the very next Next
+  or Prev always hits decoded content — then the rest; even a full rebuild
+  restores in one section's decode time, not the whole prefix's.
 - **Concurrent & responsive** — an [Embassy](https://embassy.dev/) async
   runtime runs input, the battery/RTC sensor poll, and the render loop as
   independent tasks. Input keeps registering during the multi-second e-ink

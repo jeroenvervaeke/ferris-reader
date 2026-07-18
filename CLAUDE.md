@@ -116,12 +116,15 @@ from scratch.
 Reading positions are **section-encoded** (`doc::structured::SECTION_POS_TAG`:
 section index + offset within that section's cache file), which lets a cold
 open decode the saved place's section **first, out of order** — the optional
-`<extra_start> <extra_len>` marker pair records that out-of-order run (target
-section, then forward to the end; the earlier sections backfill last). Within
-the target section, image pixel decodes are held until its text is done and
-then run saved-page-first. `cargo bench -p ferris-emulator --bench decode`
-measures it: a restore 25 sections deep costs the same as a fresh open
-(~one section), not the whole prefix.
+`<extra_start> <extra_len>` marker pair records that out-of-order run. After
+the place's section, the build covers a `RestoreWindow` (default ~5 pages
+forward, then ~2 back — the run grows downward for the backward step), so the
+reader's immediate Next *and* Prev hit decoded content; only then does it march
+forward to the end and backfill the rest. Within the target section, image
+pixel decodes are held until its text is done and then run saved-page-first.
+`cargo bench -p ferris-emulator --bench decode` measures it: a restore 25
+sections deep costs the same as a fresh open (~one section), not the whole
+prefix.
 
 **Bump `CACHE_FORMAT` (in `crates/ferris-core/src/book/mod.rs`) whenever an
 already-built cache would decode wrong under the new code** — i.e. any change to

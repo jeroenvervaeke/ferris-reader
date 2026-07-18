@@ -502,18 +502,31 @@ impl Pager {
         let Some(previous) = self.back.pop_back() else {
             return false;
         };
+        let came_from = self.position;
         self.layout(storage, previous);
+        // Turning forward again must land exactly on the page we just left —
+        // not on the laid-out page's natural boundary, which can drift from it
+        // when the history was rebuilt over a partially-decoded range (the
+        // restore window) whose page grid differs from the canonical one.
+        self.next = Some(came_from);
         true
     }
 
-    /// Rebuild the Prev back-stack: replay page boundaries from the start of the
-    /// book up to the current page, recording each page start, then re-lay the
-    /// current page (the replay overwrote it). `O(pages-to-here)` of SD reads, paid
-    /// once when Prev is first pressed after a [`seek`](Self::seek).
+    /// Rebuild the Prev back-stack: replay page boundaries from as far back as
+    /// the document can walk (the start of the book, or — mid an out-of-order
+    /// decode — the start of the contiguous readable range holding the current
+    /// page) up to the current page, recording each page start, then re-lay the
+    /// current page (the replay overwrote it). `O(pages-to-here)` of SD reads,
+    /// paid once when Prev is first pressed after a [`seek`](Self::seek). A
+    /// partial-range history exhausts at the range's first page; the next Prev
+    /// there rebuilds again, reaching further once more has decoded.
     fn rebuild_back(&mut self, storage: &mut dyn Storage) {
         let current = self.position;
         self.back.clear();
-        let mut start = Position::default();
+        let mut start = Position {
+            block: self.doc.walk_origin(current.block, storage),
+            within: 0,
+        };
         while before(start, current) {
             self.layout(storage, start);
             match self.next {

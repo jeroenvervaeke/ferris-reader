@@ -1139,6 +1139,83 @@ fn a_legacy_flat_bookmark_past_the_decoded_prefix_restores_once_decode_reaches_i
 }
 
 #[test]
+fn prev_works_shortly_after_a_deep_restore_before_the_backfill_finishes() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    // The restore window decodes a couple of pages *before* the place right
+    // after the place itself, and page history walks back through the
+    // contiguously decoded range — so a reader who lands and immediately
+    // presses Prev gets the previous page while most of the book is still
+    // decoding. (Before the window, the earlier sections decoded dead last and
+    // Prev was a no-op until the whole backfill landed.)
+    let para = "The lantern swayed against the low grey sky as the road wound down toward the \
+        harbour, past shuttered houses and the long line of empty market stalls, while the wind \
+        carried the smell of salt and coal smoke over the rooftops. ";
+    let bodies: Vec<String> = (0..6)
+        .map(|n| {
+            (0..40)
+                .map(|i| format!("<p>Chapter {n}, paragraph {i}. {para}</p>"))
+                .collect()
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = bodies.iter().map(|b| ("s", b.as_str())).collect();
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &epub_bytes(&refs));
+    let deep_page = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..30 {
+            emu.press(Button::Down);
+        }
+        let page = frame(&emu);
+        emu.press(Button::Back);
+        page
+    };
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let mut emu = open_book(store);
+    // Land on the restored place first.
+    let mut landed = false;
+    for _ in 0..50_000 {
+        if frame(&emu) == deep_page {
+            landed = true;
+            break;
+        }
+        if !emu.step_background() {
+            break;
+        }
+    }
+    assert!(landed, "restore lands");
+
+    // Prev succeeds once the window's backward step has decoded — well before
+    // the decode finishes.
+    let mut prev_worked = false;
+    for _ in 0..50_000 {
+        emu.press(Button::Up);
+        if frame(&emu) != deep_page {
+            prev_worked = true;
+            break;
+        }
+        if !emu.step_background() {
+            break;
+        }
+    }
+    assert!(prev_worked, "Prev turns back within the restore window");
+    assert!(
+        emu.has_background_work(),
+        "…while most of the book is still decoding"
+    );
+    // And Next returns to the restored page.
+    emu.press(Button::Down);
+    assert_eq!(frame(&emu), deep_page, "Next returns to the restored place");
+}
+
+#[test]
 fn after_a_deep_restore_prev_pages_back_into_the_backfilled_sections() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;

@@ -334,6 +334,23 @@ impl Document for SectionedDocument {
             ends_paragraph: !continues,
         }))
     }
+
+    fn walk_origin(&mut self, at: u64, storage: &mut dyn Storage) -> u64 {
+        let Some((mut section, _)) = split_section_position(at) else {
+            return 0; // a legacy flat offset: only the full walk is meaningful
+        };
+        // Fresh decoded-set: the restore window may have just decoded the
+        // sections *before* this one, and history should reach into them.
+        self.state = crate::book::read_cache_state(&self.marker, storage);
+        while section > 0 && self.state.decoded(section - 1) {
+            section -= 1;
+        }
+        if section == 0 {
+            0 // the canonical start-of-book position (untagged)
+        } else {
+            section_position(section, 0)
+        }
+    }
 }
 
 /// Translate a **legacy flat position** (a global byte offset over the
@@ -1112,6 +1129,32 @@ mod tests {
             .map(|r| r.text)
             .collect();
         assert_eq!(text, "one");
+    }
+
+    #[test]
+    fn walk_origin_reaches_back_through_the_contiguous_readable_range() {
+        use crate::doc::Document as _;
+
+        // Prefix holds section 0 only; the run holds sections 2–3 of five.
+        let mut storage = MemStorage::default();
+        seed_sections(
+            &mut storage,
+            "6 1 5 2 2",
+            &[(0, &["zero"]), (2, &["two"]), (3, &["three"])],
+        );
+        let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
+        // From inside the run, history can walk back to the run's start — but
+        // never across the gap at section 1.
+        assert_eq!(
+            doc.walk_origin(section_position(3, 7), &mut storage),
+            section_position(2, 0)
+        );
+        // From the prefix, all the way to the canonical book start.
+        assert_eq!(doc.walk_origin(section_position(0, 4), &mut storage), 0);
+
+        // Once the gap fills (prefix meets the run), the same call reaches 0.
+        storage.seed("/cache.don", b"6 4 5");
+        assert_eq!(doc.walk_origin(section_position(3, 7), &mut storage), 0);
     }
 
     #[test]
