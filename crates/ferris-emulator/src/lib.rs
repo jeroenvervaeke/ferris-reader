@@ -197,6 +197,13 @@ impl Emulator {
         self.dispatch(Event::Tick);
     }
 
+    /// One shell heartbeat ([`Event::Tick`]) — the dwell signal the firmware's
+    /// periodic ticker sends (the reader's autosave listens for it). Tests
+    /// call it directly, so time stays deterministic.
+    pub fn tick(&mut self) {
+        self.dispatch(Event::Tick);
+    }
+
     /// Press and release a button.
     pub fn press(&mut self, button: Button) {
         self.dispatch(InputEvent::Press(button).into());

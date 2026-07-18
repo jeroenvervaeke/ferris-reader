@@ -230,6 +230,118 @@ fn resumes_across_a_reboot() {
 }
 
 #[test]
+fn a_turned_page_autosaves_without_an_exit() {
+    // The bug class: reflash / dead battery / yanked card mid-book used to
+    // roll the reader back to its last Back-exit. Once storage goes idle the
+    // background loop persists the place on its own.
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let autosaved_page = {
+        let mut emu = open_book(store.clone());
+        emu.press(Button::Down);
+        emu.press(Button::Down);
+        let page = frame(&emu);
+        emu.run_background_to_idle(); // the async idle-instant save
+        page
+        // dropped with NO Back press — the mid-book reboot
+    };
+    let second = open_book(store);
+    assert_eq!(
+        frame(&second),
+        autosaved_page,
+        "the place survives a reboot without an exit"
+    );
+}
+
+#[test]
+fn the_dwell_heartbeat_persists_the_place_while_storage_is_busy() {
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let dwelled_page = {
+        let mut emu = open_book(store.clone());
+        emu.press(Button::Down);
+        assert!(
+            emu.has_background_work(),
+            "the decode (or its follow-up work) is still running"
+        );
+        let page = frame(&emu);
+        emu.tick(); // the shell's 10s dwell heartbeat
+        emu.step_background(); // the triggered save jumps the queue
+        page
+    };
+    let second = open_book(store);
+    second.has_background_work(); // (reopen re-decodes; the place is what matters)
+    assert_eq!(
+        frame(&second),
+        dwelled_page,
+        "one heartbeat plus one slice makes the place durable mid-decode"
+    );
+}
+
+#[test]
+fn sleeping_saves_the_place() {
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let slept_page = {
+        let mut emu = open_book(store.clone());
+        emu.press(Button::Down);
+        emu.press(Button::Down);
+        emu.press(Button::Down);
+        let page = frame(&emu);
+        emu.press(Button::Power); // sleep = "I put the book down"
+        page
+        // battery dies overnight: no wake, no Back
+    };
+    let second = open_book(store);
+    assert_eq!(
+        frame(&second),
+        slept_page,
+        "sleep must persist the place before the panel powers down"
+    );
+}
+
+#[test]
+fn autosave_never_overwrites_a_pending_restore() {
+    // A cold reopen parks the reader on the first available page while the
+    // saved place's section decodes. No autosave trigger — heartbeat, idle
+    // slices, sleep — may overwrite the real bookmark with the parked page.
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &multi_page_epub());
+    let deep_page = {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..4 {
+            emu.press(Button::Down);
+        }
+        let page = frame(&emu);
+        emu.press(Button::Back); // pin the deep place
+        page
+    };
+    // A CACHE_FORMAT-bump-style wipe: the reopen must re-decode and restore.
+    for path in store.paths() {
+        if path.starts_with("/ferris/cache") {
+            store.delete(&path);
+        }
+    }
+    {
+        let mut emu = open_book(store.clone());
+        emu.tick(); // dwell heartbeat while the restore is still pending
+        for _ in 0..3 {
+            emu.step_background();
+        }
+        emu.press(Button::Power); // and a sleep for good measure
+                                  // closed mid-restore
+    }
+    let mut third = open_book(store);
+    third.run_background_to_idle();
+    assert_eq!(
+        frame(&third),
+        deep_page,
+        "the bookmark survives every autosave trigger during a pending restore"
+    );
+}
+
+#[test]
 fn an_empty_book_opens_and_exits_cleanly() {
     let store = MemoryStorage::new();
     store.seed("/empty.txt", b"");

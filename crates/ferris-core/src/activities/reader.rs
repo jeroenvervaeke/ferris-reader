@@ -57,6 +57,11 @@ const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 32 * 1024;
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
+/// Unsaved page turns that force a place-save even while storage is busy
+/// (the cold-decode session, where the idle-instant save never gets a slot).
+/// The most reading a crash, dead battery, or reflash can lose mid-decode.
+const AUTOSAVE_TURNS: u16 = 20;
+
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
@@ -137,6 +142,16 @@ pub struct ReaderActivity {
     /// collapse grays as each image loads, so affected pages present in a
     /// single refresh instead of paying the second (grayscale) pass.
     image_tones: ImageTones,
+    /// Page turns since the place was last persisted. Non-zero = the on-disk
+    /// bookmark is stale; the background autosave brings it current (see
+    /// [`owes_save`](Self::owes_save)) so a reboot, a dead battery, or a
+    /// reflash mid-book can no longer roll the reader back to the last
+    /// Back-exit.
+    unsaved_turns: u16,
+    /// A save trigger fired while storage was busy (the turn cap, or the
+    /// shell's dwell heartbeat): the next background slice persists the place
+    /// even mid-decode.
+    save_due: bool,
 }
 
 /// Where a book's page-map lives and the parameters it is valid for. Page
@@ -352,6 +367,8 @@ impl ReaderActivity {
             prefetched_at: None,
             pending_resume,
             image_tones,
+            unsaved_turns: 0,
+            save_due: false,
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -617,6 +634,44 @@ impl ReaderActivity {
         false
     }
 
+    /// Persist the current place unconditionally (the caller has decided a
+    /// save is appropriate — see [`exit`](Self::exit) and
+    /// [`save_place`](Self::save_place) for the gates).
+    fn persist_place(&mut self, storage: &mut dyn Storage) {
+        if let Some(pager) = &self.pager {
+            let mut progress = Progress::load(storage);
+            progress.set(&self.path, pager.position());
+            let _ = progress.save(storage);
+        }
+        // Cleared even on the (unreachable) no-pager path, so `owes_save`
+        // can never wedge the background loop on a save that cannot happen.
+        self.unsaved_turns = 0;
+        self.save_due = false;
+    }
+
+    /// The background autosave (and the shell's sleep intercept): persist the
+    /// place if any turns are unsaved. A no-op while a restore is pending —
+    /// the reader is parked, not where the user was reading, and writing now
+    /// would overwrite the real bookmark.
+    pub fn save_place(&mut self, storage: &mut dyn Storage) {
+        self.save_due = false;
+        if self.unsaved_turns == 0 || self.pending_resume.is_some() {
+            return;
+        }
+        self.persist_place(storage);
+    }
+
+    /// The background loop owes a place-save: turns are unsaved and either a
+    /// trigger fired ([`save_due`](Self::save_due): the turn cap, the dwell
+    /// heartbeat) or storage has gone fully idle — in which case the save runs
+    /// immediately rather than waiting out the 20-turn cap.
+    fn owes_save(&self) -> bool {
+        self.unsaved_turns > 0
+            && self.pending_resume.is_none()
+            && (self.save_due
+                || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
+    }
+
     /// Commit the current place and leave the book. A book showing a notice has
     /// no place worth saving; and while a restore is still pending (the saved
     /// place hasn't decoded yet) the reader is parked on the first page, *not*
@@ -624,11 +679,7 @@ impl ReaderActivity {
     /// bookmark. Leave it untouched: the next open resumes from it again.
     fn exit(&mut self, storage: &mut dyn Storage) -> Outcome {
         if self.pending_resume.is_none() {
-            if let Some(pager) = &self.pager {
-                let mut progress = Progress::load(storage);
-                progress.set(&self.path, pager.position());
-                let _ = progress.save(storage);
-            }
+            self.persist_place(storage);
         }
         Outcome::Pop
     }
@@ -666,14 +717,27 @@ impl Activity for ReaderActivity {
                 pager.advance_if_complete(storage, decoding)
             }
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
+            // The shell's dwell heartbeat: the user has settled on this page —
+            // let the next background slice persist it even while storage is
+            // busy with the decode.
+            Event::Tick => {
+                if self.unsaved_turns > 0 {
+                    self.save_due = true;
+                }
+                return Outcome::Stay(RenderRequest::None);
+            }
             _ if back_pressed => return self.exit(storage),
             _ => return Outcome::Stay(RenderRequest::None),
         };
         // A page the user actually turned to is their choice: cancel any pending
         // auto-restore so the background decode doesn't later yank them off it, and
-        // let exit persist where they are.
+        // let the autosave (or exit) persist where they are.
         if turned {
             self.pending_resume = None;
+            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            if self.unsaved_turns >= AUTOSAVE_TURNS {
+                self.save_due = true;
+            }
             let _ = self.sync_page_images(storage);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
@@ -779,10 +843,25 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        self.build.is_some() || self.map_build.is_some() || self.wants_prefetch()
+        self.build.is_some()
+            || self.map_build.is_some()
+            || self.wants_prefetch()
+            || self.owes_save()
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
+        // Phase 0 — a *triggered* place-save (the turn cap, the dwell
+        // heartbeat) jumps the queue: one small write, so a long decode can't
+        // postpone the bookmark indefinitely. The idle-instant save instead
+        // waits below until nothing else is pending.
+        if self.save_due && self.owes_save() {
+            self.save_place(storage);
+            return Background {
+                repaint: false,
+                more: self.has_background_work(),
+            };
+        }
+
         // Phase 1 — decode the EPUB into its block cache. When it finishes, start
         // the page-map build (nothing else triggers it once decoding is done).
         if let Some(builder) = &mut self.build {
@@ -871,7 +950,18 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 3 — build and persist the page-map. Invisible (no repaint): it only
+        // Phase 3 — storage has gone idle (no decode, no map build, prefetch
+        // satisfied): persist any unsaved turns right away, so on a fully
+        // decoded book every turn is durable within a couple of slices.
+        if self.owes_save() {
+            self.save_place(storage);
+            return Background {
+                repaint: false,
+                more: self.has_background_work(),
+            };
+        }
+
+        // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
             let done = self.map_build.as_mut().is_none_or(|b| b.step(storage));

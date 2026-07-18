@@ -35,7 +35,7 @@ mod sd;
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Ticker, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalBasic, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::I2c;
@@ -71,6 +71,19 @@ async fn boot_ticker() {
     // emulator's interactive front-end does.
     Timer::after(Duration::from_millis(800)).await;
     EVENTS.send(Event::Tick).await;
+}
+
+/// The dwell heartbeat: a coarse periodic [`Event::Tick`] so the reader's
+/// background autosave gets a time signal ("the user has settled on this
+/// page") without the core owning a clock. Activities that don't care ignore
+/// Tick, and the app swallows it while asleep.
+#[embassy_executor::task]
+async fn dwell_ticker() {
+    let mut ticker = Ticker::every(Duration::from_secs(10));
+    loop {
+        ticker.next().await;
+        EVENTS.send(Event::Tick).await;
+    }
 }
 
 #[esp_rtos::main]
@@ -234,6 +247,7 @@ async fn main(spawner: Spawner) {
     };
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
+    spawner.spawn(dwell_ticker().expect("dwell ticker task pool"));
 
     // ---- Settings ----------------------------------------------------------
     // Settings live on the SD card.

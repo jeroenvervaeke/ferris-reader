@@ -28,6 +28,10 @@ const BOOT_SPLASH: Duration = Duration::from_millis(800);
 /// DS3231 poll.
 const CLOCK_POLL: Duration = Duration::from_secs(10);
 
+/// Cadence of the shell heartbeat ([`Emulator::tick`]) — mirrors the
+/// firmware's dwell ticker.
+const DWELL_TICK: Duration = Duration::from_secs(10);
+
 fn main() {
     let mut device = DeviceProfile::x4();
     let mut port = 3456u16;
@@ -107,6 +111,16 @@ fn main() {
             if open_gray {
                 emu.open_gray_card();
             }
+        });
+    }
+
+    // The dwell heartbeat the firmware's periodic ticker provides on device:
+    // lets the reader's background autosave fire interactively too.
+    {
+        let emulator = Arc::clone(&emulator);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(DWELL_TICK);
+            emulator.lock().unwrap().tick();
         });
     }
 

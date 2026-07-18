@@ -257,6 +257,18 @@ impl App {
         self.overlay.last_mut().unwrap_or(&mut self.root)
     }
 
+    /// Persist the place of an open reader anywhere on the stack (topmost
+    /// wins; a debug overlay like the gray card may sit above it). A no-op
+    /// when no book is open or nothing is unsaved.
+    fn save_reader_place(&mut self, storage: &mut dyn Storage) {
+        for state in self.overlay.iter_mut().rev() {
+            if let ActivityState::Reader(reader) = state {
+                reader.save_place(storage);
+                return;
+            }
+        }
+    }
+
     /// Name of the activity currently on top of the stack (for tests and
     /// debug output).
     #[must_use]
@@ -315,6 +327,10 @@ impl App {
             return;
         }
         if event == Event::Input(InputEvent::Press(Button::Power)) && !self.is_booting() {
+            // Sleeping is "I put the book down": persist the reader's place
+            // first, so a battery that dies (or a reflash) while asleep can't
+            // roll the book back to its last Back-exit.
+            self.save_reader_place(storage);
             self.sleeping = true;
             // One last paint before the shell deep-sleeps the panel: the
             // button sheet is replaced by the sleep badge (see `scene`), so
