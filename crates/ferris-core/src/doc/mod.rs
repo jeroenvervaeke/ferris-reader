@@ -43,13 +43,15 @@ pub trait Document {
         buf: &'b mut [u8],
     ) -> Result<Option<Read<'b>>, DocError>;
 
-    /// The earliest position from which a forward walk through readable
-    /// content is guaranteed to reach `at` — where the paginator starts when it
-    /// rebuilds page history for the page at `at`. The default (`0`, the start
-    /// of the document) is right for any fully-readable document; a document
-    /// with unreadable gaps (a section cache decoding out of order) returns the
-    /// start of the contiguous readable range containing `at`, so history
-    /// rebuilds as far back as the content allows instead of dying at a gap.
+    /// A position from which a forward walk through readable content is
+    /// guaranteed to reach `at` — where the paginator starts when it rebuilds
+    /// page history for the page at `at`. The default (`0`, the start of the
+    /// document) is right for a document that is cheap to replay; a document
+    /// may return a *later* origin to bound the replay (the caller re-lays
+    /// every page from the origin synchronously) or to stop at an unreadable
+    /// gap (a section cache decoding out of order). History built from a
+    /// bounded origin is partial: paging back past it leaves the history empty
+    /// again, and the next rebuild walks from further up.
     fn walk_origin(&mut self, _at: u64, _storage: &mut dyn Storage) -> u64 {
         0
     }

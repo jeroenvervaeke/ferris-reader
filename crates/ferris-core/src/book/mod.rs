@@ -2735,6 +2735,95 @@ mod tests {
     }
 
     #[test]
+    fn the_first_prev_after_a_cached_deep_resume_stays_within_an_io_budget() {
+        use crate::doc::paginate::Pager;
+        use crate::doc::structured::section_position;
+        use crate::doc::Position;
+        use crate::typography::{Font, ReadSize};
+
+        // A fully-cached 30-section book, reopened at a place near its end with
+        // no page-map (the post-format-bump first session). The first Prev
+        // rebuilds page history — which must replay a *bounded* stretch, not
+        // the whole book: the unbounded replay read every section from page 1
+        // and froze the reader for minutes on device (seen on the X3).
+        let filler = "A steady paragraph of plain prose for the budget test. ".repeat(20);
+        let bodies: std::vec::Vec<String> = (0..30)
+            .map(|n| {
+                (0..7)
+                    .map(|i| std::format!("<p>S{n}p{i}. {filler}</p>"))
+                    .collect()
+            })
+            .collect();
+        let sections: std::vec::Vec<(&str, &str)> =
+            bodies.iter().map(|b| ("s", b.as_str())).collect();
+        let mut storage = CountingStorage::default();
+        storage
+            .inner
+            .seed("/book.epub", &epub::tests::build_epub(&sections));
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+        )
+        .expect("open");
+        drain_counting(&mut prepared, &mut storage);
+        let full_decode = storage.take();
+
+        let doc = alloc::boxed::Box::new(SectionedDocument::new(
+            prepared.cache_dir.clone(),
+            prepared.marker.clone(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, 700, Font::Reading(ReadSize::Large), &mut storage);
+        pager.seek(
+            &mut storage,
+            Position {
+                block: section_position(28, 0),
+                within: 0,
+            },
+        );
+        assert!(pager.item_count() > 0, "the deep seek lands");
+        storage.take();
+
+        assert!(pager.prev_page(&mut storage), "Prev turns the page");
+        let prev = storage.take();
+        // Every block read costs a full 8 KB scratch fill, so the replay's read
+        // volume ≈ block-reads × 8 KB: the bounded walk (~4 sections, ~36
+        // blocks) reads ~0.3 MB, an unbounded whole-book replay ~1.9 MB. The
+        // ceilings sit ~2× above the bounded cost — an unbounded regression
+        // blows through them several times over. (`full_decode` pins the
+        // fixture at real size so the gap can't silently shrink.)
+        assert!(
+            full_decode.bytes > 300_000,
+            "fixture too small to distinguish bounded from unbounded: {} bytes",
+            full_decode.bytes
+        );
+        assert!(
+            prev.bytes < 700_000,
+            "first Prev read {} bytes — an unbounded whole-book replay",
+            prev.bytes
+        );
+        assert!(
+            prev.opens < 200,
+            "first Prev performed {} path-opens — must stay a bounded replay",
+            prev.opens
+        );
+    }
+
+    /// [`drain`] over a [`CountingStorage`] (the helper is typed to MemStorage).
+    fn drain_counting(prepared: &mut Prepared, storage: &mut CountingStorage) {
+        if let Some(builder) = &mut prepared.build {
+            while !builder.is_finished() {
+                builder.step(storage).expect("step");
+            }
+        }
+        prepared.build = None;
+    }
+
+    #[test]
     fn a_broken_epub_errors_and_writes_no_marker() {
         let mut storage = MemStorage::default();
         storage.seed("/bad.epub", b"not an epub");

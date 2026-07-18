@@ -342,8 +342,23 @@ impl Document for SectionedDocument {
         // Fresh decoded-set: the restore window may have just decoded the
         // sections *before* this one, and history should reach into them.
         self.state = crate::book::read_cache_state(&self.marker, storage);
-        while section > 0 && self.state.decoded(section - 1) {
+        // Walk back through decoded sections, but only as far as the replay
+        // budget allows: the caller re-lays every page from the origin to `at`
+        // *synchronously*, so an unbounded origin on a fully-cached book means
+        // re-laying the whole book on the first Prev — minutes of frozen UI on
+        // the device (seen on the X3). A bounded origin keeps that replay to a
+        // few dozen pages; paging back past it just triggers the next bounded
+        // rebuild from further up.
+        let mut budget = REBUILD_WALK_BYTES as i64;
+        let mut lookbacks = 0u32;
+        while section > 0 && self.state.decoded(section - 1) && lookbacks < REBUILD_WALK_SECTIONS {
+            let path = crate::book::section_file(&self.dir, section - 1);
+            budget -= storage.len(&path).unwrap_or(0) as i64;
+            if budget < 0 {
+                break;
+            }
             section -= 1;
+            lookbacks += 1;
         }
         if section == 0 {
             0 // the canonical start-of-book position (untagged)
@@ -352,6 +367,16 @@ impl Document for SectionedDocument {
         }
     }
 }
+
+/// How many bytes of earlier sections a page-history rebuild may re-lay —
+/// roughly thirty pages' worth. The walk always reaches at least the current
+/// section's start; each further section costs its whole length up front.
+const REBUILD_WALK_BYTES: usize = 32 * 1024;
+
+/// Iteration cap on the history walk-back — a run of tiny or empty sections
+/// must not turn the origin search into a long chain of `len` probes (each is
+/// a FAT directory scan on the device).
+const REBUILD_WALK_SECTIONS: u32 = 16;
 
 /// Translate a **legacy flat position** (a global byte offset over the
 /// concatenation of the completed sections, from a pre-tag session) into the
@@ -1155,6 +1180,30 @@ mod tests {
         // Once the gap fills (prefix meets the run), the same call reaches 0.
         storage.seed("/cache.don", b"6 4 5");
         assert_eq!(doc.walk_origin(section_position(3, 7), &mut storage), 0);
+    }
+
+    #[test]
+    fn walk_origin_bounds_the_replay_on_a_fully_decoded_book() {
+        use crate::doc::Document as _;
+
+        // Three ~20 KB sections, all decoded: the history walk-back must stop
+        // once the replay budget is spent (one section back here), never hand
+        // out the start of the whole book — that replay froze the reader for
+        // minutes on device-sized books.
+        let big = "x".repeat(3000);
+        let paragraphs: std::vec::Vec<&str> = (0..7).map(|_| big.as_str()).collect();
+        let mut storage = MemStorage::default();
+        seed_sections(
+            &mut storage,
+            "6 3 3",
+            &[(0, &paragraphs), (1, &paragraphs), (2, &paragraphs)],
+        );
+        let mut doc = SectionedDocument::new("/cache".into(), "/cache.don".into(), &mut storage);
+        assert_eq!(
+            doc.walk_origin(section_position(2, 5), &mut storage),
+            section_position(1, 0),
+            "one ~20 KB section fits the budget; two don't"
+        );
     }
 
     #[test]

@@ -233,11 +233,20 @@ impl Pager {
     ) {
         let key = |p: &Position| (p.block, p.within);
         let Ok(idx) = starts.binary_search_by(|s| key(s).cmp(&key(&target))) else {
-            // `target` is not a page start in this map: re-paginate from scratch,
-            // which snaps to the real page containing it and rebuilds a correct
-            // history. (The map is canonical for the fully-decoded book; a saved
-            // position that isn't in it predates that pagination.)
-            self.resume(storage, target);
+            // `target` is not a page start in this map — a place saved against a
+            // page grid the map doesn't describe (e.g. a break forced by the
+            // decode frontier). It is still a real record boundary, so jump
+            // straight to it: `O(1)`, history rebuilds lazily on the first Prev.
+            // (The previous fallback re-laid every page from the start of the
+            // book to rebuild canonical history — an unbounded synchronous
+            // replay that froze the open for minutes on a large book.) Only a
+            // target that lays out empty (shrunk or rewritten cache) falls back
+            // to the full replay, which snaps to real content and cannot be
+            // wrong.
+            self.seek(storage, target);
+            if self.items.is_empty() && target != Position::default() {
+                self.resume(storage, target);
+            }
             return;
         };
         self.back.clear();
@@ -852,11 +861,14 @@ mod tests {
     }
 
     #[test]
-    fn resume_from_starts_falls_back_when_target_is_off_the_map() {
-        // Regression: a saved position can fall *between* the map's page starts
-        // (e.g. a page break forced by the decode frontier before the book was
-        // fully decoded). Trusting the map there desynced Prev; the resume must
-        // instead re-paginate and behave exactly like a plain resume.
+    fn resume_from_starts_seeks_when_target_is_off_the_map() {
+        // A saved position can fall *between* the map's page starts (e.g. a
+        // page break forced by the decode frontier before the book was fully
+        // decoded). Trusting the map there desynced Prev; and the original
+        // fallback — re-paginating the whole book — froze the open for minutes
+        // on a large one. The resume now jumps straight to the place (`O(1)`)
+        // and lets Prev rebuild history lazily, retracing onto real earlier
+        // pages rather than off into the void.
         let body: String = (0..40)
             .map(|i| std::format!("Paragraph {i} with enough words to fill several lines.\n\n"))
             .collect();
@@ -882,24 +894,27 @@ mod tests {
             &mut s,
         );
         mapped.resume_from_starts(&mut s, off_map, &starts);
-        let mut plain = Pager::open(
-            Box::new(TextDocument::new("/b.txt".to_string())),
-            200,
-            budget(6),
-            Font::Body,
-            &mut s,
-        );
-        plain.resume(&mut s, off_map);
-
         assert_eq!(
             mapped.position(),
-            plain.position(),
-            "off-map resume snaps to the same page a plain resume would"
+            off_map,
+            "an off-map place is landed on directly, not re-paginated to"
         );
-        assert_eq!(page(&mapped), page(&plain));
-        // And Prev retraces identically to the plain path, not off into the void.
-        assert_eq!(mapped.prev_page(&mut s), plain.prev_page(&mut s));
-        assert_eq!(page(&mapped), page(&plain), "Prev lands on the same page");
+        assert!(mapped.item_count() > 0, "the landed page has content");
+
+        // Prev walks back onto a canonical earlier page — the previous
+        // *distinct* one (the page at `anchor` overlaps the landed page in all
+        // but two bytes, so history holds the page before it) — and Next
+        // returns exactly to the place we left.
+        let landed = page(&mapped);
+        assert!(mapped.prev_page(&mut s), "Prev turns back");
+        assert_eq!(
+            mapped.position(),
+            starts[2],
+            "Prev lands on the previous distinct canonical page"
+        );
+        mapped.next_page(&mut s);
+        assert_eq!(mapped.position(), off_map, "Next returns to the place");
+        assert_eq!(page(&mapped), landed);
     }
 
     #[test]
