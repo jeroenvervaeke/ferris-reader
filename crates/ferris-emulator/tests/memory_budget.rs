@@ -172,12 +172,13 @@ impl Storage for FsStorage {
 /// Derivation from the device: 256 KB heap, minus the boot-time baseline the
 /// firmware already holds (framebuffer ~52 KB, activities, UI scratch —
 /// ~70 KB measured), leaves ~185 KB for everything a decoding session adds.
-/// The budget sits under that with margin for allocator fragmentation, which
-/// the device has and this counter does not. Today's pipeline peaks well
-/// below (one image's decoder state at a time, section window released before
-/// image jobs, 32 KB preload cap while decoding); a regression that stacks
-/// decoder states — the bug that shipped — blows past it immediately.
-const MAX_DECODE_HEAP_DELTA: usize = 160 * 1024;
+/// The budget sits *well* under that because this counter has no allocator
+/// fragmentation and the device very much does: a pipeline that measured
+/// 162.4 KB here panicked the real heap on an 8 KB allocation ("memory
+/// allocation of 8192 bytes failed" at ~25 KB free-but-scattered), while
+/// 158.3 KB runs. The bound is calibrated just above the known-good peak so
+/// any further growth fails this test before it reaches the glass.
+const MAX_DECODE_HEAP_DELTA: usize = 160 * 1000;
 
 #[test]
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
