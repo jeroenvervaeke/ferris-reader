@@ -49,10 +49,12 @@ const END_ROOM: u32 = 28;
 const MAX_PAGE_IMAGE_BYTES: usize = 128 * 1024;
 
 /// The tighter budget while the background decode is running — its inflate
-/// windows and row buffers own that headroom then. Small and mid-size figures
-/// still show; a full-page chart fills in when the decode finishes (the
-/// per-slice image sync repaints it).
-const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 32 * 1024;
+/// windows, row buffers, and (since the batch-size bump) the warmed pool own
+/// that headroom then. 16 KB: small and mid-size figures still show; larger
+/// ones fill in when the decode finishes (the per-slice image sync repaints
+/// them). At 32 KB the decode's tightest sections had no contiguous slack
+/// left on device and burned their retries on transient allocations.
+const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 16 * 1024;
 
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
