@@ -168,41 +168,57 @@ impl BlockEmitter {
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         self.capped = false;
-        if self.carry.is_empty() {
-            // Common path: lex the chunk borrowed and keep only the
-            // unconsumed tail. Buffering the whole chunk through the carry
-            // instead cost a fresh contiguous 8 KB at the first push of every
-            // section — a recurring out-of-memory at the decode's heap trough
-            // (fail_site=30:8192).
-            let consumed = self.run(chunk, out, false);
-            let tail = chunk.get(consumed..).unwrap_or("");
-            if let Err(e) = self.carry.try_reserve(tail.len()) {
-                crate::book::inflate::mark_sized(30, tail.len());
-                self.error = Some(e);
-                return;
-            }
-            self.carry.push_str(tail);
-        } else {
-            // A token spans the chunk seam: complete it through the carry.
-            // Fallible growth: under decode-time heap pressure an OOM here
-            // must surface as a decode error, never an allocator panic. The
-            // capacity persists across pushes, so this reserve settles after
-            // the section's first seam.
-            if let Err(e) = self.carry.try_reserve(chunk.len()) {
-                crate::book::inflate::mark_sized(30, chunk.len());
-                self.error = Some(e);
-                return;
-            }
-            self.carry.push_str(chunk);
+        let mut rest = chunk;
+        // A token parked from last time spans the chunk seam: give the carry
+        // a chance to consume on its own (the `resume` path feeds no new
+        // input), then complete the token by feeding *small* char-boundary
+        // steps. Reserving the whole chunk into the carry instead (8 KB)
+        // was the decode's recurring retry-burner at the heap trough
+        // (fail_site=30:8192) — small steps find holes a big block can't,
+        // and the loop ends the moment the split token completes.
+        if !self.carry.is_empty() {
             let mut buf = core::mem::take(&mut self.carry);
             let consumed = self.run(&buf, out, false);
-            // Keep the unconsumed tail (an incomplete token) for next time,
-            // by shifting it down in place — `consumed` is a byte offset
-            // `run` advanced to on char boundaries. Copying the tail into a
-            // fresh string instead was a content-sized *infallible*
-            // allocation, which panicked the device at the trough.
+            // Shift the unconsumed tail down in place — `consumed` is a byte
+            // offset `run` advanced to on char boundaries. (A fresh tail
+            // string here was a content-sized *infallible* allocation, which
+            // panicked the device at the trough.)
             buf.drain(..consumed);
             self.carry = buf;
+        }
+        while !self.carry.is_empty() && !rest.is_empty() && !self.capped {
+            let mut step = rest.len().min(SEAM_STEP);
+            while !rest.is_char_boundary(step) {
+                step -= 1;
+            }
+            let piece = rest.get(..step).unwrap_or("");
+            if let Err(e) = self.carry.try_reserve(piece.len()) {
+                crate::book::inflate::mark_sized(30, piece.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(piece);
+            rest = rest.get(step..).unwrap_or("");
+            let mut buf = core::mem::take(&mut self.carry);
+            let consumed = self.run(&buf, out, false);
+            buf.drain(..consumed);
+            self.carry = buf;
+        }
+        if self.carry.is_empty() && !self.capped {
+            // Common path (and the seam's remainder): lex borrowed and keep
+            // only the unconsumed tail — no chunk-sized buffering.
+            let consumed = self.run(rest, out, false);
+            rest = rest.get(consumed..).unwrap_or("");
+        }
+        if !rest.is_empty() {
+            // Park what could not be consumed (an incomplete token's tail, or
+            // everything after an image-cap stop) for the next push/resume.
+            if let Err(e) = self.carry.try_reserve(rest.len()) {
+                crate::book::inflate::mark_sized(30, rest.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(rest);
         }
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text. A
@@ -772,6 +788,12 @@ impl Default for BlockEmitter {
 /// with a never-closing `<` or `&`. (An image-capped carry is different — it
 /// holds a full input chunk by design — so the overflow dump below skips it.)
 const MAX_CARRY: usize = 8192;
+
+/// Bytes moved into the carry per attempt while completing a seam-spanning
+/// token (see [`BlockEmitter::push`]): small enough that the reserve finds a
+/// hole in a fragmented heap, large enough that a typical split tag or
+/// entity completes in one step.
+const SEAM_STEP: usize = 1024;
 
 /// Most images collected per [`BlockEmitter::push`]. Each *new* pending image
 /// costs the cache builder real storage work (a cache-dir probe is ~150 ms on
