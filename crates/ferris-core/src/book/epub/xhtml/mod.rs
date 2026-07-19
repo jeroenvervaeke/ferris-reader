@@ -175,11 +175,15 @@ impl BlockEmitter {
             return;
         }
         self.carry.push_str(chunk);
-        let buf = core::mem::take(&mut self.carry);
+        let mut buf = core::mem::take(&mut self.carry);
         let consumed = self.run(&buf, out, false);
-        // Keep the unconsumed tail (an incomplete token) for next time.
-        // `consumed` is a byte offset `run` advanced to on char boundaries.
-        self.carry = buf.get(consumed..).unwrap_or("").into();
+        // Keep the unconsumed tail (an incomplete token) for next time, by
+        // shifting it down in place — `consumed` is a byte offset `run`
+        // advanced to on char boundaries. Copying the tail into a fresh
+        // string instead was a content-sized *infallible* allocation, which
+        // panicked the device at the decode's heap trough.
+        buf.drain(..consumed);
+        self.carry = buf;
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text. A
         // carry parked by the image cap is real markup, not a stuck token —
@@ -565,7 +569,16 @@ impl BlockEmitter {
         // images are rebased the same way, so an image never crosses the seam.
         let tail_marks = self.tail_marks(keep);
         let tail_inline = self.partition_tail_inline(cut, keep);
-        let tail = self.cur.text.split_off(keep);
+        // A fallible `split_off`: the tail copy is content-sized (up to a
+        // whole block), and the infallible version panics under decode-time
+        // heap pressure. On OOM the block stays whole and the error surfaces
+        // as a decode error (the retry re-decodes the section).
+        let mut tail = String::new();
+        if let Err(e) = tail.try_reserve_exact(self.cur.text.len().saturating_sub(keep)) {
+            self.error = Some(e);
+            return;
+        }
+        tail.push_str(self.cur.text.get(keep..).unwrap_or(""));
         self.cur.text.truncate(cut);
         self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
         self.emit_current(true, out);

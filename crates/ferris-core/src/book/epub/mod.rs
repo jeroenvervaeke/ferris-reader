@@ -125,7 +125,10 @@ impl Epub {
         let mut parser = OpfParser::new();
         let mut utf8 = Utf8Reassembler::new();
         archive.stream(&opf_path, storage, pool, &mut |bytes| {
-            utf8.feed(bytes, &mut |text| parser.push(text));
+            if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+                parser.out_of_memory = true;
+                return false;
+            }
             true
         })?;
         utf8.finish(&mut |text| parser.push(text));
@@ -336,10 +339,17 @@ impl SectionText {
             *finished = true;
             return Ok(false);
         };
+        let mut feed_oom = false;
         let more = entry_reader.pump(storage, &mut |bytes| {
-            utf8.feed(bytes, &mut |text| emitter.push(text, out));
+            if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
+                feed_oom = true;
+                return false;
+            }
             true
         })?;
+        if feed_oom {
+            return Err(EpubError::OutOfMemory);
+        }
         if !more {
             utf8.finish(&mut |text| emitter.push(text, out));
             emitter.finish(out);
@@ -373,7 +383,10 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
     let mut parser = OpfParser::new();
     let mut utf8 = Utf8Reassembler::new();
     archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
-        utf8.feed(bytes, &mut |text| parser.push(text));
+        if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+            parser.out_of_memory = true;
+            return false;
+        }
         // The dc block sits at the top of the OPF; once it closes there is
         // nothing left to find, so skip the (possibly huge) manifest.
         !parser.meta_done
@@ -404,8 +417,15 @@ impl Utf8Reassembler {
     }
 
     /// Append `bytes`, hand every now-complete `&str` prefix to `emit`, and keep
-    /// the trailing incomplete character for next time.
-    fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) {
+    /// the trailing incomplete character for next time. `false` = the append
+    /// failed to allocate (callers surface their own out-of-memory error) —
+    /// the infallible growth here panicked the device at the decode's heap
+    /// trough.
+    #[must_use]
+    fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) -> bool {
+        if self.carry.try_reserve(bytes.len()).is_err() {
+            return false;
+        }
         self.carry.extend_from_slice(bytes);
         let valid = match core::str::from_utf8(&self.carry) {
             Ok(s) => s.len(),
@@ -417,12 +437,13 @@ impl Utf8Reassembler {
             if self.carry.len() >= 4 {
                 self.carry.remove(0);
             }
-            return;
+            return true;
         }
         if let Ok(text) = core::str::from_utf8(self.carry.get(..valid).unwrap_or(&[])) {
             emit(text);
         }
         self.carry.drain(..valid);
+        true
     }
 
     fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
