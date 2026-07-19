@@ -469,7 +469,13 @@ impl ReaderActivity {
         };
         let wanted = page_image_ids(pager);
         if wanted.iter().all(|&id| self.page_image(id).is_some()) {
-            return false; // every visible image is loaded; keep the warm spares
+            // Every visible image is loaded. Keep the warm spares only while
+            // storage-idle — during a decode (or its retry) the inflate
+            // windows own that heap, exactly as before the prefetch existed.
+            if self.build.is_some() || self.decode_retry.is_some() {
+                self.page_images.retain(|(id, _)| wanted.contains(id));
+            }
+            return false;
         }
         // A visible image needs a cold load: give it the whole budget by
         // evicting the off-page spares first (they are RAM-only — the coming
@@ -497,8 +503,12 @@ impl ReaderActivity {
     }
 
     /// The shared byte cap for [`page_images`](Self::page_images) right now.
+    /// A pending decode retry counts as decoding: the rebuilt builder needs
+    /// its inflate window back, so the cache must not balloon to the idle cap
+    /// in the gap between a death and its rebuild (that ballooning OOMed the
+    /// rebuild itself).
     fn image_bytes_cap(&self) -> usize {
-        if self.build.is_some() {
+        if self.build.is_some() || self.decode_retry.is_some() {
             MAX_PAGE_IMAGE_BYTES_DECODING
         } else {
             MAX_PAGE_IMAGE_BYTES
@@ -749,6 +759,10 @@ impl ReaderActivity {
         let target = self
             .pending_resume
             .and_then(|pos| structured::split_section_position(pos.block));
+        // Give the rebuild its heap back: drop every cached image first (the
+        // visible ones reload within the decoding cap over the next slices).
+        self.page_images = alloc::vec::Vec::new();
+        self.prefetched_at = None;
         match crate::book::open_epub(
             &self.path,
             storage,
@@ -765,7 +779,6 @@ impl ReaderActivity {
                 // attempt budget.
                 let finished = prepared.build.is_none();
                 self.build = prepared.build;
-                let mut repaint = false;
                 if finished {
                     self.decode_retry = None;
                     self.ensure_map_build(storage);
@@ -774,10 +787,13 @@ impl ReaderActivity {
                     // this was the frozen-placeholder bug: the book was
                     // complete on card, the page showed an empty box until a
                     // manual turn forced a reload.
-                    repaint = self.sync_page_images(storage);
+                    let _ = self.sync_page_images(storage);
                 }
-                // The retry banner is gone either way (decoding or complete).
-                repaint || finished
+                // Repaint unconditionally: the "Storage hiccup" banner was
+                // painted at the death, and the panel holds it forever unless
+                // this success repaints (there may be no further natural
+                // repaint mid-book — the frozen-banner bug).
+                true
             }
             Err(_) => {
                 self.schedule_decode_retry(stalled_at);
@@ -1020,9 +1036,9 @@ impl Activity for ReaderActivity {
             let step = match builder.step(storage) {
                 Ok(step) => step,
                 Err(_) => {
-                    // Decode failed mid-book (a transient SD error, a pulled
-                    // card): keep the already-cached prefix readable — landing
-                    // an open still waiting on first content — and schedule a
+                    // Decode failed mid-book (a storage error, out of heap):
+                    // keep the already-cached prefix readable — landing an
+                    // open still waiting on first content — and schedule a
                     // backed-off rebuild instead of dying silently.
                     self.build = None;
                     self.schedule_decode_retry(done_before);
