@@ -174,6 +174,19 @@ impl EinkPanel for EmulatedPanel {
         self.gray.pending_msb = None;
         self.busy_ms += self.profile.timings.for_mode(mode);
         if !self.record_history {
+            // Latest-only mode exists for the memory tests: reuse the retained
+            // frame's allocation, so a present costs no frame-sized allocation
+            // (the device's panel RAM is hardware, not heap — a fresh
+            // `to_vec` per present here both skewed peak measurements and
+            // aborted the fragmentation harness on a copy the device never
+            // makes).
+            if let Some(latest) = self.frames.last_mut() {
+                if latest.bits.len() == frame.bits().len() {
+                    latest.bits.copy_from_slice(frame.bits());
+                    latest.mode = mode;
+                    return Ok(());
+                }
+            }
             self.frames.clear();
         }
         self.frames.push(RecordedFrame {
