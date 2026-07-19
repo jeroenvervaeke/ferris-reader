@@ -551,9 +551,14 @@ impl ReaderActivity {
     /// Prev — whose first run after an open absorbs the one-off history
     /// rebuild into this background slice, making the user's own first Prev a
     /// pop — then the pinned Next returns exactly to the visible page.
-    fn prefetch_neighbor_images(&mut self, storage: &mut dyn Storage) {
+    fn prefetch_neighbor_images(&mut self, storage: &mut dyn Storage) -> bool {
+        // Visible page first: any placeholder whose pixels have since become
+        // loadable fills in here — the catch-all for every "background went
+        // idle with an empty box on screen" path (two distinct ones were
+        // found on device; this covers the class).
+        let repaint = self.sync_page_images(storage);
         let Some(pager) = &mut self.pager else {
-            return;
+            return repaint;
         };
         // Mark up front: even a partial pass (budget exhausted, images not yet
         // decoded) shouldn't re-run until the page changes again.
@@ -572,7 +577,7 @@ impl ReaderActivity {
             pager.next_page(storage);
         }
         let Some(dir) = &self.image_dir else {
-            return;
+            return repaint;
         };
         let cap = self.image_bytes_cap();
         let mut budget =
@@ -590,6 +595,7 @@ impl ReaderActivity {
                 self.page_images.push((id, image));
             }
         }
+        repaint
     }
 
     /// Re-translate a pending **legacy flat** place against the decoded prefix.
@@ -1094,6 +1100,10 @@ impl Activity for ReaderActivity {
                     // backed-off rebuild instead of dying silently.
                     self.last_decode_error = Some(epub_error_name(&error));
                     self.build = None;
+                    // Re-arm the idle pass (visible-image sync + prefetch):
+                    // however this death resolves, the next quiet slice must
+                    // reload anything loadable rather than idle on a box.
+                    self.prefetched_at = None;
                     self.schedule_decode_retry(done_before);
                     let _ = self.land_first_content(storage);
                     // Repaint unconditionally: the "Decoding N%" banner just
@@ -1142,10 +1152,11 @@ impl Activity for ReaderActivity {
             }
             if step.finished {
                 self.build = None;
-                // Decode is complete: the restore is resolved either way (it
-                // landed on the place above, or the place is gone). If nothing was
-                // pending, refresh the last page once so it fills out and the
-                // "· Decoding… ·" marker flips to "· End ·".
+                self.prefetched_at = None; // re-arm the idle sync + prefetch
+                                           // Decode is complete: the restore is resolved either way (it
+                                           // landed on the place above, or the place is gone). If nothing was
+                                           // pending, refresh the last page once so it fills out and the
+                                           // "· Decoding… ·" marker flips to "· End ·".
                 let refresh_tail = self.pending_resume.is_none();
                 self.pending_resume = None;
                 if refresh_tail {
@@ -1172,9 +1183,9 @@ impl Activity for ReaderActivity {
         // no storage walks. One slice per page change, ahead of the map build:
         // it improves the *current* session, the map only the next open.
         if self.wants_prefetch() {
-            self.prefetch_neighbor_images(storage);
+            let repaint = self.prefetch_neighbor_images(storage);
             return Background {
-                repaint: false,
+                repaint,
                 more: self.map_build.is_some(),
             };
         }
