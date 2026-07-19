@@ -168,23 +168,42 @@ impl BlockEmitter {
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         self.capped = false;
-        // Fallible growth: under decode-time heap pressure an OOM here must
-        // surface as a decode error, never an allocator panic.
-        if let Err(e) = self.carry.try_reserve(chunk.len()) {
-            crate::book::inflate::mark_sized(30, chunk.len());
-            self.error = Some(e);
-            return;
+        if self.carry.is_empty() {
+            // Common path: lex the chunk borrowed and keep only the
+            // unconsumed tail. Buffering the whole chunk through the carry
+            // instead cost a fresh contiguous 8 KB at the first push of every
+            // section — a recurring out-of-memory at the decode's heap trough
+            // (fail_site=30:8192).
+            let consumed = self.run(chunk, out, false);
+            let tail = chunk.get(consumed..).unwrap_or("");
+            if let Err(e) = self.carry.try_reserve(tail.len()) {
+                crate::book::inflate::mark_sized(30, tail.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(tail);
+        } else {
+            // A token spans the chunk seam: complete it through the carry.
+            // Fallible growth: under decode-time heap pressure an OOM here
+            // must surface as a decode error, never an allocator panic. The
+            // capacity persists across pushes, so this reserve settles after
+            // the section's first seam.
+            if let Err(e) = self.carry.try_reserve(chunk.len()) {
+                crate::book::inflate::mark_sized(30, chunk.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(chunk);
+            let mut buf = core::mem::take(&mut self.carry);
+            let consumed = self.run(&buf, out, false);
+            // Keep the unconsumed tail (an incomplete token) for next time,
+            // by shifting it down in place — `consumed` is a byte offset
+            // `run` advanced to on char boundaries. Copying the tail into a
+            // fresh string instead was a content-sized *infallible*
+            // allocation, which panicked the device at the trough.
+            buf.drain(..consumed);
+            self.carry = buf;
         }
-        self.carry.push_str(chunk);
-        let mut buf = core::mem::take(&mut self.carry);
-        let consumed = self.run(&buf, out, false);
-        // Keep the unconsumed tail (an incomplete token) for next time, by
-        // shifting it down in place — `consumed` is a byte offset `run`
-        // advanced to on char boundaries. Copying the tail into a fresh
-        // string instead was a content-sized *infallible* allocation, which
-        // panicked the device at the decode's heap trough.
-        buf.drain(..consumed);
-        self.carry = buf;
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text. A
         // carry parked by the image cap is real markup, not a stuck token —
