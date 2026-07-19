@@ -997,17 +997,19 @@ impl Activity for ReaderActivity {
 /// with headroom while every real figure stays comfortably above it.
 const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
 
-/// Apply the image-tones setting to a freshly loaded image: collapse its
-/// grays to pure black/white when the mode says so for this image's size, so
-/// the page presents in one refresh (see [`ImageTones`] and
-/// [`GrayImage::collapse_to_bw`](crate::render::GrayImage::collapse_to_bw)).
+/// Apply the image-tones setting to a freshly loaded image, so the page
+/// presents in one refresh (see [`ImageTones`]). Small (equation-sized)
+/// images *darken* — their grays are stroke antialiasing, and thresholding
+/// erases the light half of every stroke (unreadable on device) — while
+/// large figures under "B&W" *threshold*, keeping dithered midtones as
+/// black/white texture.
 fn apply_tones(tones: ImageTones, image: &mut crate::render::GrayImage) {
+    let small = image.height() <= SMALL_IMAGE_BW_MAX_HEIGHT;
     match tones {
         ImageTones::Gray => {}
+        ImageTones::BwAll if small => image.darken_to_bw(),
         ImageTones::BwAll => image.collapse_to_bw(),
-        ImageTones::BwSmall if image.height() <= SMALL_IMAGE_BW_MAX_HEIGHT => {
-            image.collapse_to_bw();
-        }
+        ImageTones::BwSmall if small => image.darken_to_bw(),
         ImageTones::BwSmall => {}
     }
 }

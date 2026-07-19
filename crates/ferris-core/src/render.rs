@@ -181,6 +181,23 @@ impl GrayImage {
     /// two-level dither — and antialiased glyph edges snap to the nearer
     /// extreme.
     pub fn collapse_to_bw(&mut self) {
+        self.remap_grays(|level| if level == 1 { 0 } else { 3 });
+    }
+
+    /// Collapse both grays to *black* in place — every non-white pixel inks —
+    /// so the image renders exactly like the BW base pass of the gray
+    /// pipeline, in a single refresh. The right collapse for equation-sized
+    /// images: their grays are antialiasing on already-thin strokes, and the
+    /// midpoint threshold of [`collapse_to_bw`] erases the light-gray half of
+    /// every stroke (measured on device: small formulas became unreadable).
+    /// Darkening thickens instead — bold but legible.
+    pub fn darken_to_bw(&mut self) {
+        self.remap_grays(|_| 0);
+    }
+
+    /// Rewrite the two gray levels through `map` (black and white always keep
+    /// their level) and clear the gray flag.
+    fn remap_grays(&mut self, map: impl Fn(u8) -> u8) {
         if !self.has_gray {
             return;
         }
@@ -188,8 +205,7 @@ impl GrayImage {
             let mut collapsed = 0u8;
             for field in 0..4 {
                 let level = match (*byte >> (field * 2)) & 0b11 {
-                    1 => 0,
-                    2 => 3,
+                    gray @ (1 | 2) => map(gray),
                     keep => keep,
                 };
                 collapsed |= level << (field * 2);
@@ -1075,6 +1091,20 @@ mod tests {
                 .collect::<alloc::vec::Vec<_>>(),
             alloc::vec![0, 0, 3, 3],
             "black stays, dark gray -> black, light gray -> white, white stays"
+        );
+    }
+
+    #[test]
+    fn darken_to_bw_inks_both_grays() {
+        let mut img = four_level_strip();
+        img.darken_to_bw();
+        assert!(!img.has_gray(), "no gray pass needed after darkening");
+        assert_eq!(
+            (0..4)
+                .map(|x| img.level(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![0, 0, 0, 3],
+            "black stays, both grays ink to black, white stays"
         );
     }
 
