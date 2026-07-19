@@ -48,6 +48,30 @@ pub struct Emphasis {
 }
 
 impl Emphasis {
+    /// A fallible deep clone. The per-section copy this feeds (see
+    /// [`super::Epub::section_text`]) is multi-KB on a stylesheet-heavy book,
+    /// and the infallible `Clone` panicked a tight heap mid-decode — the
+    /// silent executor freeze. Failure surfaces as "no copy", which the
+    /// caller turns into a recoverable decode error.
+    pub fn try_clone(&self) -> Option<Self> {
+        fn copy_rules(rules: &[(String, InlineStyle)]) -> Option<Vec<(String, InlineStyle)>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(rules.len()).ok()?;
+            for (name, style) in rules {
+                let mut copy = String::new();
+                copy.try_reserve_exact(name.len()).ok()?;
+                copy.push_str(name);
+                out.push((copy, *style));
+            }
+            Some(out)
+        }
+        Some(Self {
+            classes: copy_rules(&self.classes)?,
+            tags: copy_rules(&self.tags)?,
+            oom: self.oom,
+        })
+    }
+
     /// Merge one stylesheet's emphasis rules into the map.
     pub fn parse_into(&mut self, css: &str) {
         if self.oom {

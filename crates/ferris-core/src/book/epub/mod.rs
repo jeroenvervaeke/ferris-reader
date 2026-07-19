@@ -201,11 +201,22 @@ impl Epub {
     ) -> Result<SectionText, EpubError> {
         let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
         let reader = self.archive.open_entry_at(entry_index, storage, pool)?;
+        let emphasis = match self.emphasis.try_clone() {
+            Some(copy) => copy,
+            None => {
+                // Out of heap for the section's emphasis copy: surface a
+                // recoverable decode error (the reader's backed-off retry
+                // absorbs it). The infallible `.clone()` here panicked the
+                // executor instead — the silent freeze.
+                reader.reclaim(pool);
+                return Err(EpubError::OutOfMemory);
+            }
+        };
         Ok(SectionText {
             reader: Some(reader),
             // Each section decodes against its own copy of the book-wide emphasis
             // map, so its in-document `<style>` rules stay local to it.
-            emitter: BlockEmitter::with_css(self.emphasis.clone()),
+            emitter: BlockEmitter::with_css(emphasis),
             utf8: Utf8Reassembler::new(),
             base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
             finished: false,
