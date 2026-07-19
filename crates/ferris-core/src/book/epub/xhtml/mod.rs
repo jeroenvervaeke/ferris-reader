@@ -171,6 +171,7 @@ impl BlockEmitter {
         // Fallible growth: under decode-time heap pressure an OOM here must
         // surface as a decode error, never an allocator panic.
         if let Err(e) = self.carry.try_reserve(chunk.len()) {
+            crate::book::inflate::mark_sized(30, chunk.len());
             self.error = Some(e);
             return;
         }
@@ -521,6 +522,7 @@ impl BlockEmitter {
         if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
             let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
             if let Err(e) = self.cur.text.try_reserve(want) {
+                crate::book::inflate::mark_sized(31, want);
                 self.error = Some(e);
                 return;
             }
@@ -575,6 +577,7 @@ impl BlockEmitter {
         // as a decode error (the retry re-decodes the section).
         let mut tail = String::new();
         if let Err(e) = tail.try_reserve_exact(self.cur.text.len().saturating_sub(keep)) {
+            crate::book::inflate::mark_sized(32, self.cur.text.len().saturating_sub(keep));
             self.error = Some(e);
             return;
         }
@@ -711,6 +714,7 @@ impl BlockEmitter {
             ),
         };
         if let Err(e) = res {
+            crate::book::inflate::mark(33);
             self.error = Some(e);
             return;
         }

@@ -176,7 +176,9 @@ pub(crate) static LAST_BIG_ALLOC_SIZE: core::sync::atomic::AtomicU32 =
 /// 2 zip-reader-bufs, 3 image-source-bufs, 4 png-inflater-bufs,
 /// 5 gray-writer, 6 row-assembler, 7 emitter-record, 9 image-load,
 /// 10 jpeg-tables, 12 builder-records; failure-point stamps: 20 opf-parser-oom,
-/// 21 spine-reserve, 22 emphasis-oom, 25 zip-reserve.
+/// 21 spine-reserve, 22 emphasis-oom, 25 zip-reserve, 30 emitter-carry,
+/// 31 emitter-block-text, 32 emitter-split-tail, 33 record-encode,
+/// 34 utf8-carry, 35 emphasis-clone.
 pub(crate) fn mark(site: u8) {
     LAST_BIG_ALLOC.store(site, Ordering::Relaxed);
     // Size unknown for this site: zero it so `status` can't pair this stamp

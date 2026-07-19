@@ -132,7 +132,7 @@ impl Epub {
             }
             true
         })?;
-        utf8.finish(&mut |text| parser.push(text));
+        utf8.finish();
         if parser.out_of_memory {
             crate::book::inflate::mark(20);
             return Err(EpubError::OutOfMemory);
@@ -219,6 +219,7 @@ impl Epub {
                 // recoverable decode error (the reader's backed-off retry
                 // absorbs it). The infallible `.clone()` here panicked the
                 // executor instead — the silent freeze.
+                crate::book::inflate::mark(35);
                 reader.reclaim(pool);
                 return Err(EpubError::OutOfMemory);
             }
@@ -352,7 +353,7 @@ impl SectionText {
             return Err(EpubError::OutOfMemory);
         }
         if !more {
-            utf8.finish(&mut |text| emitter.push(text, out));
+            utf8.finish();
             emitter.finish(out);
             *finished = true;
             // Return the ~44 KB inflate window to the pool before the image
@@ -392,7 +393,7 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
         // nothing left to find, so skip the (possibly huge) manifest.
         !parser.meta_done
     })?;
-    utf8.finish(&mut |text| parser.push(text));
+    utf8.finish();
     if parser.out_of_memory {
         return Err(EpubError::OutOfMemory);
     }
@@ -407,8 +408,16 @@ const SMALL_CAP: usize = 64 * 1024;
 
 /// Reassembles UTF-8 across arbitrary byte-chunk boundaries: an inflate block
 /// can split a multi-byte character, and the downstream text parsers want
-/// `&str`. Carries at most a few trailing bytes between feeds.
+/// `&str`. Carries at most the 1–3 trailing bytes of a split character
+/// between feeds — the chunk itself is validated and emitted **borrowed**,
+/// never copied. (An earlier version buffered every whole chunk through the
+/// carry, and its per-section 8 KB reserve was the decode's deterministic
+/// out-of-memory at the heap trough: `fail_site=34:8192`.)
 struct Utf8Reassembler {
+    /// The split character's prefix: length < 4 always, so [`feed`] never
+    /// allocates more than a few bytes.
+    ///
+    /// [`feed`]: Self::feed
     carry: Vec<u8>,
 }
 
@@ -417,42 +426,79 @@ impl Utf8Reassembler {
         Self { carry: Vec::new() }
     }
 
-    /// Append `bytes`, hand every now-complete `&str` prefix to `emit`, and keep
-    /// the trailing incomplete character for next time. `false` = the append
-    /// failed to allocate (callers surface their own out-of-memory error) —
-    /// the infallible growth here panicked the device at the decode's heap
-    /// trough.
+    /// Hand every complete `&str` run of `bytes` to `emit` (borrowed from the
+    /// chunk where possible), keeping a trailing incomplete character for next
+    /// time and skipping invalid sequences. `false` = the (tiny) carry could
+    /// not allocate — callers surface their own out-of-memory error.
     #[must_use]
     fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) -> bool {
-        if self.carry.try_reserve(bytes.len()).is_err() {
-            return false;
-        }
-        self.carry.extend_from_slice(bytes);
-        let valid = match core::str::from_utf8(&self.carry) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        // A leading byte that can never start a character (valid_up_to == 0 with
-        // enough bytes to decide) is dropped so the stream can't stall.
-        if valid == 0 {
-            if self.carry.len() >= 4 {
-                self.carry.remove(0);
+        let mut rest = bytes;
+        // First finish the character split at the previous chunk boundary:
+        // move bytes over one at a time until the carry parses, is provably
+        // junk (a UTF-8 char is at most 4 bytes), or the input runs out.
+        while !self.carry.is_empty() {
+            let Some((&byte, tail)) = rest.split_first() else {
+                return true;
+            };
+            if self.carry.try_reserve(1).is_err() {
+                crate::book::inflate::mark_sized(34, 1);
+                return false;
             }
-            return true;
+            self.carry.push(byte);
+            rest = tail;
+            match core::str::from_utf8(&self.carry) {
+                Ok(text) => {
+                    emit(text);
+                    self.carry.clear();
+                }
+                // Still a valid prefix of a longer character: keep collecting.
+                Err(e) if e.error_len().is_none() && self.carry.len() < 4 => {}
+                // Provably invalid: drop it (junk input loses junk bytes).
+                Err(_) => self.carry.clear(),
+            }
         }
-        if let Ok(text) = core::str::from_utf8(self.carry.get(..valid).unwrap_or(&[])) {
-            emit(text);
+        // Then walk the chunk itself, emitting each valid run in place and
+        // skipping invalid sequences, until only a trailing incomplete
+        // character (if any) remains for the carry.
+        loop {
+            match core::str::from_utf8(rest) {
+                Ok(text) => {
+                    if !text.is_empty() {
+                        emit(text);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if let Ok(text) = core::str::from_utf8(rest.get(..valid).unwrap_or(&[])) {
+                        if !text.is_empty() {
+                            emit(text);
+                        }
+                    }
+                    let after = rest.get(valid..).unwrap_or(&[]);
+                    match e.error_len() {
+                        // An invalid sequence mid-chunk: skip it, keep going.
+                        Some(skip) => rest = after.get(skip..).unwrap_or(&[]),
+                        // An incomplete character at the chunk's end: carry it
+                        // (at most 3 bytes).
+                        None => {
+                            if self.carry.try_reserve(after.len()).is_err() {
+                                crate::book::inflate::mark_sized(34, after.len());
+                                return false;
+                            }
+                            self.carry.extend_from_slice(after);
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        self.carry.drain(..valid);
-        true
     }
 
-    fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
-        if let Ok(text) = core::str::from_utf8(&self.carry) {
-            if !text.is_empty() {
-                emit(text);
-            }
-        }
+    /// End of stream: an incomplete carried character is abandoned (the carry
+    /// can never hold complete text — [`feed`](Self::feed) emits that
+    /// immediately).
+    fn finish(&mut self) {
         self.carry.clear();
     }
 }
@@ -866,6 +912,52 @@ pub(crate) mod tests {
     /// the cache-builder tests in [`super::super`].
     pub(crate) fn build_epub(sections: &[(&str, &str)]) -> Vec<u8> {
         build_epub_with_entries("", sections, &[])
+    }
+
+    /// Run `chunks` through a fresh reassembler, collecting everything emitted.
+    fn reassemble(chunks: &[&[u8]]) -> String {
+        let mut utf8 = Utf8Reassembler::new();
+        let mut out = String::new();
+        for chunk in chunks {
+            assert!(utf8.feed(chunk, &mut |text| out.push_str(text)));
+        }
+        utf8.finish();
+        out
+    }
+
+    #[test]
+    fn reassembler_joins_a_character_split_across_chunks() {
+        // A 4-byte character (🎈) split across three feeds.
+        let bytes = "a🎈b".as_bytes();
+        assert_eq!(
+            reassemble(&[&bytes[..2], &bytes[2..4], &bytes[4..]]),
+            "a🎈b"
+        );
+    }
+
+    #[test]
+    fn reassembler_emits_whole_valid_chunks_borrowed() {
+        assert_eq!(reassemble(&[b"hello ", "wörld".as_bytes()]), "hello wörld");
+    }
+
+    #[test]
+    fn reassembler_skips_an_invalid_sequence_mid_chunk() {
+        assert_eq!(reassemble(&[b"a\xFF\xFEb"]), "ab");
+    }
+
+    #[test]
+    fn reassembler_drops_an_incomplete_trailing_character_at_finish() {
+        // The stream ends mid-character: the fragment must not leak as text.
+        let bytes = "a🎈".as_bytes();
+        assert_eq!(reassemble(&[&bytes[..3]]), "a");
+    }
+
+    #[test]
+    fn reassembler_recovers_after_junk_that_looked_like_a_prefix() {
+        // 0xF0 opens a 4-byte sequence, but what follows is ASCII: the junk
+        // is dropped (with the one byte consumed while probing it) and the
+        // stream continues.
+        assert_eq!(reassemble(&[b"\xF0", b"abcd"]), "bcd");
     }
 
     /// Like [`build_epub`], with extra binary entries (images) stored under
