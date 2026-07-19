@@ -294,8 +294,11 @@ impl BlockEmitter {
                 if name.eq_ignore_ascii_case(top.name()) {
                     // A closing `</style>` hands its captured text to the CSS map.
                     if top == SkipKind::Style {
-                        self.css.parse_into(&self.style_buf);
-                        self.style_buf.clear();
+                        // Taking the buffer (rather than clearing it) also
+                        // frees its capacity — in-document styles are rare
+                        // enough that holding it would only fragment the heap.
+                        let mut sheet = core::mem::take(&mut self.style_buf).into_bytes();
+                        self.css.parse_into_bytes(&mut sheet);
                     }
                     self.skip.pop();
                 }
@@ -1114,7 +1117,7 @@ mod tests {
     /// so the CSS class / element / inline-style emphasis path is exercised.
     fn styled_css(css: &str, input: &str) -> Vec<Vec<(String, crate::doc::InlineStyle)>> {
         let mut emphasis = super::super::css::Emphasis::default();
-        emphasis.parse_into(css);
+        emphasis.parse_into_bytes(&mut css.as_bytes().to_vec());
         let mut emitter = BlockEmitter::with_css(emphasis);
         let mut out = Vec::new();
         emitter.push(input, &mut out);
