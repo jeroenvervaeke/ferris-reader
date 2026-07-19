@@ -130,6 +130,7 @@ impl Epub {
         })?;
         utf8.finish(&mut |text| parser.push(text));
         if parser.out_of_memory {
+            crate::book::inflate::mark(20);
             return Err(EpubError::OutOfMemory);
         }
         let OpfDoc {
@@ -145,7 +146,10 @@ impl Epub {
             if let Some(item) = items.iter().find(|item| item.id == *idref) {
                 let name = resolve(base, &item.href);
                 if let Some(index) = archive.entry_index(&name) {
-                    spine.try_reserve(1).map_err(|_| EpubError::OutOfMemory)?;
+                    spine.try_reserve(1).map_err(|_| {
+                        crate::book::inflate::mark(21);
+                        EpubError::OutOfMemory
+                    })?;
                     spine.push(index);
                 }
             }
@@ -160,13 +164,12 @@ impl Epub {
         let mut emphasis = Emphasis::default();
         for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
             let name = resolve(base, href);
-            let Ok(bytes) = archive.read_small(&name, SMALL_CAP, storage, pool) else {
+            let Ok(mut bytes) = archive.read_small(&name, SMALL_CAP, storage, pool) else {
                 continue;
             };
-            if let Ok(text) = core::str::from_utf8(&bytes) {
-                emphasis.parse_into(text);
-            }
+            emphasis.parse_into_bytes(&mut bytes);
             if emphasis.out_of_memory() {
+                crate::book::inflate::mark(22);
                 return Err(EpubError::OutOfMemory);
             }
         }

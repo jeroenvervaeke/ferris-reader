@@ -100,13 +100,15 @@ pub enum ZipError {
 /// Fallibly reserve `additional` more elements in `vec`, mapping a reservation
 /// failure to [`ZipError::OutOfMemory`] rather than the default panic.
 fn reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), ZipError> {
-    vec.try_reserve(additional)
-        .map_err(|_| ZipError::OutOfMemory)
+    vec.try_reserve(additional).map_err(|_| {
+        crate::book::inflate::mark_sized(25, additional);
+        ZipError::OutOfMemory
+    })
 }
 
 /// Allocate a zeroed byte buffer of `len` fallibly.
 fn alloc_bytes(len: usize) -> Result<Vec<u8>, ZipError> {
-    crate::book::inflate::mark(2);
+    crate::book::inflate::mark_sized(2, len);
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| ZipError::OutOfMemory)?;

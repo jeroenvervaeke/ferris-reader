@@ -1252,6 +1252,11 @@ pub(crate) fn last_big_alloc_site() -> u8 {
     inflate::last_marked()
 }
 
+/// The byte size that site asked for.
+pub(crate) fn last_big_alloc_size() -> u32 {
+    inflate::last_marked_size()
+}
+
 /// Background slices one image decode may consume before it is abandoned as
 /// wedged (see the hostage cap in [`run_build`]). A multi-megabyte chart
 /// costs a few hundred slices; this is an order of magnitude of headroom.

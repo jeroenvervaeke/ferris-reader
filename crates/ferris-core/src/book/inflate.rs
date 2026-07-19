@@ -59,7 +59,7 @@ impl InflatePool {
         // Probe fallibly before the infallible `new_boxed`, so an
         // out-of-memory stays an error, not a panic. Dropping the probe
         // leaves a same-size hole the allocator immediately reuses.
-        mark(1);
+        mark_sized(1, core::mem::size_of::<InflateState>());
         let mut probe: Vec<u8> = Vec::new();
         probe
             .try_reserve_exact(core::mem::size_of::<InflateState>())
@@ -85,12 +85,31 @@ impl InflatePool {
 /// of being guessed at. 0 = none yet.
 pub(crate) static LAST_BIG_ALLOC: AtomicU8 = AtomicU8::new(0);
 
+/// The byte size that site asked for (u32 is plenty on a 256 KB heap).
+pub(crate) static LAST_BIG_ALLOC_SIZE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 /// Stamp `site` as the big allocation about to be attempted. Sites:
 /// 1 pool-window, 2 zip-reader-bufs, 3 image-source-bufs, 4 png-inflater-bufs,
 /// 5 gray-writer, 6 row-assembler, 7 emitter-record, 9 image-load,
-/// 10 jpeg-tables, 12 builder-records.
+/// 10 jpeg-tables, 12 builder-records; failure-point stamps: 20 opf-parser-oom,
+/// 21 spine-reserve, 22 emphasis-oom, 25 zip-reserve.
 pub(crate) fn mark(site: u8) {
     LAST_BIG_ALLOC.store(site, Ordering::Relaxed);
+    // Size unknown for this site: zero it so `status` can't pair this stamp
+    // with a stale size from an earlier sized one.
+    LAST_BIG_ALLOC_SIZE.store(0, Ordering::Relaxed);
+}
+
+/// [`mark`], with the requested byte size recorded alongside.
+pub(crate) fn mark_sized(site: u8, size: usize) {
+    LAST_BIG_ALLOC.store(site, Ordering::Relaxed);
+    LAST_BIG_ALLOC_SIZE.store(size as u32, Ordering::Relaxed);
+}
+
+/// The size the last stamped site asked for.
+pub(crate) fn last_marked_size() -> u32 {
+    LAST_BIG_ALLOC_SIZE.load(Ordering::Relaxed)
 }
 
 /// The last stamped site (for the `status` dump).
