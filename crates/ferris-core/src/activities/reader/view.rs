@@ -1,12 +1,15 @@
 //! The reader's view: page geometry, and lowering the pager's current page
 //! (plus any progress banner) into a widget tree.
 //!
-//! Every allocation in the assembly is **fallible**: the reader repaints at
-//! the background decode's heap trough (the progress banner moving, a turn
-//! landing mid-decode), where an infallible allocation panicked the executor
-//! and froze the device (#53). Assembly that cannot get memory returns
-//! [`Widget::Skip`] — the composer skips the repaint and retries when the
-//! heap breathes; the previous frame stays on the glass.
+//! Every allocation in the assembly big enough to fail on the fragmented
+//! trough (~896 bytes up — see `oom_turn_survival`) is **fallible**: the
+//! reader repaints at the background decode's heap trough (the progress
+//! banner moving, a turn landing mid-decode), where an infallible allocation
+//! panicked the executor and froze the device (#53). Assembly that cannot
+//! get memory returns [`Widget::Skip`] — the composer skips the repaint and
+//! retries when the heap breathes; the previous frame stays on the glass.
+//! (Tiny allocations — a truncated title, the banner pill's two elements —
+//! stay plain: the trough always keeps holes that small.)
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -169,7 +172,7 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
 }
 
 /// Longest banner message the reader composes, with headroom ("Decoding
-/// stopped (out of memory) - reopen to retry" is 43 ASCII bytes).
+/// stopped (out of memory) - reopen to retry" is 50 ASCII bytes).
 const BANNER_TEXT_CAP: usize = 64;
 
 /// Format a banner message into a fallibly-reserved `String` — the trough-safe
