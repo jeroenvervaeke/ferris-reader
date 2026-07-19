@@ -1075,8 +1075,8 @@ impl Run {
         }
         // Every placeholder record is byte-identical (zeroed id/dims), so
         // render it once and splice it in place, back to front — one small
-        // tail shift per figure, and `records`' standing 2x FLUSH_BYTES
-        // capacity absorbs the growth without allocating. The previous
+        // tail shift per figure, and `records`' standing RECORD_CAPACITY
+        // headroom absorbs the growth without allocating. The previous
         // implementation rebuilt the whole buffer into a fresh allocation on
         // every figure-bearing pump; that transient copy, raced against a
         // fragmented heap, was the out-of-memory that killed every
@@ -1235,15 +1235,24 @@ const _: fn() = || {
     assert_send::<Builder>();
 };
 
-/// How many record bytes to accumulate before flushing to a section file. Small
-/// on purpose: it shares the heap with the ~44 KB DEFLATE window during a build.
-const FLUSH_BYTES: usize = 8192;
+/// How many record bytes to accumulate before flushing to a section file.
+/// Each flush is one FAT path-open (~250-330 ms on the device regardless of
+/// size), so the batch size *is* the text half of the decode's wall clock —
+/// 14 KB cuts the op count of the old 8 KB by ~43%. The cap is the device
+/// heap: the record buffer stands next to the ~44 KB DEFLATE window and the
+/// image-phase buffers, and the emulator's memory-budget test holds the
+/// whole decode under the measured device ceiling.
+const FLUSH_BYTES: usize = 14336;
 
-/// Capacity reserved up front for the record buffer — a churn hint, not a bound:
-/// the buffer flushes near `FLUSH_BYTES`, and the record encoder `try_reserve`s
-/// anything beyond it rather than reallocating blindly, so exceeding it can't
-/// OOM-panic.
-const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
+/// Capacity reserved up front for the record buffer: the flush threshold plus
+/// headroom for one pump's worth of records past it (a pump inflates at most
+/// one [`MAX_BLOCK_TEXT`]-bounded chunk between flush checks), so the buffer
+/// never regrows mid-build — a churn hint, not a bound: the record encoder
+/// `try_reserve`s anything beyond it rather than reallocating blindly, so
+/// exceeding it can't OOM-panic.
+///
+/// [`MAX_BLOCK_TEXT`]: crate::doc::structured::MAX_BLOCK_TEXT
+const RECORD_CAPACITY: usize = FLUSH_BYTES + 8192;
 
 /// The last big-allocation site stamped (see [`inflate::mark`]) — surfaced
 /// through the reader's `status` debug line so an out-of-memory death names

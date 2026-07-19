@@ -591,8 +591,13 @@ pub(crate) struct GrayWriter {
 }
 
 /// Packed bytes buffered before appending to the `.fim` file — batches SD
-/// writes without ever holding the whole image.
-const FIM_FLUSH: usize = 8192;
+/// writes without ever holding the whole image. Each append is one FAT
+/// path-open (~250-330 ms), so 12 KB cuts the write ops of the old 8 KB by
+/// a third; the buffer is transient (per image job), unlike the standing
+/// record buffer, so the image-phase heap trough only carries it while
+/// pixels flow — and that trough (the memory-budget test's peak) is what
+/// caps it below the record buffer's own bump.
+const FIM_FLUSH: usize = 12288;
 
 impl GrayWriter {
     /// A writer scaling `src_w` × `src_h` down to fit `max_width` (never up),

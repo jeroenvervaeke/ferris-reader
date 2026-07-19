@@ -579,7 +579,7 @@ fn pages_into_a_section_that_is_still_decoding() {
     // cover shows at once; paging past it must reach the body's decoded prefix
     // without waiting for the whole body section to finish.
     let store = MemoryStorage::new();
-    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
+    let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(2000));
     store.seed(
         "/book.epub",
         &epub_bytes(&[("cover", "<p>Cover.</p>"), ("body", &big)]),
@@ -587,8 +587,10 @@ fn pages_into_a_section_that_is_still_decoding() {
 
     let mut emu = open_book(store);
     let cover = frame(&emu);
-    // Decode a little of the body — enough to flush a page, not the whole thing.
-    for _ in 0..3 {
+    // Decode a little of the body — enough to cross one FLUSH_BYTES batch
+    // (a ~64 KB body needs several more slices after that), not the whole
+    // thing.
+    for _ in 0..5 {
         emu.step_background();
     }
     assert!(
