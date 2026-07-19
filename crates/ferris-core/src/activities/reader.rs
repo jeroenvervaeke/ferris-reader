@@ -159,6 +159,12 @@ pub struct ReaderActivity {
     /// shell's dwell heartbeat): the next background slice persists the place
     /// even mid-decode.
     save_due: bool,
+    /// The session-lifetime DEFLATE window pool, loaned into every build and
+    /// map slice (see `book::coro`): owning it here — outside the build — is
+    /// what keeps the ~43 KB window alive across build deaths, so a retry
+    /// never has to re-carve it from a first-fit-shattered heap (the exact
+    /// OutOfMemory that exhausted five straight retry attempts on device).
+    pool: crate::book::InflatePool,
     /// The wrap width images and rebuilt decoders use — the decode retry's
     /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
     /// absent under the disable-cache debug mode, and the retry borrowing it
@@ -255,8 +261,15 @@ impl ReaderActivity {
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let (content, notice) =
-            resolve_content(&path, disable_cache, content_width, target, storage);
+        let mut pool = crate::book::InflatePool::new();
+        let (content, notice) = resolve_content(
+            &path,
+            disable_cache,
+            content_width,
+            target,
+            storage,
+            &mut pool,
+        );
         let mut build = None;
         let mut map_ctx = None;
         let mut have_map = false;
@@ -411,6 +424,7 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
+            pool,
             content_width,
             last_decode_error: None,
             decode_retry: None,
@@ -839,6 +853,7 @@ impl ReaderActivity {
             self.content_width,
             target,
             crate::book::RestoreWindow::default(),
+            &mut self.pool,
         ) {
             Ok(prepared) => {
                 // `None` build = the marker says the book is complete after
@@ -1029,19 +1044,24 @@ impl Activity for ReaderActivity {
             // dropping the "Decoding N%" banner (the failure mode where a
             // reader sat overnight at 32% with no sign anything was wrong).
             None if self.decode_retry.is_some() => {
+                // Honest about the *reason*, not just the state: the reader
+                // knows what killed the decode (out of memory vs a storage
+                // error), and a banner that hides it reads as a shrug.
+                let reason = match self.last_decode_error {
+                    Some("out-of-memory") => "out of memory",
+                    Some("storage") => "storage error",
+                    _ => "decode error",
+                };
                 let message = if self
                     .decode_retry
                     .as_ref()
                     .is_some_and(DecodeRetry::exhausted)
                 {
-                    "Decoding stopped - reopen to resume"
+                    alloc::format!("Decoding stopped ({reason}) - reopen to retry")
                 } else {
-                    "Storage hiccup - retrying"
+                    alloc::format!("Decode hit {reason} - retrying")
                 };
-                children.push(widgets::progress_banner(
-                    String::from(message),
-                    ctx.dimensions,
-                ));
+                children.push(widgets::progress_banner(message, ctx.dimensions));
             }
             None if pager.at_end() => {
                 children.push(Widget::Spacer { height: 8 });
@@ -1102,7 +1122,7 @@ impl Activity for ReaderActivity {
         // the page-map build (nothing else triggers it once decoding is done).
         if let Some(builder) = &mut self.build {
             let (done_before, _) = builder.progress();
-            let step = match builder.step(storage) {
+            let step = match builder.step(storage, &mut self.pool) {
                 Ok(step) => step,
                 Err(error) => {
                     // Decode failed mid-book (a storage error, out of heap):
@@ -1215,7 +1235,10 @@ impl Activity for ReaderActivity {
         // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
-            let done = self.map_build.as_mut().is_none_or(|b| b.step(storage));
+            let done = self
+                .map_build
+                .as_mut()
+                .is_none_or(|b| b.step(storage, &mut self.pool));
             if done {
                 if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
                     if builder.is_complete() {
@@ -1440,6 +1463,7 @@ fn resolve_content(
     image_width: u32,
     target: Option<(usize, u64)>,
     storage: &mut dyn Storage,
+    pool: &mut crate::book::InflatePool,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
@@ -1452,6 +1476,7 @@ fn resolve_content(
                 image_width,
                 target,
                 crate::book::RestoreWindow::default(),
+                pool,
             ) {
                 Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
                 // A decode that ran out of heap gets its own message; everything

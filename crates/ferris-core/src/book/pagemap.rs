@@ -251,8 +251,12 @@ impl MapBuilder {
     /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
     /// finished (reached the end of the book, overflowed the page cap, or hit a
     /// read error).
-    pub fn step(&mut self, storage: &mut dyn Storage) -> bool {
-        match self.machine.step(storage) {
+    pub fn step(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> bool {
+        match self.machine.step(storage, pool) {
             Polled::Yielded(()) => false,
             Polled::Done(outcome) => {
                 self.outcome = Some(outcome);
@@ -289,7 +293,7 @@ impl MapBuilder {
 async fn run_map(io: Io<()>, mut pager: Pager, mut starts: Vec<Position>) -> MapOutcome {
     loop {
         for _ in 0..PAGES_PER_STEP {
-            if !io.with(|storage| pager.next_page(storage)) {
+            if !io.with(|storage, _pool| pager.next_page(storage)) {
                 // End of the book — unless a read error ended the layout early,
                 // in which case the map is only a truncated prefix.
                 let complete = !pager.errored();
@@ -554,7 +558,8 @@ mod tests {
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
         let pager = Pager::open(doc, width, height, Font::Body, &mut storage);
         let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
-        while !builder.step(&mut storage) {}
+        let mut pool = crate::book::inflate::InflatePool::new();
+        while !builder.step(&mut storage, &mut pool) {}
         assert!(builder.is_complete(), "a small book maps fully");
         assert_eq!(builder.starts(), expected.as_slice());
     }
@@ -636,8 +641,9 @@ mod tests {
             &mut storage,
         );
         let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
+        let mut pool = crate::book::inflate::InflatePool::new();
         let mut guard = 0;
-        while !builder.step(&mut storage) {
+        while !builder.step(&mut storage, &mut pool) {
             guard += 1;
             assert!(guard < 10_000, "build must terminate on error");
         }

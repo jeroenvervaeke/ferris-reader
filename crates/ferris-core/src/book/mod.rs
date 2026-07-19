@@ -24,6 +24,8 @@ mod coro;
 mod epub;
 pub mod image;
 mod inflate;
+
+pub(crate) use inflate::InflatePool;
 pub mod pagemap;
 
 use alloc::string::{String, ToString};
@@ -76,6 +78,7 @@ pub fn open_epub(
     image_width: u32,
     target: Option<(usize, u64)>,
     window: RestoreWindow,
+    pool: &mut inflate::InflatePool,
 ) -> Result<Prepared, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -120,7 +123,7 @@ pub fn open_epub(
         extra: None,
     });
 
-    let epub = epub::Epub::open(epub_path, storage)?;
+    let epub = epub::Epub::open(epub_path, storage, pool)?;
     let meta = epub.meta().clone();
     let total = epub.section_count();
     storage.create_dir(FERRIS_DIR)?;
@@ -378,11 +381,6 @@ struct Run {
     /// surfaced through [`BuildYield`] to the `status` debug line.
     job_id: u32,
     job_steps: u32,
-    /// The build's reusable DEFLATE windows (see [`inflate::InflatePool`]):
-    /// every section and image decode borrows from here instead of carving a
-    /// fresh ~44 KB window out of the heap thousands of times per build —
-    /// the churn whose fragmentation OOM-killed deep-restore decodes.
-    pool: inflate::InflatePool,
     /// Bit `n` set = `.fim` bucket directory `n` ([`image::bucket_dir`]) was
     /// already created this session, so queueing further images for it skips
     /// the `create_dir` (a directory scan on device).
@@ -441,7 +439,6 @@ impl Builder {
             created_buckets: 0,
             job_id: 0,
             job_steps: 0,
-            pool: inflate::InflatePool::new(),
         };
         Ok(Self {
             machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
@@ -457,8 +454,12 @@ impl Builder {
     /// Advance the decode by one bounded slice (one inflate block). Completing a
     /// section writes its cache file and bumps the marker *after* the bytes are
     /// durable, so the marker never over-counts.
-    pub fn step(&mut self, storage: &mut dyn Storage) -> Result<Step, EpubError> {
-        let yielded = match self.machine.step(storage) {
+    pub fn step(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut inflate::InflatePool,
+    ) -> Result<Step, EpubError> {
+        let yielded = match self.machine.step(storage, pool) {
             coro::Polled::Yielded(y) | coro::Polled::Done(Ok(y)) => y,
             // The decode died mid-book. The caller drops the builder on the
             // first error (see the reader's background loop); the machine
@@ -533,8 +534,9 @@ impl Builder {
     /// use it to stand a book up to the same point in one call.
     #[cfg(test)]
     fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
+        let mut pool = inflate::InflatePool::new();
         loop {
-            let step = self.step(storage)?;
+            let step = self.step(storage, &mut pool)?;
             if step.revealed || step.finished {
                 return Ok(());
             }
@@ -742,6 +744,20 @@ impl Schedule {
 /// Completing a section writes its cache file and bumps the marker *after*
 /// the bytes are durable, so the marker never over-counts.
 async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield, EpubError> {
+    let result = run_build_inner(io, &mut run).await;
+    if result.is_err() {
+        // The build is about to be dropped by its machine: give the section's
+        // checked-out DEFLATE window back to the caller-owned pool first, so
+        // a retry's rebuild reuses it instead of re-carving ~43 KB from a
+        // first-fit-shattered heap.
+        if let Some(section) = run.section.take() {
+            io.with(|_storage, pool| section.reclaim(pool));
+        }
+    }
+    result
+}
+
+async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<BuildYield, EpubError> {
     loop {
         // Decode the cursor section until it is durable in full, one bounded
         // slice at a time.
@@ -751,7 +767,7 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             // from flushing, so a tombstone only ever reaches disk when its
             // probe actually failed — never merely unresolved.
             while !run.pending_probes.is_empty() {
-                io.with(|storage| run.resolve_probe(storage));
+                io.with(|storage, pool| run.resolve_probe(storage, pool));
                 io.pause(run.quiet()).await;
             }
             // An image pixel decode in flight takes next priority: one bounded
@@ -778,7 +794,8 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                 // The front job's decoder state lives here, across pauses,
                 // while it decodes; a failed init abandons the job (costing
                 // the slice, like any other slice).
-                let Some(mut build) = io.with(|storage| run.init_front_image(storage)) else {
+                let Some(mut build) = io.with(|storage, pool| run.init_front_image(storage, pool))
+                else {
                     run.image_jobs.pop_front();
                     io.pause(run.quiet()).await;
                     continue;
@@ -789,7 +806,7 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     .map_or(0, |job| fnv32(job.name.as_bytes()));
                 run.job_steps = 0;
                 loop {
-                    let more = matches!(io.with(|storage| build.step(storage)), Ok(true));
+                    let more = matches!(io.with(|storage, _pool| build.step(storage)), Ok(true));
                     run.job_steps = run.job_steps.saturating_add(1);
                     // The hostage cap: a healthy multi-megabyte chart costs a
                     // few hundred slices; an image still "in progress" after
@@ -807,7 +824,7 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                 }
                 // Done or abandoned either way: the job's windows go back to
                 // the pool for the next image (or the next section open).
-                build.reclaim(&mut run.pool);
+                io.with(|_storage, pool| build.reclaim(pool));
             }
             // A text slice. `pending_probes` is empty here, so `records` holds
             // only resolved slots: flush the backlog *before* pumping more, so
@@ -816,22 +833,22 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             // slice's chunk queues any). A no-op at a fresh section.
             let mut revealed = false;
             if run.records.len() >= FLUSH_BYTES {
-                revealed |= io.with(|storage| run.flush_records(storage))?;
+                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
             }
             // `text_done` guards the reopen: after the early drop above (the
             // reader released for the image drain) the finished section must
             // not be reopened and re-pumped.
             if run.section.is_none() && !run.text_done {
-                io.with(|storage| run.open_section(storage))?;
+                io.with(|storage, pool| run.open_section(storage, pool))?;
             }
-            let more = io.with(|storage| run.pump(storage))?;
+            let more = io.with(|storage, pool| run.pump(storage, pool))?;
             // Splice a placeholder record for any figures and queue every
             // image slot (figure and inline) for its paced dimension probe —
             // before any flush, while the recorded offsets still address
             // this buffer.
             run.embed_images();
             if run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES {
-                revealed |= io.with(|storage| run.flush_records(storage))?;
+                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
             }
             if more {
                 io.pause(run.slice(revealed, false)).await;
@@ -845,10 +862,10 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             // read.
             run.text_done = true;
             if run.pending_probes.is_empty() {
-                revealed |= io.with(|storage| run.flush_records(storage))?;
+                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
                 if !run.section_written {
                     let path = section_file(&run.dir, run.sched.cursor);
-                    io.with(|storage| storage.write_file(&path, b""))?;
+                    io.with(|storage, _pool| storage.write_file(&path, b""))?;
                     run.section_written = true;
                 }
                 // The section's text is durable and no probe needs its base
@@ -857,7 +874,7 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                 // decoders draw from. The queued jobs carry resolved archive
                 // entry names, so none of them needs the section again.
                 if let Some(section) = run.section.take() {
-                    section.reclaim(&mut run.pool);
+                    io.with(|_storage, pool| section.reclaim(pool));
                 }
             }
             if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
@@ -876,12 +893,12 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
         // before count). `text_done` resets so the next cursor section's
         // reopen (guarded above) fires.
         if let Some(section) = run.section.take() {
-            section.reclaim(&mut run.pool);
+            io.with(|_storage, pool| section.reclaim(pool));
         }
         run.text_done = false;
         let flushed = run.section_flushed;
-        io.with(|storage| run.sched.advance_cursor(flushed, &run.dir, storage));
-        io.with(|storage| run.commit_marker(storage))?;
+        io.with(|storage, _pool| run.sched.advance_cursor(flushed, &run.dir, storage));
+        io.with(|storage, _pool| run.commit_marker(storage))?;
         let finished = run.sched.is_finished();
         let yielded = run.slice(revealed, finished);
         if finished {
@@ -923,10 +940,12 @@ impl Run {
     }
 
     /// Open the cursor section for decoding, resetting the per-section state.
-    fn open_section(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
-        let fresh = self
-            .epub
-            .section_text(self.sched.cursor, storage, &mut self.pool)?;
+    fn open_section(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut inflate::InflatePool,
+    ) -> Result<(), EpubError> {
+        let fresh = self.epub.section_text(self.sched.cursor, storage, pool)?;
         self.section_written = false;
         self.section_flushed = 0;
         self.text_done = false;
@@ -937,20 +956,28 @@ impl Run {
 
     /// Pump one bounded chunk of the open section's text into `records` — a
     /// cheap no-op once the section has finished (`Ok(false)`).
-    fn pump(&mut self, storage: &mut dyn Storage) -> Result<bool, EpubError> {
+    fn pump(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut inflate::InflatePool,
+    ) -> Result<bool, EpubError> {
         let Some(section) = self.section.as_mut() else {
             return Ok(false);
         };
-        section.pump(storage, &mut self.pool, &mut self.records)
+        section.pump(storage, pool, &mut self.records)
     }
 
     /// Build the front image job's decoder state (resolving its archive entry
     /// and parsing its headers). `None` abandons the job — the record already
     /// flows without pixels, and the reader shows a placeholder.
-    fn init_front_image(&mut self, storage: &mut dyn Storage) -> Option<image::ImageBuild> {
+    fn init_front_image(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut inflate::InflatePool,
+    ) -> Option<image::ImageBuild> {
         let job = self.image_jobs.front()?;
         let source = self.epub.image_source(&job.name, storage)?;
-        image::ImageBuild::new(source, storage, self.image_width, &job.path, &mut self.pool).ok()
+        image::ImageBuild::new(source, storage, self.image_width, &job.path, pool).ok()
     }
 
     /// Whether image pixel decodes should wait: only while the **target
@@ -1098,7 +1125,7 @@ impl Run {
     /// enqueuing the pixel decode. A failed probe leaves the slot a zeroed
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
-    fn resolve_probe(&mut self, storage: &mut dyn Storage) {
+    fn resolve_probe(&mut self, storage: &mut dyn Storage, pool: &mut inflate::InflatePool) {
         let Some((off, href)) = self.pending_probes.pop_front() else {
             return;
         };
@@ -1108,7 +1135,7 @@ impl Run {
             return;
         };
         let at = self.section_flushed + off as u64;
-        if let Some(reference) = self.image_ref(&base, &href, at, storage) {
+        if let Some(reference) = self.image_ref(&base, &href, at, storage, pool) {
             crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
         }
     }
@@ -1123,6 +1150,7 @@ impl Run {
         href: &str,
         at: u64,
         storage: &mut dyn Storage,
+        pool: &mut inflate::InflatePool,
     ) -> Option<crate::doc::ImageRef> {
         // Resolve the href to its archive entry name *without* touching
         // storage, so the session cache below can skip both on-device costs of
@@ -1149,8 +1177,7 @@ impl Run {
         // built); the pixel decode runs later as bounded background slices,
         // one job's state alive at a time.
         let source = self.epub.image_source(&name, storage)?;
-        let (width, height) =
-            image::probe_dims(source, storage, self.image_width, &mut self.pool).ok()?;
+        let (width, height) = image::probe_dims(source, storage, self.image_width, pool).ok()?;
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
         }
@@ -1509,9 +1536,10 @@ mod tests {
     /// Drive a prepared build to completion (the "read until the whole book is
     /// decoded" path).
     fn drain(prepared: &mut Prepared, storage: &mut MemStorage) {
+        let mut pool = inflate::InflatePool::new();
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
-                builder.step(storage).expect("step");
+                builder.step(storage, &mut pool).expect("step");
             }
         }
         prepared.build = None;
@@ -1552,6 +1580,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         assert!(prepared.build.is_some(), "the whole book remains to decode");
@@ -1589,6 +1618,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -1601,6 +1631,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
@@ -1623,6 +1654,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
@@ -1643,6 +1675,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         assert!(reopened.build.is_some(), "still has section 1 to decode");
@@ -1668,6 +1701,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -1680,6 +1714,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("forced");
         assert!(forced.build.is_some(), "force re-decodes, so work remains");
@@ -1703,6 +1738,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut first, &mut storage);
@@ -1717,6 +1753,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("force open");
         assert!(forced.build.is_some());
@@ -1746,6 +1783,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         // Rebuilt from scratch: builder present, marker re-stamped at the current
@@ -1779,6 +1817,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         // First reveal: the cover (the sliced open's first landing).
@@ -1789,7 +1828,9 @@ mod tests {
             .expect("body section still to decode");
         // Flush the first part of the in-flight body section.
         loop {
-            let step = builder.step(&mut storage).expect("step");
+            let step = builder
+                .step(&mut storage, &mut inflate::InflatePool::new())
+                .expect("step");
             if step.revealed {
                 break;
             }
@@ -1828,6 +1869,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
@@ -1858,6 +1900,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -1939,6 +1982,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -1991,6 +2035,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2025,6 +2070,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2109,6 +2155,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2148,6 +2195,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2182,6 +2230,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2228,6 +2277,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         storage.take(); // the open has its own budget, asserted elsewhere
@@ -2238,7 +2288,9 @@ mod tests {
         let mut worst_opens = 0u64;
         let mut steps = 0u32;
         loop {
-            let step = builder.step(&mut storage).expect("step");
+            let step = builder
+                .step(&mut storage, &mut inflate::InflatePool::new())
+                .expect("step");
             worst_opens = worst_opens.max(storage.take().opens);
             steps += 1;
             assert!(steps < 100_000, "must terminate");
@@ -2318,6 +2370,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2396,6 +2449,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         storage.take(); // the open has its own (coarser) budget below
@@ -2404,7 +2458,9 @@ mod tests {
         let mut worst = StorageOps::default();
         let mut steps = 0u32;
         loop {
-            let step = builder.step(&mut storage).expect("step");
+            let step = builder
+                .step(&mut storage, &mut inflate::InflatePool::new())
+                .expect("step");
             let used = storage.take();
             worst.ops = worst.ops.max(used.ops);
             worst.opens = worst.opens.max(used.opens);
@@ -2458,6 +2514,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         let used = storage.take();
@@ -2491,6 +2548,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         let marker = prepared.marker.clone();
@@ -2498,7 +2556,9 @@ mod tests {
             let builder = prepared.build.as_mut().expect("build in progress");
             let mut guard = 0;
             while read_cache_state(&marker, &mut storage).complete < 1 {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "section 0 must commit");
             }
@@ -2519,6 +2579,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -2557,12 +2618,15 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         let builder = prepared.build.as_mut().expect("build in progress");
         let mut steps = 0u32;
         loop {
-            let step = builder.step(&mut storage).expect("step");
+            let step = builder
+                .step(&mut storage, &mut inflate::InflatePool::new())
+                .expect("step");
             steps += 1;
             assert!(steps < 100_000, "must terminate");
             if step.finished {
@@ -2594,6 +2658,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         {
@@ -2602,7 +2667,9 @@ mod tests {
             // a partial `.fim` with a valid header but missing rows.
             let mut guard = 0;
             while !storage.files.keys().any(|k| k.ends_with(".fim")) {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "the image must start flushing");
             }
@@ -2627,6 +2694,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -2761,6 +2829,7 @@ mod tests {
             480,
             Some((2, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
 
@@ -2795,7 +2864,9 @@ mod tests {
             .files
             .contains_key(&section_file(&prepared.cache_dir, 3))
         {
-            builder.step(&mut storage).expect("step");
+            builder
+                .step(&mut storage, &mut inflate::InflatePool::new())
+                .expect("step");
         }
         assert_eq!(
             cached_sections(&storage, &prepared.cache_dir),
@@ -2842,7 +2913,9 @@ mod tests {
         if let Some(builder) = prepared.build.as_mut() {
             let mut guard = 0;
             while !builder.is_finished() {
-                builder.step(storage).expect("step");
+                builder
+                    .step(storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 for section in cached_sections(storage, &prepared.cache_dir) {
                     if !order.contains(&section) {
                         order.push(section);
@@ -2872,6 +2945,7 @@ mod tests {
             480,
             Some((3, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         assert_eq!(
@@ -2904,6 +2978,7 @@ mod tests {
                 pages_before: 50,
                 pages_after: 0,
             },
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         assert_eq!(
@@ -2937,6 +3012,7 @@ mod tests {
                 pages_before: 2,
                 pages_after: 0,
             },
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         {
@@ -2946,7 +3022,9 @@ mod tests {
                 .and_then(|m| m.extra)
                 .is_none_or(|(start, _)| start > 2)
             {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 guard += 1;
                 assert!(guard < 200_000, "section 2 must prepend");
             }
@@ -2973,6 +3051,7 @@ mod tests {
                 pages_before: 2,
                 pages_after: 0,
             },
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -3011,6 +3090,7 @@ mod tests {
             480,
             Some((3, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
@@ -3031,6 +3111,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         reveal_first_page(&mut reopened, &mut storage);
@@ -3071,6 +3152,7 @@ mod tests {
             480,
             Some((2, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         {
@@ -3081,7 +3163,9 @@ mod tests {
                 .and_then(|m| m.extra)
                 .is_none_or(|(_, len)| len < 1)
             {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "section 2 must commit");
             }
@@ -3099,6 +3183,7 @@ mod tests {
             480,
             Some((2, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -3125,13 +3210,16 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         {
             let builder = prepared.build.as_mut().expect("build");
             let mut guard = 0;
             while read_marker(&prepared.marker, &mut storage).map_or(0, |m| m.complete) < 2 {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 guard += 1;
                 assert!(guard < 10_000);
             }
@@ -3146,6 +3234,7 @@ mod tests {
             480,
             Some((1, 0)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -3184,13 +3273,16 @@ mod tests {
             480,
             Some((0, 1_000)),
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         let mut fims_in_order: std::vec::Vec<String> = std::vec::Vec::new();
         if let Some(builder) = prepared.build.as_mut() {
             let mut guard = 0;
             while !builder.is_finished() {
-                builder.step(&mut storage).expect("step");
+                builder
+                    .step(&mut storage, &mut inflate::InflatePool::new())
+                    .expect("step");
                 for key in storage.files.keys() {
                     if key.ends_with(".fim") && !fims_in_order.iter().any(|k| k == key) {
                         fims_in_order.push(key.clone());
@@ -3257,6 +3349,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain_counting(&mut prepared, &mut storage);
@@ -3307,7 +3400,9 @@ mod tests {
     fn drain_counting(prepared: &mut Prepared, storage: &mut CountingStorage) {
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
-                builder.step(storage).expect("step");
+                builder
+                    .step(storage, &mut inflate::InflatePool::new())
+                    .expect("step");
             }
         }
         prepared.build = None;
@@ -3323,7 +3418,8 @@ mod tests {
             false,
             480,
             None,
-            RestoreWindow::default()
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .is_err());
         assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
@@ -3355,6 +3451,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         assert_eq!(prepared.meta.title.as_deref(), Some("The Sidecar Papers"));
@@ -3377,6 +3474,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -3392,6 +3490,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
@@ -3410,6 +3509,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -3423,6 +3523,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
@@ -3446,6 +3547,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -3462,6 +3564,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
@@ -3480,6 +3583,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("heal");
         assert_eq!(healed.meta.title.as_deref(), Some("The Sidecar Papers"));
@@ -3500,6 +3604,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         assert_eq!(prepared.meta, BookMeta::default());
@@ -3527,6 +3632,7 @@ mod tests {
             480,
             None,
             RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
         )
         .expect("open");
         let meta = book_meta("/book.epub", &mut storage).expect("sidecar");

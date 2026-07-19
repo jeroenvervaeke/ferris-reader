@@ -163,10 +163,11 @@ impl Archive {
         name: &str,
         cap: usize,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<Vec<u8>, ZipError> {
         let mut out = Vec::new();
         let mut fail: Option<ZipError> = None;
-        self.stream(name, storage, &mut |chunk| {
+        self.stream(name, storage, pool, &mut |chunk| {
             if out.len() + chunk.len() > cap {
                 fail = Some(ZipError::Corrupt);
                 return false;
@@ -193,14 +194,17 @@ impl Archive {
         &self,
         name: &str,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), ZipError> {
-        // Transient, open-time read: a throwaway pool keeps the signature
-        // simple; the window lives only for this call, exactly as before.
-        let mut pool = InflatePool::new();
-        let mut reader = self.open_entry(name, storage, &mut pool)?;
-        while reader.pump(storage, sink)? {}
-        Ok(())
+        let mut reader = self.open_entry(name, storage, pool)?;
+        let result = (|| {
+            while reader.pump(storage, sink)? {}
+            Ok(())
+        })();
+        // The window goes back for the next open-time read (or the build).
+        reader.reclaim(pool);
+        result
     }
 
     /// Begin a resumable, one-step-at-a-time decode of an entry. Each
@@ -743,7 +747,7 @@ pub(crate) mod tests {
     fn read_all(archive: &Archive, name: &str, storage: &mut MemStorage) -> Vec<u8> {
         let mut out = Vec::new();
         archive
-            .stream(name, storage, &mut |chunk| {
+            .stream(name, storage, &mut InflatePool::new(), &mut |chunk| {
                 out.extend_from_slice(chunk);
                 true
             })
@@ -856,7 +860,7 @@ pub(crate) mod tests {
         let archive = Archive::open("/book.epub", &mut storage).expect("open");
         let mut sink = |_: &[u8]| true;
         assert_eq!(
-            archive.stream("nope", &mut storage, &mut sink),
+            archive.stream("nope", &mut storage, &mut InflatePool::new(), &mut sink),
             Err(ZipError::NotFound)
         );
     }

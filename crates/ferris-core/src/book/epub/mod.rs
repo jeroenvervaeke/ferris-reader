@@ -107,11 +107,15 @@ impl From<StorageError> for EpubError {
 impl Epub {
     /// Open the EPUB at `path`: read the container, stream the OPF, and resolve
     /// the spine to existing content entries.
-    pub fn open(path: &str, storage: &mut dyn Storage) -> Result<Self, EpubError> {
+    pub fn open(
+        path: &str,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<Self, EpubError> {
         let archive = Archive::open(path, storage)?;
 
         // The container is tiny; read it whole. It names the OPF file.
-        let container = archive.read_small(CONTAINER, SMALL_CAP, storage)?;
+        let container = archive.read_small(CONTAINER, SMALL_CAP, storage, pool)?;
         let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
         if !archive.has(&opf_path) {
             return Err(EpubError::Malformed);
@@ -120,7 +124,7 @@ impl Epub {
         // The OPF may be large (image-heavy manifests); stream it.
         let mut parser = OpfParser::new();
         let mut utf8 = Utf8Reassembler::new();
-        archive.stream(&opf_path, storage, &mut |bytes| {
+        archive.stream(&opf_path, storage, pool, &mut |bytes| {
             utf8.feed(bytes, &mut |text| parser.push(text));
             true
         })?;
@@ -156,7 +160,7 @@ impl Epub {
         let mut emphasis = Emphasis::default();
         for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
             let name = resolve(base, href);
-            let Ok(bytes) = archive.read_small(&name, SMALL_CAP, storage) else {
+            let Ok(bytes) = archive.read_small(&name, SMALL_CAP, storage, pool) else {
                 continue;
             };
             if let Ok(text) = core::str::from_utf8(&bytes) {
@@ -355,15 +359,17 @@ impl SectionText {
 /// stylesheet reads. Used to backfill the metadata sidecar of a cache built by
 /// firmware that predates it — without re-decoding the book.
 pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMeta, EpubError> {
+    // A transient sidecar-backfill read at open time: a throwaway pool is fine.
+    let mut pool = crate::book::inflate::InflatePool::new();
     let archive = Archive::open(path, storage)?;
-    let container = archive.read_small(CONTAINER, SMALL_CAP, storage)?;
+    let container = archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool)?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
     if !archive.has(&opf_path) {
         return Err(EpubError::Malformed);
     }
     let mut parser = OpfParser::new();
     let mut utf8 = Utf8Reassembler::new();
-    archive.stream(&opf_path, storage, &mut |bytes| {
+    archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
         utf8.feed(bytes, &mut |text| parser.push(text));
         // The dc block sits at the top of the OPF; once it closes there is
         // nothing left to find, so skip the (possibly huge) manifest.
@@ -983,7 +989,12 @@ pub(crate) mod tests {
                 "<p>plain <span class=\"i\">slanted</span></p>",
             ),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open");
         assert_eq!(
             epub.rule_count(),
             1,
@@ -1043,7 +1054,12 @@ pub(crate) mod tests {
                 ("two", "<p>Second body &amp; more.</p>"),
             ]),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open epub");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open epub");
         assert_eq!(epub.section_count(), 2);
         let text = full_text(&epub, &mut storage);
         assert!(text.contains("Chapter One"), "got: {text:?}");
@@ -1096,7 +1112,11 @@ pub(crate) mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/x.epub", b"definitely not a zip");
         assert!(matches!(
-            Epub::open("/x.epub", &mut storage),
+            Epub::open(
+                "/x.epub",
+                &mut storage,
+                &mut crate::book::inflate::InflatePool::new()
+            ),
             Err(EpubError::Zip(_))
         ));
     }
@@ -1220,7 +1240,12 @@ pub(crate) mod tests {
             "/book.epub",
             &build_epub_titled("Carried Along", "By Hand", &[("s", "<p>Body.</p>")]),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open");
         assert_eq!(epub.meta().title.as_deref(), Some("Carried Along"));
         assert_eq!(epub.meta().author.as_deref(), Some("By Hand"));
     }
