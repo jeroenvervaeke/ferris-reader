@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::DataFormat;
@@ -55,6 +56,7 @@ impl InflatePool {
         // Probe fallibly before the infallible `new_boxed`, so an
         // out-of-memory stays an error, not a panic. Dropping the probe
         // leaves a same-size hole the allocator immediately reuses.
+        mark(1);
         let mut probe: Vec<u8> = Vec::new();
         probe
             .try_reserve_exact(core::mem::size_of::<InflateState>())
@@ -73,4 +75,22 @@ impl InflatePool {
             }
         }
     }
+}
+
+/// The last big-allocation site attempted (see [`mark`]) — read by the
+/// `status` debug dump so an `OutOfMemory` death names its own site instead
+/// of being guessed at. 0 = none yet.
+pub(crate) static LAST_BIG_ALLOC: AtomicU8 = AtomicU8::new(0);
+
+/// Stamp `site` as the big allocation about to be attempted. Sites:
+/// 1 pool-window, 2 zip-reader-bufs, 3 image-source-bufs, 4 png-inflater-bufs,
+/// 5 gray-writer, 6 row-assembler, 7 emitter-record, 9 image-load,
+/// 10 jpeg-tables, 12 builder-records.
+pub(crate) fn mark(site: u8) {
+    LAST_BIG_ALLOC.store(site, Ordering::Relaxed);
+}
+
+/// The last stamped site (for the `status` dump).
+pub(crate) fn last_marked() -> u8 {
+    LAST_BIG_ALLOC.load(Ordering::Relaxed)
 }

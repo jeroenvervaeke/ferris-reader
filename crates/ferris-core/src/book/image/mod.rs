@@ -279,6 +279,7 @@ pub fn load(dir: &str, id: u32, budget: usize, storage: &mut dyn Storage) -> Opt
     if payload > budget {
         return None;
     }
+    crate::book::inflate::mark(9);
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len as usize).ok()?;
     bytes.resize(len as usize, 0);
@@ -341,6 +342,7 @@ impl ByteReader {
         source: Source,
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, ImageError> {
+        crate::book::inflate::mark(3);
         let mut buf = Vec::new();
         buf.try_reserve_exact(PULL_CHUNK)
             .map_err(|_| ImageError::OutOfMemory)?;
@@ -604,6 +606,7 @@ impl GrayWriter {
     ) -> Result<Self, ImageError> {
         let (target_w, target_h) = scaled_dims(src_w, src_h, max_width)?;
         let (target_w, target_h) = (target_w as usize, target_h as usize);
+        crate::book::inflate::mark(5);
         let alloc_u32 = |len: usize| -> Result<Vec<u32>, ImageError> {
             let mut v = Vec::new();
             v.try_reserve_exact(len)

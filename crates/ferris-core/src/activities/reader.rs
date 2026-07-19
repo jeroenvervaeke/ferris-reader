@@ -772,8 +772,9 @@ impl ReaderActivity {
         }
         let _ = write!(
             out,
-            " last_err={}",
-            self.last_decode_error.unwrap_or("none")
+            " last_err={} alloc_site={}",
+            self.last_decode_error.unwrap_or("none"),
+            crate::book::last_big_alloc_site(),
         );
         out
     }

@@ -397,6 +397,7 @@ impl Builder {
         storage: &mut dyn Storage,
     ) -> Result<Self, EpubError> {
         let mut records = alloc::vec::Vec::new();
+        inflate::mark(12);
         records
             .try_reserve(RECORD_CAPACITY)
             .map_err(|_| EpubError::OutOfMemory)?;
@@ -1010,44 +1011,50 @@ impl Run {
         if figures.is_empty() {
             return shifts;
         }
-        let mut spliced = alloc::vec::Vec::new();
-        if spliced
-            .try_reserve(self.records.len() + figures.len() * 10)
+        // Every placeholder record is byte-identical (zeroed id/dims), so
+        // render it once and splice it in place, back to front — one small
+        // tail shift per figure, and `records`' standing 2x FLUSH_BYTES
+        // capacity absorbs the growth without allocating. The previous
+        // implementation rebuilt the whole buffer into a fresh allocation on
+        // every figure-bearing pump; that transient copy, raced against a
+        // fragmented heap, was the out-of-memory that killed every
+        // deep-restore decode of an image-dense section on device
+        // (alloc_site=7).
+        let placeholder = crate::doc::ImageRef {
+            id: 0,
+            width: 0,
+            height: 0,
+        };
+        let mut record = alloc::vec::Vec::new();
+        if crate::doc::structured::write_image(&mut record, placeholder).is_err() {
+            return shifts; // keep the text; drop the figures (no offsets shift)
+        }
+        inflate::mark(7);
+        if self
+            .records
+            .try_reserve(figures.len().saturating_mul(record.len()))
             .is_err()
         {
             return shifts; // keep the text; drop the figures (no offsets shift)
         }
-        let mut copied = 0usize;
-        for (at, href) in figures {
-            let end = at.min(self.records.len());
-            if let Some(prefix) = self.records.get(copied..end) {
-                spliced.extend_from_slice(prefix);
+        let original_len = self.records.len();
+        // Back to front: each insertion at an *original* offset leaves every
+        // lower offset untouched. A figure's final position still shifts by
+        // the figures inserted before it — `rank * record.len()`, since the
+        // records are identical — which is what the probe offset (the
+        // patchable id sits 2 bytes into the record) must address.
+        for (rank, (at, href)) in figures.iter().enumerate().rev() {
+            let end = (*at).min(original_len);
+            self.records.splice(end..end, record.iter().copied());
+            shifts.push((end, record.len()));
+            if self.pending_probes.try_reserve(1).is_ok() {
+                self.pending_probes
+                    .push_back((end + rank * record.len() + 2, href.clone()));
             }
-            copied = end;
-            let before = spliced.len();
-            // A reservation failure inside write_image only loses this image
-            // record, matching the best-effort contract.
-            let placeholder = crate::doc::ImageRef {
-                id: 0,
-                width: 0,
-                height: 0,
-            };
-            if crate::doc::structured::write_image(&mut spliced, placeholder).is_ok() {
-                // The patchable id/width/height triple sits after the record's
-                // kind and flags bytes (see `structured::write_image`).
-                if self.pending_probes.try_reserve(1).is_ok() {
-                    self.pending_probes.push_back((before + 2, href));
-                }
-            }
-            let inserted = spliced.len() - before;
-            if inserted > 0 {
-                shifts.push((end, inserted));
-            }
+            // On OOM the probe slot stays unqueued and the placeholder a
+            // zeroed tombstone — the image is dropped, the prose keeps
+            // flowing.
         }
-        if let Some(tail) = self.records.get(copied..) {
-            spliced.extend_from_slice(tail);
-        }
-        self.records = spliced;
         shifts
     }
 
@@ -1175,6 +1182,13 @@ const FLUSH_BYTES: usize = 8192;
 /// anything beyond it rather than reallocating blindly, so exceeding it can't
 /// OOM-panic.
 const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
+
+/// The last big-allocation site stamped (see [`inflate::mark`]) — surfaced
+/// through the reader's `status` debug line so an out-of-memory death names
+/// its site.
+pub(crate) fn last_big_alloc_site() -> u8 {
+    inflate::last_marked()
+}
 
 /// The cache-format version, recorded in each cache's marker. Bump on any
 /// incompatible change to the on-disk block format or the cache layout, so old

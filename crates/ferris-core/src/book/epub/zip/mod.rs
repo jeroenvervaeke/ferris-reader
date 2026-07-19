@@ -106,6 +106,7 @@ fn reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), ZipError> {
 
 /// Allocate a zeroed byte buffer of `len` fallibly.
 fn alloc_bytes(len: usize) -> Result<Vec<u8>, ZipError> {
+    crate::book::inflate::mark(2);
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| ZipError::OutOfMemory)?;

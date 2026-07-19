@@ -295,7 +295,9 @@ impl RowAssembler {
     fn new(width: usize, format: &PixelFormat) -> Result<Self, ImageError> {
         let row_bytes = format.row_bytes(width);
         let alloc = |len: usize| -> Result<Vec<u8>, ImageError> {
+            crate::book::inflate::mark(4);
             let mut v = Vec::new();
+            crate::book::inflate::mark(6);
             v.try_reserve_exact(len)
                 .map_err(|_| ImageError::OutOfMemory)?;
             v.resize(len, 0);
@@ -523,6 +525,7 @@ impl Inflater {
         // zlib wrapper.
         let state = pool.take(DataFormat::Zlib).ok_or(ImageError::OutOfMemory)?;
         let alloc = |len: usize| -> Result<Vec<u8>, ImageError> {
+            crate::book::inflate::mark(4);
             let mut v = Vec::new();
             v.try_reserve_exact(len)
                 .map_err(|_| ImageError::OutOfMemory)?;
