@@ -164,7 +164,16 @@ pub fn open_epub(
     // place's section on a targeted open — runs as the caller's first
     // background slices, so the open turn stays bounded and input keeps
     // flowing while a cold book comes up.
-    if builder.cursor_is_fresh_start() {
+    //
+    // A `force` rebuild must *always* commit, even over a warm cache: the
+    // on-card marker may still claim the book complete from an earlier run,
+    // and anything that re-reads it before this rebuild finishes — the decode
+    // retry after an error, a concurrent-session open — would trust the stale
+    // "complete" and abandon the rebuild's remainder (observed on device: an
+    // OOM-killed force rebuild "recovered" instantly by resurrecting
+    // yesterday's marker, leaving truncated image files behind a marker that
+    // vouched for them).
+    if force || builder.cursor_is_fresh_start() {
         builder.commit_marker(storage)?;
     }
     let build = (!builder.is_finished()).then_some(builder);
@@ -797,9 +806,8 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             }
             if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
                 // The section's image pixels are still decoding, or its image
-                // dims are still resolving: keep the section open (pumping a
-                // finished section is a cheap no-op) and hold the marker, so
-                // an interrupted build re-decodes this section — and its
+                // dims are still resolving: hold the marker, so an
+                // interrupted build re-decodes this section — and its
                 // images — instead of trusting half-written `.fim`s or
                 // unresolved records. (The pixel-decode loop above rotates the
                 // queue to the saved page once every probe has resolved.)
@@ -1596,6 +1604,46 @@ mod tests {
         drain(&mut forced, &mut storage);
         let full = decoded(&mut storage, &forced);
         assert!(full.contains("Chapter One"));
+    }
+
+    #[test]
+    fn a_force_open_invalidates_a_complete_marker_before_decoding() {
+        // A force rebuild over a fully-cached book: the old marker still says
+        // "complete", and anything re-reading it mid-rebuild (the decode
+        // retry after an error, most importantly) must not trust it — it
+        // vouches for files the rebuild is about to truncate.
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &sample_epub());
+        let mut first = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+        )
+        .expect("open");
+        drain(&mut first, &mut storage);
+        let marker = first.marker.clone();
+        let done = read_cache_state(&marker, &mut storage);
+        assert!(done.complete >= done.total, "fully cached");
+
+        let forced = open_epub(
+            "/book.epub",
+            &mut storage,
+            true,
+            480,
+            None,
+            RestoreWindow::default(),
+        )
+        .expect("force open");
+        assert!(forced.build.is_some());
+        let state = read_cache_state(&marker, &mut storage);
+        assert!(
+            state.complete < state.total,
+            "the stale complete marker must be invalidated at open, \
+             not first at the rebuild's first section commit: {state:?}"
+        );
     }
 
     #[test]
