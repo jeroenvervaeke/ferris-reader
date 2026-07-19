@@ -1258,14 +1258,15 @@ const _: fn() = || {
 const FLUSH_BYTES: usize = 12288;
 
 /// Capacity reserved up front for the record buffer: the flush threshold plus
-/// headroom for one pump's worth of records past it (a pump inflates at most
-/// one [`MAX_BLOCK_TEXT`]-bounded chunk between flush checks), so the buffer
-/// never regrows mid-build — a churn hint, not a bound: the record encoder
-/// `try_reserve`s anything beyond it rather than reallocating blindly, so
-/// exceeding it can't OOM-panic.
-///
-/// [`MAX_BLOCK_TEXT`]: crate::doc::structured::MAX_BLOCK_TEXT
-const RECORD_CAPACITY: usize = FLUSH_BYTES + 8192;
+/// headroom for one pump's worth of records past it, so the buffer never
+/// regrows mid-build. The headroom is a full inflate chunk (8 KB) times the
+/// worst-case record expansion (~1.3x — a run of tiny blocks adds a header
+/// per few input bytes): 8 KB of headroom proved too small on device, where
+/// one over-full pump forced a doubling regrow (a ~40 KB transient) against
+/// the build's fragmented trough and errored the decode. Still a churn hint,
+/// not a bound — the record encoder `try_reserve`s anything beyond it rather
+/// than reallocating blindly, so exceeding it can't OOM-panic.
+const RECORD_CAPACITY: usize = FLUSH_BYTES + 12288;
 
 /// The cache locations a build writes: the book's section directory and its
 /// completion marker file.

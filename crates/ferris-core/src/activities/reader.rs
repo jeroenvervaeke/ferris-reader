@@ -174,6 +174,11 @@ pub struct ReaderActivity {
     /// The last decode step error, kept for the `status` debug dump — the
     /// three silent decode deaths were undiagnosable without it.
     last_decode_error: Option<&'static str>,
+    /// The alloc-site stamp captured at the *moment* the build error arrived —
+    /// the rolling stamp keeps moving with reading-time image loads, so
+    /// without this latch the failing site is unreadable by the time `status`
+    /// is asked.
+    fail_stamp: (u8, u32),
     /// Backoff state after the background decode died on a storage error —
     /// `Some` from the first error until the decode makes forward progress
     /// again (or the book completes). The decode used to die *silently* here:
@@ -432,6 +437,7 @@ impl ReaderActivity {
             pool,
             content_width,
             last_decode_error: None,
+            fail_stamp: (0, 0),
             decode_retry: None,
         };
         // If the book is already fully decoded and lacks a valid map, start the
@@ -801,8 +807,10 @@ impl ReaderActivity {
         }
         let _ = write!(
             out,
-            " last_err={} alloc_site={} alloc_size={}",
+            " last_err={} fail_site={}:{} alloc_site={} alloc_size={}",
             self.last_decode_error.unwrap_or("none"),
+            self.fail_stamp.0,
+            self.fail_stamp.1,
             crate::book::last_big_alloc_site(),
             crate::book::last_big_alloc_size(),
         );
@@ -1136,6 +1144,10 @@ impl Activity for ReaderActivity {
                     // open still waiting on first content — and schedule a
                     // backed-off rebuild instead of dying silently.
                     self.last_decode_error = Some(epub_error_name(&error));
+                    self.fail_stamp = (
+                        crate::book::last_big_alloc_site(),
+                        crate::book::last_big_alloc_size(),
+                    );
                     self.build = None;
                     // Re-arm the idle pass (visible-image sync + prefetch):
                     // however this death resolves, the next quiet slice must

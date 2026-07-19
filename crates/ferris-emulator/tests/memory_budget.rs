@@ -173,12 +173,15 @@ impl Storage for FsStorage {
 /// firmware already holds (framebuffer ~52 KB, activities, UI scratch —
 /// ~70 KB measured), leaves ~185 KB for everything a decoding session adds.
 /// The budget sits *well* under that because this counter has no allocator
-/// fragmentation and the device very much does: a pipeline that measured
-/// 162.4 KB here panicked the real heap on an 8 KB allocation ("memory
-/// allocation of 8192 bytes failed" at ~25 KB free-but-scattered), while
-/// 158.3 KB runs. The bound is calibrated just above the known-good peak so
-/// any further growth fails this test before it reaches the glass.
-const MAX_DECODE_HEAP_DELTA: usize = 160 * 1000;
+/// fragmentation and the device very much does: peaks near 175 KB here
+/// panicked or errored the real heap, and what kills the device is less the
+/// standing peak than mid-build transients against a shredded free list — a
+/// 158.3 KB standing config still died on a ~40 KB record-buffer regrow.
+/// The current bound admits the wider record headroom that makes that regrow
+/// impossible (standing +4 KB for a transient -40 KB, a clear trade) and is
+/// calibrated just above the measured peak so any further growth fails this
+/// test before it reaches the glass.
+const MAX_DECODE_HEAP_DELTA: usize = 164 * 1000;
 
 #[test]
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
