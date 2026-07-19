@@ -68,11 +68,16 @@ impl Progress {
         let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or_else(|e| {
             core::str::from_utf8(buf.get(..e.valid_up_to()).unwrap_or(&[])).unwrap_or("")
         });
-        let entries = text
-            .lines()
-            .filter_map(parse_line)
-            .take(MAX_ENTRIES)
-            .collect();
+        // Same trough-safety as the buffer above: the list is reserved once,
+        // fallibly, and filled without growth (a `collect` here was an
+        // infallible doubling at the autosave's worst moment).
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(MAX_ENTRIES).is_err() {
+            return Self {
+                entries: Vec::new(),
+            };
+        }
+        entries.extend(text.lines().filter_map(parse_line).take(MAX_ENTRIES));
         Self { entries }
     }
 
@@ -83,9 +88,14 @@ impl Progress {
     }
 
     /// Record `path`'s place, moving it to the front and trimming to the
-    /// bound. Replacing any earlier place for the same book.
+    /// bound. Replacing any earlier place for the same book. A refused
+    /// list growth (the trough again) keeps the old entries — this save
+    /// cycle is skipped, the next one retries.
     pub fn set(&mut self, path: &str, pos: Position) {
         self.entries.retain(|e| e.path != path);
+        if self.entries.len() == self.entries.capacity() && self.entries.try_reserve(1).is_err() {
+            return;
+        }
         self.entries.insert(
             0,
             Entry {
