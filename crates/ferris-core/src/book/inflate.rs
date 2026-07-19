@@ -24,11 +24,16 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::DataFormat;
 
-/// Windows kept warm. Two covers the worst genuine nesting: a DEFLATEd
-/// image entry (the ZIP stream) feeding a PNG's own zlib stream. The
-/// section reader never coexists with those — its window is given back
-/// when the section's text finishes, before the image drain.
-const SLOTS: usize = 2;
+/// Windows kept warm. One: the section reader and the image source never
+/// coexist (the reader retires before the image drain), so a single warm
+/// window serves the high-frequency takes — every section open, every
+/// image source — allocation-free. The *second* window of the rare
+/// genuinely-nested case (a DEFLATEd image entry feeding a PNG's own zlib
+/// stream) allocates transiently instead: retaining two permanently
+/// starved the rest of the decode (measured 9 KB free on device — JPEG
+/// row buffers and image loads all failing) for a case that occurs once
+/// per compressed-PNG image.
+const SLOTS: usize = 1;
 
 /// See the module docs. One per [`Builder`](crate::book::Builder), dropped
 /// with it, so the windows never dent the reading-time image budget.
@@ -38,9 +43,7 @@ pub(crate) struct InflatePool {
 
 impl InflatePool {
     pub fn new() -> Self {
-        Self {
-            slots: [None, None],
-        }
+        Self { slots: [None] }
     }
 
     /// A ready window in `format`, reused from the pool or freshly (and
