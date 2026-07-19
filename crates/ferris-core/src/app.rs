@@ -276,6 +276,22 @@ impl App {
         self.top().name()
     }
 
+    /// One-line internal state of the active screen for the `status` debug
+    /// command — reader-aware (decode/retry/autosave internals), other
+    /// screens report just their name.
+    #[must_use]
+    pub fn debug_status(&self) -> heapless::String<256> {
+        use core::fmt::Write as _;
+        match self.top() {
+            ActivityState::Reader(reader) => reader.debug_status(),
+            other => {
+                let mut out = heapless::String::new();
+                let _ = write!(out, "activity={}", other.name());
+                out
+            }
+        }
+    }
+
     #[must_use]
     pub fn stack_depth(&self) -> usize {
         1 + self.overlay.len()

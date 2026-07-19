@@ -31,7 +31,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
-pub use epub::{BookMeta, EpubError};
+pub use epub::{BookMeta, EpubError, ZipError};
 
 /// A prepared EPUB: where its block cache lives, plus the remaining background
 /// decode work. `build` is `None` when the whole book is already cached (a

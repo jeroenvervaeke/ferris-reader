@@ -56,6 +56,12 @@ pub enum DebugCommand {
     /// tone bands exercising the 4-level grayscale pipeline on glass. `press
     /// back` leaves it.
     Gray,
+    /// Dump the active screen's internal state as one line
+    /// ([`App::debug_status`](crate::App::debug_status)) — for the reader:
+    /// decode progress, retry backoff, pending restore, image cache, autosave
+    /// counters, and the last decode error. The introspection that three
+    /// silent decode deaths had to be diagnosed without.
+    Status,
 }
 
 impl DebugCommand {
@@ -100,6 +106,9 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("gray") {
             return no_arg(arg, DebugCommand::Gray);
+        }
+        if verb.eq_ignore_ascii_case("status") {
+            return no_arg(arg, DebugCommand::Status);
         }
         Err("unknown command")
     }
@@ -454,6 +463,7 @@ mod tests {
     #[test]
     fn parses_gray_with_no_argument() {
         assert_eq!(DebugCommand::parse("gray"), Ok(DebugCommand::Gray));
+        assert_eq!(DebugCommand::parse("status"), Ok(DebugCommand::Status));
         assert_eq!(
             DebugCommand::parse("gray on"),
             Err("command takes no argument")

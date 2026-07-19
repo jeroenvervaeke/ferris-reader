@@ -159,6 +159,9 @@ pub struct ReaderActivity {
     /// shell's dwell heartbeat): the next background slice persists the place
     /// even mid-decode.
     save_due: bool,
+    /// The last decode step error, kept for the `status` debug dump — the
+    /// three silent decode deaths were undiagnosable without it.
+    last_decode_error: Option<&'static str>,
     /// Backoff state after the background decode died on a storage error —
     /// `Some` from the first error until the decode makes forward progress
     /// again (or the book completes). The decode used to die *silently* here:
@@ -402,6 +405,7 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
+            last_decode_error: None,
             decode_retry: None,
         };
         // If the book is already fully decoded and lacks a valid map, start the
@@ -720,6 +724,54 @@ impl ReaderActivity {
                 || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
     }
 
+    /// One-line internal state dump for the `status` debug command.
+    pub fn debug_status(&self) -> heapless::String<256> {
+        use core::fmt::Write as _;
+        let mut out = heapless::String::new();
+        let _ = write!(
+            out,
+            "reader build={} map={} pending={} turns={} save_due={} images={}b/{}",
+            match &self.build {
+                Some(b) => {
+                    let (done, total) = b.progress();
+                    let _ = (done, total);
+                    "yes"
+                }
+                None => "no",
+            },
+            self.map_build.is_some(),
+            self.pending_resume.is_some(),
+            self.unsaved_turns,
+            self.save_due,
+            self.page_images
+                .iter()
+                .map(|(_, i)| i.byte_len())
+                .sum::<usize>(),
+            self.page_images.len(),
+        );
+        if let Some((done, total)) = self.build.as_ref().map(|b| b.progress()) {
+            let _ = write!(out, " progress={done}/{total}");
+        }
+        match &self.decode_retry {
+            Some(r) => {
+                let _ = write!(
+                    out,
+                    " retry=attempt:{}/ticks:{}/due:{}",
+                    r.attempts, r.ticks_left, r.due
+                );
+            }
+            None => {
+                let _ = write!(out, " retry=none");
+            }
+        }
+        let _ = write!(
+            out,
+            " last_err={}",
+            self.last_decode_error.unwrap_or("none")
+        );
+        out
+    }
+
     /// Record a decode death at `stalled_at` and arm the exponential backoff.
     /// A death at the same progress as the previous one continues its attempt
     /// budget (the stall persists); further progress means a fresh stall.
@@ -1035,11 +1087,12 @@ impl Activity for ReaderActivity {
             let (done_before, _) = builder.progress();
             let step = match builder.step(storage) {
                 Ok(step) => step,
-                Err(_) => {
+                Err(error) => {
                     // Decode failed mid-book (a storage error, out of heap):
                     // keep the already-cached prefix readable — landing an
                     // open still waiting on first content — and schedule a
                     // backed-off rebuild instead of dying silently.
+                    self.last_decode_error = Some(epub_error_name(&error));
                     self.build = None;
                     self.schedule_decode_retry(done_before);
                     let _ = self.land_first_content(storage);
@@ -1187,6 +1240,19 @@ fn apply_tones(tones: ImageTones, image: &mut crate::render::GrayImage) {
         ImageTones::BwAll => image.collapse_to_bw(),
         ImageTones::BwSmall if small => image.darken_to_bw(),
         ImageTones::BwSmall => {}
+    }
+}
+
+/// The `status` dump's name for a decode error (no_std: no Debug-to-heap).
+/// Storage failures funnel through `Zip(Storage(_))` — named apart, because
+/// "the card errored" and "the archive is broken" lead to opposite diagnoses.
+fn epub_error_name(error: &crate::book::EpubError) -> &'static str {
+    use crate::book::ZipError;
+    match error {
+        crate::book::EpubError::Zip(ZipError::Storage(_)) => "storage",
+        crate::book::EpubError::Zip(_) => "zip",
+        crate::book::EpubError::Malformed => "malformed",
+        crate::book::EpubError::OutOfMemory => "out-of-memory",
     }
 }
 

@@ -27,7 +27,8 @@ use ferris_hal::{Storage, StorageError};
 
 use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
-use self::zip::{Archive, EntryReader, RawEntry, ZipError};
+pub use self::zip::ZipError;
+use self::zip::{Archive, EntryReader, RawEntry};
 use super::image;
 
 pub use self::xhtml::PendingImage;
