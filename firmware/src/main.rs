@@ -91,10 +91,19 @@ async fn main(spawner: Spawner) {
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
     // The framebuffer (52,272B on X3) plus activity allocations live here, and
-    // — during an EPUB first-open — the ~44 KB streaming-inflate window and
-    // decode buffers on top of that. 128 KB left too little headroom for that
-    // (it OOM-panicked mid-decode); the ESP32-C3 has ~380 KB usable SRAM, so
-    // grow the heap and leave the rest for stacks and static data.
+    // — during an EPUB decode — the pooled ~44 KB inflate window, the pager's
+    // preallocated page buffers, and the streaming decode buffers on top of
+    // that. 256 KB proved marginal for a deep restore into an image-dense
+    // section (every large transient allocation raced fragmentation; several
+    // OOM deaths on device). Static data measures ~8 KB and the ESP32-C3 has
+    // 256 KB is the *stable* ceiling, learned the hard way: 320 KB fails the
+    // link, and both 296 KB and 272 KB link fine but wedge silently — 296 at
+    // boot, 272 a minute into a decode — because the decode's deep call
+    // stacks overrun the linker's stack reservation and quietly depend on
+    // the SRAM above the heap as overflow room. Growing the heap eats that
+    // invisible slack. The honest fix for more headroom is a larger declared
+    // stack reservation (then the linker enforces reality), not a bigger
+    // heap.
     esp_alloc::heap_allocator!(size: 256 * 1024);
 
     // esp-rtos needs a timer and the FROM_CPU0 software interrupt
