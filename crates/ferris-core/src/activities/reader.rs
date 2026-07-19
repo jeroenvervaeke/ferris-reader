@@ -62,6 +62,13 @@ const BOTTOM_GAP: u32 = 8;
 /// The most reading a crash, dead battery, or reflash can lose mid-decode.
 const AUTOSAVE_TURNS: u16 = 20;
 
+/// Rebuild attempts after the background decode dies on a storage error
+/// before giving up for the session. Paired with the exponential backoff
+/// (1, 2, 4, 8, 16 dwell heartbeats ≈ 10s each), the card gets ~5 minutes
+/// to recover. The budget resets whenever the decode makes forward progress,
+/// so only a *persistent* stall at one spot exhausts it.
+const DECODE_RETRIES: u8 = 5;
+
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
@@ -152,6 +159,32 @@ pub struct ReaderActivity {
     /// shell's dwell heartbeat): the next background slice persists the place
     /// even mid-decode.
     save_due: bool,
+    /// Backoff state after the background decode died on a storage error —
+    /// `Some` from the first error until the decode makes forward progress
+    /// again (or the book completes). The decode used to die *silently* here:
+    /// one transient SD error killed the whole build with no retry, no log,
+    /// and no banner. See [`resume_decode`](Self::resume_decode).
+    decode_retry: Option<DecodeRetry>,
+}
+
+/// See [`ReaderActivity::decode_retry`].
+struct DecodeRetry {
+    /// Dwell heartbeats left before the next rebuild attempt.
+    ticks_left: u8,
+    /// Attempts made since the decode last moved forward.
+    attempts: u8,
+    /// `Builder::progress().0` when the error hit. A later error at a higher
+    /// value is a *new* stall and restarts the attempt budget.
+    stalled_at: usize,
+    /// Backoff elapsed: the next background slice rebuilds the decoder.
+    due: bool,
+}
+
+impl DecodeRetry {
+    /// Out of attempts: stop rebuilding, show the stopped banner.
+    fn exhausted(&self) -> bool {
+        self.attempts >= DECODE_RETRIES
+    }
 }
 
 /// Where a book's page-map lives and the parameters it is valid for. Page
@@ -369,6 +402,7 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
+            decode_retry: None,
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -477,6 +511,10 @@ impl ReaderActivity {
     /// page and the heap to the inflate windows — no prefetch.)
     fn wants_prefetch(&self) -> bool {
         self.build.is_none()
+            // While a decode is stalled on storage errors, don't multiply the
+            // sick card's load with peek layouts (their read errors would also
+            // mark the pager errored, bricking the visible page).
+            && self.decode_retry.is_none()
             && self.image_dir.is_some()
             && self
                 .pager
@@ -672,6 +710,82 @@ impl ReaderActivity {
                 || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
     }
 
+    /// Record a decode death at `stalled_at` and arm the exponential backoff.
+    /// A death at the same progress as the previous one continues its attempt
+    /// budget (the stall persists); further progress means a fresh stall.
+    fn schedule_decode_retry(&mut self, stalled_at: usize) {
+        let attempts = match &self.decode_retry {
+            Some(prior) if prior.stalled_at == stalled_at => prior.attempts,
+            _ => 0,
+        };
+        self.decode_retry = Some(DecodeRetry {
+            // 1, 2, 4, 8, 16 heartbeats (~10s each); exhausted() stops the
+            // clock at the cap, so the shift never exceeds 4.
+            ticks_left: 1 << attempts.min(4),
+            attempts,
+            stalled_at,
+            due: false,
+        });
+    }
+
+    /// Rebuild the decoder after a backed-off storage error. `open_epub`
+    /// resumes from the on-card marker and decodes nothing itself, so the
+    /// attempt costs an archive walk; a pending restore's place steers the
+    /// rebuilt schedule exactly like the original open. A failed rebuild
+    /// re-arms the backoff (or exhausts the budget and leaves the stopped
+    /// banner showing). Returns whether the visible page changed (the retry
+    /// banner cleared, a missing picture filled in).
+    fn resume_decode(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(retry) = &mut self.decode_retry else {
+            return false;
+        };
+        retry.due = false;
+        retry.attempts += 1;
+        let stalled_at = retry.stalled_at;
+        let Some(ctx) = &self.map_ctx else {
+            self.decode_retry = None; // not an EPUB: nothing to rebuild
+            return false;
+        };
+        let target = self
+            .pending_resume
+            .and_then(|pos| structured::split_section_position(pos.block));
+        match crate::book::open_epub(
+            &self.path,
+            storage,
+            false,
+            ctx.content_width,
+            target,
+            crate::book::RestoreWindow::default(),
+        ) {
+            Ok(prepared) => {
+                // `None` build = the marker says the book is complete after
+                // all. Otherwise keep the retry state: only real forward
+                // progress (or completion) clears it, so a stall that
+                // reproduces at the same spot keeps consuming the same
+                // attempt budget.
+                let finished = prepared.build.is_none();
+                self.build = prepared.build;
+                let mut repaint = false;
+                if finished {
+                    self.decode_retry = None;
+                    self.ensure_map_build(storage);
+                    // No further build slices will run, so any picture the
+                    // dead build left as a placeholder must fill in *now* —
+                    // this was the frozen-placeholder bug: the book was
+                    // complete on card, the page showed an empty box until a
+                    // manual turn forced a reload.
+                    repaint = self.sync_page_images(storage);
+                }
+                // The retry banner is gone either way (decoding or complete).
+                repaint || finished
+            }
+            Err(_) => {
+                self.schedule_decode_retry(stalled_at);
+                false
+            }
+        }
+    }
+
     /// Commit the current place and leave the book. A book showing a notice has
     /// no place worth saving; and while a restore is still pending (the saved
     /// place hasn't decoded yet) the reader is parked on the first page, *not*
@@ -723,6 +837,12 @@ impl Activity for ReaderActivity {
             Event::Tick => {
                 if self.unsaved_turns > 0 {
                     self.save_due = true;
+                }
+                if let Some(retry) = &mut self.decode_retry {
+                    if !retry.due && !retry.exhausted() {
+                        retry.ticks_left = retry.ticks_left.saturating_sub(1);
+                        retry.due = retry.ticks_left == 0;
+                    }
                 }
                 return Outcome::Stay(RenderRequest::None);
             }
@@ -820,6 +940,24 @@ impl Activity for ReaderActivity {
                     children.push(widgets::progress_banner(message, ctx.dimensions));
                 }
             }
+            // The decode died on a storage error: say so instead of silently
+            // dropping the "Decoding N%" banner (the failure mode where a
+            // reader sat overnight at 32% with no sign anything was wrong).
+            None if self.decode_retry.is_some() => {
+                let message = if self
+                    .decode_retry
+                    .as_ref()
+                    .is_some_and(DecodeRetry::exhausted)
+                {
+                    "Decoding stopped - reopen to resume"
+                } else {
+                    "Storage hiccup - retrying"
+                };
+                children.push(widgets::progress_banner(
+                    String::from(message),
+                    ctx.dimensions,
+                ));
+            }
             None if pager.at_end() => {
                 children.push(Widget::Spacer { height: 8 });
                 children.push(widgets::text(
@@ -847,6 +985,7 @@ impl Activity for ReaderActivity {
             || self.map_build.is_some()
             || self.wants_prefetch()
             || self.owes_save()
+            || self.decode_retry.as_ref().is_some_and(|r| r.due)
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
@@ -862,6 +1001,18 @@ impl Activity for ReaderActivity {
             };
         }
 
+        // Phase ½ — the decode died on a storage error and its backoff has
+        // elapsed: rebuild the decoder. `open_epub` resumes from the marker
+        // and decodes nothing itself (#48), so a transient SD hiccup costs
+        // only the wait, never the already-cached prefix.
+        if self.decode_retry.as_ref().is_some_and(|r| r.due) {
+            let repaint = self.resume_decode(storage);
+            return Background {
+                repaint,
+                more: self.has_background_work(),
+            };
+        }
+
         // Phase 1 — decode the EPUB into its block cache. When it finishes, start
         // the page-map build (nothing else triggers it once decoding is done).
         if let Some(builder) = &mut self.build {
@@ -869,18 +1020,27 @@ impl Activity for ReaderActivity {
             let step = match builder.step(storage) {
                 Ok(step) => step,
                 Err(_) => {
-                    // Decode failed mid-book (e.g. the card was pulled): stop, but
-                    // keep the already-cached prefix readable — including landing
-                    // an open that was still waiting on its first content.
+                    // Decode failed mid-book (a transient SD error, a pulled
+                    // card): keep the already-cached prefix readable — landing
+                    // an open still waiting on first content — and schedule a
+                    // backed-off rebuild instead of dying silently.
                     self.build = None;
-                    let repaint = self.land_first_content(storage);
+                    self.schedule_decode_retry(done_before);
+                    let _ = self.land_first_content(storage);
+                    // Repaint unconditionally: the "Decoding N%" banner just
+                    // became the retry (or stopped) banner.
                     return Background {
-                        repaint,
+                        repaint: true,
                         more: false,
                     };
                 }
             };
             let (done_after, _) = builder.progress();
+            if done_after != done_before {
+                // Forward progress: the stall (if any) is over — a future
+                // error starts a fresh backoff budget.
+                self.decode_retry = None;
+            }
             // Decode *silently*: the frontier grows in the cache, but the page is
             // not repainted as it fills, so it never visibly streams in on the
             // e-ink panel (and rapid repaints can't hold up input). New content is
