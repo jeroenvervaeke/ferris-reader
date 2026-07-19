@@ -46,6 +46,11 @@ pub(crate) struct InflatePool {
     /// stylesheet-heavy book died at the same slice (`alloc_site=2`,
     /// 27 KB free, no contiguous 8 KB).
     bufs: Option<(Vec<u8>, Vec<u8>)>,
+    /// The build's record buffer, kept warm across build attempts: every
+    /// retry re-created its `Builder`, whose fresh `RECORD_CAPACITY` reserve
+    /// asked the shredded mid-book heap for one contiguous ~20 KB block and
+    /// deterministically failed (`alloc_site=12`, ~106 KB free-but-scattered).
+    records: Option<Vec<u8>>,
 }
 
 impl InflatePool {
@@ -53,6 +58,46 @@ impl InflatePool {
         Self {
             slots: [None],
             bufs: None,
+            records: None,
+        }
+    }
+
+    /// Allocate the window, decode buffers, and record buffer now, while the
+    /// heap is whole, and park them in the pool. Called once when a reading
+    /// session begins — after the heap fragments, these session-lifetime
+    /// blocks can no longer be carved reliably. Best-effort: a failed warm
+    /// leaves the lazy paths to try (and cleanly fail) later.
+    pub fn warm(&mut self, record_cap: usize, in_len: usize, out_len: usize) {
+        if let Some(state) = self.take(DataFormat::Raw) {
+            self.give(state);
+        }
+        if let Some((in_buf, out_buf)) = self.take_bufs(in_len, out_len) {
+            self.give_bufs(in_buf, out_buf);
+        }
+        if let Some(records) = self.take_records(record_cap) {
+            self.give_records(records);
+        }
+    }
+
+    /// An empty record buffer with at least `cap` capacity, reused from the
+    /// pool or freshly (and fallibly) reserved.
+    pub fn take_records(&mut self, cap: usize) -> Option<Vec<u8>> {
+        if let Some(mut records) = self.records.take() {
+            if records.capacity() >= cap {
+                records.clear();
+                return Some(records);
+            }
+        }
+        mark_sized(12, cap);
+        let mut records = Vec::new();
+        records.try_reserve(cap).ok()?;
+        Some(records)
+    }
+
+    /// Return the record buffer for the next build attempt.
+    pub fn give_records(&mut self, records: Vec<u8>) {
+        if self.records.is_none() {
+            self.records = Some(records);
         }
     }
 

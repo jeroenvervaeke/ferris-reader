@@ -29,6 +29,7 @@ use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
 pub use self::zip::ZipError;
 use self::zip::{Archive, EntryReader, RawEntry};
+pub(crate) use self::zip::{IN_CHUNK as ZIP_IN_CHUNK, OUT_CHUNK as ZIP_OUT_CHUNK};
 use super::image;
 
 pub use self::xhtml::PendingImage;

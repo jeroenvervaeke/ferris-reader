@@ -148,10 +148,18 @@ pub fn open_epub(
         });
     }
 
+    // The record buffer comes from the session pool, so a retry's rebuild
+    // reuses it instead of asking a fragmented heap for a fresh contiguous
+    // block (alloc_site=12 deterministically failed mid-book without this).
+    let records = pool
+        .take_records(RECORD_CAPACITY)
+        .ok_or(EpubError::OutOfMemory)?;
     let builder = Builder::new(
         epub,
-        dir.clone(),
-        marker.clone(),
+        CacheFiles {
+            dir: dir.clone(),
+            marker: marker.clone(),
+        },
         total,
         BuildPlan {
             resume,
@@ -160,6 +168,7 @@ pub fn open_epub(
         },
         image_width,
         storage,
+        records,
     )?;
     // A fresh run (nothing cached at the cursor yet) commits the marker now,
     // so the reader's document can address the run's frontier immediately.
@@ -398,18 +407,14 @@ struct BuildPlan {
 impl Builder {
     fn new(
         epub: epub::Epub,
-        dir: String,
-        marker: String,
+        files: CacheFiles,
         total: usize,
         plan: BuildPlan,
         image_width: u32,
         storage: &mut dyn Storage,
+        records: alloc::vec::Vec<u8>,
     ) -> Result<Self, EpubError> {
-        let mut records = alloc::vec::Vec::new();
-        inflate::mark(12);
-        records
-            .try_reserve(RECORD_CAPACITY)
-            .map_err(|_| EpubError::OutOfMemory)?;
+        let CacheFiles { dir, marker } = files;
         let sched = Schedule::new(total, plan, &dir, storage);
         let (complete, run) = (sched.complete, sched.run);
         let fresh_start = sched.cursor_is_fresh_start();
@@ -753,6 +758,12 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
         if let Some(section) = run.section.take() {
             io.with(|_storage, pool| section.reclaim(pool));
         }
+        // The record buffer goes back too, so the retry's rebuild reuses it.
+        // Only on failure: a *finished* build has no rebuild coming, and
+        // parking ~20 KB in the pool for the rest of the session would dent
+        // the reading-time image budget instead.
+        let records = core::mem::take(&mut run.records);
+        io.with(|_storage, pool| pool.give_records(records));
     }
     result
 }
@@ -1255,6 +1266,20 @@ const FLUSH_BYTES: usize = 12288;
 ///
 /// [`MAX_BLOCK_TEXT`]: crate::doc::structured::MAX_BLOCK_TEXT
 const RECORD_CAPACITY: usize = FLUSH_BYTES + 8192;
+
+/// The cache locations a build writes: the book's section directory and its
+/// completion marker file.
+struct CacheFiles {
+    dir: String,
+    marker: String,
+}
+
+/// Pre-allocate the pool's session-lifetime blocks (DEFLATE window, decode
+/// buffers, record buffer) while the heap is whole — see
+/// [`InflatePool::warm`]. Call when a reading session begins.
+pub fn warm_pool(pool: &mut inflate::InflatePool) {
+    pool.warm(RECORD_CAPACITY, epub::ZIP_IN_CHUNK, epub::ZIP_OUT_CHUNK);
+}
 
 /// The last big-allocation site stamped (see [`inflate::mark`]) — surfaced
 /// through the reader's `status` debug line so an out-of-memory death names

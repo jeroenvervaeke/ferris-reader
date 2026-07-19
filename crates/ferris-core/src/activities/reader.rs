@@ -262,6 +262,11 @@ impl ReaderActivity {
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
         let mut pool = crate::book::InflatePool::new();
+        // Carve the pool's session-lifetime blocks (window, decode buffers,
+        // record buffer) out of the still-whole heap before the open starts
+        // fragmenting it — mid-session these sizes stop being available as
+        // contiguous holes.
+        crate::book::warm_pool(&mut pool);
         let (content, notice) = resolve_content(
             &path,
             disable_cache,

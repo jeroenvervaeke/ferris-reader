@@ -405,9 +405,9 @@ const FLAG_ENCRYPTED: u16 = 1 << 0;
 const ZIP64_SENTINEL: u32 = 0xFFFF_FFFF;
 
 /// Compressed input read granularity.
-const IN_CHUNK: usize = 4096;
+pub(crate) const IN_CHUNK: usize = 4096;
 /// Decompressed output granularity handed to the sink.
-const OUT_CHUNK: usize = 8192;
+pub(crate) const OUT_CHUNK: usize = 8192;
 /// How far back from the file end to scan for the EOCD. EPUBs carry no ZIP
 /// comment, so the record sits in the final 22 bytes; the slack tolerates the
 /// rare short comment.
