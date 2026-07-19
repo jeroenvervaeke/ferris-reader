@@ -153,6 +153,24 @@ enum Placement {
 /// Read granularity for one block, and the page-buffer ceiling.
 const SCRATCH_BYTES: usize = 8192;
 
+/// Open-time reserve for the page text buffer, and the ceiling it may never
+/// grow past: the layout loop breaks a page early rather than exceed it.
+/// Growing this buffer lazily was an *infallible* allocation mid-decode — a
+/// 4380-byte `extend` panicked the tight heap and halted the executor.
+/// Several times any real page's text (a page is geometry-bounded to ~2-4 KB).
+const PAGE_TEXT_CAP: usize = 16 * 1024;
+
+/// Open-time reserve for the style-mark list; a mark past the cap is dropped
+/// (a lost bold/italic boundary on a hostile page, never an allocation).
+const PAGE_MARKS_CAP: usize = 512;
+
+/// Open-time reserve for the inline-image anchor list; same drop policy.
+const PAGE_ANCHORS_CAP: usize = 64;
+
+/// The Prev history's entry bound (see `push_bounded`), reserved at open so
+/// turning pages never grows the deque either.
+const BACK_CAP: usize = 1024;
+
 impl Pager {
     /// Open `doc` at the start and lay out the first page. `page_height` is the
     /// pixel height available for page content; `body_font` is the reading face
@@ -164,21 +182,43 @@ impl Pager {
         body_font: Font,
         storage: &mut dyn Storage,
     ) -> Self {
+        // Every per-page buffer takes its full capacity now, fallibly, on the
+        // open-time heap — after this the pager never allocates: page turns
+        // reuse these buffers, and the layout loop treats their capacity as a
+        // hard page boundary. (The lazy warm-up growth this replaces was an
+        // infallible mid-decode allocation that panicked the device.)
+        let mut page = Vec::new();
+        let mut marks = Vec::new();
+        let mut image_anchors = Vec::new();
+        let mut scratch = Vec::new();
+        let mut back = VecDeque::new();
+        let reserved = page.try_reserve_exact(PAGE_TEXT_CAP).is_ok()
+            && marks.try_reserve_exact(PAGE_MARKS_CAP).is_ok()
+            && image_anchors.try_reserve_exact(PAGE_ANCHORS_CAP).is_ok()
+            && scratch.try_reserve_exact(SCRATCH_BYTES).is_ok()
+            && back.try_reserve(BACK_CAP).is_ok();
+        scratch.resize(scratch.capacity().min(SCRATCH_BYTES), 0);
         let mut pager = Self {
             doc,
             content_width,
             page_height,
             body_font,
-            page: Vec::new(),
-            marks: Vec::new(),
-            image_anchors: Vec::new(),
-            scratch: alloc::vec![0u8; SCRATCH_BYTES],
+            page,
+            marks,
+            image_anchors,
+            scratch,
             items: heapless::Vec::new(),
             position: Position::default(),
             next: None,
-            back: VecDeque::new(),
+            back,
             error: None,
         };
+        if !reserved {
+            // No heap for a pager: surface as an unreadable book instead of
+            // panicking later. Open runs on a fresh heap, so this is rare.
+            pager.error = Some(ferris_hal::StorageError::Io);
+            return pager;
+        }
         pager.layout(storage, Position::default());
         pager
     }
@@ -582,6 +622,17 @@ impl Pager {
 
         loop {
             if self.items.is_full() {
+                self.next = Some(Position {
+                    block: at,
+                    within: within as u32,
+                });
+                return;
+            }
+
+            // The page buffer never grows past its reserve: a block that
+            // could overflow it ends the page early instead (see
+            // PAGE_TEXT_CAP — the lazy growth here panicked the device).
+            if self.page.len() + crate::doc::structured::MAX_BLOCK_TEXT > self.page.capacity() {
                 self.next = Some(Position {
                     block: at,
                     within: within as u32,

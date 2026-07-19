@@ -198,10 +198,13 @@ pub fn place_text(
         for a in &anchors {
             let o = a.at as usize;
             if o >= pos && o < pos + visible && !is_own_row(a.image) {
-                image_anchors.push(ImageAnchor {
-                    at: (base + o) as u32,
-                    image: a.image,
-                });
+                // Capacity-bounded like the marks: never grow mid-decode.
+                if image_anchors.len() < image_anchors.capacity() {
+                    image_anchors.push(ImageAnchor {
+                        at: (base + o) as u32,
+                        image: a.image,
+                    });
+                }
             }
         }
         pack.advance(height);
@@ -263,7 +266,12 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
     if marks.last().map(|m| m.style) == Some(style) {
         return;
     }
-    marks.push(StyleMark { at, style });
+    // Never grow past the open-time reserve (an allocation here panicked the
+    // device mid-decode); a dropped mark loses one style boundary on a
+    // pathologically styled page, nothing more.
+    if marks.len() < marks.capacity() {
+        marks.push(StyleMark { at, style });
+    }
 }
 
 /// The role font a block lays out in: the reading `body` face for prose, its
