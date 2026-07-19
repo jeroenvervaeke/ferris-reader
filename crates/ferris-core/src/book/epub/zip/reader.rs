@@ -12,6 +12,7 @@ use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use super::{alloc_bytes, ZipError, IN_CHUNK, METHOD_DEFLATE, OUT_CHUNK};
+use crate::book::inflate::InflatePool;
 
 /// A resumable decoder for one ZIP entry. Each [`pump`](EntryReader::pump)
 /// advances the decode by one bounded step and hands the freshly produced bytes
@@ -42,18 +43,13 @@ impl EntryReader {
         method: u16,
         comp_size: u64,
         data_start: u64,
+        pool: &mut InflatePool,
     ) -> Result<Self, ZipError> {
-        // The DEFLATE window is the decode's largest allocation (~44 KB). Probe
-        // that the heap can hold it *before* the infallible `new_boxed`, so an
-        // out-of-memory book becomes an error, not a panic. Dropping the probe
-        // leaves a same-size hole the allocator reuses.
+        // The DEFLATE window is the decode's largest allocation (~44 KB) —
+        // borrowed from the build's pool so back-to-back sections reuse one
+        // window instead of re-carving the heap (see `book::inflate`).
         let inflate = if method == METHOD_DEFLATE {
-            let mut probe: Vec<u8> = Vec::new();
-            probe
-                .try_reserve_exact(core::mem::size_of::<InflateState>())
-                .map_err(|_| ZipError::OutOfMemory)?;
-            drop(probe);
-            Some(InflateState::new_boxed(DataFormat::Raw))
+            Some(pool.take(DataFormat::Raw).ok_or(ZipError::OutOfMemory)?)
         } else {
             None
         };
@@ -68,6 +64,15 @@ impl EntryReader {
             in_pos: 0,
             done: false,
         })
+    }
+
+    /// Hand the DEFLATE window back to the pool for the next reader (a
+    /// STOREd entry's reader has nothing to give). Deliberately consuming:
+    /// a reclaimed reader cannot pump again.
+    pub fn reclaim(self, pool: &mut InflatePool) {
+        if let Some(state) = self.inflate {
+            pool.give(state);
+        }
     }
 
     /// Advance one step. Returns `Ok(true)` while more output remains,

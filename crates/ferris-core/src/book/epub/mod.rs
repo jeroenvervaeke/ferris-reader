@@ -197,9 +197,10 @@ impl Epub {
         &self,
         idx: usize,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<SectionText, EpubError> {
         let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
-        let reader = self.archive.open_entry_at(entry_index, storage)?;
+        let reader = self.archive.open_entry_at(entry_index, storage, pool)?;
         Ok(SectionText {
             reader: Some(reader),
             // Each section decodes against its own copy of the book-wide emphasis
@@ -277,9 +278,18 @@ impl SectionText {
     /// Decode one step, appending completed block records to `out`. Returns
     /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
     /// `Err(OutOfMemory)` if a record could not be allocated.
+    /// Retire the section, returning its inflate window (still held when the
+    /// text never finished — an interrupted build) to the pool.
+    pub fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
+        if let Some(reader) = self.reader {
+            reader.reclaim(pool);
+        }
+    }
+
     pub fn pump(
         &mut self,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
         out: &mut Vec<u8>,
     ) -> Result<bool, EpubError> {
         if self.finished {
@@ -316,8 +326,11 @@ impl SectionText {
             utf8.finish(&mut |text| emitter.push(text, out));
             emitter.finish(out);
             *finished = true;
-            // Free the ~44 KB inflate window before the image decodes start.
-            *reader = None;
+            // Return the ~44 KB inflate window to the pool before the image
+            // decodes start — they borrow from the same pool.
+            if let Some(done) = reader.take() {
+                done.reclaim(pool);
+            }
         }
         if emitter.out_of_memory() {
             return Err(EpubError::OutOfMemory);
@@ -907,8 +920,12 @@ pub(crate) mod tests {
         storage: &mut MemStorage,
     ) -> Vec<(String, crate::doc::InlineStyle)> {
         let mut records = Vec::new();
-        let mut section = epub.section_text(0, storage).expect("section");
-        while section.pump(storage, &mut records).expect("pump") {}
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let mut section = epub.section_text(0, storage, &mut pool).expect("section");
+        while section
+            .pump(storage, &mut pool, &mut records)
+            .expect("pump")
+        {}
         let mut decode_storage = MemStorage::default();
         decode_storage.seed("/d.fbk", &records);
         let mut doc = StructuredDocument::new("/d.fbk".to_string());
@@ -976,8 +993,12 @@ pub(crate) mod tests {
     fn full_text(epub: &Epub, storage: &mut MemStorage) -> String {
         let mut records = Vec::new();
         for idx in 0..epub.section_count() {
-            let mut section = epub.section_text(idx, storage).expect("section");
-            while section.pump(storage, &mut records).expect("pump") {}
+            let mut pool = crate::book::inflate::InflatePool::new();
+            let mut section = epub.section_text(idx, storage, &mut pool).expect("section");
+            while section
+                .pump(storage, &mut pool, &mut records)
+                .expect("pump")
+            {}
         }
 
         let mut decode_storage = MemStorage::default();

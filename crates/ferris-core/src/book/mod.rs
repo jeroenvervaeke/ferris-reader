@@ -23,6 +23,7 @@
 mod coro;
 mod epub;
 pub mod image;
+mod inflate;
 pub mod pagemap;
 
 use alloc::string::{String, ToString};
@@ -366,6 +367,11 @@ struct Run {
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
     pending_probes: alloc::collections::VecDeque<(usize, String)>,
+    /// The build's reusable DEFLATE windows (see [`inflate::InflatePool`]):
+    /// every section and image decode borrows from here instead of carving a
+    /// fresh ~44 KB window out of the heap thousands of times per build —
+    /// the churn whose fragmentation OOM-killed deep-restore decodes.
+    pool: inflate::InflatePool,
     /// Bit `n` set = `.fim` bucket directory `n` ([`image::bucket_dir`]) was
     /// already created this session, so queueing further images for it skips
     /// the `create_dir` (a directory scan on device).
@@ -421,6 +427,7 @@ impl Builder {
             resolved_images: alloc::vec::Vec::new(),
             pending_probes: alloc::collections::VecDeque::new(),
             created_buckets: 0,
+            pool: inflate::InflatePool::new(),
         };
         Ok(Self {
             machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
@@ -763,6 +770,9 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                         break;
                     }
                 }
+                // Done or abandoned either way: the job's windows go back to
+                // the pool for the next image (or the next section open).
+                build.reclaim(&mut run.pool);
             }
             // A text slice. `pending_probes` is empty here, so `records` holds
             // only resolved slots: flush the backlog *before* pumping more, so
@@ -807,14 +817,13 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     run.section_written = true;
                 }
                 // The section's text is durable and no probe needs its base
-                // any more — drop the reader NOW, before the image drain
-                // below. Its inflate window (~44 KB) is the difference
-                // between an image decoder's own window allocating or not on
-                // the 256 KB device heap: holding both at once OOM-abandoned
-                // image inits (a permanently blank picture in a "complete"
-                // book). The queued jobs carry resolved archive entry names,
-                // so none of them needs the section again.
-                run.section = None;
+                // any more — retire the reader NOW, before the image drain
+                // below, returning its inflate window to the pool the image
+                // decoders draw from. The queued jobs carry resolved archive
+                // entry names, so none of them needs the section again.
+                if let Some(section) = run.section.take() {
+                    section.reclaim(&mut run.pool);
+                }
             }
             if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
                 // The section's image pixels are still decoding, or its image
@@ -831,7 +840,9 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
         // Now the section is durable in full — commit the marker (bytes
         // before count). `text_done` resets so the next cursor section's
         // reopen (guarded above) fires.
-        run.section = None;
+        if let Some(section) = run.section.take() {
+            section.reclaim(&mut run.pool);
+        }
         run.text_done = false;
         let flushed = run.section_flushed;
         io.with(|storage| run.sched.advance_cursor(flushed, &run.dir, storage));
@@ -877,7 +888,9 @@ impl Run {
 
     /// Open the cursor section for decoding, resetting the per-section state.
     fn open_section(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
-        let fresh = self.epub.section_text(self.sched.cursor, storage)?;
+        let fresh = self
+            .epub
+            .section_text(self.sched.cursor, storage, &mut self.pool)?;
         self.section_written = false;
         self.section_flushed = 0;
         self.text_done = false;
@@ -892,7 +905,7 @@ impl Run {
         let Some(section) = self.section.as_mut() else {
             return Ok(false);
         };
-        section.pump(storage, &mut self.records)
+        section.pump(storage, &mut self.pool, &mut self.records)
     }
 
     /// Build the front image job's decoder state (resolving its archive entry
@@ -901,7 +914,7 @@ impl Run {
     fn init_front_image(&mut self, storage: &mut dyn Storage) -> Option<image::ImageBuild> {
         let job = self.image_jobs.front()?;
         let source = self.epub.image_source(&job.name, storage)?;
-        image::ImageBuild::new(source, storage, self.image_width, &job.path).ok()
+        image::ImageBuild::new(source, storage, self.image_width, &job.path, &mut self.pool).ok()
     }
 
     /// Whether image pixel decodes should wait: only while the **target
@@ -1094,7 +1107,8 @@ impl Run {
         // built); the pixel decode runs later as bounded background slices,
         // one job's state alive at a time.
         let source = self.epub.image_source(&name, storage)?;
-        let (width, height) = image::probe_dims(source, storage, self.image_width).ok()?;
+        let (width, height) =
+            image::probe_dims(source, storage, self.image_width, &mut self.pool).ok()?;
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
         }

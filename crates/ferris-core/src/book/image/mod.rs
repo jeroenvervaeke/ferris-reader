@@ -83,9 +83,12 @@ pub fn store(
     max_width: u32,
     path: &str,
 ) -> Result<(u16, u16), ImageError> {
-    let mut build = ImageBuild::new(source, storage, max_width, path)?;
+    let mut pool = crate::book::inflate::InflatePool::new();
+    let mut build = ImageBuild::new(source, storage, max_width, path, &mut pool)?;
     while build.step(storage)? {}
-    Ok(build.dims())
+    let dims = build.dims();
+    build.reclaim(&mut pool);
+    Ok(dims)
 }
 
 /// The dimensions an image would be stored at, from its headers alone — no
@@ -96,14 +99,21 @@ pub fn probe_dims(
     source: Source,
     storage: &mut dyn Storage,
     max_width: u32,
+    pool: &mut crate::book::inflate::InflatePool,
 ) -> Result<(u16, u16), ImageError> {
-    let mut reader = ByteReader::new(source)?;
-    let (src_w, src_h) = match reader.peek2(storage)? {
-        [0xFF, 0xD8] => jpeg::probe(&mut reader, storage)?,
-        [0x89, b'P'] => png::probe(&mut reader, storage)?,
-        _ => return Err(ImageError::Unsupported),
-    };
-    scaled_dims(src_w, src_h, max_width)
+    let mut reader = ByteReader::new(source, pool)?;
+    // The window goes back on every exit path — probes run per image
+    // reference and must not bleed the pool dry.
+    let probed = (|| {
+        let (src_w, src_h) = match reader.peek2(storage)? {
+            [0xFF, 0xD8] => jpeg::probe(&mut reader, storage)?,
+            [0x89, b'P'] => png::probe(&mut reader, storage)?,
+            _ => return Err(ImageError::Unsupported),
+        };
+        scaled_dims(src_w, src_h, max_width)
+    })();
+    reader.reclaim(pool);
+    probed
 }
 
 /// The stored (scaled-down, never up) dimensions for a source image, with the
@@ -157,21 +167,29 @@ impl ImageBuild {
         storage: &mut dyn Storage,
         max_width: u32,
         path: &str,
+        pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, ImageError> {
-        let mut reader = ByteReader::new(source)?;
-        let build = match reader.peek2(storage)? {
-            [0xFF, 0xD8] => Build::Jpeg(Box::new(jpeg::begin(
-                &mut reader,
-                storage,
-                max_width,
-                path,
-            )?)),
-            [0x89, b'P'] => {
-                Build::Png(Box::new(png::begin(&mut reader, storage, max_width, path)?))
+        let mut reader = ByteReader::new(source, pool)?;
+        // Every failure gives the source window back before surfacing — an
+        // abandoned job must not bleed the pool.
+        let build = (|reader: &mut ByteReader| {
+            Ok(match reader.peek2(storage)? {
+                [0xFF, 0xD8] => {
+                    Build::Jpeg(Box::new(jpeg::begin(reader, storage, max_width, path)?))
+                }
+                [0x89, b'P'] => Build::Png(Box::new(png::begin(
+                    reader, storage, max_width, path, pool,
+                )?)),
+                _ => return Err(ImageError::Unsupported),
+            })
+        })(&mut reader);
+        match build {
+            Ok(build) => Ok(Self { reader, build }),
+            Err(error) => {
+                reader.reclaim(pool);
+                Err(error)
             }
-            _ => return Err(ImageError::Unsupported),
-        };
-        Ok(Self { reader, build })
+        }
     }
 
     /// The stored (scaled) dimensions this build produces.
@@ -181,6 +199,18 @@ impl ImageBuild {
         match &self.build {
             Build::Png(build) => build.dims(),
             Build::Jpeg(build) => build.dims(),
+        }
+    }
+
+    /// Return every pooled window this build holds — the source reader's and,
+    /// for PNG, the decoder's own — so the next image (or the next section
+    /// open) reuses them instead of re-carving the heap. Call at the job's
+    /// end, completed or abandoned.
+    pub fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
+        self.reader.reclaim(pool);
+        match self.build {
+            Build::Png(png) => png.reclaim(pool),
+            Build::Jpeg(_) => {}
         }
     }
 
@@ -307,22 +337,48 @@ pub struct ByteReader {
 const PULL_CHUNK: usize = 4096;
 
 impl ByteReader {
-    fn new(source: Source) -> Result<Self, ImageError> {
+    fn new(
+        source: Source,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<Self, ImageError> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(PULL_CHUNK)
             .map_err(|_| ImageError::OutOfMemory)?;
         buf.resize(PULL_CHUNK, 0);
+        // A DEFLATEd entry borrows its window (and input buffer) up front:
+        // pulls never allocate, so a decode can't die mid-image on a
+        // fragmented heap.
+        let (inflate, comp_buf) = match &source {
+            Source::Deflated { .. } => {
+                let state = pool.take(DataFormat::Raw).ok_or(ImageError::OutOfMemory)?;
+                let mut comp = Vec::new();
+                if comp.try_reserve_exact(PULL_CHUNK).is_err() {
+                    pool.give(state);
+                    return Err(ImageError::OutOfMemory);
+                }
+                comp.resize(PULL_CHUNK, 0);
+                (Some(state), comp)
+            }
+            Source::File { .. } => (None, Vec::new()),
+        };
         Ok(Self {
             source,
             buf,
             have: 0,
             pos: 0,
-            inflate: None,
-            comp_buf: Vec::new(),
+            inflate,
+            comp_buf,
             comp_have: 0,
             comp_pos: 0,
             inflate_done: false,
         })
+    }
+
+    /// Hand the DEFLATE window (if this source had one) back to the pool.
+    fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
+        if let Some(state) = self.inflate {
+            pool.give(state);
+        }
     }
 
     /// The next two bytes without consuming them (format dispatch).
@@ -436,22 +492,8 @@ impl ByteReader {
     /// Refill by inflating the DEFLATEd entry's next window (raw DEFLATE — a
     /// ZIP entry has no zlib wrapper).
     fn refill_inflated(&mut self, storage: &mut dyn Storage) -> Result<bool, ImageError> {
-        if self.inflate.is_none() {
-            if self.inflate_done {
-                return Ok(false);
-            }
-            // Probe the ~44 KB window allocation fallibly before the
-            // infallible `new_boxed` (the ZIP reader's pattern).
-            let mut probe: Vec<u8> = Vec::new();
-            probe
-                .try_reserve_exact(core::mem::size_of::<InflateState>())
-                .map_err(|_| ImageError::OutOfMemory)?;
-            drop(probe);
-            self.inflate = Some(InflateState::new_boxed(DataFormat::Raw));
-            self.comp_buf
-                .try_reserve_exact(PULL_CHUNK)
-                .map_err(|_| ImageError::OutOfMemory)?;
-            self.comp_buf.resize(PULL_CHUNK, 0);
+        if self.inflate_done || self.inflate.is_none() {
+            return Ok(false);
         }
         loop {
             // Refill the compressed window when spent.
@@ -485,9 +527,9 @@ impl ByteReader {
             self.comp_pos += result.bytes_consumed;
             match result.status {
                 Ok(MZStatus::StreamEnd) => {
+                    // The window stays held for the pool: `reclaim` returns
+                    // it at the job's end, ready for the next decode.
                     self.inflate_done = true;
-                    // Free the window as soon as the stream ends.
-                    self.inflate = None;
                 }
                 Ok(_) | Err(MZError::Buf) => {}
                 Err(_) => return Err(ImageError::Corrupt),
@@ -968,21 +1010,28 @@ mod tests {
             }
             out
         };
+        let mut pool = crate::book::inflate::InflatePool::new();
         let from_file = drain(
-            ByteReader::new(Source::File {
-                path: "/img.bin".to_string(),
-                offset: 0,
-                len: data.len() as u64,
-            })
+            ByteReader::new(
+                Source::File {
+                    path: "/img.bin".to_string(),
+                    offset: 0,
+                    len: data.len() as u64,
+                },
+                &mut pool,
+            )
             .expect("reader"),
             &mut storage,
         );
         let from_deflate = drain(
-            ByteReader::new(Source::Deflated {
-                path: "/img.z".to_string(),
-                offset: 0,
-                len: compressed.len() as u64,
-            })
+            ByteReader::new(
+                Source::Deflated {
+                    path: "/img.z".to_string(),
+                    offset: 0,
+                    len: compressed.len() as u64,
+                },
+                &mut pool,
+            )
             .expect("reader"),
             &mut storage,
         );
@@ -996,11 +1045,15 @@ mod tests {
         // zip entry, not the surrounding archive.
         let mut storage = MemStorage::default();
         storage.seed("/a.zip", b"xxxxHELLOyyyy");
-        let mut reader = ByteReader::new(Source::File {
-            path: "/a.zip".to_string(),
-            offset: 4,
-            len: 5,
-        })
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let mut reader = ByteReader::new(
+            Source::File {
+                path: "/a.zip".to_string(),
+                offset: 4,
+                len: 5,
+            },
+            &mut pool,
+        )
         .expect("reader");
         let mut out = [0u8; 5];
         reader.exact(&mut storage, &mut out).expect("window");
@@ -1014,11 +1067,15 @@ mod tests {
         let compressed = miniz_oxide::deflate::compress_to_vec(&data, 6);
         let mut storage = MemStorage::default();
         storage.seed("/img.z", &compressed);
-        let mut reader = ByteReader::new(Source::Deflated {
-            path: "/img.z".to_string(),
-            offset: 0,
-            len: (compressed.len() / 2) as u64, // lie: half the stream
-        })
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let mut reader = ByteReader::new(
+            Source::Deflated {
+                path: "/img.z".to_string(),
+                offset: 0,
+                len: (compressed.len() / 2) as u64, // lie: half the stream
+            },
+            &mut pool,
+        )
         .expect("reader");
         let mut total = 0usize;
         let err = loop {

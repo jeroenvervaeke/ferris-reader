@@ -28,6 +28,8 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
+use crate::book::inflate::InflatePool;
+
 pub use reader::EntryReader;
 
 /// A parsed ZIP central directory: the content entries and the file they live
@@ -192,7 +194,10 @@ impl Archive {
         storage: &mut dyn Storage,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), ZipError> {
-        let mut reader = self.open_entry(name, storage)?;
+        // Transient, open-time read: a throwaway pool keeps the signature
+        // simple; the window lives only for this call, exactly as before.
+        let mut pool = InflatePool::new();
+        let mut reader = self.open_entry(name, storage, &mut pool)?;
         while reader.pump(storage, sink)? {}
         Ok(())
     }
@@ -205,9 +210,10 @@ impl Archive {
         &self,
         name: &str,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entry(name).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage)
+        self.open_entry_ref(entry, storage, pool)
     }
 
     /// Like [`open_entry`](Archive::open_entry) but addressed by the entry index
@@ -217,15 +223,17 @@ impl Archive {
         &self,
         index: usize,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entries.get(index).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage)
+        self.open_entry_ref(entry, storage, pool)
     }
 
     fn open_entry_ref(
         &self,
         entry: &Entry,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         if entry.encrypted {
             return Err(ZipError::Unsupported);
@@ -234,7 +242,13 @@ impl Archive {
             return Err(ZipError::Unsupported);
         }
         let data_start = self.entry_data_start(entry, storage)?;
-        EntryReader::new(self.path.clone(), entry.method, entry.comp_size, data_start)
+        EntryReader::new(
+            self.path.clone(),
+            entry.method,
+            entry.comp_size,
+            data_start,
+            pool,
+        )
     }
 
     fn entry(&self, name: &str) -> Option<&Entry> {
