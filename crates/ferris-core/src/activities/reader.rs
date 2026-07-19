@@ -758,6 +758,9 @@ impl ReaderActivity {
         if let Some((done, total)) = self.build.as_ref().map(|b| b.progress()) {
             let _ = write!(out, " progress={done}/{total}");
         }
+        if let Some((id, steps)) = self.build.as_ref().map(|b| b.image_debug()) {
+            let _ = write!(out, " img={id:08x}:{steps}");
+        }
         match &self.decode_retry {
             Some(r) => {
                 let _ = write!(

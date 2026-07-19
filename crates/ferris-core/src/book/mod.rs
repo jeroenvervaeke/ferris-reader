@@ -280,6 +280,9 @@ pub struct Builder {
     /// The out-of-order run of cached sections `(start, len)` beyond the
     /// prefix, as of the last slice.
     run: Option<(usize, usize)>,
+    /// `(image id, slices spent)` of the in-flight image job as of the last
+    /// slice — the `status` debug line's runaway-decode detector.
+    image: (u32, u32),
     /// Whether the cursor section had nothing cached at construction — the
     /// eager-open signal, fixed before the first poll.
     fresh_start: bool,
@@ -293,6 +296,10 @@ struct BuildYield {
     step: Step,
     complete: usize,
     run: Option<(usize, usize)>,
+    /// `(image id, slices spent on it)` for the in-flight image job — the
+    /// `status` debug line's view into a decode that stops progressing (a
+    /// runaway single-image decode stalls exactly here).
+    image: (u32, u32),
 }
 
 /// The build schedule: which sections are durable and which one decodes next.
@@ -367,6 +374,10 @@ struct Run {
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
     pending_probes: alloc::collections::VecDeque<(usize, String)>,
+    /// The in-flight image job's id and how many slices it has consumed —
+    /// surfaced through [`BuildYield`] to the `status` debug line.
+    job_id: u32,
+    job_steps: u32,
     /// The build's reusable DEFLATE windows (see [`inflate::InflatePool`]):
     /// every section and image decode borrows from here instead of carving a
     /// fresh ~44 KB window out of the heap thousands of times per build —
@@ -428,6 +439,8 @@ impl Builder {
             resolved_images: alloc::vec::Vec::new(),
             pending_probes: alloc::collections::VecDeque::new(),
             created_buckets: 0,
+            job_id: 0,
+            job_steps: 0,
             pool: inflate::InflatePool::new(),
         };
         Ok(Self {
@@ -436,6 +449,7 @@ impl Builder {
             total,
             complete,
             run,
+            image: (0, 0),
             fresh_start,
         })
     }
@@ -460,6 +474,7 @@ impl Builder {
         };
         self.complete = yielded.complete;
         self.run = yielded.run;
+        self.image = yielded.image;
         Ok(yielded.step)
     }
 
@@ -477,6 +492,13 @@ impl Builder {
     pub fn progress(&self) -> (usize, usize) {
         let run_len = self.run.map_or(0, |(_, len)| len);
         (self.complete + run_len, self.total)
+    }
+
+    /// `(image id, slices spent)` of the in-flight image job — the `status`
+    /// debug line's runaway-decode detector.
+    #[must_use]
+    pub fn image_debug(&self) -> (u32, u32) {
+        self.image
     }
 
     /// Whether the cache already holds section `section` in full.
@@ -761,13 +783,25 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     io.pause(run.quiet()).await;
                     continue;
                 };
+                run.job_id = run
+                    .image_jobs
+                    .front()
+                    .map_or(0, |job| fnv32(job.name.as_bytes()));
+                run.job_steps = 0;
                 loop {
                     let more = matches!(io.with(|storage| build.step(storage)), Ok(true));
-                    if !more {
+                    run.job_steps = run.job_steps.saturating_add(1);
+                    // The hostage cap: a healthy multi-megabyte chart costs a
+                    // few hundred slices; an image still "in progress" after
+                    // thousands is a decoder wedged on hostile input. Abandon
+                    // it (the partial `.fim` reads as not-decoded — a
+                    // placeholder), keep the book.
+                    let hostage = run.job_steps > IMAGE_JOB_SLICE_CAP;
+                    if !more || hostage {
                         run.image_jobs.pop_front();
                     }
                     io.pause(run.quiet()).await;
-                    if !more {
+                    if !more || hostage {
                         break;
                     }
                 }
@@ -871,6 +905,7 @@ impl Run {
             step: Step { revealed, finished },
             complete: self.sched.complete,
             run: self.sched.run,
+            image: (self.job_id, self.job_steps),
         }
     }
 
@@ -1189,6 +1224,11 @@ const RECORD_CAPACITY: usize = 2 * FLUSH_BYTES;
 pub(crate) fn last_big_alloc_site() -> u8 {
     inflate::last_marked()
 }
+
+/// Background slices one image decode may consume before it is abandoned as
+/// wedged (see the hostage cap in [`run_build`]). A multi-megabyte chart
+/// costs a few hundred slices; this is an order of magnitude of headroom.
+const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 
 /// The cache-format version, recorded in each cache's marker. Bump on any
 /// incompatible change to the on-disk block format or the cache layout, so old
