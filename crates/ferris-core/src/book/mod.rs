@@ -1238,11 +1238,13 @@ const _: fn() = || {
 /// How many record bytes to accumulate before flushing to a section file.
 /// Each flush is one FAT path-open (~250-330 ms on the device regardless of
 /// size), so the batch size *is* the text half of the decode's wall clock —
-/// 14 KB cuts the op count of the old 8 KB by ~43%. The cap is the device
+/// 12 KB cuts the op count of the old 8 KB by a third. The cap is the device
 /// heap: the record buffer stands next to the ~44 KB DEFLATE window and the
 /// image-phase buffers, and the emulator's memory-budget test holds the
-/// whole decode under the measured device ceiling.
-const FLUSH_BYTES: usize = 14336;
+/// whole decode under the measured device ceiling — 14 KB text + 12 KB
+/// pixels passed that budget yet OOM'd the real, fragmented heap, so the
+/// budget is calibrated to what the device survives, not the other way round.
+const FLUSH_BYTES: usize = 12288;
 
 /// Capacity reserved up front for the record buffer: the flush threshold plus
 /// headroom for one pump's worth of records past it (a pump inflates at most
