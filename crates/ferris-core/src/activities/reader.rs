@@ -159,6 +159,12 @@ pub struct ReaderActivity {
     /// shell's dwell heartbeat): the next background slice persists the place
     /// even mid-decode.
     save_due: bool,
+    /// The wrap width images and rebuilt decoders use — the decode retry's
+    /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
+    /// absent under the disable-cache debug mode, and the retry borrowing it
+    /// silently disabled the whole recovery path exactly where it was needed
+    /// most (every "mystery" dead-end state on device traced to this).
+    content_width: u32,
     /// The last decode step error, kept for the `status` debug dump — the
     /// three silent decode deaths were undiagnosable without it.
     last_decode_error: Option<&'static str>,
@@ -405,6 +411,7 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
+            content_width,
             last_decode_error: None,
             decode_retry: None,
         };
@@ -814,10 +821,10 @@ impl ReaderActivity {
         retry.due = false;
         retry.attempts += 1;
         let stalled_at = retry.stalled_at;
-        let Some(ctx) = &self.map_ctx else {
+        if self.image_dir.is_none() {
             self.decode_retry = None; // not an EPUB: nothing to rebuild
             return false;
-        };
+        }
         let target = self
             .pending_resume
             .and_then(|pos| structured::split_section_position(pos.block));
@@ -829,7 +836,7 @@ impl ReaderActivity {
             &self.path,
             storage,
             false,
-            ctx.content_width,
+            self.content_width,
             target,
             crate::book::RestoreWindow::default(),
         ) {

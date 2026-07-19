@@ -200,6 +200,56 @@ fn a_transient_storage_outage_is_retried_and_the_decode_completes() {
 }
 
 #[test]
+fn the_retry_also_works_with_the_cache_disabled() {
+    // The regression that silently disabled recovery on the real device:
+    // the retry borrowed its wrap width from the page-map context, which is
+    // deliberately absent under the disable-cache debug mode - so exactly
+    // the configuration that re-decodes on every open (and needs recovery
+    // most) had none, ending every death in a quiet dead-end state.
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = MemoryStorage::new();
+    store.seed("/book.epub", &multi_section_epub());
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+    let mut emu = Emulator::with_storage(
+        DeviceProfile::x4(),
+        Box::new(FlakyStorage {
+            inner: store,
+            failing: Arc::clone(&failing),
+        }),
+    );
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    for _ in 0..5 {
+        emu.step_background();
+    }
+    failing.store(true, Ordering::Relaxed);
+    drain_until_dead(&mut emu);
+    failing.store(false, Ordering::Relaxed);
+    emu.tick();
+    assert!(
+        emu.has_background_work(),
+        "the heartbeat must arm the rebuild even with the cache disabled"
+    );
+    emu.run_background_to_idle();
+    let texts = banner_texts(&emu);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("retrying") || t.contains("stopped")),
+        "recovered: no decode-error banner remains: {texts:?}"
+    );
+}
+
+#[test]
 fn a_persistent_storage_failure_exhausts_retries_and_says_so() {
     let failing = Arc::new(AtomicBool::new(false));
     let mut emu = open_flaky_book(&failing);
