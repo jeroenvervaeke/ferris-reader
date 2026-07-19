@@ -199,10 +199,10 @@ mod tests {
 
     /// Lay the home scene out into a full-screen rect and collect its elements.
     fn scene_elements(home: &HomeActivity) -> Vec<Element<'_>> {
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         home.scene(ctx())
             .layout(Rect::new(0, 0, 480, 800), &mut out);
-        out
+        out.into_elements().expect("test layouts never truncate")
     }
 
     /// Labels drawn in inverted ink — i.e. on top of a highlight bar.

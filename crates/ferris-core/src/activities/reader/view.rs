@@ -1,9 +1,17 @@
 //! The reader's view: page geometry, and lowering the pager's current page
 //! (plus any progress banner) into a widget tree.
+//!
+//! Every allocation in the assembly is **fallible**: the reader repaints at
+//! the background decode's heap trough (the progress banner moving, a turn
+//! landing mid-decode), where an infallible allocation panicked the executor
+//! and froze the device (#53). Assembly that cannot get memory returns
+//! [`Widget::Skip`] — the composer skips the repaint and retries when the
+//! heap breathes; the previous frame stays on the glass.
 
 use alloc::borrow::Cow;
-use alloc::vec;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use ferris_hal::DeviceModel;
 
@@ -33,32 +41,43 @@ const BOTTOM_GAP: u32 = 8;
 
 /// The reader's scene: title strip, then the current page's lines and images,
 /// then whichever marker the state deserves (progress banner, retry banner, or
-/// the quiet end-of-book flow marker).
+/// the quiet end-of-book flow marker). [`Widget::Skip`] when the heap refuses
+/// the assembly (see the module docs).
 pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a> {
+    try_scene(reader, ctx).unwrap_or(Widget::Skip)
+}
+
+/// The fallible assembly behind [`scene`]: `None` exactly when an allocation
+/// was refused.
+fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a>> {
     // Title strip: the book name, centered, small print, truncated so an
     // overlong OPF title (subtitle and all) never overruns the margins.
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-    let mut children = vec![
-        widgets::title_line(&reader.title, content_w),
-        Widget::Spacer { height: TITLE_GAP },
-    ];
+    let item_count = reader.pager.as_ref().map_or(0, Pager::item_count);
+    // One reserve up front for the worst case this scene can push: title +
+    // gap, every page item, and the banner (or the end marker's two
+    // widgets). The pushes below then never allocate.
+    let mut children = Vec::new();
+    children.try_reserve_exact(2 + item_count + 2).ok()?;
+    children.push(widgets::title_line(&reader.title, content_w));
+    children.push(Widget::Spacer { height: TITLE_GAP });
 
     if let Some(message) = reader.notice {
         children.push(widgets::note(message));
-        return body(children);
+        return Some(body(children));
     }
     let Some(pager) = reader.pager.as_ref() else {
         // `notice.is_none()` implies a pager; fall back to a notice rather
         // than panic if that invariant is ever broken.
         children.push(widgets::note("Can't read book"));
-        return body(children);
+        return Some(body(children));
     };
     if pager.errored() {
         children.push(widgets::note("Can't read book"));
-        return body(children);
+        return Some(body(children));
     }
 
-    for i in 0..pager.item_count() {
+    for i in 0..pager.item_count().min(item_count) {
         match pager.item(i) {
             Some(PageItem::Line { text: "", font }) => {
                 // A blank spacer between paragraphs keeps its line height.
@@ -69,7 +88,7 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
             Some(PageItem::Line { text, font }) => {
                 children.push(reading_line(pager, i, text, font, |id| {
                     reader.page_image(id)
-                }));
+                })?);
             }
             Some(PageItem::Image(image)) => children.push(Widget::Image {
                 id: image.id,
@@ -101,9 +120,9 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
                 let (consumed, size) = build.section_progress();
                 let pct = (consumed * 100).checked_div(size).unwrap_or(0);
                 // ASCII hyphen: an em dash has no glyph in the UI faces.
-                Some(alloc::format!("Restoring your place - {pct}%"))
+                Some(banner_text(format_args!("Restoring your place - {pct}%"))?)
             } else if pager.at_end() {
-                Some(alloc::format!("Decoding {pct}%"))
+                Some(banner_text(format_args!("Decoding {pct}%"))?)
             } else {
                 None
             };
@@ -128,9 +147,11 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
                 .as_ref()
                 .is_some_and(DecodeRetry::exhausted)
             {
-                alloc::format!("Decoding stopped ({reason}) - reopen to retry")
+                banner_text(format_args!(
+                    "Decoding stopped ({reason}) - reopen to retry"
+                ))?
             } else {
-                alloc::format!("Decode hit {reason} - retrying")
+                banner_text(format_args!("Decode hit {reason} - retrying"))?
             };
             children.push(widgets::progress_banner(message, ctx.dimensions));
         }
@@ -144,7 +165,22 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
         }
         None => {}
     }
-    body(children)
+    Some(body(children))
+}
+
+/// Longest banner message the reader composes, with headroom ("Decoding
+/// stopped (out of memory) - reopen to retry" is 43 ASCII bytes).
+const BANNER_TEXT_CAP: usize = 64;
+
+/// Format a banner message into a fallibly-reserved `String` — the trough-safe
+/// stand-in for `format!`, whose growth is infallible. Every reader banner
+/// fits [`BANNER_TEXT_CAP`] by construction, so the single reserve is the
+/// only allocation.
+fn banner_text(args: core::fmt::Arguments<'_>) -> Option<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(BANNER_TEXT_CAP).ok()?;
+    let _ = out.write_fmt(args); // cannot grow: see BANNER_TEXT_CAP
+    Some(out)
 }
 
 /// Wrap width and page-height budget for a device, in portrait. The panel is
@@ -171,38 +207,41 @@ pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
 /// per-segment allocation; a line carrying inline emphasis or an inline image
 /// becomes a [`Widget::Line`] of styled segments and pictures. `image_data`
 /// resolves each inline image's preloaded pixels (a placeholder box otherwise).
+/// `None` when the heap refuses the fragment list (the caller skips the frame).
 fn reading_line<'a>(
     pager: &'a Pager,
     index: usize,
     text: &'a str,
     font: Font,
     image_data: impl Fn(u32) -> Option<&'a crate::render::GrayImage>,
-) -> Widget<'a> {
+) -> Option<Widget<'a>> {
     let fragments = pager.line_fragments(index);
     // Fast path: a plain line with no inline images renders as one Text widget.
     let plain_text_only = fragments
         .iter()
         .all(|f| matches!(f, LineFragment::Text(s) if s.style == InlineStyle::PLAIN));
     if plain_text_only {
-        return widgets::text(Cow::Borrowed(text), font, Align::Left);
+        return Some(widgets::text(Cow::Borrowed(text), font, Align::Left));
     }
-    let fragments = fragments
-        .iter()
-        .map(|frag| match frag {
-            LineFragment::Text(span) => LineFrag::Text(Segment {
-                text: Cow::Borrowed(span.text),
-                weight: emphasis_weight(span.style),
-                slant: emphasis_slant(span.style),
-            }),
-            LineFragment::Image(image) => LineFrag::Image {
-                id: image.id,
-                w: image.width as u32,
-                h: image.height as u32,
-                data: image_data(image.id),
-            },
-        })
-        .collect();
-    Widget::Line { font, fragments }
+    let mut lowered = Vec::new();
+    lowered.try_reserve_exact(fragments.len()).ok()?;
+    lowered.extend(fragments.iter().map(|frag| match frag {
+        LineFragment::Text(span) => LineFrag::Text(Segment {
+            text: Cow::Borrowed(span.text),
+            weight: emphasis_weight(span.style),
+            slant: emphasis_slant(span.style),
+        }),
+        LineFragment::Image(image) => LineFrag::Image {
+            id: image.id,
+            w: image.width as u32,
+            h: image.height as u32,
+            data: image_data(image.id),
+        },
+    }));
+    Some(Widget::Line {
+        font,
+        fragments: lowered,
+    })
 }
 
 /// Map an inline style to the draw weight: bold emphasis draws bold, everything

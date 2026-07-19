@@ -138,6 +138,11 @@ pub enum Widget<'a> {
         bottom: i32,
         child: Box<Widget<'a>>,
     },
+    /// The activity could not assemble its scene (out of memory at the decode
+    /// trough — #53): laying this out marks the sink truncated, which tells
+    /// the composer to skip the repaint and retry when the heap breathes,
+    /// exactly like a refused element-list reserve. Never drawn.
+    Skip,
 }
 
 /// One piece of a [`Widget::Line`] in reading order: a styled text run or an
@@ -164,6 +169,85 @@ pub struct Segment<'a> {
     pub slant: Slant,
 }
 
+/// The element list a widget tree lowers into, with **fallible** growth.
+///
+/// Scene assembly runs at the decode's heap trough, where the plain `Vec`
+/// doubling this replaces was an *infallible* allocation — one fragment-dense
+/// reading page grew the list past its up-front reserve and the doubling
+/// panicked the executor mid-book (#53; the `App::scene` reserve guarded the
+/// list's first allocation, but not this growth). `push` instead drops the
+/// element and marks the sink truncated when the heap refuses the growth;
+/// the composer treats a truncated sink as "skip this repaint, retry when
+/// the heap breathes" — a deferred frame, never a panic and never a
+/// half-drawn page.
+pub struct ElementSink<'a> {
+    elements: Vec<Element<'a>>,
+    truncated: bool,
+}
+
+impl<'a> ElementSink<'a> {
+    /// A sink with `cap` elements pre-reserved, or `None` when even that
+    /// reserve is refused — the caller's signal to skip the repaint.
+    #[must_use]
+    pub fn with_reserve(cap: usize) -> Option<Self> {
+        let mut elements = Vec::new();
+        elements.try_reserve(cap).ok()?;
+        Some(Self {
+            elements,
+            truncated: false,
+        })
+    }
+
+    /// Append `element`, growing the list fallibly: a refused growth drops
+    /// the element and marks the sink [`truncated`](Self::truncated).
+    pub fn push(&mut self, element: Element<'a>) {
+        if self.elements.len() == self.elements.capacity()
+            && self
+                .elements
+                .try_reserve(self.elements.len().max(1))
+                .is_err()
+        {
+            self.truncated = true;
+            return;
+        }
+        self.elements.push(element);
+    }
+
+    /// Whether any element was dropped (or a [`Widget::Skip`] laid out): the
+    /// list no longer describes a whole frame, so it must not be presented.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Mark the sink truncated without pushing — how [`Widget::Skip`]
+    /// propagates "no scene could be built" through the layout pass.
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    /// The complete element list. `None` if truncated — a partial frame is
+    /// not presentable.
+    #[must_use]
+    pub fn into_elements(self) -> Option<Vec<Element<'a>>> {
+        (!self.truncated).then_some(self.elements)
+    }
+
+    /// The elements laid out so far.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Element<'a>] {
+        &self.elements
+    }
+}
+
+impl<'a> core::ops::Deref for ElementSink<'a> {
+    type Target = [Element<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.elements
+    }
+}
+
 impl<'a> Widget<'a> {
     /// Desired height, in pixels, to render this widget at content width
     /// `width`. Overlays ([`Widget::Highlight`], [`Widget::Absolute`]) report 0:
@@ -188,6 +272,7 @@ impl<'a> Widget<'a> {
             Widget::Image { w, h, .. } => scaled_image_height(*w, *h, width),
             Widget::Spacer { height } => *height,
             Widget::Highlight { .. } | Widget::Band { .. } | Widget::Absolute(_) => 0,
+            Widget::Skip => 0,
             Widget::Column {
                 spacing, children, ..
             } => {
@@ -209,8 +294,10 @@ impl<'a> Widget<'a> {
     }
 
     /// Lay this widget out within `rect`, pushing its positioned [`Element`]s
-    /// into `out` (parents first, so children paint on top).
-    pub fn layout(&self, rect: Rect, out: &mut Vec<Element<'a>>) {
+    /// into `out` (parents first, so children paint on top). Growth is the
+    /// sink's — fallible — so a heap-trough repaint truncates instead of
+    /// panicking (#53).
+    pub fn layout(&self, rect: Rect, out: &mut ElementSink<'a>) {
         match self {
             Widget::Text {
                 text,
@@ -317,7 +404,12 @@ impl<'a> Widget<'a> {
                 h: grow(rect.h, *inset_y),
                 radius: *radius,
             }),
-            Widget::Absolute(elements) => out.extend(elements.iter().cloned()),
+            Widget::Absolute(elements) => {
+                for element in elements {
+                    out.push(element.clone());
+                }
+            }
+            Widget::Skip => out.mark_truncated(),
             Widget::Column {
                 spacing,
                 main_align,
@@ -352,7 +444,7 @@ fn layout_column<'a>(
     main_align: MainAlign,
     children: &[Widget<'a>],
     rect: Rect,
-    out: &mut Vec<Element<'a>>,
+    out: &mut ElementSink<'a>,
 ) {
     let total: u32 = {
         let content: u32 = children.iter().map(|c| c.measure(rect.w)).sum();
@@ -506,7 +598,7 @@ mod tests {
             main_align: MainAlign::Start,
             children: vec![text("a", Font::Body), text("b", Font::Body)],
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         col.layout(Rect::new(0, 100, 200, 400), &mut out);
         let ys: Vec<i32> = text_positions(&out).iter().map(|(_, y)| *y).collect();
         // Body advance is 28; first row centers at 100 + 14, second drops by
@@ -521,7 +613,7 @@ mod tests {
             main_align: MainAlign::Center,
             children: vec![Widget::Spacer { height: 40 }],
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         // A single 40px child centered in a 100px rect starts 30px down.
         col.layout(Rect::new(0, 0, 10, 100), &mut out);
         // Nothing visible from a spacer, but re-measure the offset directly.
@@ -542,7 +634,7 @@ mod tests {
                 align,
                 color: Ink::Black,
             };
-            let mut out = Vec::new();
+            let mut out = ElementSink::with_reserve(96).expect("test sink");
             w.layout(Rect::new(10, 0, 200, 28), &mut out);
             assert_eq!(text_positions(&out), vec![(expected_x, 14)]);
         }
@@ -557,7 +649,7 @@ mod tests {
             bottom: 5,
             child: Box::new(text("x", Font::Body)),
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 480, 100), &mut out);
         // Child rect: x=24, y=5, w=432, h=90 -> left-aligned text at x=24,
         // centered at y = 5 + 45.
@@ -573,7 +665,7 @@ mod tests {
             inset_x: -8,
             inset_y: 3,
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(24, 100, 432, 40), &mut out);
         match out.as_slice() {
             [Element::FillRounded { x, y, w, h, radius }] => {
@@ -605,7 +697,7 @@ mod tests {
                 text("label", Font::Body),
             ],
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 200, 100, 40), &mut out);
         // Fill first (back), then the label on top, both anchored to y=200 rect.
         assert!(matches!(out[0], Element::FillRounded { y: 200, .. }));
@@ -622,7 +714,7 @@ mod tests {
             h: 4,
             color: Ink::Black,
         }]);
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 10, 10), &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(w.measure(10), 0);
@@ -645,7 +737,7 @@ mod tests {
                 }),
             ],
         };
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(10, 0, 400, Font::Body.line_advance()), &mut out);
         match out.as_slice() {
             [Element::Text {
@@ -682,7 +774,7 @@ mod tests {
             data: None,
         };
         assert_eq!(w.measure(100), 50);
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 100, 50), &mut out);
         match out.as_slice() {
             [Element::Image { w, h, .. }] => assert_eq!((*w, *h), (100, 50)),
@@ -712,7 +804,7 @@ mod tests {
             ],
         };
         let rect_h = w.measure(400);
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 400, rect_h), &mut out);
         let (iy, ih) = out
             .iter()
@@ -746,7 +838,7 @@ mod tests {
             }],
         };
         let rect_h = w.measure(400);
-        let mut out = Vec::new();
+        let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 7, 400, rect_h), &mut out);
         let (iy, ih) = out
             .iter()

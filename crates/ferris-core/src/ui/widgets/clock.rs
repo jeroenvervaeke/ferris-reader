@@ -2,7 +2,6 @@
 //! top-left corner, mirroring the battery indicator opposite it.
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
 
 use crate::render::Ink;
 use ferris_hal::Clock;
@@ -18,7 +17,11 @@ use crate::typography::{Align, Font, Slant, Weight};
 /// body at an absolute screen position, so it emits [`Element`]s directly rather
 /// than flowing through layout. Drawn only on screens that already carry chrome
 /// (the boot splash has none).
-pub fn clock_indicator(elements: &mut Vec<Element<'_>>, clock: Clock, dims: Dimensions) {
+pub fn clock_indicator(
+    elements: &mut crate::layout::ElementSink<'_>,
+    clock: Clock,
+    dims: Dimensions,
+) {
     // Inset and baseline match the battery indicator so the two read as one
     // margin band. The battery pins the percent label at `TOP + BODY_H/2 + 3`
     // (7 + 6 + 3); the clock shares that baseline.
@@ -54,7 +57,7 @@ mod tests {
 
     #[test]
     fn clock_indicator_renders_zero_padded_24h_time() {
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         clock_indicator(&mut out, Clock::new(9, 5).unwrap(), DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
@@ -65,7 +68,7 @@ mod tests {
 
     #[test]
     fn clock_indicator_renders_afternoon_as_24h() {
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         clock_indicator(&mut out, Clock::new(23, 59).unwrap(), DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
@@ -76,7 +79,7 @@ mod tests {
 
     #[test]
     fn clock_indicator_is_left_anchored() {
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         clock_indicator(&mut out, Clock::new(12, 0).unwrap(), DIMS);
         let Element::Text { align, x, .. } = out.first().expect("one text element") else {
             panic!("expected a text element");

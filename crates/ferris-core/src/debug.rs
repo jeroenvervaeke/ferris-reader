@@ -244,6 +244,7 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             let inner = (width as i32 - left - right).max(0) as u32;
             write_node(w, child, inner, depth + 1)
         }
+        Widget::Skip => writeln!(w, "Skip (scene assembly out of memory)"),
     }
 }
 
