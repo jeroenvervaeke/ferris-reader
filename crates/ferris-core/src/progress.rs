@@ -47,8 +47,17 @@ impl Progress {
     pub fn load(storage: &mut dyn Storage) -> Self {
         // Heap, not stack: this runs on the firmware main-task stack alongside
         // the SD block cache during the same call (see the same note in
-        // `RecentBooks::load`).
-        let mut buf = alloc::vec![0u8; FILE_MAX_BYTES];
+        // `RecentBooks::load`). Fallibly: the reader autosaves places *during*
+        // a decode, at the build's heap trough — an infallible buffer here
+        // panicked the device mid-book ("memory allocation of 8192 bytes
+        // failed"). No memory = no saved places, same as no file.
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(FILE_MAX_BYTES).is_err() {
+            return Self {
+                entries: Vec::new(),
+            };
+        }
+        buf.resize(FILE_MAX_BYTES, 0);
         let n = storage.read_file(PROGRESS_PATH, &mut buf).unwrap_or(0);
         // Salvage the valid UTF-8 prefix: at the FILE_MAX_BYTES cap the read
         // can stop mid-character, and dropping only that incomplete tail (which
@@ -90,17 +99,29 @@ impl Progress {
     /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
     /// failures; the in-memory list stays usable either way.
     pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        use core::fmt::Write;
+        // Reserve the whole encoding up front (a u64 is at most 20 digits), so
+        // the `write!`s below never grow the buffer — the autosave runs at the
+        // decode's heap trough, where an infallible growth is a panic. An
+        // `Err` here just means this save is skipped; the retry cadence
+        // (turn count / dwell / idle) tries again.
+        let needed: usize = self
+            .entries
+            .iter()
+            .map(|entry| 20 + 1 + 20 + 1 + entry.path.len() + 1)
+            .sum();
         let mut text = String::new();
+        text.try_reserve_exact(needed)
+            .map_err(|_| StorageError::Io)?;
         for entry in &self.entries {
             // `<block>.<within> <path>`; the position is digits and a dot, so
             // the first space always ends it, leaving the (possibly
             // space-bearing) path whole.
-            text.push_str(&entry.pos.block.to_string());
-            text.push('.');
-            text.push_str(&entry.pos.within.to_string());
-            text.push(' ');
-            text.push_str(&entry.path);
-            text.push('\n');
+            let _ = writeln!(
+                text,
+                "{}.{} {}",
+                entry.pos.block, entry.pos.within, entry.path
+            );
         }
         storage.create_dir(FERRIS_DIR)?;
         storage.write_file(PROGRESS_PATH, text.as_bytes())

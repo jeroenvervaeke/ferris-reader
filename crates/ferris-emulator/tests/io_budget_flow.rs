@@ -67,6 +67,10 @@ struct StorageOps {
     ops: u64,
     opens: u64,
     bytes: u64,
+    /// Opens of `.fim` image-pixel files specifically — each one is two FAT
+    /// walks on device, the dominant cost of a turn onto an image page unless
+    /// the pixels were prefetched off-turn.
+    fim_opens: u64,
 }
 
 /// Emulator harness whose storage counts every operation, with the counter
@@ -142,11 +146,14 @@ struct CountingStorage {
 }
 
 impl CountingStorage {
-    fn count(&self, opens: u64, bytes: usize) {
+    fn count(&self, opens: u64, bytes: usize, path: &str) {
         let mut counts = self.counts.lock().unwrap();
         counts.ops += 1;
         counts.opens += opens;
         counts.bytes += bytes as u64;
+        if opens > 0 && path.ends_with(".fim") {
+            counts.fim_opens += opens;
+        }
     }
 }
 
@@ -156,13 +163,13 @@ impl Storage for CountingStorage {
         path: &str,
         visit: &mut dyn FnMut(DirEntry<'_>),
     ) -> Result<(), StorageError> {
-        self.count(1, 0);
+        self.count(1, 0, path);
         self.inner.read_dir(path, visit)
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
         let n = self.inner.read_file(path, buf);
-        self.count(1, n.as_ref().copied().unwrap_or(0));
+        self.count(1, n.as_ref().copied().unwrap_or(0), path);
         n
     }
 
@@ -170,32 +177,32 @@ impl Storage for CountingStorage {
         let n = self.inner.read_at(path, offset, buf);
         // Sticky handles make repeated same-file `read_at` cheap on device:
         // an op, not an open.
-        self.count(0, n.as_ref().copied().unwrap_or(0));
+        self.count(0, n.as_ref().copied().unwrap_or(0), path);
         n
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        self.count(1, 0);
+        self.count(1, 0, path);
         self.inner.len(path)
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.count(1, bytes.len());
+        self.count(1, bytes.len(), path);
         self.inner.write_file(path, bytes)
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.count(1, bytes.len());
+        self.count(1, bytes.len(), path);
         self.inner.append_file(path, bytes)
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        self.count(1, 0);
+        self.count(1, 0, path);
         self.inner.create_dir(path)
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        self.count(1, 0);
+        self.count(1, 0, path);
         self.inner.exists(path)
     }
 }
@@ -333,6 +340,107 @@ fn complete_cache_without_a_page_map_turns_stay_within_the_storage_budget() {
     h.press_within(Button::Down, TURN, "Next without page-map");
     h.press_within(Button::Back, TURN, "exit without page-map");
     assert_eq!(h.emu.activity(), "library");
+}
+
+/// Once the book is fully decoded and the background prefetch has warmed the
+/// neighbouring pages, a page turn opens **no** `.fim` image files — on device
+/// every image open is two FAT walks (~450 ms each measured), which made
+/// turning onto an equation-dense page take a second. The pixels must arrive
+/// via the off-turn prefetch slice, and the pages must still actually show
+/// their images (zero opens with a placeholder would be a hollow pass).
+#[test]
+fn turning_onto_a_prefetched_image_page_opens_no_image_files() {
+    use ferris_core::render::Element;
+
+    // Short sections, an image leading each: every page carries at least one
+    // image, so every turn would cost image opens without the prefetch.
+    let tone = common::four_tone_png(44, 28);
+    let filler = format!("<p>{}</p>", "A few lines of prose. ".repeat(10));
+    let sections: Vec<(String, String)> = (0..6)
+        .map(|i| (format!("S{i}"), format!("<img src=\"eq{i}.png\"/>{filler}")))
+        .collect();
+    let images: Vec<(String, &[u8])> = (0..6)
+        .map(|i| (format!("eq{i}.png"), tone.as_slice()))
+        .collect();
+    let section_refs: Vec<(&str, &str)> = sections
+        .iter()
+        .map(|(t, b)| (t.as_str(), b.as_str()))
+        .collect();
+    let image_refs: Vec<(&str, &[u8])> = images.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &common::epub_bytes_with_images(&section_refs, &image_refs),
+    );
+
+    let mut h = BudgetEmu::boot(store);
+    h.emu.press(Button::Confirm);
+    assert_eq!(h.emu.activity(), "reader");
+    h.emu.run_background_to_idle(); // decode + page-map + neighbour prefetch
+
+    let mut image_pages = 0;
+    for i in 0..4 {
+        h.take();
+        h.emu.press(Button::Down);
+        let used = h.take();
+        assert_eq!(
+            used.fim_opens, 0,
+            "Next {i}: the turn re-opened image files instead of using the prefetch"
+        );
+        let page_images: Vec<bool> = h
+            .emu
+            .scene()
+            .iter()
+            .filter_map(|e| match e {
+                Element::Image { data, .. } => Some(data.is_some()),
+                _ => None,
+            })
+            .collect();
+        if !page_images.is_empty() {
+            image_pages += 1;
+        }
+        assert!(
+            page_images.iter().all(|&loaded| loaded),
+            "Next {i}: an image drew as a placeholder — prefetch never loaded it"
+        );
+        // The off-turn slice that warms the new neighbours (what the device
+        // loop runs while the reader looks at the page).
+        h.emu.run_background_to_idle();
+    }
+    assert!(
+        image_pages >= 2,
+        "fixture must actually page through image pages (saw {image_pages})"
+    );
+
+    // Prev at the same cadence: the prefetch peeks must not have wiped the
+    // pager's Prev history — each Prev here is an O(1) history pop plus
+    // already-prefetched pixels, so it opens no paths at all. A regression
+    // to seek-based peeking makes every Prev pay the bounded history
+    // rebuild (marker + section `len` probes, each a FAT scan on device).
+    for i in 0..3 {
+        h.take();
+        h.emu.press(Button::Up);
+        let used = h.take();
+        assert_eq!(
+            used.fim_opens, 0,
+            "Prev {i}: the turn re-opened image files instead of using the prefetch"
+        );
+        assert!(
+            used.opens <= 2,
+            "Prev {i}: {} path-opens — the prefetch wiped the Prev history \
+             and the press paid the rebuild",
+            used.opens
+        );
+        let all_loaded = h.emu.scene().iter().all(|e| match e {
+            Element::Image { data, .. } => data.is_some(),
+            _ => true,
+        });
+        assert!(
+            all_loaded,
+            "Prev {i}: an image drew as a placeholder — prefetch never loaded it"
+        );
+        h.emu.run_background_to_idle();
+    }
 }
 
 #[test]

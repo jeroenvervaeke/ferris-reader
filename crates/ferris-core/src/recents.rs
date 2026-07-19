@@ -38,8 +38,14 @@ impl RecentBooks {
         // On the heap, not the stack: this runs synchronously on the
         // firmware's main-task stack (inside `App::handle_event`), which
         // also carries the SD block cache and LFN buffers during the same
-        // call — a 4KB stack frame here would eat into that headroom.
-        let mut buf = alloc::vec![0u8; RECENT_FILE_MAX_BYTES];
+        // call — a 4KB stack frame here would eat into that headroom. And
+        // fallibly, because it can run while a decode holds the heap at its
+        // trough: no memory = empty list, same as no file.
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(RECENT_FILE_MAX_BYTES).is_err() {
+            return Self { paths: Vec::new() };
+        }
+        buf.resize(RECENT_FILE_MAX_BYTES, 0);
         let n = storage.read_file(RECENT_PATH, &mut buf).unwrap_or(0);
         // `n` is the byte count read into `buf`, so `n <= buf.len()` and the
         // `&[]` fallback is unreachable.

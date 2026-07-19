@@ -11,7 +11,8 @@ use ferris_hal::Storage;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::{alloc_bytes, ZipError, IN_CHUNK, METHOD_DEFLATE, OUT_CHUNK};
+use super::{ZipError, IN_CHUNK, METHOD_DEFLATE, OUT_CHUNK};
+use crate::book::inflate::InflatePool;
 
 /// A resumable decoder for one ZIP entry. Each [`pump`](EntryReader::pump)
 /// advances the decode by one bounded step and hands the freshly produced bytes
@@ -23,6 +24,7 @@ pub struct EntryReader {
     /// `Some` for DEFLATE, `None` for STORE (bytes are copied through).
     inflate: Option<Box<InflateState>>,
     comp_left: u64, // compressed bytes not yet read from storage
+    comp_size: u64, // the entry's whole compressed size (progress denominator)
     src: u64,       // next compressed byte offset in the file
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
@@ -42,32 +44,51 @@ impl EntryReader {
         method: u16,
         comp_size: u64,
         data_start: u64,
+        pool: &mut InflatePool,
     ) -> Result<Self, ZipError> {
-        // The DEFLATE window is the decode's largest allocation (~44 KB). Probe
-        // that the heap can hold it *before* the infallible `new_boxed`, so an
-        // out-of-memory book becomes an error, not a panic. Dropping the probe
-        // leaves a same-size hole the allocator reuses.
+        // The DEFLATE window is the decode's largest allocation (~44 KB) —
+        // borrowed from the build's pool so back-to-back sections reuse one
+        // window instead of re-carving the heap (see `book::inflate`).
         let inflate = if method == METHOD_DEFLATE {
-            let mut probe: Vec<u8> = Vec::new();
-            probe
-                .try_reserve_exact(core::mem::size_of::<InflateState>())
-                .map_err(|_| ZipError::OutOfMemory)?;
-            drop(probe);
-            Some(InflateState::new_boxed(DataFormat::Raw))
+            Some(pool.take(DataFormat::Raw).ok_or(ZipError::OutOfMemory)?)
         } else {
             None
         };
+        // Decode buffers come from the pool too: re-carving them per section
+        // open needed a fresh contiguous 8 KB from a heap the build has
+        // already fragmented, which deterministically failed mid-book.
+        let (in_buf, out_buf) = pool
+            .take_bufs(IN_CHUNK, OUT_CHUNK)
+            .ok_or(ZipError::OutOfMemory)?;
         Ok(EntryReader {
             path,
             inflate,
             comp_left: comp_size,
+            comp_size,
             src: data_start,
-            in_buf: alloc_bytes(IN_CHUNK)?,
-            out_buf: alloc_bytes(OUT_CHUNK)?,
+            in_buf,
+            out_buf,
             in_have: 0,
             in_pos: 0,
             done: false,
         })
+    }
+
+    /// How far the entry's *compressed input* has been consumed, as
+    /// `(consumed, total)` bytes — DEFLATE consumption tracks output closely
+    /// enough to drive a smooth progress percentage.
+    pub fn progress(&self) -> (u64, u64) {
+        (self.comp_size - self.comp_left, self.comp_size)
+    }
+
+    /// Hand the DEFLATE window and decode buffers back to the pool for the
+    /// next reader (a STOREd entry's reader has no window to give).
+    /// Deliberately consuming: a reclaimed reader cannot pump again.
+    pub fn reclaim(self, pool: &mut InflatePool) {
+        if let Some(state) = self.inflate {
+            pool.give(state);
+        }
+        pool.give_bufs(self.in_buf, self.out_buf);
     }
 
     /// Advance one step. Returns `Ok(true)` while more output remains,

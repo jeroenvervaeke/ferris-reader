@@ -27,7 +27,9 @@ use ferris_hal::{Storage, StorageError};
 
 use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
-use self::zip::{Archive, EntryReader, RawEntry, ZipError};
+pub use self::zip::ZipError;
+use self::zip::{Archive, EntryReader, RawEntry};
+pub(crate) use self::zip::{IN_CHUNK as ZIP_IN_CHUNK, OUT_CHUNK as ZIP_OUT_CHUNK};
 use super::image;
 
 pub use self::xhtml::PendingImage;
@@ -106,11 +108,15 @@ impl From<StorageError> for EpubError {
 impl Epub {
     /// Open the EPUB at `path`: read the container, stream the OPF, and resolve
     /// the spine to existing content entries.
-    pub fn open(path: &str, storage: &mut dyn Storage) -> Result<Self, EpubError> {
+    pub fn open(
+        path: &str,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<Self, EpubError> {
         let archive = Archive::open(path, storage)?;
 
         // The container is tiny; read it whole. It names the OPF file.
-        let container = archive.read_small(CONTAINER, SMALL_CAP, storage)?;
+        let container = archive.read_small(CONTAINER, SMALL_CAP, storage, pool)?;
         let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
         if !archive.has(&opf_path) {
             return Err(EpubError::Malformed);
@@ -119,12 +125,16 @@ impl Epub {
         // The OPF may be large (image-heavy manifests); stream it.
         let mut parser = OpfParser::new();
         let mut utf8 = Utf8Reassembler::new();
-        archive.stream(&opf_path, storage, &mut |bytes| {
-            utf8.feed(bytes, &mut |text| parser.push(text));
+        archive.stream(&opf_path, storage, pool, &mut |bytes| {
+            if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+                parser.out_of_memory = true;
+                return false;
+            }
             true
         })?;
-        utf8.finish(&mut |text| parser.push(text));
+        utf8.finish();
         if parser.out_of_memory {
+            crate::book::inflate::mark(20);
             return Err(EpubError::OutOfMemory);
         }
         let OpfDoc {
@@ -140,7 +150,10 @@ impl Epub {
             if let Some(item) = items.iter().find(|item| item.id == *idref) {
                 let name = resolve(base, &item.href);
                 if let Some(index) = archive.entry_index(&name) {
-                    spine.try_reserve(1).map_err(|_| EpubError::OutOfMemory)?;
+                    spine.try_reserve(1).map_err(|_| {
+                        crate::book::inflate::mark(21);
+                        EpubError::OutOfMemory
+                    })?;
                     spine.push(index);
                 }
             }
@@ -155,13 +168,12 @@ impl Epub {
         let mut emphasis = Emphasis::default();
         for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
             let name = resolve(base, href);
-            let Ok(bytes) = archive.read_small(&name, SMALL_CAP, storage) else {
+            let Ok(mut bytes) = archive.read_small(&name, SMALL_CAP, storage, pool) else {
                 continue;
             };
-            if let Ok(text) = core::str::from_utf8(&bytes) {
-                emphasis.parse_into(text);
-            }
+            emphasis.parse_into_bytes(&mut bytes);
             if emphasis.out_of_memory() {
+                crate::book::inflate::mark(22);
                 return Err(EpubError::OutOfMemory);
             }
         }
@@ -196,14 +208,27 @@ impl Epub {
         &self,
         idx: usize,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<SectionText, EpubError> {
         let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
-        let reader = self.archive.open_entry_at(entry_index, storage)?;
+        let reader = self.archive.open_entry_at(entry_index, storage, pool)?;
+        let emphasis = match self.emphasis.try_clone() {
+            Some(copy) => copy,
+            None => {
+                // Out of heap for the section's emphasis copy: surface a
+                // recoverable decode error (the reader's backed-off retry
+                // absorbs it). The infallible `.clone()` here panicked the
+                // executor instead — the silent freeze.
+                crate::book::inflate::mark(35);
+                reader.reclaim(pool);
+                return Err(EpubError::OutOfMemory);
+            }
+        };
         Ok(SectionText {
             reader: Some(reader),
             // Each section decodes against its own copy of the book-wide emphasis
             // map, so its in-document `<style>` rules stay local to it.
-            emitter: BlockEmitter::with_css(self.emphasis.clone()),
+            emitter: BlockEmitter::with_css(emphasis),
             utf8: Utf8Reassembler::new(),
             base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
             finished: false,
@@ -276,9 +301,18 @@ impl SectionText {
     /// Decode one step, appending completed block records to `out`. Returns
     /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
     /// `Err(OutOfMemory)` if a record could not be allocated.
+    /// Retire the section, returning its inflate window (still held when the
+    /// text never finished — an interrupted build) to the pool.
+    pub fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
+        if let Some(reader) = self.reader {
+            reader.reclaim(pool);
+        }
+    }
+
     pub fn pump(
         &mut self,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
         out: &mut Vec<u8>,
     ) -> Result<bool, EpubError> {
         if self.finished {
@@ -307,21 +341,39 @@ impl SectionText {
             *finished = true;
             return Ok(false);
         };
+        let mut feed_oom = false;
         let more = entry_reader.pump(storage, &mut |bytes| {
-            utf8.feed(bytes, &mut |text| emitter.push(text, out));
+            if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
+                feed_oom = true;
+                return false;
+            }
             true
         })?;
+        if feed_oom {
+            return Err(EpubError::OutOfMemory);
+        }
         if !more {
-            utf8.finish(&mut |text| emitter.push(text, out));
+            utf8.finish();
             emitter.finish(out);
             *finished = true;
-            // Free the ~44 KB inflate window before the image decodes start.
-            *reader = None;
+            // Return the ~44 KB inflate window to the pool before the image
+            // decodes start — they borrow from the same pool.
+            if let Some(done) = reader.take() {
+                done.reclaim(pool);
+            }
         }
         if emitter.out_of_memory() {
             return Err(EpubError::OutOfMemory);
         }
         Ok(more)
+    }
+
+    /// The section's decode progress as `(consumed, total)` compressed bytes,
+    /// while its entry is still streaming — `None` once the reader retired
+    /// (text done). Drives the reader's "Restoring your place" percentage,
+    /// which is otherwise stuck at 0 for the whole single-section wait.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        self.reader.as_ref().map(EntryReader::progress)
     }
 }
 
@@ -330,21 +382,26 @@ impl SectionText {
 /// stylesheet reads. Used to backfill the metadata sidecar of a cache built by
 /// firmware that predates it — without re-decoding the book.
 pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMeta, EpubError> {
+    // A transient sidecar-backfill read at open time: a throwaway pool is fine.
+    let mut pool = crate::book::inflate::InflatePool::new();
     let archive = Archive::open(path, storage)?;
-    let container = archive.read_small(CONTAINER, SMALL_CAP, storage)?;
+    let container = archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool)?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
     if !archive.has(&opf_path) {
         return Err(EpubError::Malformed);
     }
     let mut parser = OpfParser::new();
     let mut utf8 = Utf8Reassembler::new();
-    archive.stream(&opf_path, storage, &mut |bytes| {
-        utf8.feed(bytes, &mut |text| parser.push(text));
+    archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
+        if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+            parser.out_of_memory = true;
+            return false;
+        }
         // The dc block sits at the top of the OPF; once it closes there is
         // nothing left to find, so skip the (possibly huge) manifest.
         !parser.meta_done
     })?;
-    utf8.finish(&mut |text| parser.push(text));
+    utf8.finish();
     if parser.out_of_memory {
         return Err(EpubError::OutOfMemory);
     }
@@ -359,8 +416,16 @@ const SMALL_CAP: usize = 64 * 1024;
 
 /// Reassembles UTF-8 across arbitrary byte-chunk boundaries: an inflate block
 /// can split a multi-byte character, and the downstream text parsers want
-/// `&str`. Carries at most a few trailing bytes between feeds.
+/// `&str`. Carries at most the 1–3 trailing bytes of a split character
+/// between feeds — the chunk itself is validated and emitted **borrowed**,
+/// never copied. (An earlier version buffered every whole chunk through the
+/// carry, and its per-section 8 KB reserve was the decode's deterministic
+/// out-of-memory at the heap trough: `fail_site=34:8192`.)
 struct Utf8Reassembler {
+    /// The split character's prefix: length < 4 always, so [`feed`] never
+    /// allocates more than a few bytes.
+    ///
+    /// [`feed`]: Self::feed
     carry: Vec<u8>,
 }
 
@@ -369,34 +434,79 @@ impl Utf8Reassembler {
         Self { carry: Vec::new() }
     }
 
-    /// Append `bytes`, hand every now-complete `&str` prefix to `emit`, and keep
-    /// the trailing incomplete character for next time.
-    fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) {
-        self.carry.extend_from_slice(bytes);
-        let valid = match core::str::from_utf8(&self.carry) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        // A leading byte that can never start a character (valid_up_to == 0 with
-        // enough bytes to decide) is dropped so the stream can't stall.
-        if valid == 0 {
-            if self.carry.len() >= 4 {
-                self.carry.remove(0);
+    /// Hand every complete `&str` run of `bytes` to `emit` (borrowed from the
+    /// chunk where possible), keeping a trailing incomplete character for next
+    /// time and skipping invalid sequences. `false` = the (tiny) carry could
+    /// not allocate — callers surface their own out-of-memory error.
+    #[must_use]
+    fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) -> bool {
+        let mut rest = bytes;
+        // First finish the character split at the previous chunk boundary:
+        // move bytes over one at a time until the carry parses, is provably
+        // junk (a UTF-8 char is at most 4 bytes), or the input runs out.
+        while !self.carry.is_empty() {
+            let Some((&byte, tail)) = rest.split_first() else {
+                return true;
+            };
+            if self.carry.try_reserve(1).is_err() {
+                crate::book::inflate::mark_sized(34, 1);
+                return false;
             }
-            return;
+            self.carry.push(byte);
+            rest = tail;
+            match core::str::from_utf8(&self.carry) {
+                Ok(text) => {
+                    emit(text);
+                    self.carry.clear();
+                }
+                // Still a valid prefix of a longer character: keep collecting.
+                Err(e) if e.error_len().is_none() && self.carry.len() < 4 => {}
+                // Provably invalid: drop it (junk input loses junk bytes).
+                Err(_) => self.carry.clear(),
+            }
         }
-        if let Ok(text) = core::str::from_utf8(self.carry.get(..valid).unwrap_or(&[])) {
-            emit(text);
+        // Then walk the chunk itself, emitting each valid run in place and
+        // skipping invalid sequences, until only a trailing incomplete
+        // character (if any) remains for the carry.
+        loop {
+            match core::str::from_utf8(rest) {
+                Ok(text) => {
+                    if !text.is_empty() {
+                        emit(text);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if let Ok(text) = core::str::from_utf8(rest.get(..valid).unwrap_or(&[])) {
+                        if !text.is_empty() {
+                            emit(text);
+                        }
+                    }
+                    let after = rest.get(valid..).unwrap_or(&[]);
+                    match e.error_len() {
+                        // An invalid sequence mid-chunk: skip it, keep going.
+                        Some(skip) => rest = after.get(skip..).unwrap_or(&[]),
+                        // An incomplete character at the chunk's end: carry it
+                        // (at most 3 bytes).
+                        None => {
+                            if self.carry.try_reserve(after.len()).is_err() {
+                                crate::book::inflate::mark_sized(34, after.len());
+                                return false;
+                            }
+                            self.carry.extend_from_slice(after);
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        self.carry.drain(..valid);
     }
 
-    fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
-        if let Ok(text) = core::str::from_utf8(&self.carry) {
-            if !text.is_empty() {
-                emit(text);
-            }
-        }
+    /// End of stream: an incomplete carried character is abandoned (the carry
+    /// can never hold complete text — [`feed`](Self::feed) emits that
+    /// immediately).
+    fn finish(&mut self) {
         self.carry.clear();
     }
 }
@@ -812,6 +922,52 @@ pub(crate) mod tests {
         build_epub_with_entries("", sections, &[])
     }
 
+    /// Run `chunks` through a fresh reassembler, collecting everything emitted.
+    fn reassemble(chunks: &[&[u8]]) -> String {
+        let mut utf8 = Utf8Reassembler::new();
+        let mut out = String::new();
+        for chunk in chunks {
+            assert!(utf8.feed(chunk, &mut |text| out.push_str(text)));
+        }
+        utf8.finish();
+        out
+    }
+
+    #[test]
+    fn reassembler_joins_a_character_split_across_chunks() {
+        // A 4-byte character (🎈) split across three feeds.
+        let bytes = "a🎈b".as_bytes();
+        assert_eq!(
+            reassemble(&[&bytes[..2], &bytes[2..4], &bytes[4..]]),
+            "a🎈b"
+        );
+    }
+
+    #[test]
+    fn reassembler_emits_whole_valid_chunks_borrowed() {
+        assert_eq!(reassemble(&[b"hello ", "wörld".as_bytes()]), "hello wörld");
+    }
+
+    #[test]
+    fn reassembler_skips_an_invalid_sequence_mid_chunk() {
+        assert_eq!(reassemble(&[b"a\xFF\xFEb"]), "ab");
+    }
+
+    #[test]
+    fn reassembler_drops_an_incomplete_trailing_character_at_finish() {
+        // The stream ends mid-character: the fragment must not leak as text.
+        let bytes = "a🎈".as_bytes();
+        assert_eq!(reassemble(&[&bytes[..3]]), "a");
+    }
+
+    #[test]
+    fn reassembler_recovers_after_junk_that_looked_like_a_prefix() {
+        // 0xF0 opens a 4-byte sequence, but what follows is ASCII: the junk
+        // is dropped (with the one byte consumed while probing it) and the
+        // stream continues.
+        assert_eq!(reassemble(&[b"\xF0", b"abcd"]), "bcd");
+    }
+
     /// Like [`build_epub`], with extra binary entries (images) stored under
     /// `OPS/` alongside the content documents.
     pub(crate) fn build_epub_with_images(
@@ -906,8 +1062,12 @@ pub(crate) mod tests {
         storage: &mut MemStorage,
     ) -> Vec<(String, crate::doc::InlineStyle)> {
         let mut records = Vec::new();
-        let mut section = epub.section_text(0, storage).expect("section");
-        while section.pump(storage, &mut records).expect("pump") {}
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let mut section = epub.section_text(0, storage, &mut pool).expect("section");
+        while section
+            .pump(storage, &mut pool, &mut records)
+            .expect("pump")
+        {}
         let mut decode_storage = MemStorage::default();
         decode_storage.seed("/d.fbk", &records);
         let mut doc = StructuredDocument::new("/d.fbk".to_string());
@@ -954,7 +1114,12 @@ pub(crate) mod tests {
                 "<p>plain <span class=\"i\">slanted</span></p>",
             ),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open");
         assert_eq!(
             epub.rule_count(),
             1,
@@ -975,8 +1140,12 @@ pub(crate) mod tests {
     fn full_text(epub: &Epub, storage: &mut MemStorage) -> String {
         let mut records = Vec::new();
         for idx in 0..epub.section_count() {
-            let mut section = epub.section_text(idx, storage).expect("section");
-            while section.pump(storage, &mut records).expect("pump") {}
+            let mut pool = crate::book::inflate::InflatePool::new();
+            let mut section = epub.section_text(idx, storage, &mut pool).expect("section");
+            while section
+                .pump(storage, &mut pool, &mut records)
+                .expect("pump")
+            {}
         }
 
         let mut decode_storage = MemStorage::default();
@@ -1010,7 +1179,12 @@ pub(crate) mod tests {
                 ("two", "<p>Second body &amp; more.</p>"),
             ]),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open epub");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open epub");
         assert_eq!(epub.section_count(), 2);
         let text = full_text(&epub, &mut storage);
         assert!(text.contains("Chapter One"), "got: {text:?}");
@@ -1063,7 +1237,11 @@ pub(crate) mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/x.epub", b"definitely not a zip");
         assert!(matches!(
-            Epub::open("/x.epub", &mut storage),
+            Epub::open(
+                "/x.epub",
+                &mut storage,
+                &mut crate::book::inflate::InflatePool::new()
+            ),
             Err(EpubError::Zip(_))
         ));
     }
@@ -1187,7 +1365,12 @@ pub(crate) mod tests {
             "/book.epub",
             &build_epub_titled("Carried Along", "By Hand", &[("s", "<p>Body.</p>")]),
         );
-        let epub = Epub::open("/book.epub", &mut storage).expect("open");
+        let epub = Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        )
+        .expect("open");
         assert_eq!(epub.meta().title.as_deref(), Some("Carried Along"));
         assert_eq!(epub.meta().author.as_deref(), Some("By Hand"));
     }

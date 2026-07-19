@@ -101,6 +101,7 @@ pub(super) fn begin(
     storage: &mut dyn Storage,
     max_width: u32,
     path: &str,
+    pool: &mut crate::book::inflate::InflatePool,
 ) -> Result<PngBuild, ImageError> {
     let (width, height, format) = header(reader, storage)?;
     let writer = GrayWriter::new(width, height, max_width, path)?;
@@ -111,7 +112,7 @@ pub(super) fn begin(
         palette_alpha: Vec::new(),
         rows,
         writer,
-        inflater: Inflater::new()?,
+        inflater: Inflater::new(pool)?,
         idat_remaining: 0,
         idat_crc_pending: false,
         done: false,
@@ -119,6 +120,13 @@ pub(super) fn begin(
 }
 
 impl PngBuild {
+    /// Return the zlib window and decode buffers to the pool (the build is
+    /// over, done or not).
+    pub(super) fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
+        pool.give(self.inflater.state);
+        pool.give_bufs(self.inflater.in_buf, self.inflater.out_buf);
+    }
+
     /// The stored (scaled) dimensions the pass will produce.
     #[cfg(test)]
     pub(super) fn dims(&self) -> (u16, u16) {
@@ -289,7 +297,9 @@ impl RowAssembler {
     fn new(width: usize, format: &PixelFormat) -> Result<Self, ImageError> {
         let row_bytes = format.row_bytes(width);
         let alloc = |len: usize| -> Result<Vec<u8>, ImageError> {
+            crate::book::inflate::mark(4);
             let mut v = Vec::new();
+            crate::book::inflate::mark(6);
             v.try_reserve_exact(len)
                 .map_err(|_| ImageError::OutOfMemory)?;
             v.resize(len, 0);
@@ -511,25 +521,25 @@ const IN_CHUNK: usize = 4096;
 const OUT_CHUNK: usize = 8192;
 
 impl Inflater {
-    fn new() -> Result<Self, ImageError> {
-        // Probe the ~44 KB window allocation fallibly before the infallible
-        // `new_boxed` (same pattern as the ZIP reader).
-        let mut probe: Vec<u8> = Vec::new();
-        probe
-            .try_reserve_exact(core::mem::size_of::<InflateState>())
-            .map_err(|_| ImageError::OutOfMemory)?;
-        drop(probe);
-        let alloc = |len: usize| -> Result<Vec<u8>, ImageError> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(len)
-                .map_err(|_| ImageError::OutOfMemory)?;
-            v.resize(len, 0);
-            Ok(v)
+    fn new(pool: &mut crate::book::inflate::InflatePool) -> Result<Self, ImageError> {
+        // The zlib window comes from the build's pool (see `book::inflate`);
+        // PNG's window is the same 32 KB DEFLATE dictionary, just with the
+        // zlib wrapper.
+        let state = pool.take(DataFormat::Zlib).ok_or(ImageError::OutOfMemory)?;
+        // Same buffer shape as the zip entry reader, drawn from the same pool
+        // slot: the section reader retires before the image drain, so the one
+        // warm pair serves both — carving a fresh pair per image both
+        // fragmented the heap and (retained in the pool while images
+        // allocated their own) pushed the decode's peak past the budget.
+        crate::book::inflate::mark(4);
+        let Some((in_buf, out_buf)) = pool.take_bufs(IN_CHUNK, OUT_CHUNK) else {
+            pool.give(state);
+            return Err(ImageError::OutOfMemory);
         };
         Ok(Self {
-            state: InflateState::new_boxed(DataFormat::Zlib),
-            in_buf: alloc(IN_CHUNK)?,
-            out_buf: alloc(OUT_CHUNK)?,
+            state,
+            in_buf,
+            out_buf,
             in_have: 0,
             in_pos: 0,
             done: false,

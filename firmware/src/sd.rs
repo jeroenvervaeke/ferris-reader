@@ -531,6 +531,10 @@ fn render_short(short: &ShortFileName) -> heapless::String<SHORT_NAME_MAX_BYTES>
 }
 
 fn map_err<E: core::fmt::Debug>(e: SdError<E>) -> StorageError {
+    // Every SD failure funnels through here: log it, because the layers
+    // above collapse errors to three coarse variants and the background
+    // decode's death used to be completely silent and undiagnosable.
+    println!("[SD] error: {e:?}");
     match e {
         // Transport-level failure: overwhelmingly "no card in the slot".
         SdError::DeviceError(inner) => {

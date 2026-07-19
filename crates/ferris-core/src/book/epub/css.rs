@@ -48,14 +48,52 @@ pub struct Emphasis {
 }
 
 impl Emphasis {
-    /// Merge one stylesheet's emphasis rules into the map.
-    pub fn parse_into(&mut self, css: &str) {
+    /// A fallible deep clone. The per-section copy this feeds (see
+    /// [`super::Epub::section_text`]) is multi-KB on a stylesheet-heavy book,
+    /// and the infallible `Clone` panicked a tight heap mid-decode — the
+    /// silent executor freeze. Failure surfaces as "no copy", which the
+    /// caller turns into a recoverable decode error.
+    pub fn try_clone(&self) -> Option<Self> {
+        fn copy_rules(rules: &[(String, InlineStyle)]) -> Option<Vec<(String, InlineStyle)>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(rules.len()).ok()?;
+            for (name, style) in rules {
+                let mut copy = String::new();
+                copy.try_reserve_exact(name.len()).ok()?;
+                copy.push_str(name);
+                out.push((copy, *style));
+            }
+            Some(out)
+        }
+        Some(Self {
+            classes: copy_rules(&self.classes)?,
+            tags: copy_rules(&self.tags)?,
+            oom: self.oom,
+        })
+    }
+
+    /// Merge one stylesheet's emphasis rules into the map, blanking `/* … */`
+    /// comments **in place** first. Taking the sheet as mutable bytes (rather
+    /// than copying it comment-free) matters on device: the copy doubled a
+    /// 64 KB sheet's footprint at open time, which OOM'd against the heap the
+    /// session's inflate window now occupies. Malformed UTF-8 skips the sheet
+    /// (it only costs some class emphasis), mirroring the caller's contract.
+    pub fn parse_into_bytes(&mut self, css: &mut [u8]) {
+        blank_comments(css);
+        if let Ok(text) = core::str::from_utf8(css) {
+            self.parse_into(text);
+        }
+    }
+
+    /// Merge one comment-free stylesheet's emphasis rules into the map.
+    /// Callers with a raw sheet use [`parse_into_bytes`](Self::parse_into_bytes);
+    /// a `/* … */` here would fool the rule splitting below.
+    fn parse_into(&mut self, css: &str) {
         if self.oom {
             return;
         }
-        let cleaned = self.strip_comments(css);
         // Each rule is `selectors { declarations }`; split on the block close.
-        for rule in cleaned.split('}') {
+        for rule in css.split('}') {
             let Some((selectors, decls)) = rule.split_once('{') else {
                 continue; // trailing text with no block
             };
@@ -196,29 +234,29 @@ impl Emphasis {
             }
         }
     }
+}
 
-    /// A copy of `css` with `/* … */` comments removed, so rule splitting can't
-    /// be fooled by a `{`/`}`/`;` inside a comment. Output never exceeds the
-    /// input, so one reservation avoids any reallocation.
-    fn strip_comments(&mut self, css: &str) -> String {
-        let mut out = String::new();
-        if out.try_reserve(css.len()).is_err() {
-            self.oom = true;
-            return out;
+/// Overwrite every `/* … */` comment span with spaces, in place, so rule
+/// splitting and declaration parsing can't be fooled by a `{`/`}`/`;` (or a
+/// stray property) inside a comment. An unterminated comment blanks to the
+/// end. UTF-8 stays valid: spans open and close on ASCII markers (always
+/// char boundaries), so only whole characters are overwritten.
+fn blank_comments(bytes: &mut [u8]) {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if !matches!((bytes.get(i), bytes.get(i + 1)), (Some(b'/'), Some(b'*'))) {
+            i += 1;
+            continue;
         }
-        let mut rest = css;
-        // Every index here is a `find` offset over ASCII `/*`/`*/` markers — a
-        // char boundary — so the `.get`s are total and never mid-char.
-        while let Some(start) = rest.find("/*") {
-            out.push_str(rest.get(..start).unwrap_or(""));
-            let after_open = rest.get(start + 2..).unwrap_or("");
-            match after_open.find("*/") {
-                Some(end) => rest = after_open.get(end + 2..).unwrap_or(""),
-                None => return out, // unterminated comment: drop the tail
-            }
+        // The close scan starts past the opener so `/*/` stays open (the `*`
+        // can't serve both markers), matching how a real CSS tokenizer reads it.
+        let close = (i + 2..bytes.len())
+            .find(|&j| matches!((bytes.get(j), bytes.get(j + 1)), (Some(b'*'), Some(b'/'))));
+        let end = close.map_or(bytes.len(), |j| j + 2);
+        if let Some(span) = bytes.get_mut(i..end) {
+            span.fill(b' ');
         }
-        out.push_str(rest);
-        out
+        i = end;
     }
 }
 
@@ -276,7 +314,7 @@ mod tests {
     /// The emphasis a one-off stylesheet assigns an element with `attrs`.
     fn resolve(css: &str, name: &str, attrs: &str) -> InlineStyle {
         let mut e = Emphasis::default();
-        e.parse_into(css);
+        e.parse_into_bytes(&mut css.as_bytes().to_vec());
         assert!(!e.out_of_memory(), "test stylesheets must not OOM");
         e.for_element(name, attrs)
     }
@@ -365,6 +403,42 @@ mod tests {
     }
 
     #[test]
+    fn comment_inside_declarations_is_blanked() {
+        let css = ".b { font-weight: /* keep bold */ bold }";
+        assert_eq!(resolve(css, "span", "class=\"b\""), InlineStyle::BOLD);
+    }
+
+    #[test]
+    fn unterminated_comment_drops_the_tail() {
+        let css = ".b { font-weight: bold } /* open .i { font-style: italic }";
+        assert_eq!(resolve(css, "span", "class=\"b\""), InlineStyle::BOLD);
+        assert_eq!(resolve(css, "span", "class=\"i\""), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn slash_star_slash_does_not_self_close() {
+        // The `*` of `/*/` cannot serve as both the opener's and the closer's
+        // half — everything after it stays commented out.
+        let css = "/*/ .i { font-style: italic }";
+        assert_eq!(resolve(css, "span", "class=\"i\""), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn multibyte_text_inside_a_comment_stays_valid_utf8() {
+        // Blanking overwrites whole characters only; the sheet must still
+        // parse as UTF-8 afterwards, or the rule after the comment is lost.
+        let css = "/* naïve ☃ décor */ .b { font-weight: bold }";
+        assert_eq!(resolve(css, "span", "class=\"b\""), InlineStyle::BOLD);
+    }
+
+    #[test]
+    fn blank_comments_overwrites_only_comment_spans() {
+        let mut bytes = *b".a{x} /* ] */ .b{y}";
+        blank_comments(&mut bytes);
+        assert_eq!(&bytes, b".a{x}         .b{y}");
+    }
+
+    #[test]
     fn unsupported_selectors_are_ignored_not_misapplied() {
         // Descendant, child, attribute and pseudo selectors need the cascade this
         // pass skips, so they must not leak emphasis onto a matching class.
@@ -408,7 +482,7 @@ mod tests {
         let css = ".zebra{font-style:italic} .alpha{font-weight:bold} \
                    .mid{font-style:italic} .beta{font-weight:bold} .abba{font-style:italic}";
         let mut e = Emphasis::default();
-        e.parse_into(css);
+        e.parse_into_bytes(&mut css.as_bytes().to_vec());
         assert!(!e.out_of_memory());
         for (class, want) in [
             ("zebra", InlineStyle::ITALIC),

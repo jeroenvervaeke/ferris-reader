@@ -171,6 +171,50 @@ impl GrayImage {
         self.bits.len()
     }
 
+    /// Collapse the two gray levels to pure black/white in place — dark gray
+    /// (1) becomes black, light gray (2) white — so presenting the image
+    /// skips the panel's second (grayscale) refresh entirely. The "B&W"
+    /// [`ImageTones`](crate::settings::ImageTones) modes apply this as the
+    /// reader loads an image; the cache keeps the 4-tone pixels, so the
+    /// setting costs no re-decode. On a Bayer-dithered source the 1/2 mix of
+    /// a mid-tone collapses to its black/white checkerboard — i.e. ordinary
+    /// two-level dither — and antialiased glyph edges snap to the nearer
+    /// extreme.
+    pub fn collapse_to_bw(&mut self) {
+        self.remap_grays(|level| if level == 1 { 0 } else { 3 });
+    }
+
+    /// Collapse both grays to *black* in place — every non-white pixel inks —
+    /// so the image renders exactly like the BW base pass of the gray
+    /// pipeline, in a single refresh. The right collapse for equation-sized
+    /// images: their grays are antialiasing on already-thin strokes, and the
+    /// midpoint threshold of [`collapse_to_bw`] erases the light-gray half of
+    /// every stroke (measured on device: small formulas became unreadable).
+    /// Darkening thickens instead — bold but legible.
+    pub fn darken_to_bw(&mut self) {
+        self.remap_grays(|_| 0);
+    }
+
+    /// Rewrite the two gray levels through `map` (black and white always keep
+    /// their level) and clear the gray flag.
+    fn remap_grays(&mut self, map: impl Fn(u8) -> u8) {
+        if !self.has_gray {
+            return;
+        }
+        for byte in &mut self.bits {
+            let mut collapsed = 0u8;
+            for field in 0..4 {
+                let level = match (*byte >> (field * 2)) & 0b11 {
+                    gray @ (1 | 2) => map(gray),
+                    keep => keep,
+                };
+                collapsed |= level << (field * 2);
+            }
+            *byte = collapsed;
+        }
+        self.has_gray = false;
+    }
+
     /// The 2-bit level (0 black … 3 white) at `(x, y)`; white outside bounds.
     #[must_use]
     pub fn level(&self, x: u16, y: u16) -> u8 {
@@ -1034,6 +1078,48 @@ mod tests {
         let bw = GrayImage::new(4, 1, alloc::vec![0b0000_1111]).expect("bw"); // black,black,white,white
         assert!(!bw.has_gray());
         assert!(four_level_strip().has_gray());
+    }
+
+    #[test]
+    fn collapse_to_bw_snaps_grays_to_the_nearer_extreme() {
+        let mut img = four_level_strip();
+        img.collapse_to_bw();
+        assert!(!img.has_gray(), "no gray pass needed after the collapse");
+        assert_eq!(
+            (0..4)
+                .map(|x| img.level(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![0, 0, 3, 3],
+            "black stays, dark gray -> black, light gray -> white, white stays"
+        );
+    }
+
+    #[test]
+    fn darken_to_bw_inks_both_grays() {
+        let mut img = four_level_strip();
+        img.darken_to_bw();
+        assert!(!img.has_gray(), "no gray pass needed after darkening");
+        assert_eq!(
+            (0..4)
+                .map(|x| img.level(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![0, 0, 0, 3],
+            "black stays, both grays ink to black, white stays"
+        );
+    }
+
+    #[test]
+    fn collapse_to_bw_leaves_a_bw_image_untouched() {
+        let mut bw = GrayImage::new(4, 1, alloc::vec![0b0000_1111]).expect("bw");
+        let before: alloc::vec::Vec<u8> = (0..4).map(|x| bw.level(x, 0)).collect();
+        bw.collapse_to_bw();
+        assert!(!bw.has_gray());
+        assert_eq!(
+            (0..4)
+                .map(|x| bw.level(x, 0))
+                .collect::<alloc::vec::Vec<_>>(),
+            before
+        );
     }
 
     #[test]

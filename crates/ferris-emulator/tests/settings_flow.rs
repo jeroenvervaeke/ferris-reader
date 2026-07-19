@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use ferris_core::settings::{FrontButtonMap, RefreshFrequency, FRONT_POSITIONS};
+use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
 use ferris_core::state_paths::SETTINGS_PATH;
 use ferris_core::typography::ReadSize;
 use ferris_core::Settings;
@@ -87,6 +87,7 @@ fn confirm_cycles_refresh_frequency() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
     emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Image tones
     emu.press(Button::Down); // select "Full refresh"
     emu.press(Button::Confirm);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every30);
@@ -117,11 +118,38 @@ fn confirm_cycles_font_size_and_it_persists() {
 }
 
 #[test]
+fn confirm_cycles_image_tones_and_it_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // select "Image tones"
+    assert_eq!(emu.settings().image_tones, ImageTones::Gray, "gray default");
+    emu.press(Button::Confirm);
+    assert_eq!(emu.settings().image_tones, ImageTones::BwSmall);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.settings().image_tones, ImageTones::BwAll);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.settings().image_tones, ImageTones::Gray, "cycle wraps");
+    emu.press(Button::Confirm); // land on B&W small, to persist
+    drop(emu);
+
+    // Reboot: the choice survives through the store.
+    let rebooted = boot_on(store);
+    assert_eq!(
+        rebooted.settings().image_tones,
+        ImageTones::BwSmall,
+        "tones survive reboot"
+    );
+}
+
+#[test]
 fn confirm_toggles_disable_cache_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
     emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Image tones
     emu.press(Button::Down); // Full refresh
     emu.press(Button::Down); // Disable cache
     assert!(!emu.settings().disable_cache, "off by default");
@@ -259,6 +287,7 @@ fn settings_survive_a_reboot_through_the_store() {
     let mut first = boot_on(store.clone());
     open_settings(&mut first);
     first.press(Button::Down); // Font size
+    first.press(Button::Down); // Image tones
     first.press(Button::Down); // select "Full refresh"
     first.press(Button::Confirm); // Every15 -> Every30
     assert_eq!(

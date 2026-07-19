@@ -257,11 +257,39 @@ impl App {
         self.overlay.last_mut().unwrap_or(&mut self.root)
     }
 
+    /// Persist the place of an open reader anywhere on the stack (topmost
+    /// wins; a debug overlay like the gray card may sit above it). A no-op
+    /// when no book is open or nothing is unsaved.
+    fn save_reader_place(&mut self, storage: &mut dyn Storage) {
+        for state in self.overlay.iter_mut().rev() {
+            if let ActivityState::Reader(reader) = state {
+                reader.save_place(storage);
+                return;
+            }
+        }
+    }
+
     /// Name of the activity currently on top of the stack (for tests and
     /// debug output).
     #[must_use]
     pub fn current_activity(&self) -> &'static str {
         self.top().name()
+    }
+
+    /// One-line internal state of the active screen for the `status` debug
+    /// command — reader-aware (decode/retry/autosave internals), other
+    /// screens report just their name.
+    #[must_use]
+    pub fn debug_status(&self) -> heapless::String<256> {
+        use core::fmt::Write as _;
+        match self.top() {
+            ActivityState::Reader(reader) => reader.debug_status(),
+            other => {
+                let mut out = heapless::String::new();
+                let _ = write!(out, "activity={}", other.name());
+                out
+            }
+        }
     }
 
     #[must_use]
@@ -315,6 +343,10 @@ impl App {
             return;
         }
         if event == Event::Input(InputEvent::Press(Button::Power)) && !self.is_booting() {
+            // Sleeping is "I put the book down": persist the reader's place
+            // first, so a battery that dies (or a reflash) while asleep can't
+            // roll the book back to its last Back-exit.
+            self.save_reader_place(storage);
             self.sleeping = true;
             // One last paint before the shell deep-sleeps the panel: the
             // button sheet is replaced by the sleep badge (see `scene`), so
@@ -483,6 +515,10 @@ impl App {
     /// carries no clear element; `execute` clears to white before drawing.
     #[must_use]
     pub fn scene(&self, dimensions: Dimensions) -> Vec<Element<'_>> {
+        /// Elements the busiest realistic frame produces (a dense reading
+        /// page plus chrome measures ~50); one up-front reserve at this
+        /// count keeps every push below allocation.
+        const SCENE_ELEMENTS_CAP: usize = 96;
         let ctx = RenderCtx {
             model: self.model,
             dimensions,
@@ -499,6 +535,16 @@ impl App {
                 .saturating_sub(METRICS.sheet_height + METRICS.content_top),
         };
         let mut elements = Vec::new();
+        // The whole scene assembly below is infallible Vec growth; at the
+        // decode's heap trough that growth panicked the executor (an 896-byte
+        // reserve, twice, at the same page). Reserve the worst realistic
+        // scene up front, fallibly: no memory = an *empty* scene, the
+        // caller's signal to skip this repaint and retry when the heap
+        // breathes (a real scene is never empty — the button sheet alone
+        // contributes elements).
+        if elements.try_reserve(SCENE_ELEMENTS_CAP).is_err() {
+            return elements;
+        }
         self.top().scene(ctx).layout(body_rect, &mut elements);
         // Asleep, the sheet's labels would lie (buttons do nothing): the
         // strip carries the sleep badge instead, over the untouched body —
@@ -572,6 +618,13 @@ impl App {
         let (width, height) = fb.size();
         let dimensions = Dimensions { width, height };
         let elements = self.scene(dimensions);
+        if elements.is_empty() {
+            // Scene assembly could not allocate (see `scene`): put the
+            // consumed refresh back and paint nothing — the next turn
+            // retries, when the decode slice that owned the heap has ended.
+            self.refresh.request(Some(mode));
+            return Ok(None);
+        }
         execute(&elements, fb);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;

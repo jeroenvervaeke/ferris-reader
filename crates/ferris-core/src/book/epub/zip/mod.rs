@@ -28,6 +28,8 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
 
+use crate::book::inflate::InflatePool;
+
 pub use reader::EntryReader;
 
 /// A parsed ZIP central directory: the content entries and the file they live
@@ -98,12 +100,15 @@ pub enum ZipError {
 /// Fallibly reserve `additional` more elements in `vec`, mapping a reservation
 /// failure to [`ZipError::OutOfMemory`] rather than the default panic.
 fn reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), ZipError> {
-    vec.try_reserve(additional)
-        .map_err(|_| ZipError::OutOfMemory)
+    vec.try_reserve(additional).map_err(|_| {
+        crate::book::inflate::mark_sized(25, additional);
+        ZipError::OutOfMemory
+    })
 }
 
 /// Allocate a zeroed byte buffer of `len` fallibly.
 fn alloc_bytes(len: usize) -> Result<Vec<u8>, ZipError> {
+    crate::book::inflate::mark_sized(2, len);
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| ZipError::OutOfMemory)?;
@@ -160,10 +165,11 @@ impl Archive {
         name: &str,
         cap: usize,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<Vec<u8>, ZipError> {
         let mut out = Vec::new();
         let mut fail: Option<ZipError> = None;
-        self.stream(name, storage, &mut |chunk| {
+        self.stream(name, storage, pool, &mut |chunk| {
             if out.len() + chunk.len() > cap {
                 fail = Some(ZipError::Corrupt);
                 return false;
@@ -190,11 +196,17 @@ impl Archive {
         &self,
         name: &str,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), ZipError> {
-        let mut reader = self.open_entry(name, storage)?;
-        while reader.pump(storage, sink)? {}
-        Ok(())
+        let mut reader = self.open_entry(name, storage, pool)?;
+        let result = (|| {
+            while reader.pump(storage, sink)? {}
+            Ok(())
+        })();
+        // The window goes back for the next open-time read (or the build).
+        reader.reclaim(pool);
+        result
     }
 
     /// Begin a resumable, one-step-at-a-time decode of an entry. Each
@@ -205,9 +217,10 @@ impl Archive {
         &self,
         name: &str,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entry(name).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage)
+        self.open_entry_ref(entry, storage, pool)
     }
 
     /// Like [`open_entry`](Archive::open_entry) but addressed by the entry index
@@ -217,15 +230,17 @@ impl Archive {
         &self,
         index: usize,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entries.get(index).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage)
+        self.open_entry_ref(entry, storage, pool)
     }
 
     fn open_entry_ref(
         &self,
         entry: &Entry,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         if entry.encrypted {
             return Err(ZipError::Unsupported);
@@ -234,7 +249,13 @@ impl Archive {
             return Err(ZipError::Unsupported);
         }
         let data_start = self.entry_data_start(entry, storage)?;
-        EntryReader::new(self.path.clone(), entry.method, entry.comp_size, data_start)
+        EntryReader::new(
+            self.path.clone(),
+            entry.method,
+            entry.comp_size,
+            data_start,
+            pool,
+        )
     }
 
     fn entry(&self, name: &str) -> Option<&Entry> {
@@ -384,9 +405,9 @@ const FLAG_ENCRYPTED: u16 = 1 << 0;
 const ZIP64_SENTINEL: u32 = 0xFFFF_FFFF;
 
 /// Compressed input read granularity.
-const IN_CHUNK: usize = 4096;
+pub(crate) const IN_CHUNK: usize = 4096;
 /// Decompressed output granularity handed to the sink.
-const OUT_CHUNK: usize = 8192;
+pub(crate) const OUT_CHUNK: usize = 8192;
 /// How far back from the file end to scan for the EOCD. EPUBs carry no ZIP
 /// comment, so the record sits in the final 22 bytes; the slack tolerates the
 /// rare short comment.
@@ -728,7 +749,7 @@ pub(crate) mod tests {
     fn read_all(archive: &Archive, name: &str, storage: &mut MemStorage) -> Vec<u8> {
         let mut out = Vec::new();
         archive
-            .stream(name, storage, &mut |chunk| {
+            .stream(name, storage, &mut InflatePool::new(), &mut |chunk| {
                 out.extend_from_slice(chunk);
                 true
             })
@@ -841,7 +862,7 @@ pub(crate) mod tests {
         let archive = Archive::open("/book.epub", &mut storage).expect("open");
         let mut sink = |_: &[u8]| true;
         assert_eq!(
-            archive.stream("nope", &mut storage, &mut sink),
+            archive.stream("nope", &mut storage, &mut InflatePool::new(), &mut sink),
             Err(ZipError::NotFound)
         );
     }

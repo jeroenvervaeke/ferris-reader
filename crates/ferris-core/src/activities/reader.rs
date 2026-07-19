@@ -26,6 +26,7 @@ use crate::doc::{Document, InlineStyle, Position};
 use crate::layout::{LineFrag, MainAlign, Segment, Widget};
 use crate::progress::Progress;
 use crate::render::RenderCtx;
+use crate::settings::ImageTones;
 use crate::typography::{Align, Font, ReadSize, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
@@ -48,13 +49,27 @@ const END_ROOM: u32 = 28;
 const MAX_PAGE_IMAGE_BYTES: usize = 128 * 1024;
 
 /// The tighter budget while the background decode is running — its inflate
-/// windows and row buffers own that headroom then. Small and mid-size figures
-/// still show; a full-page chart fills in when the decode finishes (the
-/// per-slice image sync repaints it).
-const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 32 * 1024;
+/// windows, row buffers, and (since the batch-size bump) the warmed pool own
+/// that headroom then. 16 KB: small and mid-size figures still show; larger
+/// ones fill in when the decode finishes (the per-slice image sync repaints
+/// them). At 32 KB the decode's tightest sections had no contiguous slack
+/// left on device and burned their retries on transient allocations.
+const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 16 * 1024;
 
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
+
+/// Unsaved page turns that force a place-save even while storage is busy
+/// (the cold-decode session, where the idle-instant save never gets a slot).
+/// The most reading a crash, dead battery, or reflash can lose mid-decode.
+const AUTOSAVE_TURNS: u16 = 20;
+
+/// Rebuild attempts after the background decode dies on a storage error
+/// before giving up for the session. Paired with the exponential backoff
+/// (1, 2, 4, 8, 16 dwell heartbeats ≈ 10s each), the card gets ~5 minutes
+/// to recover. The budget resets whenever the decode makes forward progress,
+/// so only a *persistent* stall at one spot exhausts it.
+const DECODE_RETRIES: u8 = 5;
 
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
@@ -94,17 +109,28 @@ pub struct ReaderActivity {
     /// background build is needed this session.
     have_map: bool,
     /// The EPUB's cache directory, where decoded image pixel files live
-    /// (`<dir>/<id>.fim`). `None` for a `.txt` or a notice — nothing to load
-    /// images from.
+    /// (`<dir>/<n>/<id>.fim`, bucketed — see `book::image::bucket_dir`). `None`
+    /// for a `.txt` or a notice — nothing to load images from.
     image_dir: Option<String>,
     /// The EPUB cache's completion marker path — what a pending legacy (flat)
     /// place is re-translated against as the rebuild progresses. `None` for a
     /// `.txt` or a notice.
     marker: Option<String>,
-    /// Decoded pixels for the images on the *visible* page, loaded on each page
-    /// change and budgeted by [`MAX_PAGE_IMAGE_BYTES`]. An image missing here
-    /// (not decoded yet, load failed, over budget) draws as a placeholder box.
+    /// Decoded pixels for the images on the *visible* page — plus the
+    /// neighbouring pages' images kept warm around them, all sharing the
+    /// [`MAX_PAGE_IMAGE_BYTES`] budget. On the device every cold image load
+    /// costs two FAT path walks (~450 ms), which made turning onto an
+    /// equation-dense page take a second — so images are loaded off-turn where
+    /// possible ([`prefetch_neighbor_images`]) and kept when the page turns
+    /// away. An image missing here (not decoded yet, load failed, over budget)
+    /// draws as a placeholder box.
+    ///
+    /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
     page_images: alloc::vec::Vec<(u32, crate::render::GrayImage)>,
+    /// The page whose prev/next neighbours have already been prefetched into
+    /// [`page_images`](Self::page_images) — `None` (or stale, after any page
+    /// change) means the background loop owes a prefetch pass.
+    prefetched_at: Option<Position>,
     /// The saved reading place the reader has not been able to reach yet — set
     /// when a book is opened mid-decode (a fresh install or a `CACHE_FORMAT` bump
     /// re-decodes every book) and the place is past the decoded edge. The reader
@@ -121,6 +147,71 @@ pub struct ReaderActivity {
     ///
     /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
+    /// How images render this session (see [`ImageTones`]): the B&W modes
+    /// collapse grays as each image loads, so affected pages present in a
+    /// single refresh instead of paying the second (grayscale) pass.
+    image_tones: ImageTones,
+    /// Page turns since the place was last persisted. Non-zero = the on-disk
+    /// bookmark is stale; the background autosave brings it current (see
+    /// [`owes_save`](Self::owes_save)) so a reboot, a dead battery, or a
+    /// reflash mid-book can no longer roll the reader back to the last
+    /// Back-exit.
+    unsaved_turns: u16,
+    /// A save trigger fired while storage was busy (the turn cap, or the
+    /// shell's dwell heartbeat): the next background slice persists the place
+    /// even mid-decode.
+    save_due: bool,
+    /// The session-lifetime DEFLATE window pool, loaned into every build and
+    /// map slice (see `book::coro`): owning it here — outside the build — is
+    /// what keeps the ~43 KB window alive across build deaths, so a retry
+    /// never has to re-carve it from a first-fit-shattered heap (the exact
+    /// OutOfMemory that exhausted five straight retry attempts on device).
+    pool: crate::book::InflatePool,
+    /// The wrap width images and rebuilt decoders use — the decode retry's
+    /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
+    /// absent under the disable-cache debug mode, and the retry borrowing it
+    /// silently disabled the whole recovery path exactly where it was needed
+    /// most (every "mystery" dead-end state on device traced to this).
+    content_width: u32,
+    /// The last decode step error, kept for the `status` debug dump — the
+    /// three silent decode deaths were undiagnosable without it.
+    last_decode_error: Option<&'static str>,
+    /// The 5%-bucket of the restore banner's byte percentage last painted —
+    /// the repaint trigger that keeps "Restoring your place - N%" moving
+    /// *within* the one section it waits on (section-count progress repaints
+    /// would leave it frozen at its first value).
+    restore_bucket_shown: Option<u8>,
+    /// The alloc-site stamp captured at the *moment* the build error arrived —
+    /// the rolling stamp keeps moving with reading-time image loads, so
+    /// without this latch the failing site is unreadable by the time `status`
+    /// is asked.
+    fail_stamp: (u8, u32),
+    /// Backoff state after the background decode died on a storage error —
+    /// `Some` from the first error until the decode makes forward progress
+    /// again (or the book completes). The decode used to die *silently* here:
+    /// one transient SD error killed the whole build with no retry, no log,
+    /// and no banner. See [`resume_decode`](Self::resume_decode).
+    decode_retry: Option<DecodeRetry>,
+}
+
+/// See [`ReaderActivity::decode_retry`].
+struct DecodeRetry {
+    /// Dwell heartbeats left before the next rebuild attempt.
+    ticks_left: u8,
+    /// Attempts made since the decode last moved forward.
+    attempts: u8,
+    /// `Builder::progress().0` when the error hit. A later error at a higher
+    /// value is a *new* stall and restarts the attempt budget.
+    stalled_at: usize,
+    /// Backoff elapsed: the next background slice rebuilds the decoder.
+    due: bool,
+}
+
+impl DecodeRetry {
+    /// Out of attempts: stop rebuilding, show the stopped banner.
+    fn exhausted(&self) -> bool {
+        self.attempts >= DECODE_RETRIES
+    }
 }
 
 /// Where a book's page-map lives and the parameters it is valid for. Page
@@ -158,7 +249,8 @@ impl ReaderActivity {
     /// the progress banner until the first slice reveals content. The reader
     /// pages the cache through a [`SectionedDocument`], a `.txt` through a
     /// [`TextDocument`]. `disable_cache` (the debug setting) forces the EPUB to
-    /// re-decode instead of reusing its cache.
+    /// re-decode instead of reusing its cache; `image_tones` picks between the
+    /// panel's four tones and B&W-collapsed images (see [`ImageTones`]).
     ///
     /// [`run_background`]: Activity::run_background
     pub fn open(
@@ -166,6 +258,7 @@ impl ReaderActivity {
         model: DeviceModel,
         disable_cache: bool,
         font_size: ReadSize,
+        image_tones: ImageTones,
         storage: &mut dyn Storage,
     ) -> Self {
         let mut title = display_name(&path).to_string();
@@ -180,8 +273,20 @@ impl ReaderActivity {
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let (content, notice) =
-            resolve_content(&path, disable_cache, content_width, target, storage);
+        let mut pool = crate::book::InflatePool::new();
+        // Carve the pool's session-lifetime blocks (window, decode buffers,
+        // record buffer) out of the still-whole heap before the open starts
+        // fragmenting it — mid-session these sizes stop being available as
+        // contiguous holes.
+        crate::book::warm_pool(&mut pool);
+        let (content, notice) = resolve_content(
+            &path,
+            disable_cache,
+            content_width,
+            target,
+            storage,
+            &mut pool,
+        );
         let mut build = None;
         let mut map_ctx = None;
         let mut have_map = false;
@@ -331,7 +436,17 @@ impl ReaderActivity {
             image_dir,
             marker: marker_path,
             page_images: alloc::vec::Vec::new(),
+            prefetched_at: None,
             pending_resume,
+            image_tones,
+            unsaved_turns: 0,
+            save_due: false,
+            pool,
+            content_width,
+            last_decode_error: None,
+            restore_bucket_shown: None,
+            fail_stamp: (0, 0),
+            decode_retry: None,
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -377,14 +492,18 @@ impl ReaderActivity {
     }
 
     /// Reload [`page_images`](Self::page_images) to match the visible page:
-    /// keep the still-visible ones, load the missing ones from the cache
-    /// directory, and stop once the byte budget is spent (later images draw as
-    /// placeholders rather than exhausting the heap). Called wherever the
-    /// visible page changes — open, a page turn, a background repaint — and on
-    /// every background slice, because a picture's pixels can finish decoding
-    /// *after* its page is already showing (the record precedes the pixels).
-    /// Returns whether a previously-missing image was loaded, so the caller
-    /// can repaint the placeholder into the real picture.
+    /// serve the still-loaded ones (including prefetched neighbours — the fast
+    /// path where a turn touches no storage), load the missing ones from the
+    /// cache directory, and stop once the byte budget is spent (later images
+    /// draw as placeholders rather than exhausting the heap). Off-page entries
+    /// are *kept* while everything visible is present; they are dropped only
+    /// to make room when a visible image actually needs loading. Called
+    /// wherever the visible page changes — open, a page turn, a background
+    /// repaint — and on every background slice, because a picture's pixels can
+    /// finish decoding *after* its page is already showing (the record
+    /// precedes the pixels). Returns whether a previously-missing image was
+    /// loaded, so the caller can repaint the placeholder into the real
+    /// picture.
     fn sync_page_images(&mut self, storage: &mut dyn Storage) -> bool {
         let Some(dir) = &self.image_dir else {
             return false;
@@ -392,33 +511,21 @@ impl ReaderActivity {
         let Some(pager) = &self.pager else {
             return false;
         };
-        let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-        let want = |id: u32, wanted: &mut alloc::vec::Vec<u32>| {
-            if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
-                wanted.push(id);
+        let wanted = page_image_ids(pager);
+        if wanted.iter().all(|&id| self.page_image(id).is_some()) {
+            // Every visible image is loaded. Keep the warm spares only while
+            // storage-idle — during a decode (or its retry) the inflate
+            // windows own that heap, exactly as before the prefetch existed.
+            if self.build.is_some() || self.decode_retry.is_some() {
+                self.page_images.retain(|(id, _)| wanted.contains(id));
             }
-        };
-        for i in 0..pager.item_count() {
-            match pager.item(i) {
-                // A block-level figure or own-row image.
-                Some(PageItem::Image(image)) => want(image.id, &mut wanted),
-                // Inline images flowing within a line need preloading too.
-                Some(PageItem::Line { .. }) => {
-                    for frag in pager.line_fragments(i) {
-                        if let LineFragment::Image(image) = frag {
-                            want(image.id, &mut wanted);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            return false;
         }
+        // A visible image needs a cold load: give it the whole budget by
+        // evicting the off-page spares first (they are RAM-only — the coming
+        // load pays the storage walk either way).
         self.page_images.retain(|(id, _)| wanted.contains(id));
-        let cap = if self.build.is_some() {
-            MAX_PAGE_IMAGE_BYTES_DECODING
-        } else {
-            MAX_PAGE_IMAGE_BYTES
-        };
+        let cap = self.image_bytes_cap();
         let mut budget =
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
@@ -426,9 +533,10 @@ impl ReaderActivity {
             if self.page_image(id).is_some() {
                 continue;
             }
-            let Some(image) = crate::book::image::load(dir, id, budget, storage) else {
+            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
                 continue; // not decoded yet, unreadable, or over budget
             };
+            apply_tones(self.image_tones, &mut image);
             budget = budget.saturating_sub(image.byte_len());
             if self.page_images.try_reserve(1).is_ok() {
                 self.page_images.push((id, image));
@@ -436,6 +544,98 @@ impl ReaderActivity {
             }
         }
         gained
+    }
+
+    /// The shared byte cap for [`page_images`](Self::page_images) right now.
+    /// A pending decode retry counts as decoding: the rebuilt builder needs
+    /// its inflate window back, so the cache must not balloon to the idle cap
+    /// in the gap between a death and its rebuild (that ballooning OOMed the
+    /// rebuild itself).
+    fn image_bytes_cap(&self) -> usize {
+        if self.build.is_some() || self.decode_retry.is_some() {
+            MAX_PAGE_IMAGE_BYTES_DECODING
+        } else {
+            MAX_PAGE_IMAGE_BYTES
+        }
+    }
+
+    /// The background loop owes a prefetch pass: the book is fully decoded and
+    /// the visible page's neighbours haven't been warmed since the last page
+    /// change. (While decoding, the tight image budget belongs to the visible
+    /// page and the heap to the inflate windows — no prefetch.)
+    fn wants_prefetch(&self) -> bool {
+        self.build.is_none()
+            // While a decode is stalled on storage errors, don't multiply the
+            // sick card's load with peek layouts (their read errors would also
+            // mark the pager errored, bricking the visible page).
+            && self.decode_retry.is_none()
+            && self.image_dir.is_some()
+            && self
+                .pager
+                .as_ref()
+                .is_some_and(|p| !p.errored() && self.prefetched_at != Some(p.position()))
+    }
+
+    /// Warm the prev/next pages' images into [`page_images`](Self::page_images)
+    /// so the coming page turn touches no storage — each cold image load is two
+    /// FAT path walks (~450 ms on device), which is most of a slow turn. Runs
+    /// as one background slice after every page change: peeks at both
+    /// neighbouring pages, then loads whatever is missing within what the
+    /// shared budget has left after the visible page.
+    ///
+    /// The peeks use paired page turns, never [`Pager::seek`] — a seek clears
+    /// the Prev history, which would put the bounded history rebuild back
+    /// inside the user's next Prev press (the exact latency this prefetch
+    /// exists to remove). Forward: turn, then pop straight back (`O(1)` — the
+    /// turn just pushed the stack entry the pop consumes). Backward: a real
+    /// Prev — whose first run after an open absorbs the one-off history
+    /// rebuild into this background slice, making the user's own first Prev a
+    /// pop — then the pinned Next returns exactly to the visible page.
+    fn prefetch_neighbor_images(&mut self, storage: &mut dyn Storage) -> bool {
+        // Visible page first: any placeholder whose pixels have since become
+        // loadable fills in here — the catch-all for every "background went
+        // idle with an empty box on screen" path (two distinct ones were
+        // found on device; this covers the class).
+        let repaint = self.sync_page_images(storage);
+        let Some(pager) = &mut self.pager else {
+            return repaint;
+        };
+        // Mark up front: even a partial pass (budget exhausted, images not yet
+        // decoded) shouldn't re-run until the page changes again.
+        self.prefetched_at = Some(pager.position());
+        let mut wanted = alloc::vec::Vec::new();
+        if pager.next_page(storage) {
+            wanted = page_image_ids(pager);
+            pager.prev_page(storage);
+        }
+        if pager.prev_page(storage) {
+            for id in page_image_ids(pager) {
+                if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
+                    wanted.push(id);
+                }
+            }
+            pager.next_page(storage);
+        }
+        let Some(dir) = &self.image_dir else {
+            return repaint;
+        };
+        let cap = self.image_bytes_cap();
+        let mut budget =
+            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
+        for id in wanted {
+            if self.page_image(id).is_some() {
+                continue;
+            }
+            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
+                continue; // not decoded yet, unreadable, or doesn't fit
+            };
+            apply_tones(self.image_tones, &mut image);
+            budget = budget.saturating_sub(image.byte_len());
+            if self.page_images.try_reserve(1).is_ok() {
+                self.page_images.push((id, image));
+            }
+        }
+        repaint
     }
 
     /// Re-translate a pending **legacy flat** place against the decoded prefix.
@@ -532,6 +732,182 @@ impl ReaderActivity {
         false
     }
 
+    /// Persist the current place unconditionally (the caller has decided a
+    /// save is appropriate — see [`exit`](Self::exit) and
+    /// [`save_place`](Self::save_place) for the gates).
+    fn persist_place(&mut self, storage: &mut dyn Storage) {
+        if let Some(pager) = &self.pager {
+            let mut progress = Progress::load(storage);
+            progress.set(&self.path, pager.position());
+            let _ = progress.save(storage);
+        }
+        // Cleared even on the (unreachable) no-pager path, so `owes_save`
+        // can never wedge the background loop on a save that cannot happen.
+        self.unsaved_turns = 0;
+        self.save_due = false;
+    }
+
+    /// The background autosave (and the shell's sleep intercept): persist the
+    /// place if any turns are unsaved. A no-op while a restore is pending —
+    /// the reader is parked, not where the user was reading, and writing now
+    /// would overwrite the real bookmark.
+    pub fn save_place(&mut self, storage: &mut dyn Storage) {
+        self.save_due = false;
+        if self.unsaved_turns == 0 || self.pending_resume.is_some() {
+            return;
+        }
+        self.persist_place(storage);
+    }
+
+    /// The background loop owes a place-save: turns are unsaved and either a
+    /// trigger fired ([`save_due`](Self::save_due): the turn cap, the dwell
+    /// heartbeat) or storage has gone fully idle — in which case the save runs
+    /// immediately rather than waiting out the 20-turn cap.
+    fn owes_save(&self) -> bool {
+        self.unsaved_turns > 0
+            && self.pending_resume.is_none()
+            && (self.save_due
+                || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
+    }
+
+    /// One-line internal state dump for the `status` debug command.
+    pub fn debug_status(&self) -> heapless::String<256> {
+        use core::fmt::Write as _;
+        let mut out = heapless::String::new();
+        let _ = write!(
+            out,
+            "reader build={} map={} pending={} turns={} save_due={} images={}b/{}",
+            match &self.build {
+                Some(b) => {
+                    let (done, total) = b.progress();
+                    let _ = (done, total);
+                    "yes"
+                }
+                None => "no",
+            },
+            self.map_build.is_some(),
+            self.pending_resume.is_some(),
+            self.unsaved_turns,
+            self.save_due,
+            self.page_images
+                .iter()
+                .map(|(_, i)| i.byte_len())
+                .sum::<usize>(),
+            self.page_images.len(),
+        );
+        if let Some((done, total)) = self.build.as_ref().map(|b| b.progress()) {
+            let _ = write!(out, " progress={done}/{total}");
+        }
+        if let Some((id, steps)) = self.build.as_ref().map(|b| b.image_debug()) {
+            let _ = write!(out, " img={id:08x}:{steps}");
+        }
+        match &self.decode_retry {
+            Some(r) => {
+                let _ = write!(
+                    out,
+                    " retry=attempt:{}/ticks:{}/due:{}",
+                    r.attempts, r.ticks_left, r.due
+                );
+            }
+            None => {
+                let _ = write!(out, " retry=none");
+            }
+        }
+        let _ = write!(
+            out,
+            " last_err={} fail_site={}:{} alloc_site={} alloc_size={}",
+            self.last_decode_error.unwrap_or("none"),
+            self.fail_stamp.0,
+            self.fail_stamp.1,
+            crate::book::last_big_alloc_site(),
+            crate::book::last_big_alloc_size(),
+        );
+        out
+    }
+
+    /// Record a decode death at `stalled_at` and arm the exponential backoff.
+    /// A death at the same progress as the previous one continues its attempt
+    /// budget (the stall persists); further progress means a fresh stall.
+    fn schedule_decode_retry(&mut self, stalled_at: usize) {
+        let attempts = match &self.decode_retry {
+            Some(prior) if prior.stalled_at == stalled_at => prior.attempts,
+            _ => 0,
+        };
+        self.decode_retry = Some(DecodeRetry {
+            // 1, 2, 4, 8, 16 heartbeats (~10s each); exhausted() stops the
+            // clock at the cap, so the shift never exceeds 4.
+            ticks_left: 1 << attempts.min(4),
+            attempts,
+            stalled_at,
+            due: false,
+        });
+    }
+
+    /// Rebuild the decoder after a backed-off storage error. `open_epub`
+    /// resumes from the on-card marker and decodes nothing itself, so the
+    /// attempt costs an archive walk; a pending restore's place steers the
+    /// rebuilt schedule exactly like the original open. A failed rebuild
+    /// re-arms the backoff (or exhausts the budget and leaves the stopped
+    /// banner showing). Returns whether the visible page changed (the retry
+    /// banner cleared, a missing picture filled in).
+    fn resume_decode(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(retry) = &mut self.decode_retry else {
+            return false;
+        };
+        retry.due = false;
+        retry.attempts += 1;
+        let stalled_at = retry.stalled_at;
+        if self.image_dir.is_none() {
+            self.decode_retry = None; // not an EPUB: nothing to rebuild
+            return false;
+        }
+        let target = self
+            .pending_resume
+            .and_then(|pos| structured::split_section_position(pos.block));
+        // Give the rebuild its heap back: drop every cached image first (the
+        // visible ones reload within the decoding cap over the next slices).
+        self.page_images = alloc::vec::Vec::new();
+        self.prefetched_at = None;
+        match crate::book::open_epub(
+            &self.path,
+            storage,
+            false,
+            self.content_width,
+            target,
+            crate::book::RestoreWindow::default(),
+            &mut self.pool,
+        ) {
+            Ok(prepared) => {
+                // `None` build = the marker says the book is complete after
+                // all. Otherwise keep the retry state: only real forward
+                // progress (or completion) clears it, so a stall that
+                // reproduces at the same spot keeps consuming the same
+                // attempt budget.
+                let finished = prepared.build.is_none();
+                self.build = prepared.build;
+                if finished {
+                    self.decode_retry = None;
+                    self.ensure_map_build(storage);
+                    // No further build slices will run, so any picture the
+                    // dead build left as a placeholder must fill in *now* —
+                    // this was the frozen-placeholder bug: the book was
+                    // complete on card, the page showed an empty box until a
+                    // manual turn forced a reload.
+                    let _ = self.sync_page_images(storage);
+                }
+                // Repaint unconditionally: the "Storage hiccup" banner was
+                // painted at the death, and the panel holds it forever unless
+                // this success repaints (there may be no further natural
+                // repaint mid-book — the frozen-banner bug).
+                true
+            }
+            Err(_) => {
+                self.schedule_decode_retry(stalled_at);
+                false
+            }
+        }
+    }
+
     /// Commit the current place and leave the book. A book showing a notice has
     /// no place worth saving; and while a restore is still pending (the saved
     /// place hasn't decoded yet) the reader is parked on the first page, *not*
@@ -539,11 +915,7 @@ impl ReaderActivity {
     /// bookmark. Leave it untouched: the next open resumes from it again.
     fn exit(&mut self, storage: &mut dyn Storage) -> Outcome {
         if self.pending_resume.is_none() {
-            if let Some(pager) = &self.pager {
-                let mut progress = Progress::load(storage);
-                progress.set(&self.path, pager.position());
-                let _ = progress.save(storage);
-            }
+            self.persist_place(storage);
         }
         Outcome::Pop
     }
@@ -581,14 +953,33 @@ impl Activity for ReaderActivity {
                 pager.advance_if_complete(storage, decoding)
             }
             Event::Input(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
+            // The shell's dwell heartbeat: the user has settled on this page —
+            // let the next background slice persist it even while storage is
+            // busy with the decode.
+            Event::Tick => {
+                if self.unsaved_turns > 0 {
+                    self.save_due = true;
+                }
+                if let Some(retry) = &mut self.decode_retry {
+                    if !retry.due && !retry.exhausted() {
+                        retry.ticks_left = retry.ticks_left.saturating_sub(1);
+                        retry.due = retry.ticks_left == 0;
+                    }
+                }
+                return Outcome::Stay(RenderRequest::None);
+            }
             _ if back_pressed => return self.exit(storage),
             _ => return Outcome::Stay(RenderRequest::None),
         };
         // A page the user actually turned to is their choice: cancel any pending
         // auto-restore so the background decode doesn't later yank them off it, and
-        // let exit persist where they are.
+        // let the autosave (or exit) persist where they are.
         if turned {
             self.pending_resume = None;
+            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            if self.unsaved_turns >= AUTOSAVE_TURNS {
+                self.save_due = true;
+            }
             let _ = self.sync_page_images(storage);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
@@ -660,6 +1051,12 @@ impl Activity for ReaderActivity {
                 let (done, total) = build.progress();
                 let pct = (done * 100).checked_div(total).unwrap_or(0);
                 let message = if self.pending_resume.is_some() {
+                    // Byte progress of the one section being awaited: the
+                    // section-count percentage stays 0 for the restore's whole
+                    // life (the target section decodes first, alone), which
+                    // read as frozen.
+                    let (consumed, size) = build.section_progress();
+                    let pct = (consumed * 100).checked_div(size).unwrap_or(0);
                     // ASCII hyphen: an em dash has no glyph in the UI faces.
                     Some(alloc::format!("Restoring your place - {pct}%"))
                 } else if pager.at_end() {
@@ -670,6 +1067,29 @@ impl Activity for ReaderActivity {
                 if let Some(message) = message {
                     children.push(widgets::progress_banner(message, ctx.dimensions));
                 }
+            }
+            // The decode died on a storage error: say so instead of silently
+            // dropping the "Decoding N%" banner (the failure mode where a
+            // reader sat overnight at 32% with no sign anything was wrong).
+            None if self.decode_retry.is_some() => {
+                // Honest about the *reason*, not just the state: the reader
+                // knows what killed the decode (out of memory vs a storage
+                // error), and a banner that hides it reads as a shrug.
+                let reason = match self.last_decode_error {
+                    Some("out-of-memory") => "out of memory",
+                    Some("storage") => "storage error",
+                    _ => "decode error",
+                };
+                let message = if self
+                    .decode_retry
+                    .as_ref()
+                    .is_some_and(DecodeRetry::exhausted)
+                {
+                    alloc::format!("Decoding stopped ({reason}) - reopen to retry")
+                } else {
+                    alloc::format!("Decode hit {reason} - retrying")
+                };
+                children.push(widgets::progress_banner(message, ctx.dimensions));
             }
             None if pager.at_end() => {
                 children.push(Widget::Spacer { height: 8 });
@@ -694,29 +1114,75 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        self.build.is_some() || self.map_build.is_some()
+        self.build.is_some()
+            || self.map_build.is_some()
+            || self.wants_prefetch()
+            || self.owes_save()
+            || self.decode_retry.as_ref().is_some_and(|r| r.due)
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
+        // Phase 0 — a *triggered* place-save (the turn cap, the dwell
+        // heartbeat) jumps the queue: one small write, so a long decode can't
+        // postpone the bookmark indefinitely. The idle-instant save instead
+        // waits below until nothing else is pending.
+        if self.save_due && self.owes_save() {
+            self.save_place(storage);
+            return Background {
+                repaint: false,
+                more: self.has_background_work(),
+            };
+        }
+
+        // Phase ½ — the decode died on a storage error and its backoff has
+        // elapsed: rebuild the decoder. `open_epub` resumes from the marker
+        // and decodes nothing itself (#48), so a transient SD hiccup costs
+        // only the wait, never the already-cached prefix.
+        if self.decode_retry.as_ref().is_some_and(|r| r.due) {
+            let repaint = self.resume_decode(storage);
+            return Background {
+                repaint,
+                more: self.has_background_work(),
+            };
+        }
+
         // Phase 1 — decode the EPUB into its block cache. When it finishes, start
         // the page-map build (nothing else triggers it once decoding is done).
         if let Some(builder) = &mut self.build {
             let (done_before, _) = builder.progress();
-            let step = match builder.step(storage) {
+            let step = match builder.step(storage, &mut self.pool) {
                 Ok(step) => step,
-                Err(_) => {
-                    // Decode failed mid-book (e.g. the card was pulled): stop, but
-                    // keep the already-cached prefix readable — including landing
-                    // an open that was still waiting on its first content.
+                Err(error) => {
+                    // Decode failed mid-book (a storage error, out of heap):
+                    // keep the already-cached prefix readable — landing an
+                    // open still waiting on first content — and schedule a
+                    // backed-off rebuild instead of dying silently.
+                    self.last_decode_error = Some(epub_error_name(&error));
+                    self.fail_stamp = (
+                        crate::book::last_big_alloc_site(),
+                        crate::book::last_big_alloc_size(),
+                    );
                     self.build = None;
-                    let repaint = self.land_first_content(storage);
+                    // Re-arm the idle pass (visible-image sync + prefetch):
+                    // however this death resolves, the next quiet slice must
+                    // reload anything loadable rather than idle on a box.
+                    self.prefetched_at = None;
+                    self.schedule_decode_retry(done_before);
+                    let _ = self.land_first_content(storage);
+                    // Repaint unconditionally: the "Decoding N%" banner just
+                    // became the retry (or stopped) banner.
                     return Background {
-                        repaint,
+                        repaint: true,
                         more: false,
                     };
                 }
             };
             let (done_after, _) = builder.progress();
+            if done_after != done_before {
+                // Forward progress: the stall (if any) is over — a future
+                // error starts a fresh backoff budget.
+                self.decode_retry = None;
+            }
             // Decode *silently*: the frontier grows in the cache, but the page is
             // not repainted as it fills, so it never visibly streams in on the
             // e-ink panel (and rapid repaints can't hold up input). New content is
@@ -747,12 +1213,27 @@ impl Activity for ReaderActivity {
                 repaint |= self.pending_resume.is_some()
                     || self.pager.as_ref().is_some_and(|p| p.at_end());
             }
+            // Within the awaited section, the restore banner's percentage is
+            // byte-granular — repaint when its displayed 5% bucket moves, so
+            // the number visibly climbs instead of sitting at its first value
+            // for the section's whole decode.
+            if self.pending_resume.is_some() && !step.finished {
+                if let Some(build) = &self.build {
+                    let (consumed, size) = build.section_progress();
+                    let bucket = (consumed.saturating_mul(20)).checked_div(size).unwrap_or(0) as u8;
+                    if self.restore_bucket_shown != Some(bucket) {
+                        self.restore_bucket_shown = Some(bucket);
+                        repaint = true;
+                    }
+                }
+            }
             if step.finished {
                 self.build = None;
-                // Decode is complete: the restore is resolved either way (it
-                // landed on the place above, or the place is gone). If nothing was
-                // pending, refresh the last page once so it fills out and the
-                // "· Decoding… ·" marker flips to "· End ·".
+                self.prefetched_at = None; // re-arm the idle sync + prefetch
+                                           // Decode is complete: the restore is resolved either way (it
+                                           // landed on the place above, or the place is gone). If nothing was
+                                           // pending, refresh the last page once so it fills out and the
+                                           // "· Decoding… ·" marker flips to "· End ·".
                 let refresh_tail = self.pending_resume.is_none();
                 self.pending_resume = None;
                 if refresh_tail {
@@ -775,10 +1256,35 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 2 — build and persist the page-map. Invisible (no repaint): it only
+        // Phase 2 — warm the neighbouring pages' images so the next turn costs
+        // no storage walks. One slice per page change, ahead of the map build:
+        // it improves the *current* session, the map only the next open.
+        if self.wants_prefetch() {
+            let repaint = self.prefetch_neighbor_images(storage);
+            return Background {
+                repaint,
+                more: self.map_build.is_some(),
+            };
+        }
+
+        // Phase 3 — storage has gone idle (no decode, no map build, prefetch
+        // satisfied): persist any unsaved turns right away, so on a fully
+        // decoded book every turn is durable within a couple of slices.
+        if self.owes_save() {
+            self.save_place(storage);
+            return Background {
+                repaint: false,
+                more: self.has_background_work(),
+            };
+        }
+
+        // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
-            let done = self.map_build.as_mut().is_none_or(|b| b.step(storage));
+            let done = self
+                .map_build
+                .as_mut()
+                .is_none_or(|b| b.step(storage, &mut self.pool));
             if done {
                 if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
                     if builder.is_complete() {
@@ -804,6 +1310,68 @@ impl Activity for ReaderActivity {
 
         Background::default()
     }
+}
+
+/// Tallest image the "B&W small" tones mode collapses: inline equation strips
+/// and symbols run ~12–30 px at the stored size, so this catches them all
+/// with headroom while every real figure stays comfortably above it.
+const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
+
+/// Apply the image-tones setting to a freshly loaded image, so the page
+/// presents in one refresh (see [`ImageTones`]). Small (equation-sized)
+/// images *darken* — their grays are stroke antialiasing, and thresholding
+/// erases the light half of every stroke (unreadable on device) — while
+/// large figures under "B&W" *threshold*, keeping dithered midtones as
+/// black/white texture.
+fn apply_tones(tones: ImageTones, image: &mut crate::render::GrayImage) {
+    let small = image.height() <= SMALL_IMAGE_BW_MAX_HEIGHT;
+    match tones {
+        ImageTones::Gray => {}
+        ImageTones::BwAll if small => image.darken_to_bw(),
+        ImageTones::BwAll => image.collapse_to_bw(),
+        ImageTones::BwSmall if small => image.darken_to_bw(),
+        ImageTones::BwSmall => {}
+    }
+}
+
+/// The `status` dump's name for a decode error (no_std: no Debug-to-heap).
+/// Storage failures funnel through `Zip(Storage(_))` — named apart, because
+/// "the card errored" and "the archive is broken" lead to opposite diagnoses.
+fn epub_error_name(error: &crate::book::EpubError) -> &'static str {
+    use crate::book::ZipError;
+    match error {
+        crate::book::EpubError::Zip(ZipError::Storage(_)) => "storage",
+        crate::book::EpubError::Zip(_) => "zip",
+        crate::book::EpubError::Malformed => "malformed",
+        crate::book::EpubError::OutOfMemory => "out-of-memory",
+    }
+}
+
+/// Every image id the pager's current page shows — block-level figures and
+/// inline images alike, deduplicated, in page order.
+fn page_image_ids(pager: &Pager) -> alloc::vec::Vec<u32> {
+    let mut wanted: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let want = |id: u32, wanted: &mut alloc::vec::Vec<u32>| {
+        if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
+            wanted.push(id);
+        }
+    };
+    for i in 0..pager.item_count() {
+        match pager.item(i) {
+            // A block-level figure or own-row image.
+            Some(PageItem::Image(image)) => want(image.id, &mut wanted),
+            // Inline images flowing within a line need preloading too.
+            Some(PageItem::Line { .. }) => {
+                for frag in pager.line_fragments(i) {
+                    if let LineFragment::Image(image) = frag {
+                        want(image.id, &mut wanted);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    wanted
 }
 
 /// Build the widget for one display line, borrowing the pager's page buffer.
@@ -941,6 +1509,7 @@ fn resolve_content(
     image_width: u32,
     target: Option<(usize, u64)>,
     storage: &mut dyn Storage,
+    pool: &mut crate::book::InflatePool,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
@@ -953,6 +1522,7 @@ fn resolve_content(
                 image_width,
                 target,
                 crate::book::RestoreWindow::default(),
+                pool,
             ) {
                 Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
                 // A decode that ran out of heap gets its own message; everything

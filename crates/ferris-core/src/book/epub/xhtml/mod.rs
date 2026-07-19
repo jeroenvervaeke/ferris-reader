@@ -168,18 +168,58 @@ impl BlockEmitter {
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         self.capped = false;
-        // Fallible growth: under decode-time heap pressure an OOM here must
-        // surface as a decode error, never an allocator panic.
-        if let Err(e) = self.carry.try_reserve(chunk.len()) {
-            self.error = Some(e);
-            return;
+        let mut rest = chunk;
+        // A token parked from last time spans the chunk seam: give the carry
+        // a chance to consume on its own (the `resume` path feeds no new
+        // input), then complete the token by feeding *small* char-boundary
+        // steps. Reserving the whole chunk into the carry instead (8 KB)
+        // was the decode's recurring retry-burner at the heap trough
+        // (fail_site=30:8192) — small steps find holes a big block can't,
+        // and the loop ends the moment the split token completes.
+        if !self.carry.is_empty() {
+            let mut buf = core::mem::take(&mut self.carry);
+            let consumed = self.run(&buf, out, false);
+            // Shift the unconsumed tail down in place — `consumed` is a byte
+            // offset `run` advanced to on char boundaries. (A fresh tail
+            // string here was a content-sized *infallible* allocation, which
+            // panicked the device at the trough.)
+            buf.drain(..consumed);
+            self.carry = buf;
         }
-        self.carry.push_str(chunk);
-        let buf = core::mem::take(&mut self.carry);
-        let consumed = self.run(&buf, out, false);
-        // Keep the unconsumed tail (an incomplete token) for next time.
-        // `consumed` is a byte offset `run` advanced to on char boundaries.
-        self.carry = buf.get(consumed..).unwrap_or("").into();
+        while !self.carry.is_empty() && !rest.is_empty() && !self.capped {
+            let mut step = rest.len().min(SEAM_STEP);
+            while !rest.is_char_boundary(step) {
+                step -= 1;
+            }
+            let piece = rest.get(..step).unwrap_or("");
+            if let Err(e) = self.carry.try_reserve(piece.len()) {
+                crate::book::inflate::mark_sized(30, piece.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(piece);
+            rest = rest.get(step..).unwrap_or("");
+            let mut buf = core::mem::take(&mut self.carry);
+            let consumed = self.run(&buf, out, false);
+            buf.drain(..consumed);
+            self.carry = buf;
+        }
+        if self.carry.is_empty() && !self.capped {
+            // Common path (and the seam's remainder): lex borrowed and keep
+            // only the unconsumed tail — no chunk-sized buffering.
+            let consumed = self.run(rest, out, false);
+            rest = rest.get(consumed..).unwrap_or("");
+        }
+        if !rest.is_empty() {
+            // Park what could not be consumed (an incomplete token's tail, or
+            // everything after an image-cap stop) for the next push/resume.
+            if let Err(e) = self.carry.try_reserve(rest.len()) {
+                crate::book::inflate::mark_sized(30, rest.len());
+                self.error = Some(e);
+                return;
+            }
+            self.carry.push_str(rest);
+        }
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text. A
         // carry parked by the image cap is real markup, not a stuck token —
@@ -294,8 +334,11 @@ impl BlockEmitter {
                 if name.eq_ignore_ascii_case(top.name()) {
                     // A closing `</style>` hands its captured text to the CSS map.
                     if top == SkipKind::Style {
-                        self.css.parse_into(&self.style_buf);
-                        self.style_buf.clear();
+                        // Taking the buffer (rather than clearing it) also
+                        // frees its capacity — in-document styles are rare
+                        // enough that holding it would only fragment the heap.
+                        let mut sheet = core::mem::take(&mut self.style_buf).into_bytes();
+                        self.css.parse_into_bytes(&mut sheet);
                     }
                     self.skip.pop();
                 }
@@ -514,6 +557,7 @@ impl BlockEmitter {
         if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
             let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
             if let Err(e) = self.cur.text.try_reserve(want) {
+                crate::book::inflate::mark_sized(31, want);
                 self.error = Some(e);
                 return;
             }
@@ -562,7 +606,17 @@ impl BlockEmitter {
         // images are rebased the same way, so an image never crosses the seam.
         let tail_marks = self.tail_marks(keep);
         let tail_inline = self.partition_tail_inline(cut, keep);
-        let tail = self.cur.text.split_off(keep);
+        // A fallible `split_off`: the tail copy is content-sized (up to a
+        // whole block), and the infallible version panics under decode-time
+        // heap pressure. On OOM the block stays whole and the error surfaces
+        // as a decode error (the retry re-decodes the section).
+        let mut tail = String::new();
+        if let Err(e) = tail.try_reserve_exact(self.cur.text.len().saturating_sub(keep)) {
+            crate::book::inflate::mark_sized(32, self.cur.text.len().saturating_sub(keep));
+            self.error = Some(e);
+            return;
+        }
+        tail.push_str(self.cur.text.get(keep..).unwrap_or(""));
         self.cur.text.truncate(cut);
         self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
         self.emit_current(true, out);
@@ -695,6 +749,7 @@ impl BlockEmitter {
             ),
         };
         if let Err(e) = res {
+            crate::book::inflate::mark(33);
             self.error = Some(e);
             return;
         }
@@ -733,6 +788,12 @@ impl Default for BlockEmitter {
 /// with a never-closing `<` or `&`. (An image-capped carry is different — it
 /// holds a full input chunk by design — so the overflow dump below skips it.)
 const MAX_CARRY: usize = 8192;
+
+/// Bytes moved into the carry per attempt while completing a seam-spanning
+/// token (see [`BlockEmitter::push`]): small enough that the reserve finds a
+/// hole in a fragmented heap, large enough that a typical split tag or
+/// entity completes in one step.
+const SEAM_STEP: usize = 1024;
 
 /// Most images collected per [`BlockEmitter::push`]. Each *new* pending image
 /// costs the cache builder real storage work (a cache-dir probe is ~150 ms on
@@ -1114,7 +1175,7 @@ mod tests {
     /// so the CSS class / element / inline-style emphasis path is exercised.
     fn styled_css(css: &str, input: &str) -> Vec<Vec<(String, crate::doc::InlineStyle)>> {
         let mut emphasis = super::super::css::Emphasis::default();
-        emphasis.parse_into(css);
+        emphasis.parse_into_bytes(&mut css.as_bytes().to_vec());
         let mut emitter = BlockEmitter::with_css(emphasis);
         let mut out = Vec::new();
         emitter.push(input, &mut out);

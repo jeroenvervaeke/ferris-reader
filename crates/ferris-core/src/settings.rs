@@ -139,6 +139,36 @@ impl RefreshFrequency {
     }
 }
 
+/// How decoded images render on the page. `Gray` uses the panel's four tones —
+/// which costs a second (grayscale) refresh on every page whose images carry
+/// gray pixels, the visible "double flash". The B&W modes collapse an image's
+/// grays to pure black/white as it is loaded (the cache keeps the 4-tone
+/// pixels, so switching costs no re-decode), and a collapsed page presents in
+/// a single refresh. `BwSmall` collapses only small images — inline equation
+/// strips, whose grays are just antialiasing fuzz — while real figures keep
+/// the four tones; `BwAll` collapses everything. Applies on the next book
+/// open, like the font size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageTones {
+    #[default]
+    Gray = 0,
+    BwSmall = 1,
+    BwAll = 2,
+}
+
+impl ImageTones {
+    pub const ALL: [ImageTones; 3] = [ImageTones::Gray, ImageTones::BwSmall, ImageTones::BwAll];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageTones::Gray => "Gray",
+            ImageTones::BwSmall => "B&W small",
+            ImageTones::BwAll => "B&W",
+        }
+    }
+}
+
 /// Cycle to the next value in `all`, wrapping. Shared by the settings UI so
 /// every enum cycles the same way and can't skip variants.
 pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -> T {
@@ -170,6 +200,9 @@ pub struct Settings {
     /// the next book open — pagination re-flows, but the block-anchored reading
     /// position is size-independent, so the reader lands on the same place.
     pub font_size: ReadSize,
+    /// How images render: the panel's four tones, or collapsed to pure
+    /// black/white (see [`ImageTones`]). Applies on the next book open.
+    pub image_tones: ImageTones,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -182,8 +215,8 @@ const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
 /// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
-/// font-size index.
-const PAYLOAD_LEN: usize = 7;
+/// font-size index + image-tones index.
+const PAYLOAD_LEN: usize = 8;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -244,6 +277,7 @@ impl Settings {
             self.refresh_frequency as u8,
             self.disable_cache as u8,
             read_size_index(self.font_size),
+            self.image_tones as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -331,6 +365,12 @@ impl Settings {
                 settings.font_size = size;
             }
         }
+        // image_tones appends after font_size; same tolerance.
+        if let Some(&raw) = payload.get(7) {
+            if let Some(&tones) = ImageTones::ALL.get(raw as usize) {
+                settings.image_tones = tones;
+            }
+        }
         Some(settings)
     }
 
@@ -384,13 +424,16 @@ mod tests {
             for &freq in &RefreshFrequency::ALL {
                 for disable_cache in [false, true] {
                     for &font_size in &ReadSize::ALL {
-                        let settings = Settings {
-                            front_buttons: map,
-                            refresh_frequency: freq,
-                            disable_cache,
-                            font_size,
-                        };
-                        assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                        for &image_tones in &ImageTones::ALL {
+                            let settings = Settings {
+                                front_buttons: map,
+                                refresh_frequency: freq,
+                                disable_cache,
+                                font_size,
+                                image_tones,
+                            };
+                            assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                        }
                     }
                 }
             }
@@ -530,6 +573,7 @@ mod tests {
             refresh_frequency: RefreshFrequency::Every5,
             disable_cache: true,
             font_size: ReadSize::Small,
+            image_tones: ImageTones::BwSmall,
         }
     }
 

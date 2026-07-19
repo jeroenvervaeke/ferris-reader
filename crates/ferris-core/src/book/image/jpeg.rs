@@ -460,6 +460,7 @@ impl Decoder {
         // One MCU-row of luma, at the MCU-padded width.
         let padded_w = mcus_x * mcu_w;
         let mut luma = Vec::new();
+        crate::book::inflate::mark(10);
         luma.try_reserve_exact(padded_w * mcu_h)
             .map_err(|_| ImageError::OutOfMemory)?;
         luma.resize(padded_w * mcu_h, 0);

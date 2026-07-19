@@ -146,12 +146,20 @@ pub struct StorageOps {
     pub opens: u64,
     /// Bytes moved in either direction.
     pub bytes: u64,
+    /// Directory entries walked resolving paths — the FAT scan-cost model:
+    /// each component of an opened path is found by scanning its parent
+    /// directory end to end, so an op's cost is the sum of the entry counts
+    /// of every directory on the way. `opens` says how many scans happened;
+    /// this says how long they were (a 600-entry cache dir vs a 4-entry
+    /// bucket is the same `opens` but ~150× the device time).
+    pub scanned: u64,
 }
 
 impl StorageOps {
-    fn count(&mut self, opens: u64, bytes: usize) {
+    fn count(&mut self, opens: u64, scanned: u64, bytes: usize) {
         self.ops += 1;
         self.opens += opens;
+        self.scanned += scanned;
         self.bytes += bytes as u64;
     }
 }
@@ -168,6 +176,25 @@ impl CountingStorage {
     pub fn take(&mut self) -> StorageOps {
         core::mem::take(&mut self.counts)
     }
+
+    /// The scan-cost of resolving `path`: the entry count of every directory
+    /// walked to reach it (see [`StorageOps::scanned`]). Charged for the ops
+    /// that open by path; `read_at` stays exempt like its `opens` charge —
+    /// the device's sticky handles skip the walk on repeated reads.
+    fn scan_cost(&mut self, path: &str) -> u64 {
+        let mut cost = dir_entries(&mut self.inner, "/");
+        // Every '/' past the leading one ends a parent-directory prefix.
+        for (i, _) in path.match_indices('/').skip(1) {
+            cost += dir_entries(&mut self.inner, &path[..i]);
+        }
+        cost
+    }
+}
+
+fn dir_entries(inner: &mut MemStorage, dir: &str) -> u64 {
+    let mut n = 0;
+    let _ = inner.read_dir(dir, &mut |_| n += 1);
+    n
 }
 
 impl Storage for CountingStorage {
@@ -176,46 +203,54 @@ impl Storage for CountingStorage {
         path: &str,
         visit: &mut dyn FnMut(DirEntry<'_>),
     ) -> Result<(), StorageError> {
-        self.counts.count(1, 0);
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, 0);
         self.inner.read_dir(path, visit)
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let scanned = self.scan_cost(path);
         let n = self.inner.read_file(path, buf);
-        self.counts.count(1, n.as_ref().copied().unwrap_or(0));
+        self.counts
+            .count(1, scanned, n.as_ref().copied().unwrap_or(0));
         n
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
         let n = self.inner.read_at(path, offset, buf);
         // Sticky handles make repeated same-file `read_at` cheap on device, so
-        // it counts as an op, not an open.
-        self.counts.count(0, n.as_ref().copied().unwrap_or(0));
+        // it counts as an op, not an open (and scans nothing).
+        self.counts.count(0, 0, n.as_ref().copied().unwrap_or(0));
         n
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        self.counts.count(1, 0);
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, 0);
         self.inner.len(path)
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.counts.count(1, bytes.len());
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, bytes.len());
         self.inner.write_file(path, bytes)
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.counts.count(1, bytes.len());
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, bytes.len());
         self.inner.append_file(path, bytes)
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        self.counts.count(1, 0);
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, 0);
         self.inner.create_dir(path)
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        self.counts.count(1, 0);
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, 0);
         self.inner.exists(path)
     }
 }

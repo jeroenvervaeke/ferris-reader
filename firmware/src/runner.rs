@@ -280,8 +280,9 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         let perf_ms = perf_t0.elapsed().as_millis();
         if perf_ms > 40 {
             println!(
-                "[DBG] perf {perf_label} {perf_ms}ms bg={}",
-                app.has_background_work()
+                "[DBG] perf {perf_label} {perf_ms}ms bg={} heap_free={}",
+                app.has_background_work(),
+                esp_alloc::HEAP.free()
             );
         }
         // A set-clock commit (from Settings) hands the time to the sensor task,
@@ -521,6 +522,14 @@ fn handle_command<S: Storage>(
         DebugCommand::Gray => {
             app.open_gray_card(storage);
             let _ = writeln!(tx, "[DBG] gray card opened");
+        }
+        DebugCommand::Status => {
+            let _ = writeln!(
+                tx,
+                "[DBG] status {} heap_free={}",
+                app.debug_status(),
+                esp_alloc::HEAP.free()
+            );
         }
     }
 }
