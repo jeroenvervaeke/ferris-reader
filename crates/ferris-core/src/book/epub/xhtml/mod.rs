@@ -444,6 +444,8 @@ impl BlockEmitter {
         // that froze the device mid-book, #53's idle variant). Over-long
         // path hrefs go with it: every owned href below the cap is a small
         // allocation the trough's shredded free list always has a hole for.
+        // Dropping is survival, not support — rendering base64-embedded
+        // images (streamed, never held as an owned payload) is issue #55.
         if href.len() > MAX_HREF
             || href
                 .get(..5)
