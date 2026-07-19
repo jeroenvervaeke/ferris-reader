@@ -295,6 +295,9 @@ pub struct Builder {
     /// `(image id, slices spent)` of the in-flight image job as of the last
     /// slice — the `status` debug line's runaway-decode detector.
     image: (u32, u32),
+    /// `(consumed, total)` compressed bytes of the section streaming as of
+    /// the last slice — see [`section_progress`](Self::section_progress).
+    section_bytes: (u64, u64),
     /// Whether the cursor section had nothing cached at construction — the
     /// eager-open signal, fixed before the first poll.
     fresh_start: bool,
@@ -312,6 +315,10 @@ struct BuildYield {
     /// `status` debug line's view into a decode that stops progressing (a
     /// runaway single-image decode stalls exactly here).
     image: (u32, u32),
+    /// `(consumed, total)` compressed bytes of the section currently
+    /// streaming — what moves the "Restoring your place" percentage, which
+    /// section-count progress leaves at 0 for the whole single-section wait.
+    section_bytes: (u64, u64),
 }
 
 /// The build schedule: which sections are durable and which one decodes next.
@@ -452,6 +459,7 @@ impl Builder {
             complete,
             run,
             image: (0, 0),
+            section_bytes: (0, 1),
             fresh_start,
         })
     }
@@ -481,6 +489,7 @@ impl Builder {
         self.complete = yielded.complete;
         self.run = yielded.run;
         self.image = yielded.image;
+        self.section_bytes = yielded.section_bytes;
         Ok(yielded.step)
     }
 
@@ -505,6 +514,16 @@ impl Builder {
     #[must_use]
     pub fn image_debug(&self) -> (u32, u32) {
         self.image
+    }
+
+    /// The streaming section's decode progress as `(consumed, total)`
+    /// compressed bytes, as of the last slice. Byte-granular where
+    /// [`progress`](Self::progress) is section-granular — the difference
+    /// between a "Restoring your place" percentage that moves and one stuck
+    /// at 0 while the single awaited section decodes.
+    #[must_use]
+    pub fn section_progress(&self) -> (u64, u64) {
+        self.section_bytes
     }
 
     /// Whether the cache already holds section `section` in full.
@@ -934,6 +953,13 @@ impl Run {
             complete: self.sched.complete,
             run: self.sched.run,
             image: (self.job_id, self.job_steps),
+            // No reader streaming (between sections, image drain) reads as
+            // complete: the text this percentage narrates is done then.
+            section_bytes: self
+                .section
+                .as_ref()
+                .and_then(|section| section.progress())
+                .unwrap_or((1, 1)),
         }
     }
 

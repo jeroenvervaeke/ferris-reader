@@ -176,6 +176,11 @@ pub struct ReaderActivity {
     /// The last decode step error, kept for the `status` debug dump — the
     /// three silent decode deaths were undiagnosable without it.
     last_decode_error: Option<&'static str>,
+    /// The 5%-bucket of the restore banner's byte percentage last painted —
+    /// the repaint trigger that keeps "Restoring your place - N%" moving
+    /// *within* the one section it waits on (section-count progress repaints
+    /// would leave it frozen at its first value).
+    restore_bucket_shown: Option<u8>,
     /// The alloc-site stamp captured at the *moment* the build error arrived —
     /// the rolling stamp keeps moving with reading-time image loads, so
     /// without this latch the failing site is unreadable by the time `status`
@@ -439,6 +444,7 @@ impl ReaderActivity {
             pool,
             content_width,
             last_decode_error: None,
+            restore_bucket_shown: None,
             fail_stamp: (0, 0),
             decode_retry: None,
         };
@@ -1045,6 +1051,12 @@ impl Activity for ReaderActivity {
                 let (done, total) = build.progress();
                 let pct = (done * 100).checked_div(total).unwrap_or(0);
                 let message = if self.pending_resume.is_some() {
+                    // Byte progress of the one section being awaited: the
+                    // section-count percentage stays 0 for the restore's whole
+                    // life (the target section decodes first, alone), which
+                    // read as frozen.
+                    let (consumed, size) = build.section_progress();
+                    let pct = (consumed * 100).checked_div(size).unwrap_or(0);
                     // ASCII hyphen: an em dash has no glyph in the UI faces.
                     Some(alloc::format!("Restoring your place - {pct}%"))
                 } else if pager.at_end() {
@@ -1200,6 +1212,20 @@ impl Activity for ReaderActivity {
             if done_after != done_before && !step.finished {
                 repaint |= self.pending_resume.is_some()
                     || self.pager.as_ref().is_some_and(|p| p.at_end());
+            }
+            // Within the awaited section, the restore banner's percentage is
+            // byte-granular — repaint when its displayed 5% bucket moves, so
+            // the number visibly climbs instead of sitting at its first value
+            // for the section's whole decode.
+            if self.pending_resume.is_some() && !step.finished {
+                if let Some(build) = &self.build {
+                    let (consumed, size) = build.section_progress();
+                    let bucket = (consumed.saturating_mul(20)).checked_div(size).unwrap_or(0) as u8;
+                    if self.restore_bucket_shown != Some(bucket) {
+                        self.restore_bucket_shown = Some(bucket);
+                        repaint = true;
+                    }
+                }
             }
             if step.finished {
                 self.build = None;

@@ -367,6 +367,14 @@ impl SectionText {
         }
         Ok(more)
     }
+
+    /// The section's decode progress as `(consumed, total)` compressed bytes,
+    /// while its entry is still streaming — `None` once the reader retired
+    /// (text done). Drives the reader's "Restoring your place" percentage,
+    /// which is otherwise stuck at 0 for the whole single-section wait.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        self.reader.as_ref().map(EntryReader::progress)
+    }
 }
 
 /// Parse only the book metadata (title/author) from the EPUB at `path`: the

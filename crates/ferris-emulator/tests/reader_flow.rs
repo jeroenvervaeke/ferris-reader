@@ -1478,10 +1478,8 @@ fn the_restore_banner_draws_in_a_pill_and_resolves_onto_the_place() {
     // A place saved deep inside a large section parks the reader (briefly, on
     // that section's first page) wearing "Restoring your place — N%" in the
     // banner pill; the moment the place's content streams in, the banner
-    // resolves onto the saved page. (The banner window is short by design now —
-    // the place's own section decodes first — so this only asserts the banner's
-    // form and its resolution, not any percent movement: the percent is
-    // section-granular and the restore resolves within its first section.)
+    // resolves onto the saved page. (This asserts the banner's form and its
+    // resolution; the percent's movement has its own test below.)
     let store = MemoryStorage::new();
     store.seed("/novel.epub", &big_section_epub());
     let deep_page = {
@@ -1531,6 +1529,63 @@ fn the_restore_banner_draws_in_a_pill_and_resolves_onto_the_place() {
     assert!(marker(&emu).is_none(), "the banner cleared on landing");
     emu.run_background_to_idle();
     assert_eq!(frame(&emu), deep_page);
+}
+
+#[test]
+fn the_restore_banner_percent_moves_within_the_awaited_section() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    // The restore waits on exactly one section, so a section-count percent
+    // sat at 0 for the banner's whole life. The percent is byte-granular now
+    // (compressed input consumed) — it must visibly climb while that single
+    // section decodes.
+    let store = MemoryStorage::new();
+    store.seed("/novel.epub", &big_section_epub());
+    {
+        let mut emu = open_book(store.clone());
+        emu.run_background_to_idle();
+        for _ in 0..40 {
+            emu.press(Button::Down);
+        }
+        emu.press(Button::Back);
+    }
+    let settings = Settings {
+        disable_cache: true,
+        ..Settings::default()
+    };
+    store.seed(SETTINGS_PATH, &settings.encode());
+
+    let mut emu = open_book(store);
+    let pct = |emu: &Emulator| -> Option<u32> {
+        emu.scene().iter().find_map(|e| match e {
+            Element::Text { text, .. } if text.contains("Restoring") => {
+                text.split(&['-', '%'][..]).nth(1)?.trim().parse().ok()
+            }
+            _ => None,
+        })
+    };
+    let mut seen: std::vec::Vec<u32> = std::vec::Vec::new();
+    for _ in 0..10_000 {
+        match pct(&emu) {
+            Some(p) if seen.last() != Some(&p) => seen.push(p),
+            Some(_) => {}
+            // Banner gone: the restore landed.
+            None if !seen.is_empty() => break,
+            None => {}
+        }
+        if !emu.step_background() {
+            break;
+        }
+    }
+    assert!(
+        seen.len() >= 2,
+        "the restore percent must move while its section decodes, saw {seen:?}"
+    );
+    assert!(
+        seen.iter().zip(seen.iter().skip(1)).all(|(a, b)| a <= b),
+        "the restore percent must be monotonic, saw {seen:?}"
+    );
 }
 
 /// Every text run currently on screen, for asserting on labels.

@@ -24,6 +24,7 @@ pub struct EntryReader {
     /// `Some` for DEFLATE, `None` for STORE (bytes are copied through).
     inflate: Option<Box<InflateState>>,
     comp_left: u64, // compressed bytes not yet read from storage
+    comp_size: u64, // the entry's whole compressed size (progress denominator)
     src: u64,       // next compressed byte offset in the file
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
@@ -63,6 +64,7 @@ impl EntryReader {
             path,
             inflate,
             comp_left: comp_size,
+            comp_size,
             src: data_start,
             in_buf,
             out_buf,
@@ -70,6 +72,13 @@ impl EntryReader {
             in_pos: 0,
             done: false,
         })
+    }
+
+    /// How far the entry's *compressed input* has been consumed, as
+    /// `(consumed, total)` bytes — DEFLATE consumption tracks output closely
+    /// enough to drive a smooth progress percentage.
+    pub fn progress(&self) -> (u64, u64) {
+        (self.comp_size - self.comp_left, self.comp_size)
     }
 
     /// Hand the DEFLATE window and decode buffers back to the pool for the
