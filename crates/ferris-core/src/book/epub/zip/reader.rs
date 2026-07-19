@@ -11,7 +11,7 @@ use ferris_hal::Storage;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::{alloc_bytes, ZipError, IN_CHUNK, METHOD_DEFLATE, OUT_CHUNK};
+use super::{ZipError, IN_CHUNK, METHOD_DEFLATE, OUT_CHUNK};
 use crate::book::inflate::InflatePool;
 
 /// A resumable decoder for one ZIP entry. Each [`pump`](EntryReader::pump)
@@ -53,26 +53,33 @@ impl EntryReader {
         } else {
             None
         };
+        // Decode buffers come from the pool too: re-carving them per section
+        // open needed a fresh contiguous 8 KB from a heap the build has
+        // already fragmented, which deterministically failed mid-book.
+        let (in_buf, out_buf) = pool
+            .take_bufs(IN_CHUNK, OUT_CHUNK)
+            .ok_or(ZipError::OutOfMemory)?;
         Ok(EntryReader {
             path,
             inflate,
             comp_left: comp_size,
             src: data_start,
-            in_buf: alloc_bytes(IN_CHUNK)?,
-            out_buf: alloc_bytes(OUT_CHUNK)?,
+            in_buf,
+            out_buf,
             in_have: 0,
             in_pos: 0,
             done: false,
         })
     }
 
-    /// Hand the DEFLATE window back to the pool for the next reader (a
-    /// STOREd entry's reader has nothing to give). Deliberately consuming:
-    /// a reclaimed reader cannot pump again.
+    /// Hand the DEFLATE window and decode buffers back to the pool for the
+    /// next reader (a STOREd entry's reader has no window to give).
+    /// Deliberately consuming: a reclaimed reader cannot pump again.
     pub fn reclaim(self, pool: &mut InflatePool) {
         if let Some(state) = self.inflate {
             pool.give(state);
         }
+        pool.give_bufs(self.in_buf, self.out_buf);
     }
 
     /// Advance one step. Returns `Ok(true)` while more output remains,

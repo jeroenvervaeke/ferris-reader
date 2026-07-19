@@ -39,11 +39,48 @@ const SLOTS: usize = 1;
 /// with it, so the windows never dent the reading-time image budget.
 pub(crate) struct InflatePool {
     slots: [Option<Box<InflateState>>; SLOTS],
+    /// One entry reader's decode buffers (compressed-in, inflated-out), kept
+    /// warm for the same reason as the window: every section open re-carved
+    /// a fresh 4 KB + 8 KB pair, and mid-build the fragmented heap
+    /// deterministically had no 8 KB hole left — every retry of a
+    /// stylesheet-heavy book died at the same slice (`alloc_site=2`,
+    /// 27 KB free, no contiguous 8 KB).
+    bufs: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl InflatePool {
     pub fn new() -> Self {
-        Self { slots: [None] }
+        Self {
+            slots: [None],
+            bufs: None,
+        }
+    }
+
+    /// A ready `(in, out)` decode-buffer pair of the requested sizes, reused
+    /// or freshly (and fallibly) allocated. Sizes are exact: a pooled pair of
+    /// the wrong shape (never happens today — all readers use the same
+    /// constants) is dropped and re-made.
+    pub fn take_bufs(&mut self, in_len: usize, out_len: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        if let Some((in_buf, out_buf)) = self.bufs.take() {
+            if in_buf.len() == in_len && out_buf.len() == out_len {
+                return Some((in_buf, out_buf));
+            }
+        }
+        let make = |len: usize| {
+            mark_sized(1, len);
+            let mut buf: Vec<u8> = Vec::new();
+            buf.try_reserve_exact(len).ok()?;
+            buf.resize(len, 0);
+            Some(buf)
+        };
+        Some((make(in_len)?, make(out_len)?))
+    }
+
+    /// Return a decode-buffer pair for the next reader.
+    pub fn give_bufs(&mut self, in_buf: Vec<u8>, out_buf: Vec<u8>) {
+        if self.bufs.is_none() {
+            self.bufs = Some((in_buf, out_buf));
+        }
     }
 
     /// A ready window in `format`, reused from the pool or freshly (and
@@ -90,7 +127,8 @@ pub(crate) static LAST_BIG_ALLOC_SIZE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
 /// Stamp `site` as the big allocation about to be attempted. Sites:
-/// 1 pool-window, 2 zip-reader-bufs, 3 image-source-bufs, 4 png-inflater-bufs,
+/// 1 pool allocation (window or decode-buf, told apart by size),
+/// 2 zip-reader-bufs, 3 image-source-bufs, 4 png-inflater-bufs,
 /// 5 gray-writer, 6 row-assembler, 7 emitter-record, 9 image-load,
 /// 10 jpeg-tables, 12 builder-records; failure-point stamps: 20 opf-parser-oom,
 /// 21 spine-reserve, 22 emphasis-oom, 25 zip-reserve.

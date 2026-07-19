@@ -120,9 +120,11 @@ pub(super) fn begin(
 }
 
 impl PngBuild {
-    /// Return the zlib window to the pool (the build is over, done or not).
+    /// Return the zlib window and decode buffers to the pool (the build is
+    /// over, done or not).
     pub(super) fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
         pool.give(self.inflater.state);
+        pool.give_bufs(self.inflater.in_buf, self.inflater.out_buf);
     }
 
     /// The stored (scaled) dimensions the pass will produce.
@@ -524,21 +526,15 @@ impl Inflater {
         // PNG's window is the same 32 KB DEFLATE dictionary, just with the
         // zlib wrapper.
         let state = pool.take(DataFormat::Zlib).ok_or(ImageError::OutOfMemory)?;
-        let alloc = |len: usize| -> Result<Vec<u8>, ImageError> {
-            crate::book::inflate::mark(4);
-            let mut v = Vec::new();
-            v.try_reserve_exact(len)
-                .map_err(|_| ImageError::OutOfMemory)?;
-            v.resize(len, 0);
-            Ok(v)
-        };
-        let checked = (|| Ok::<_, ImageError>((alloc(IN_CHUNK)?, alloc(OUT_CHUNK)?)))();
-        let (in_buf, out_buf) = match checked {
-            Ok(bufs) => bufs,
-            Err(error) => {
-                pool.give(state);
-                return Err(error);
-            }
+        // Same buffer shape as the zip entry reader, drawn from the same pool
+        // slot: the section reader retires before the image drain, so the one
+        // warm pair serves both — carving a fresh pair per image both
+        // fragmented the heap and (retained in the pool while images
+        // allocated their own) pushed the decode's peak past the budget.
+        crate::book::inflate::mark(4);
+        let Some((in_buf, out_buf)) = pool.take_bufs(IN_CHUNK, OUT_CHUNK) else {
+            pool.give(state);
+            return Err(ImageError::OutOfMemory);
         };
         Ok(Self {
             state,
