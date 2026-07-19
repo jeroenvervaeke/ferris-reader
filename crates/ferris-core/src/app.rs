@@ -515,6 +515,10 @@ impl App {
     /// carries no clear element; `execute` clears to white before drawing.
     #[must_use]
     pub fn scene(&self, dimensions: Dimensions) -> Vec<Element<'_>> {
+        /// Elements the busiest realistic frame produces (a dense reading
+        /// page plus chrome measures ~50); one up-front reserve at this
+        /// count keeps every push below allocation.
+        const SCENE_ELEMENTS_CAP: usize = 96;
         let ctx = RenderCtx {
             model: self.model,
             dimensions,
@@ -531,6 +535,16 @@ impl App {
                 .saturating_sub(METRICS.sheet_height + METRICS.content_top),
         };
         let mut elements = Vec::new();
+        // The whole scene assembly below is infallible Vec growth; at the
+        // decode's heap trough that growth panicked the executor (an 896-byte
+        // reserve, twice, at the same page). Reserve the worst realistic
+        // scene up front, fallibly: no memory = an *empty* scene, the
+        // caller's signal to skip this repaint and retry when the heap
+        // breathes (a real scene is never empty — the button sheet alone
+        // contributes elements).
+        if elements.try_reserve(SCENE_ELEMENTS_CAP).is_err() {
+            return elements;
+        }
         self.top().scene(ctx).layout(body_rect, &mut elements);
         // Asleep, the sheet's labels would lie (buttons do nothing): the
         // strip carries the sleep badge instead, over the untouched body —
@@ -604,6 +618,13 @@ impl App {
         let (width, height) = fb.size();
         let dimensions = Dimensions { width, height };
         let elements = self.scene(dimensions);
+        if elements.is_empty() {
+            // Scene assembly could not allocate (see `scene`): put the
+            // consumed refresh back and paint nothing — the next turn
+            // retries, when the decode slice that owned the heap has ended.
+            self.refresh.request(Some(mode));
+            return Ok(None);
+        }
         execute(&elements, fb);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;
