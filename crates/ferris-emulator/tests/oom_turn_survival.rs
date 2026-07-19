@@ -234,6 +234,16 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
             (i + 1) % 60,
         ));
     }
+    // A handful of base64 data-URI images, the multi-KB href shape real books
+    // embed for equations: the href *is* the payload, so any owned copy of it
+    // is a content-sized allocation at the decode trough — the 4380-byte
+    // infallible clone that froze the device (#53's idle variant).
+    let payload = "iVBORw0KGgoAAAANSUhEUg".repeat(200); // ~4.4 KB of base64
+    for _ in 0..3 {
+        dense.push_str(&format!(
+            "<p>eq <img src=\"data:image/png;base64,{payload}\"/> tail</p>"
+        ));
+    }
     let charts = "<p>a</p><img src=\"c1.png\"/><p>b</p><img src=\"c2.png\"/>\
                   <p>c</p><img src=\"c3.png\"/><p>d</p>";
     let mut images: Vec<(String, &[u8])> = (0..60)

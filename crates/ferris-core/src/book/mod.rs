@@ -1068,9 +1068,18 @@ impl Run {
         }
         // Figures splice new records; inline slots are already written into
         // their paragraph records and only need a deferred dim patch. Each
-        // stays in ascending `at` order (document order).
+        // stays in ascending `at` order (document order). Reserved up front,
+        // fallibly: an image-dense section carries hundreds of entries, and
+        // the doubling growth this replaces was an infallible allocation at
+        // the decode trough (#53's freeze class). On refusal the section's
+        // images are dropped (tombstones) and the prose flows on.
         let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
         let mut inline: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
+        if figures.try_reserve_exact(pending.len()).is_err()
+            || inline.try_reserve_exact(pending.len()).is_err()
+        {
+            return;
+        }
         for image in pending {
             if image.inline {
                 inline.push((image.at, image.href));
@@ -1110,6 +1119,11 @@ impl Run {
         if figures.is_empty() {
             return shifts;
         }
+        // Fallible like every list in this pass — a hundred-figure section's
+        // shift table must not become an infallible doubling at the trough.
+        if shifts.try_reserve_exact(figures.len()).is_err() {
+            return shifts; // keep the text; drop the figures (no offsets shift)
+        }
         // Every placeholder record is byte-identical (zeroed id/dims), so
         // render it once and splice it in place, back to front — one small
         // tail shift per figure, and `records`' standing RECORD_CAPACITY
@@ -1142,13 +1156,15 @@ impl Run {
         // the figures inserted before it — `rank * record.len()`, since the
         // records are identical — which is what the probe offset (the
         // patchable id sits 2 bytes into the record) must address.
-        for (rank, (at, href)) in figures.iter().enumerate().rev() {
-            let end = (*at).min(original_len);
+        for (rank, (at, href)) in figures.into_iter().enumerate().rev() {
+            let end = at.min(original_len);
             self.records.splice(end..end, record.iter().copied());
             shifts.push((end, record.len()));
             if self.pending_probes.try_reserve(1).is_ok() {
+                // The href *moves* into the queue — its owned copy was made
+                // once, bounded, at parse time (see the emitter's MAX_HREF).
                 self.pending_probes
-                    .push_back((end + rank * record.len() + 2, href.clone()));
+                    .push_back((end + rank * record.len() + 2, href));
             }
             // On OOM the probe slot stays unqueued and the placeholder a
             // zeroed tombstone — the image is dropped, the prose keeps
