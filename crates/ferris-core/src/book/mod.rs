@@ -773,7 +773,10 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             if run.records.len() >= FLUSH_BYTES {
                 revealed |= io.with(|storage| run.flush_records(storage))?;
             }
-            if run.section.is_none() {
+            // `text_done` guards the reopen: after the early drop above (the
+            // reader released for the image drain) the finished section must
+            // not be reopened and re-pumped.
+            if run.section.is_none() && !run.text_done {
                 io.with(|storage| run.open_section(storage))?;
             }
             let more = io.with(|storage| run.pump(storage))?;
@@ -803,6 +806,15 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
                     io.with(|storage| storage.write_file(&path, b""))?;
                     run.section_written = true;
                 }
+                // The section's text is durable and no probe needs its base
+                // any more — drop the reader NOW, before the image drain
+                // below. Its inflate window (~44 KB) is the difference
+                // between an image decoder's own window allocating or not on
+                // the 256 KB device heap: holding both at once OOM-abandoned
+                // image inits (a permanently blank picture in a "complete"
+                // book). The queued jobs carry resolved archive entry names,
+                // so none of them needs the section again.
+                run.section = None;
             }
             if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
                 // The section's image pixels are still decoding, or its image
@@ -817,8 +829,10 @@ async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield,
             break revealed;
         };
         // Now the section is durable in full — commit the marker (bytes
-        // before count).
+        // before count). `text_done` resets so the next cursor section's
+        // reopen (guarded above) fires.
         run.section = None;
+        run.text_done = false;
         let flushed = run.section_flushed;
         io.with(|storage| run.sched.advance_cursor(flushed, &run.dir, storage));
         io.with(|storage| run.commit_marker(storage))?;
