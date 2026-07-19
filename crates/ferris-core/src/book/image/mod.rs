@@ -592,12 +592,14 @@ pub(crate) struct GrayWriter {
 
 /// Packed bytes buffered before appending to the `.fim` file — batches SD
 /// writes without ever holding the whole image. Each append is one FAT
-/// path-open (~250-330 ms), so 10 KB cuts the write ops of the old 8 KB by
-/// a fifth; the buffer is transient (per image job), unlike the standing
-/// record buffer, so the image-phase heap trough only carries it while
-/// pixels flow — and that trough (the memory-budget test's peak) is what
-/// caps it below the record buffer's own bump.
-const FIM_FLUSH: usize = 10240;
+/// path-open (~250-330 ms), so bigger batches are faster — but this buffer
+/// lives *inside* the image job, the decode's tightest moment (JPEG tables,
+/// row scratch, and the scaler all stacked on the warmed pool), and even
+/// 10 KB here deterministically OOM'd the first chart of a cold open on
+/// device. 8 KB is the level the image phase sustains; the text-side batch
+/// ([`FLUSH_BYTES`](crate::book)) keeps its larger size — its phase has the
+/// headroom.
+const FIM_FLUSH: usize = 8192;
 
 impl GrayWriter {
     /// A writer scaling `src_w` × `src_h` down to fit `max_width` (never up),
