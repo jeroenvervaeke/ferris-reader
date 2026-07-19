@@ -1,0 +1,145 @@
+//! What a book *is*: recognise its format from the path, resolve where the
+//! readable content lives, and name it for the title strip.
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+
+use ferris_hal::Storage;
+
+use crate::book::{InflatePool, Prepared};
+
+/// A book's readable content: a plain-text file to page directly, or a prepared
+/// EPUB (its section-cache paths plus the resumable background build). The EPUB
+/// variant is boxed — it carries the sizeable [`Builder`] — so the enum stays
+/// small (it is a transient, moved straight into [`ReaderActivity::open`]).
+///
+/// [`Builder`]: crate::book::Builder
+/// [`ReaderActivity::open`]: super::ReaderActivity::open
+pub(super) enum Content {
+    Text(String),
+    Epub(Box<Prepared>),
+}
+
+/// Decide where a book's readable content lives and whether it can be rendered.
+/// Returns the content to page through (`None` when it can't be shown) and, in
+/// that case, a notice to display instead. An EPUB has its first section decoded
+/// here (or every section re-decoded when `disable_cache` is set); a decode
+/// failure degrades to a notice rather than an error screen, and saves no
+/// reading position.
+pub(super) fn resolve_content(
+    path: &str,
+    disable_cache: bool,
+    image_width: u32,
+    target: Option<(usize, u64)>,
+    storage: &mut dyn Storage,
+    pool: &mut InflatePool,
+) -> (Option<Content>, Option<&'static str>) {
+    match format_of(path) {
+        Format::Text => (Some(Content::Text(path.to_string())), None),
+        Format::Markdown => (None, Some("Markdown support coming soon")),
+        Format::Epub => {
+            match crate::book::open_epub(
+                path,
+                storage,
+                disable_cache,
+                image_width,
+                target,
+                crate::book::RestoreWindow::default(),
+                pool,
+            ) {
+                Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
+                // A decode that ran out of heap gets its own message; everything
+                // else (bad zip, malformed EPUB) is one generic notice.
+                Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
+                Err(_) => (None, Some("Can't open this EPUB")),
+            }
+        }
+    }
+}
+
+/// Book title for the strip: file name without directory or extension.
+pub(super) fn display_name(path: &str) -> &str {
+    let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+/// A recognised book format, by file extension.
+enum Format {
+    /// Plain text (`.txt` and anything unrecognised): read directly.
+    Text,
+    /// Markdown: still awaits a real styling pass, so it shows a notice.
+    Markdown,
+    /// EPUB: decoded to a structured block cache, then paged from it.
+    Epub,
+}
+
+fn format_of(path: &str) -> Format {
+    match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some(ext) if ext.eq_ignore_ascii_case("epub") => Format::Epub,
+        Some(ext) if ext.eq_ignore_ascii_case("md") => Format::Markdown,
+        _ => Format::Text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MemStorage;
+
+    #[test]
+    fn display_name_strips_directory_and_extension() {
+        assert_eq!(
+            display_name("/Books/The Silent Meadow.txt"),
+            "The Silent Meadow"
+        );
+        assert_eq!(display_name("/notes"), "notes");
+        assert_eq!(display_name("plain.md"), "plain");
+    }
+
+    #[test]
+    fn format_is_detected_by_extension() {
+        assert!(matches!(format_of("/a.txt"), Format::Text));
+        assert!(matches!(format_of("/README"), Format::Text)); // no extension
+        assert!(matches!(format_of("/book.epub"), Format::Epub));
+        assert!(matches!(format_of("/book.EPUB"), Format::Epub)); // case-insensitive
+        assert!(matches!(format_of("/notes.md"), Format::Markdown));
+        assert!(matches!(format_of("/notes.MD"), Format::Markdown));
+    }
+
+    #[test]
+    fn resolve_content_pages_a_txt_directly() {
+        let mut storage = MemStorage::default();
+        let mut pool = InflatePool::new();
+        let (content, notice) =
+            resolve_content("/Books/a.txt", false, 480, None, &mut storage, &mut pool);
+        assert!(notice.is_none());
+        assert!(matches!(content, Some(Content::Text(path)) if path == "/Books/a.txt"));
+    }
+
+    #[test]
+    fn resolve_content_shows_a_notice_for_markdown() {
+        let mut storage = MemStorage::default();
+        let mut pool = InflatePool::new();
+        let (content, notice) =
+            resolve_content("/Books/a.md", false, 480, None, &mut storage, &mut pool);
+        assert!(content.is_none());
+        assert_eq!(notice, Some("Markdown support coming soon"));
+    }
+
+    #[test]
+    fn resolve_content_degrades_a_broken_epub_to_a_notice() {
+        let mut storage = MemStorage::default();
+        storage.seed("/Books/broken.epub", b"this is not a zip archive");
+        let mut pool = InflatePool::new();
+        let (content, notice) = resolve_content(
+            "/Books/broken.epub",
+            false,
+            480,
+            None,
+            &mut storage,
+            &mut pool,
+        );
+        assert!(content.is_none());
+        assert_eq!(notice, Some("Can't open this EPUB"));
+    }
+}
