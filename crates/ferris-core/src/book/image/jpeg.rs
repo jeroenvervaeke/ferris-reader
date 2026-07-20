@@ -97,7 +97,14 @@ pub(super) fn probe(
 
 /// A JPEG decode in progress — headers and scan setup parsed, the entropy
 /// decode resumable one MCU row at a time (see [`super::ImageBuild`]).
-pub(super) struct JpegBuild {
+///
+/// `pub(crate)` (not `pub(super)`) only so the [`InflatePool`] can hold a
+/// warmed spare box of one: the Huffman/quant tables ride inline (~4.4 KB),
+/// so this box is the decode trough's largest per-image allocation, and
+/// pooling it keeps every job start off the fragmented heap.
+///
+/// [`InflatePool`]: crate::book::inflate::InflatePool
+pub(crate) struct JpegBuild {
     dec: Decoder,
     bits: BitReader,
     writer: GrayWriter,
@@ -117,6 +124,28 @@ pub(super) struct JpegBuild {
 }
 
 impl JpegBuild {
+    /// A build holding no image — the placeholder inside a warmed, pooled box
+    /// (see the type docs). Allocates nothing beyond the box itself; a real
+    /// [`begin`] overwrites it in place, reusing the box storage. Never
+    /// stepped: `done` is set so a stray step is a no-op.
+    pub(crate) fn empty() -> Self {
+        Self {
+            dec: Decoder::default(),
+            bits: BitReader::new(),
+            writer: GrayWriter::empty(),
+            luma: Vec::new(),
+            mcu_w: 0,
+            mcu_h: 0,
+            mcus_x: 0,
+            mcus_y: 0,
+            padded_w: 0,
+            my: 0,
+            mcu_count: 0,
+            single: false,
+            done: true,
+        }
+    }
+
     /// The stored (scaled) dimensions the pass will produce.
     #[cfg(test)]
     pub(super) fn dims(&self) -> (u16, u16) {

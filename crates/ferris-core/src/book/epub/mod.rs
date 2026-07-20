@@ -266,6 +266,88 @@ impl Epub {
     }
 }
 
+/// The outcome of a [`backfill_image`] attempt — a code so the reader's
+/// `status` debug line can report *why* a backfill did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backfill {
+    /// The image's `.fim` now exists (freshly decoded, or already present).
+    Ok,
+    /// No archive entry's name hashes to this id (past the index cap, or the
+    /// pager's id doesn't match the archive — the interesting failure).
+    NotIndexed,
+    /// The archive couldn't be opened.
+    ArchiveError,
+    /// The source was found but the decode/write failed.
+    DecodeFailed,
+}
+
+/// Re-decode one image into the cache from the archive alone — the reader's
+/// post-build backfill for an image the fragmented decode *dropped* (#53: the
+/// decode runs with the pool warm holding ~76 KB, so a full-page image's
+/// buffers can't fit; once the build finishes and the pool frees, the heap
+/// recovers and the image decodes fine). Identified only by its content `id`
+/// (`name_hash` of the archive entry — from the cached block record), so it
+/// opens just the ZIP central directory (not the OPF) and finds the source by
+/// id. Returns [`Backfill::Ok`] when the `.fim` now exists (already-present
+/// counts). Wholly best-effort: any failure leaves the placeholder, exactly
+/// like the decode.
+pub fn backfill_image(
+    epub_path: &str,
+    cache_dir: &str,
+    content_width: u32,
+    id: u32,
+    pool: &mut crate::book::inflate::InflatePool,
+    storage: &mut dyn Storage,
+) -> Backfill {
+    let fim = image::fim_path(cache_dir, id);
+    if image::stored_dims(&fim, storage).is_some() {
+        return Backfill::Ok; // already decoded (by the build, or a prior backfill)
+    }
+    let Ok(archive) = Archive::open(epub_path, storage) else {
+        return Backfill::ArchiveError;
+    };
+    let source = match archive.raw_entry_by_id(id, storage) {
+        Ok(Some(RawEntry::Stored(w))) => image::Source::File {
+            path: w.path,
+            offset: w.offset,
+            len: w.len,
+        },
+        Ok(Some(RawEntry::Deflated(w))) => image::Source::Deflated {
+            path: w.path,
+            offset: w.offset,
+            len: w.len,
+        },
+        _ => return Backfill::NotIndexed, // no entry hashes to this id
+    };
+    if storage
+        .create_dir(&image::bucket_dir(cache_dir, id))
+        .is_err()
+    {
+        return Backfill::DecodeFailed;
+    }
+    let Ok(mut build) = image::ImageBuild::new(source, storage, content_width, &fim, pool) else {
+        return Backfill::DecodeFailed;
+    };
+    // Drive the whole image to its `.fim` in one call — the heap is recovered
+    // now, so this is the fast path, not a trough. Bounded by the one image.
+    loop {
+        match build.step(storage) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                build.reclaim(pool);
+                return Backfill::DecodeFailed;
+            }
+        }
+    }
+    build.reclaim(pool);
+    if image::stored_dims(&fim, storage).is_some() {
+        Backfill::Ok
+    } else {
+        Backfill::DecodeFailed
+    }
+}
+
 /// A section being decoded to block records, one bounded step per [`pump`].
 /// Reads only from storage (never writes), so a caller may write the produced
 /// records to the *same* storage between pumps — exactly what the cache builder
@@ -1033,6 +1115,77 @@ pub(crate) mod tests {
             .map(|(n, d)| (n.as_str(), d.as_slice()))
             .collect();
         super::zip::tests::build_zip(&refs)
+    }
+
+    /// FNV-1a over a byte string — the image content id is this over the
+    /// archive entry name (`zip::name_hash`, private), and the reader's
+    /// backfill is handed exactly that id.
+    fn fnv1a(s: &str) -> u32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in s.bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+
+    #[test]
+    fn backfill_image_re_decodes_a_dropped_image_by_id() {
+        // The reader's post-decode recovery for an image the fragmented cold
+        // decode dropped (#53): it knows the image only by its content id (the
+        // name hash, from the cached block record), so backfill finds the
+        // source in the archive by that hash — no OPF, no name — and writes
+        // the `.fim` the decode never managed to.
+        let jpeg = std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/images/flat-white-64x48.jpg"),
+        )
+        .expect("jpeg fixture");
+        // Two entries so both source paths are covered: `build_zip` stores
+        // even indices and DEFLATEs odd ones — mimetype[0], container[1],
+        // cover[2]=STORE, fig[3]=DEFLATE.
+        let epub = build_epub_with_entries(
+            "",
+            &[("s", "<img src=\"cover.jpg\"/><img src=\"fig.jpg\"/>")],
+            &[("cover.jpg", &jpeg), ("fig.jpg", &jpeg)],
+        );
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &epub);
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let cache = "/cache";
+
+        for name in ["OPS/cover.jpg", "OPS/fig.jpg"] {
+            let id = fnv1a(name);
+            let fim = image::fim_path(cache, id);
+            assert!(
+                image::stored_dims(&fim, &mut storage).is_none(),
+                "{name}: no .fim before the backfill"
+            );
+            assert_eq!(
+                backfill_image("/book.epub", cache, 480, id, &mut pool, &mut storage),
+                Backfill::Ok,
+                "{name}: backfill decodes it by id"
+            );
+            assert!(
+                image::stored_dims(&fim, &mut storage).is_some(),
+                "{name}: the .fim now exists"
+            );
+        }
+
+        // Already decoded: idempotent, still reports Ok without redoing.
+        let id = fnv1a("OPS/cover.jpg");
+        assert_eq!(
+            backfill_image("/book.epub", cache, 480, id, &mut pool, &mut storage),
+            Backfill::Ok
+        );
+
+        // An id no entry hashes to fails cleanly — NotIndexed, no panic, no file.
+        let bogus = 0xDEAD_BEEF;
+        assert_eq!(
+            backfill_image("/book.epub", cache, 480, bogus, &mut pool, &mut storage),
+            Backfill::NotIndexed
+        );
+        assert!(image::stored_dims(&image::fim_path(cache, bogus), &mut storage).is_none());
     }
 
     /// Build a one-section EPUB whose manifest lists a stylesheet (`css`), so the

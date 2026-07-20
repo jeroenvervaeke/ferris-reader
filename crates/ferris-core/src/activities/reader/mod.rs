@@ -169,6 +169,20 @@ pub struct ReaderActivity {
     /// one transient SD error killed the whole build with no retry, no log,
     /// and no banner. See [`resume_decode`](Self::resume_decode).
     decode_retry: Option<DecodeRetry>,
+    /// The page whose dropped images have all been backfilled (or attempted) —
+    /// `None` (or stale, after a page change) means the background loop should
+    /// check the visible page for images the fragmented decode dropped and
+    /// re-decode them now the heap has recovered (see
+    /// [`backfill_page_image`](Self::backfill_page_image)).
+    backfilled_at: Option<Position>,
+    /// Image ids a post-decode backfill already tried and failed (a hash miss,
+    /// an unindexed entry, a genuinely broken image) — skipped so the loop
+    /// never re-attempts them forever. Bounded by the book's image count.
+    backfill_failed: Vec<u32>,
+    /// The last backfill attempt's `(id, outcome)` — for the `status` debug
+    /// line, so a cover that won't backfill names its failure without a device
+    /// in the loop.
+    backfill_diag: (u32, crate::book::Backfill),
 }
 
 impl ReaderActivity {
@@ -377,6 +391,9 @@ impl ReaderActivity {
             restore_bucket_shown: None,
             fail_stamp: (0, 0),
             decode_retry: None,
+            backfilled_at: None,
+            backfill_failed: Vec::new(),
+            backfill_diag: (0, crate::book::Backfill::Ok),
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -449,6 +466,14 @@ impl ReaderActivity {
             self.fail_stamp.1,
             crate::book::last_big_alloc_site(),
             crate::book::last_big_alloc_size(),
+        );
+        let _ = write!(
+            out,
+            " backfill={} wants={} id={:08x}:{:?}",
+            self.backfilled_at.is_some(),
+            self.wants_image_backfill(),
+            self.backfill_diag.0,
+            self.backfill_diag.1,
         );
         out
     }
@@ -601,6 +626,7 @@ impl Activity for ReaderActivity {
             || self.wants_prefetch()
             || self.owes_save()
             || self.decode_retry.as_ref().is_some_and(|r| r.due)
+            || self.wants_image_backfill()
     }
 
     fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
@@ -684,6 +710,19 @@ impl Activity for ReaderActivity {
             return Background {
                 repaint: false,
                 more: self.map_build.is_some(),
+            };
+        }
+
+        // Phase 5 — the decode and map are done and the heap has recovered
+        // (the pool freed): re-decode any image the fragmented decode dropped
+        // on the visible page (a full-page cover whose buffers couldn't fit at
+        // the trough; #53). One image per slice so a big cover never stalls
+        // input for long.
+        if self.wants_image_backfill() {
+            let repaint = self.backfill_page_image(storage);
+            return Background {
+                repaint,
+                more: self.has_background_work(),
             };
         }
 

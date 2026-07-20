@@ -438,6 +438,21 @@ impl BlockEmitter {
         if href.is_empty() {
             return; // dropping the image is the graceful failure
         }
+        // A `data:` URI can never resolve against the archive, and its href
+        // *is* the base64 payload — an owned copy of one was a multi-KB
+        // *infallible* allocation at the decode trough (the 4380-byte panic
+        // that froze the device mid-book, #53's idle variant). Over-long
+        // path hrefs go with it: every owned href below the cap is a small
+        // allocation the trough's shredded free list always has a hole for.
+        // Dropping is survival, not support — rendering base64-embedded
+        // images (streamed, never held as an owned payload) is issue #55.
+        if href.len() > MAX_HREF
+            || href
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            return;
+        }
         if self.cur.started {
             self.note_inline_image(href, out);
         } else {
@@ -788,6 +803,13 @@ impl Default for BlockEmitter {
 /// with a never-closing `<` or `&`. (An image-capped carry is different — it
 /// holds a full input chunk by design — so the overflow dump below skips it.)
 const MAX_CARRY: usize = 8192;
+
+/// Longest image href kept (an archive path, in practice well under 200
+/// bytes). The bound is what keeps every owned href copy in the pipeline —
+/// the emitter's pending-image list, the builder's figure/inline splits and
+/// probe queue — a small allocation the decode trough's fragmented free list
+/// always serves (its recorded failures start at ~896 contiguous bytes).
+const MAX_HREF: usize = 512;
 
 /// Bytes moved into the carry per attempt while completing a seam-spanning
 /// token (see [`BlockEmitter::push`]): small enough that the reserve finds a

@@ -189,6 +189,76 @@ impl ReaderActivity {
             MAX_PAGE_IMAGE_BYTES
         }
     }
+
+    /// The background loop owes an image backfill: the whole book is decoded
+    /// (so the pool has freed and the heap recovered — the only window a
+    /// full-page image's buffers fit; #53), the visible page has an image whose
+    /// pixels aren't loaded, and this page hasn't been settled yet. Cheap — no
+    /// storage, only the in-memory `page_images` — so it is safe in
+    /// [`has_background_work`](crate::activity::Activity::has_background_work).
+    /// The background phase does the storage check and the decode; a page of
+    /// loaded (or no) images owes nothing here.
+    pub(super) fn wants_image_backfill(&self) -> bool {
+        if self.build.is_some() || self.map_build.is_some() || self.decode_retry.is_some() {
+            return false;
+        }
+        let Some(pager) = self.pager.as_ref() else {
+            return false;
+        };
+        self.image_dir.is_some()
+            && !pager.errored()
+            && self.backfilled_at != Some(pager.position())
+            && page_image_ids(pager)
+                .into_iter()
+                .any(|id| self.page_image(id).is_none())
+    }
+
+    /// Re-decode one image the fragmented cold decode dropped, now that the
+    /// build has finished and the heap recovered: pick the first visible image
+    /// with no cached `.fim`, decode it from the archive (see
+    /// [`backfill_image`](crate::book::backfill_image)), and load its pixels.
+    /// Returns whether the page changed (a picture filled in). One image per
+    /// call so a big cover never stalls input for long; when the page's images
+    /// are all present or attempted, the page is marked done and the loop
+    /// moves on.
+    pub(super) fn backfill_page_image(&mut self, storage: &mut dyn Storage) -> bool {
+        let (Some(dir), Some(pager)) = (self.image_dir.as_deref(), self.pager.as_ref()) else {
+            return false;
+        };
+        let target = page_image_ids(pager).into_iter().find(|&id| {
+            self.page_image(id).is_none()
+                && !self.backfill_failed.contains(&id)
+                && crate::book::image::stored_dims(&crate::book::image::fim_path(dir, id), storage)
+                    .is_none()
+        });
+        let Some(id) = target else {
+            // Every visible image is present or already attempted — this page
+            // is settled; don't re-check it until it changes.
+            self.backfilled_at = self.pager.as_ref().map(|p| p.position());
+            return false;
+        };
+        let outcome = crate::book::backfill_image(
+            &self.path,
+            dir,
+            self.content_width,
+            id,
+            &mut self.pool,
+            storage,
+        );
+        self.backfill_diag = (id, outcome);
+        if outcome != crate::book::Backfill::Ok {
+            // Unbackfillable (hash miss, broken image): remember so the loop
+            // skips it instead of retrying every slice. Bounded reserve — on
+            // OOM just leave it, the position check still ends the page.
+            if self.backfill_failed.try_reserve(1).is_ok() {
+                self.backfill_failed.push(id);
+            } else {
+                self.backfilled_at = self.pager.as_ref().map(|p| p.position());
+            }
+            return false;
+        }
+        self.sync_page_images(storage)
+    }
 }
 
 /// Apply the image-tones setting to a freshly loaded image, so the page

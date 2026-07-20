@@ -2,7 +2,6 @@
 //! showing what each button currently does.
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
 
 use crate::render::Ink;
 use ferris_hal::DeviceModel;
@@ -22,7 +21,7 @@ use crate::ui::METRICS;
 /// emits [`Element`]s directly because tab x-positions are physical hardware
 /// locations, not flow layout.
 pub fn sheet<'a>(
-    elements: &mut Vec<Element<'a>>,
+    elements: &mut crate::layout::ElementSink<'a>,
     model: DeviceModel,
     labels: [Option<&'a str>; 4],
     dims: Dimensions,
@@ -79,7 +78,7 @@ mod tests {
 
     #[test]
     fn sheet_places_a_full_tab_per_label_and_a_stub_where_none() {
-        let mut elements = Vec::new();
+        let mut elements = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         sheet(
             &mut elements,
             DeviceModel::X4,

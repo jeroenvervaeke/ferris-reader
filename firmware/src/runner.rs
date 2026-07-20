@@ -502,6 +502,10 @@ fn handle_command<S: Storage>(
         }
         DebugCommand::Trace(on) => {
             *trace = on;
+            // The allocator's OOM tracer rides the same toggle: on to diagnose
+            // a freeze, off by default so the trough's graceful refusals don't
+            // flood serial or slow the decode with per-failure stack walks.
+            crate::OOM_TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
             let _ = writeln!(tx, "[DBG] trace {}", if on { "on" } else { "off" });
         }
         // Queues a Full flash; the render after this command repaints the

@@ -2,7 +2,6 @@
 //! panel holds while the device sleeps.
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
 
 use crate::render::Ink;
 
@@ -21,7 +20,7 @@ use crate::ui::METRICS;
 /// App chrome like [`sheet`](super::sheet): absolute screen position, emits
 /// [`Element`]s directly. Bottom corners land off-panel (the sheet tabs'
 /// taller-than-strip trick), so only the top corners read as rounded.
-pub fn sleep_badge(elements: &mut Vec<Element<'_>>, dims: Dimensions) {
+pub fn sleep_badge(elements: &mut crate::layout::ElementSink<'_>, dims: Dimensions) {
     let badge_h = METRICS.sheet_height as i32 * 2;
     // Corner radius scaled with the doubled bar so it still reads as rounded.
     let radius = METRICS.corner_radius * 2;
@@ -66,7 +65,7 @@ const MOON_D: i32 = 21;
 /// an outer disc minus the same disc shifted right — one white row-span per
 /// scanline, giving a genuinely round crescent (open to the right, like ⏾)
 /// instead of hand-drawn segments.
-fn crescent(elements: &mut Vec<Element<'_>>, x: i32, y: i32) {
+fn crescent(elements: &mut crate::layout::ElementSink<'_>, x: i32, y: i32) {
     let r = MOON_D / 2;
     /// How far right the subtracted disc is shifted — the crescent's
     /// thickness at its waist.

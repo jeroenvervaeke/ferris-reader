@@ -19,7 +19,7 @@ use ferris_hal::{
 use crate::activities::ActivityState;
 use crate::activity::{ActivityKind, Ctx, Event, Outcome, RenderRequest};
 use crate::framebuffer::{FrameBuffer, Rotation};
-use crate::layout::Rect;
+use crate::layout::{ElementSink, Rect};
 use crate::refresh::RefreshPolicy;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
@@ -534,30 +534,30 @@ impl App {
                 .height
                 .saturating_sub(METRICS.sheet_height + METRICS.content_top),
         };
-        let mut elements = Vec::new();
-        // The whole scene assembly below is infallible Vec growth; at the
-        // decode's heap trough that growth panicked the executor (an 896-byte
-        // reserve, twice, at the same page). Reserve the worst realistic
-        // scene up front, fallibly: no memory = an *empty* scene, the
-        // caller's signal to skip this repaint and retry when the heap
-        // breathes (a real scene is never empty — the button sheet alone
-        // contributes elements).
-        if elements.try_reserve(SCENE_ELEMENTS_CAP).is_err() {
-            return elements;
-        }
-        self.top().scene(ctx).layout(body_rect, &mut elements);
+        // Every allocation in the scene assembly below is fallible; at the
+        // decode's heap trough the infallible growths this replaces panicked
+        // the executor (first an 896-byte list reserve, then — once that was
+        // guarded — the list's doubling past the reserve on a fragment-dense
+        // page, and the activity's own tree assembly; #53). Any refusal ends
+        // as an *empty* scene, the caller's signal to skip this repaint and
+        // retry when the heap breathes (a real scene is never empty — the
+        // button sheet alone contributes elements).
+        let Some(mut sink) = ElementSink::with_reserve(SCENE_ELEMENTS_CAP) else {
+            return Vec::new();
+        };
+        self.top().scene(ctx).layout(body_rect, &mut sink);
         // Asleep, the sheet's labels would lie (buttons do nothing): the
         // strip carries the sleep badge instead, over the untouched body —
         // the reader keeps their page while the badge explains the buttons.
         if self.sleeping {
-            crate::ui::widgets::sleep_badge(&mut elements, dimensions);
+            crate::ui::widgets::sleep_badge(&mut sink, dimensions);
         } else {
-            self.append_button_sheet(&mut elements, dimensions);
+            self.append_button_sheet(&mut sink, dimensions);
             // Side-button tabs are app chrome like the sheet: the activity
             // declares labels, the app places them at the fixed edge position.
             let sides = self.top().side_buttons();
             if sides != crate::activity::SideButtons::NONE {
-                crate::ui::widgets::side_buttons(&mut elements, sides, dimensions);
+                crate::ui::widgets::side_buttons(&mut sink, sides, dimensions);
             }
         }
         // Clock (top-left) and battery (top-right) indicators are app chrome in
@@ -565,13 +565,16 @@ impl App {
         // "has chrome" condition so the chrome-less boot splash stays clean.
         if self.top().button_labels() != crate::activity::ButtonLabels::NONE {
             if let Some(clock) = self.clock {
-                crate::ui::widgets::clock_indicator(&mut elements, clock, dimensions);
+                crate::ui::widgets::clock_indicator(&mut sink, clock, dimensions);
             }
             if let Some(reading) = self.battery {
-                crate::ui::widgets::battery_indicator(&mut elements, reading, dimensions);
+                crate::ui::widgets::battery_indicator(&mut sink, reading, dimensions);
             }
         }
-        elements
+        // A truncated sink (a refused growth, or the activity handing back
+        // `Widget::Skip` because its own assembly ran out of memory) is not a
+        // whole frame: empty scene, skip the repaint.
+        sink.into_elements().unwrap_or_default()
     }
 
     /// The active screen's widget tree, *before* layout — what
@@ -662,7 +665,11 @@ impl App {
     /// places each on the physical button currently holding that role (or
     /// literally, for physical-input screens) and appends the tab commands.
     /// All-`None` (boot splash) appends nothing.
-    fn append_button_sheet<'a>(&'a self, elements: &mut Vec<Element<'a>>, dimensions: Dimensions) {
+    fn append_button_sheet<'a>(
+        &'a self,
+        elements: &mut crate::layout::ElementSink<'a>,
+        dimensions: Dimensions,
+    ) {
         let labels = self.top().button_labels();
         if labels == crate::activity::ButtonLabels::NONE {
             return;

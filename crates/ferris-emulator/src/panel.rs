@@ -60,6 +60,11 @@ pub struct EmulatedPanel {
     /// memory-budget test disables it so recorded frames don't drown the
     /// measurement.
     record_history: bool,
+    /// Retired plane/frame buffers, reused by the next recording so a present
+    /// (BW or gray) costs no frame-sized allocation — panel RAM is hardware
+    /// on the device, and a fresh copy per plane both skewed the peak
+    /// measurements and aborted the fragmentation harness.
+    spare: Vec<Vec<u8>>,
 }
 
 impl EmulatedPanel {
@@ -73,6 +78,25 @@ impl EmulatedPanel {
             busy_ms: 0,
             sleeps: 0,
             record_history: true,
+            spare: Vec::new(),
+        }
+    }
+
+    /// A buffer holding a copy of `bits`, recycled from [`spare`](Self::spare)
+    /// when a retired one of the right size exists.
+    fn buf_from(&mut self, bits: &[u8]) -> Vec<u8> {
+        if let Some(pos) = self.spare.iter().position(|b| b.len() == bits.len()) {
+            let mut buf = self.spare.swap_remove(pos);
+            buf.copy_from_slice(bits);
+            return buf;
+        }
+        bits.to_vec()
+    }
+
+    /// Retire a buffer for reuse (bounded — panels only juggle a few planes).
+    fn retire(&mut self, buf: Vec<u8>) {
+        if self.spare.len() < 4 {
+            self.spare.push(buf);
         }
     }
 
@@ -168,12 +192,33 @@ impl EinkPanel for EmulatedPanel {
             self.busy_ms += self.profile.timings.half_ms;
             self.gray.in_gray_mode = false;
         }
-        // Any BW refresh overwrites the nudged pixels: the overlay is gone.
-        self.gray.displayed = None;
-        self.gray.pending_lsb = None;
-        self.gray.pending_msb = None;
+        // Any BW refresh overwrites the nudged pixels: the overlay is gone —
+        // its buffers retire for the next gray pass to reuse.
+        if let Some(GrayOverlay { lsb, msb }) = self.gray.displayed.take() {
+            self.retire(lsb);
+            self.retire(msb);
+        }
+        if let Some(buf) = self.gray.pending_lsb.take() {
+            self.retire(buf);
+        }
+        if let Some(buf) = self.gray.pending_msb.take() {
+            self.retire(buf);
+        }
         self.busy_ms += self.profile.timings.for_mode(mode);
         if !self.record_history {
+            // Latest-only mode exists for the memory tests: reuse the retained
+            // frame's allocation, so a present costs no frame-sized allocation
+            // (the device's panel RAM is hardware, not heap — a fresh
+            // `to_vec` per present here both skewed peak measurements and
+            // aborted the fragmentation harness on a copy the device never
+            // makes).
+            if let Some(latest) = self.frames.last_mut() {
+                if latest.bits.len() == frame.bits().len() {
+                    latest.bits.copy_from_slice(frame.bits());
+                    latest.mode = mode;
+                    return Ok(());
+                }
+            }
             self.frames.clear();
         }
         self.frames.push(RecordedFrame {
@@ -198,13 +243,17 @@ impl EinkPanel for EmulatedPanel {
             "gray planes must follow a displayed BW base frame"
         );
         match plane {
-            GrayPlane::Lsb => self.gray.pending_lsb = Some(frame.bits().to_vec()),
+            GrayPlane::Lsb => {
+                let buf = self.buf_from(frame.bits());
+                self.gray.pending_lsb = Some(buf);
+            }
             GrayPlane::Msb => {
                 assert!(
                     self.gray.pending_lsb.is_some(),
                     "MSB gray plane pushed before the LSB plane"
                 );
-                self.gray.pending_msb = Some(frame.bits().to_vec());
+                let buf = self.buf_from(frame.bits());
+                self.gray.pending_msb = Some(buf);
             }
         }
         Ok(())
@@ -224,6 +273,10 @@ impl EinkPanel for EmulatedPanel {
         self.busy_ms += self.profile.timings.gray_ms;
         self.gray_refreshes += 1;
         self.gray.in_gray_mode = true;
+        if let Some(GrayOverlay { lsb, msb }) = self.gray.displayed.take() {
+            self.retire(lsb);
+            self.retire(msb);
+        }
         self.gray.displayed = Some(GrayOverlay { lsb, msb });
         Ok(())
     }

@@ -19,7 +19,7 @@ ferris-core = { path = "../crates/ferris-core" }
 # executor + time driver on esp-hal >= 1.0 (it replaced esp-hal-embassy).
 esp-hal = { version = "=1.1.1", features = ["esp32c3", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["esp32c3", "embassy"] }
-esp-alloc = "0.10"
+esp-alloc = { version = "0.10", default-features = false, features = ["compat"] }
 esp-println = { version = "0.17", features = ["esp32c3"] }
 esp-backtrace = { version = "0.19", features = ["esp32c3", "panic-handler", "println"] }
 # Emits the ESP-IDF application descriptor (esp_app_desc!) the 2nd-stage

@@ -2,7 +2,6 @@
 //! corner, with a knocked-out bolt while charging.
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
 
 use crate::render::Ink;
 use ferris_hal::BatteryReading;
@@ -19,7 +18,7 @@ use crate::typography::{Align, Font, Slant, Weight};
 /// directly rather than flowing through layout. Drawn only on screens that
 /// already carry chrome (the boot splash has none).
 pub fn battery_indicator(
-    elements: &mut Vec<Element<'_>>,
+    elements: &mut crate::layout::ElementSink<'_>,
     reading: BatteryReading,
     dims: Dimensions,
 ) {
@@ -37,7 +36,7 @@ pub fn battery_indicator(
     let nub_x = glyph_right - NUB_W as i32;
     let body_x = nub_x - BODY_W as i32;
 
-    let black = |elements: &mut Vec<Element<'_>>, x: i32, y: i32, w: u32, h: u32| {
+    let black = |elements: &mut crate::layout::ElementSink<'_>, x: i32, y: i32, w: u32, h: u32| {
         elements.push(Element::Fill {
             x,
             y,
@@ -101,7 +100,13 @@ pub fn battery_indicator(
 /// white (`Ink::White`) over the battery's solid black fill — the charging
 /// glyph. Drawn as a per-row stack of bars (there is no diagonal/line
 /// primitive).
-fn charge_bolt(elements: &mut Vec<Element<'_>>, box_x: i32, box_y: i32, box_w: u32, box_h: u32) {
+fn charge_bolt(
+    elements: &mut crate::layout::ElementSink<'_>,
+    box_x: i32,
+    box_y: i32,
+    box_w: u32,
+    box_h: u32,
+) {
     const BOLT_W: u32 = 7;
     const BOLT_H: u32 = 9;
     // Segments within a BOLT_W×BOLT_H cell: an upper stroke stepping down-left,
@@ -180,15 +185,15 @@ mod tests {
         };
 
         // inner width = BODY_W(26) - 2*PAD(2) = 22.
-        let mut full = Vec::new();
+        let mut full = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         battery_indicator(&mut full, read(100), dims);
         assert_eq!(charge_fill_width(&full), Some(22), "100% fills the outline");
 
-        let mut half = Vec::new();
+        let mut half = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         battery_indicator(&mut half, read(50), dims);
         assert_eq!(charge_fill_width(&half), Some(11), "50% fills half");
 
-        let mut empty = Vec::new();
+        let mut empty = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         battery_indicator(&mut empty, read(0), dims);
         assert_eq!(charge_fill_width(&empty), None, "0% draws no fill");
 
@@ -208,7 +213,7 @@ mod tests {
             milliamps: 320,
         };
         assert!(charging.charging(), "positive current past the deadband");
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         battery_indicator(&mut out, charging, dims);
         // Body fills solid black regardless of the 55% level...
         assert_eq!(
@@ -229,7 +234,7 @@ mod tests {
             width: W,
             height: 800,
         };
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         // A garbage over-100 reading is clamped, not rendered raw. Discharging
         // (negative current) so the proportional fill — not the charge bolt —
         // is what gets clamped.

@@ -34,7 +34,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
-pub use epub::{BookMeta, EpubError, ZipError};
+pub use epub::{backfill_image, Backfill, BookMeta, EpubError, ZipError};
 
 /// A prepared EPUB: where its block cache lives, plus the remaining background
 /// decode work. `build` is `None` when the whole book is already cached (a
@@ -452,8 +452,16 @@ impl Builder {
             job_id: 0,
             job_steps: 0,
         };
+        let machine =
+            coro::StepMachine::new(move |io| run_build(io, run_state)).ok_or_else(|| {
+                // The build machine's future is KBs of pipeline state; at the
+                // decode-retry trough it may not fit right now. Surfaced as
+                // OOM, the backoff retries when the heap breathes.
+                inflate::mark(37);
+                EpubError::OutOfMemory
+            })?;
         Ok(Self {
-            machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
+            machine,
             marker,
             total,
             complete,
@@ -1068,9 +1076,18 @@ impl Run {
         }
         // Figures splice new records; inline slots are already written into
         // their paragraph records and only need a deferred dim patch. Each
-        // stays in ascending `at` order (document order).
+        // stays in ascending `at` order (document order). Reserved up front,
+        // fallibly: an image-dense section carries hundreds of entries, and
+        // the doubling growth this replaces was an infallible allocation at
+        // the decode trough (#53's freeze class). On refusal the section's
+        // images are dropped (tombstones) and the prose flows on.
         let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
         let mut inline: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
+        if figures.try_reserve_exact(pending.len()).is_err()
+            || inline.try_reserve_exact(pending.len()).is_err()
+        {
+            return;
+        }
         for image in pending {
             if image.inline {
                 inline.push((image.at, image.href));
@@ -1110,6 +1127,11 @@ impl Run {
         if figures.is_empty() {
             return shifts;
         }
+        // Fallible like every list in this pass — a hundred-figure section's
+        // shift table must not become an infallible doubling at the trough.
+        if shifts.try_reserve_exact(figures.len()).is_err() {
+            return shifts; // keep the text; drop the figures (no offsets shift)
+        }
         // Every placeholder record is byte-identical (zeroed id/dims), so
         // render it once and splice it in place, back to front — one small
         // tail shift per figure, and `records`' standing RECORD_CAPACITY
@@ -1142,13 +1164,15 @@ impl Run {
         // the figures inserted before it — `rank * record.len()`, since the
         // records are identical — which is what the probe offset (the
         // patchable id sits 2 bytes into the record) must address.
-        for (rank, (at, href)) in figures.iter().enumerate().rev() {
-            let end = (*at).min(original_len);
+        for (rank, (at, href)) in figures.into_iter().enumerate().rev() {
+            let end = at.min(original_len);
             self.records.splice(end..end, record.iter().copied());
             shifts.push((end, record.len()));
             if self.pending_probes.try_reserve(1).is_ok() {
+                // The href *moves* into the queue — its owned copy was made
+                // once, bounded, at parse time (see the emitter's MAX_HREF).
                 self.pending_probes
-                    .push_back((end + rank * record.len() + 2, href.clone()));
+                    .push_back((end + rank * record.len() + 2, href));
             }
             // On OOM the probe slot stays unqueued and the placeholder a
             // zeroed tombstone — the image is dropped, the prose keeps
@@ -1302,10 +1326,17 @@ struct CacheFiles {
 }
 
 /// Pre-allocate the pool's session-lifetime blocks (DEFLATE window, decode
-/// buffers, record buffer) while the heap is whole — see
-/// [`InflatePool::warm`]. Call when a reading session begins.
+/// buffers, record buffer, and the spare JPEG build box) while the heap is
+/// whole — see [`InflatePool::warm`] and [`image::warm_jpeg_build`]. Call when
+/// a reading session begins.
+///
+/// The JPEG box costs ~4.4 KB standing even for a `.txt` or PNG-only book that
+/// never uses it — a deliberate trade: warming it here is what keeps an
+/// image-heavy book's pictures decoding at all (its 4.4 KB contiguous box has
+/// no hole once the heap fragments; see [`image::warm_jpeg_build`]).
 pub fn warm_pool(pool: &mut inflate::InflatePool) {
     pool.warm(RECORD_CAPACITY, epub::ZIP_IN_CHUNK, epub::ZIP_OUT_CHUNK);
+    image::warm_jpeg_build(pool);
 }
 
 /// The last big-allocation site stamped (see [`inflate::mark`]) — surfaced

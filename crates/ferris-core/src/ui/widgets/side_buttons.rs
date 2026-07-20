@@ -8,7 +8,6 @@
 //! the same spot.
 
 use alloc::borrow::Cow;
-use alloc::vec::Vec;
 
 use crate::render::Ink;
 
@@ -22,7 +21,11 @@ use crate::ui::METRICS;
 /// (the sheet tab rotated 90°); its flat outer side is drawn one pixel past the
 /// screen edge so no line shows there, matching how the sheet tabs rise from the
 /// bottom.
-pub fn side_buttons<'a>(elements: &mut Vec<Element<'a>>, labels: SideButtons, dims: Dimensions) {
+pub fn side_buttons<'a>(
+    elements: &mut crate::layout::ElementSink<'a>,
+    labels: SideButtons,
+    dims: Dimensions,
+) {
     let screen_w = dims.width as i32;
     if let Some(label) = labels.left {
         tab(elements, screen_w, Edge::Left, label);
@@ -44,7 +47,12 @@ enum Edge {
     Right,
 }
 
-fn tab<'a>(elements: &mut Vec<Element<'a>>, screen_w: i32, edge: Edge, label: &'a str) {
+fn tab<'a>(
+    elements: &mut crate::layout::ElementSink<'a>,
+    screen_w: i32,
+    edge: Edge,
+    label: &'a str,
+) {
     let depth = METRICS.side_button_depth as i32;
     let (x, corners, symbol_cx) = match edge {
         // Flush left: extend 1px off the left edge, round the right (inner) side.
@@ -87,7 +95,7 @@ mod tests {
 
     #[test]
     fn draws_only_the_sides_that_are_labelled() {
-        let mut only_left = Vec::new();
+        let mut only_left = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         side_buttons(
             &mut only_left,
             SideButtons {
@@ -102,14 +110,14 @@ mod tests {
             .count();
         assert_eq!(tabs, 1, "one labelled side, one tab");
 
-        let mut none = Vec::new();
+        let mut none = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         side_buttons(&mut none, SideButtons::NONE, dims());
         assert!(none.is_empty(), "no labels, nothing drawn");
     }
 
     #[test]
     fn left_rounds_inward_right_and_right_rounds_inward_left() {
-        let mut out = Vec::new();
+        let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         side_buttons(
             &mut out,
             SideButtons {

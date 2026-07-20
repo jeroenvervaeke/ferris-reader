@@ -52,6 +52,98 @@ use crate::runner::{ClockSetSignal, EventChannel};
 // Pull in the panic handler (prints a backtrace over the same serial).
 use esp_backtrace as _;
 
+/// The global allocator: `esp_alloc::HEAP` behind a tracing shim. When the
+/// trace toggle is on ([`serial debug channel`], `trace on`), a *failed*
+/// allocation of [`OOM_TRACE_MIN`] bytes or more prints its size and the
+/// return addresses found in a fresh window of the live stack **before** the
+/// infallible caller panics — the panic-time stackdump is polluted by the
+/// panic machinery's own frames and by stale stack bytes, which made the #53
+/// residual site unattributable from two full captures.
+///
+/// **Off by default**: the stack walk is thousands of reads, and at a cold
+/// decode's trough the fallible paths refuse allocations by the thousand
+/// (all handled gracefully) — tracing them would slow the decode and flood
+/// serial. Turn it on to diagnose a fresh freeze; otherwise every allocation
+/// pays a single relaxed load + null-check.
+///
+/// [`serial debug channel`]: crate::runner
+#[global_allocator]
+static ALLOCATOR: OomTraceAlloc = OomTraceAlloc;
+
+/// Gates [`OomTraceAlloc::report`]. Flipped by the `trace on|off` serial
+/// command (alongside the render trace) — see [`runner`](crate::runner).
+pub static OOM_TRACE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Failures smaller than this are not worth the serial noise: every recorded
+/// device death was a ≥896-byte request (see ferris-core's trough model).
+const OOM_TRACE_MIN: usize = 512;
+
+struct OomTraceAlloc;
+
+impl OomTraceAlloc {
+    fn report(size: usize) {
+        let sp: usize;
+        // SAFETY: reading the stack pointer register has no side effects.
+        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp) };
+        println!("[OOMTRACE] failed allocation size={size}");
+        // Walk a window of the live stack above this frame and print every
+        // word that looks like a code address: the allocating call chain,
+        // uncluttered by panic frames (we run *before* the panic).
+        for i in 0..256usize {
+            let addr = sp + i * 4;
+            // SAFETY: the stack extends well past a 1 KB window above sp.
+            let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+            if (0x4200_0000..0x4280_0000).contains(&word) {
+                println!("[OOMTRACE] ra {word:#010x}");
+            }
+        }
+    }
+
+    /// Whether a refused allocation of `size` should be reported now.
+    fn should_report(size: usize) -> bool {
+        size >= OOM_TRACE_MIN
+            && OOM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+// SAFETY: delegates entirely to `esp_alloc::HEAP` (the allocator this shim
+// wraps); the shim itself performs no allocation on any path.
+unsafe impl core::alloc::GlobalAlloc for OomTraceAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.alloc(layout) };
+        if p.is_null() && Self::should_report(layout.size()) {
+            Self::report(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        unsafe { esp_alloc::HEAP.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.alloc_zeroed(layout) };
+        if p.is_null() && Self::should_report(layout.size()) {
+            Self::report(layout.size());
+        }
+        p
+    }
+
+    unsafe fn realloc(
+        &self,
+        ptr: *mut u8,
+        layout: core::alloc::Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.realloc(ptr, layout, new_size) };
+        if p.is_null() && Self::should_report(new_size) {
+            Self::report(new_size);
+        }
+        p
+    }
+}
+
 /// Input events flow from the input/tick tasks into the app loop through here.
 static EVENTS: EventChannel = EventChannel::new();
 
