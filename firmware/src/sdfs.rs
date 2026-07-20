@@ -1,0 +1,730 @@
+//! Async SD storage: `ferris_hal::Storage` over embedded-fatfs + sdspi on
+//! the DMA-backed async SPI bus (#41).
+//!
+//! The stack: `sdspi` speaks the SD-over-SPI protocol through an
+//! embassy-embedded-hal `SpiDeviceWithConfig` (the display shares the same
+//! bus behind an embassy mutex — see `board.rs`), `BufStream` gives it a
+//! 512-byte sector cache, `StreamSlice` windows the FAT partition out of the
+//! MBR, and `embedded-fatfs` (async rust-fatfs) is the filesystem. Every
+//! transfer is awaited: while the SD card streams a sector over DMA the
+//! executor runs other tasks instead of spinning the CPU on the FIFO.
+//!
+//! **Phase 1 shim**: `ferris_core` still calls the *sync* [`Storage`] trait,
+//! so each op is driven to completion here with `block_on` — same blocking
+//! behaviour as the old embedded-sdmmc driver (parity), but the stack below
+//! is fully async, ready for the core's async boundary (phase 2) and the
+//! decode task (phase 3) to consume without blocking the UI loop.
+//!
+//! Differences from the old driver worth knowing:
+//! - Path lookup is embedded-fatfs's own (case-insensitive, LFN-aware,
+//!   multi-component paths) — no hand-rolled short-name resolution.
+//! - A missing card at boot degrades to a card-less [`SdFs`]: every op reports
+//!   `NotAvailable` (same UI outcome as before). There is no per-op
+//!   re-acquire — hot-inserting a card needs a reboot, as it effectively
+//!   always did.
+//! - Sticky read handles keep the archive/section cluster walks O(1) per
+//!   sequential read, same design as before; embedded-fatfs tolerates
+//!   multiple read handles on one file, so the old double-open hazard class
+//!   is gone, but the single-writer discipline (close a path's read handle
+//!   before writing it) is kept.
+
+use aligned::A1;
+use block_device_adapters::{BufStream, StreamSlice};
+use embassy_embedded_hal::shared_bus::asynch::spi::SpiDeviceWithConfig;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_time::Delay;
+use embedded_fatfs::{
+    Error as FatError, File, FileSystem, FsOptions, LossyOemCpConverter, NullTimeProvider,
+};
+use embedded_io_async::{Read as _, Seek as _, SeekFrom, Write as _};
+use esp_hal::gpio::Output;
+use esp_hal::spi::master::Config;
+use esp_hal::spi::Mode;
+use esp_hal::time::Rate;
+use esp_hal::Async;
+use esp_println::println;
+use ferris_hal::{DirEntry, Storage, StorageError};
+use sdspi::SdSpi;
+use static_cell::StaticCell;
+
+use crate::sdstats::{account, account_bytes, STATS};
+
+/// The shared SPI bus: display bursts lock it raw, the SD card goes through
+/// a [`SpiDeviceWithConfig`] on it.
+pub type SharedSpiBus = Mutex<NoopRawMutex, esp_hal::spi::master::SpiDmaBus<'static, Async>>;
+
+type SdDev = SpiDeviceWithConfig<
+    'static,
+    NoopRawMutex,
+    esp_hal::spi::master::SpiDmaBus<'static, Async>,
+    Output<'static>,
+>;
+type Card = SdSpi<SdDev, Delay, A1>;
+type Disk = StreamSlice<BufStream<Card, 512>>;
+type Fs = FileSystem<Disk, NullTimeProvider, LossyOemCpConverter>;
+type FsFile = File<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
+type IoError = <Disk as embedded_io_async::ErrorType>::Error;
+
+/// SD cards must be acquired below 400kHz (SD physical spec); after init the
+/// card runs at the SPI-mode ceiling.
+const SD_INIT_KHZ: u32 = 400;
+/// Post-init SD clock. SD SPI mode allows 25MHz; the display applies its own
+/// 16MHz config per burst, so the two no longer share one rate.
+const SD_MHZ: u32 = 25;
+
+/// Longest path we keep a sticky read handle or stat memo for (same bound as
+/// the old driver; a longer path just skips the optimisation).
+const MAX_STICKY_PATH: usize = 256;
+
+/// How many read handles stay sticky at once: the decode's two hot streams —
+/// the multi-megabyte book archive and the frontier cache file. A miss
+/// re-walks the directory path and, at a deep offset, the FAT cluster chain
+/// from the file's start.
+const MAX_STICKY_READS: usize = 2;
+
+/// A file kept open across [`Storage::read_at`] calls so consecutive reads
+/// reuse its cluster position instead of re-walking from the start.
+struct ReadHandle {
+    path: heapless::String<MAX_STICKY_PATH>,
+    file: FsFile,
+}
+
+/// The async-backed storage the shell hands to `ferris_core`. `ready` is
+/// `None` when no card was present at boot: every operation then reports
+/// `NotAvailable` (same UI outcome as the old driver).
+pub struct SdFs {
+    ready: Option<Ready>,
+}
+
+pub struct Ready {
+    fs: &'static Fs,
+    /// Sticky read handles, most recently used first.
+    reads: heapless::Vec<ReadHandle, MAX_STICKY_READS>,
+    /// Path and length of the last one-shot `read_file` target — the image
+    /// reuse probe reads a `.fim` header then immediately `len`s the same
+    /// path; this memo spares the second directory walk (measured ~2s of a
+    /// cold image-heavy open on the old stack).
+    last_stat: Option<(heapless::String<MAX_STICKY_PATH>, u64)>,
+}
+
+/// The one [`Fs`] this firmware ever mounts, made `'static` so sticky
+/// [`File`] handles (which borrow the filesystem) can live in [`SdFs`].
+static FS: StaticCell<Fs> = StaticCell::new();
+
+impl SdFs {
+    /// Bring up the card and mount its first FAT partition (or the whole
+    /// device when the card is partitionless). `bus` must currently be
+    /// configured at any rate — this takes it to 400kHz for the acquire and
+    /// leaves the SD device applying its own full-speed config per
+    /// transaction. A missing/broken card yields a card-less [`SdFs`].
+    pub async fn init(bus: &'static SharedSpiBus, mut cs: Output<'static>) -> SdFs {
+        // The 74-clock preamble + card init must run below 400kHz. Do the
+        // preamble on the raw locked bus (sd_init drives CS itself), then
+        // hand CS to the SpiDevice and run the command-level init through a
+        // 400kHz per-device config.
+        {
+            let mut spi = bus.lock().await;
+            if let Err(e) = embassy_embedded_hal::SetConfig::set_config(
+                &mut *spi,
+                &Config::default()
+                    .with_frequency(Rate::from_khz(SD_INIT_KHZ))
+                    .with_mode(Mode::_0),
+            ) {
+                println!("[SD] init bus config failed: {e:?}");
+                return SdFs { ready: None };
+            }
+            let mut ok = false;
+            for _ in 0..3 {
+                match sdspi::sd_init(&mut *spi, &mut cs).await {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        println!("[SD] preamble failed: {e:?}");
+                        embassy_time::Timer::after_millis(10).await;
+                    }
+                }
+            }
+            if !ok {
+                return SdFs { ready: None };
+            }
+        }
+        let init_config = Config::default()
+            .with_frequency(Rate::from_khz(SD_INIT_KHZ))
+            .with_mode(Mode::_0);
+        let device = SpiDeviceWithConfig::new(bus, cs, init_config);
+        let mut card: Card = SdSpi::new(device, Delay);
+        let mut ok = false;
+        for _ in 0..3 {
+            match card.init().await {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) => {
+                    println!("[SD] card init failed: {e:?}");
+                    embassy_time::Timer::after_millis(10).await;
+                }
+            }
+        }
+        if !ok {
+            return SdFs { ready: None };
+        }
+        match card.size().await {
+            Ok(bytes) => println!("[SD] card acquired: {} MiB", bytes / (1024 * 1024)),
+            Err(e) => println!("[SD] size read failed: {e:?}"),
+        }
+        // Init done: the card runs at full speed from here on.
+        card.spi().set_config(
+            Config::default()
+                .with_frequency(Rate::from_mhz(SD_MHZ))
+                .with_mode(Mode::_0),
+        );
+
+        let mut stream = BufStream::<_, 512>::new(card);
+        let Some((start, end)) = partition_window(&mut stream).await else {
+            return SdFs { ready: None };
+        };
+        let disk = match StreamSlice::new(stream, start, end).await {
+            Ok(disk) => disk,
+            Err(e) => {
+                println!("[SD] partition slice failed: {e:?}");
+                return SdFs { ready: None };
+            }
+        };
+        match FileSystem::new(disk, FsOptions::new()).await {
+            Ok(fs) => SdFs {
+                ready: Some(Ready {
+                    fs: FS.init(fs),
+                    reads: heapless::Vec::new(),
+                    last_stat: None,
+                }),
+            },
+            Err(e) => {
+                println!("[SD] mount failed: {e:?}");
+                SdFs { ready: None }
+            }
+        }
+    }
+}
+
+impl Ready {
+    /// Close the sticky read handle of `path` alone, if held — a write to
+    /// the path invalidates that handle's cached cluster chain and length.
+    fn close_read_of(&mut self, path: &str) {
+        if let Some(index) = self.reads.iter().position(|h| h.path.as_str() == path) {
+            // Dropping a read-only File has nothing to flush.
+            self.reads.remove(index);
+        }
+    }
+
+    /// Forget the remembered length for `path` — any write makes it stale.
+    fn forget_stat(&mut self, path: &str) {
+        if self
+            .last_stat
+            .as_ref()
+            .is_some_and(|(known, _)| known.as_str() == path)
+        {
+            self.last_stat = None;
+        }
+    }
+
+    async fn read_at_inner(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        // A path too long for the sticky table reads one-shot.
+        let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) else {
+            let mut file = self
+                .fs
+                .root_dir()
+                .open_file(rel(path))
+                .await
+                .map_err(map_err)?;
+            return read_span(&mut file, offset, buf).await;
+        };
+        // Reuse a warm handle, promoting it to most-recent; otherwise evict
+        // the least-recent slot and open fresh.
+        match self.reads.iter().position(|h| h.path == key) {
+            Some(0) => {}
+            Some(index) => {
+                let handle = self.reads.remove(index);
+                // Capacity was just freed by the remove, so this cannot fail.
+                let _ = self.reads.insert(0, handle);
+            }
+            None => {
+                if self.reads.is_full() {
+                    self.reads.pop();
+                }
+                let file = self
+                    .fs
+                    .root_dir()
+                    .open_file(rel(path))
+                    .await
+                    .map_err(map_err)?;
+                let _ = self.reads.insert(0, ReadHandle { path: key, file });
+            }
+        }
+        let Some(handle) = self.reads.first_mut() else {
+            return Err(StorageError::NotFound);
+        };
+        read_span(&mut handle.file, offset, buf).await
+    }
+
+    async fn read_file_inner(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        // A path a sticky handle holds open is served through that handle,
+        // keeping its warm cluster position.
+        if self.reads.iter().any(|h| h.path.as_str() == path) {
+            return self.read_at_inner(path, 0, buf).await;
+        }
+        // One-shot open, deliberately not inserted into the sticky table
+        // (`stored_dims` probes a different `.fim` per image reference —
+        // inserting each would churn the hot handles out). Remember the
+        // length for the `len` that follows a probe.
+        let mut file = self
+            .fs
+            .root_dir()
+            .open_file(rel(path))
+            .await
+            .map_err(map_err)?;
+        let length = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+        file.rewind().await.map_err(map_err)?;
+        let filled = fill(&mut file, buf).await?;
+        if let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) {
+            self.last_stat = Some((key, length));
+        }
+        Ok(filled)
+    }
+
+    async fn len_inner(&mut self, path: &str) -> Result<u64, StorageError> {
+        // Serve from an open handle first (its length tracks live), then the
+        // probe memo, then a directory walk.
+        if let Some(index) = self.reads.iter().position(|h| h.path.as_str() == path) {
+            if let Some(handle) = self.reads.get_mut(index) {
+                let size = handle.file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                return Ok(size);
+            }
+        }
+        if let Some((known, length)) = &self.last_stat {
+            if known.as_str() == path {
+                return Ok(*length);
+            }
+        }
+        let entry = self
+            .fs
+            .root_dir()
+            .open_meta(rel(path))
+            .await
+            .map_err(map_err)?;
+        Ok(entry.len())
+    }
+
+    async fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.forget_stat(path);
+        self.close_read_of(path);
+        // create_file opens an existing file or creates a missing one.
+        let mut file = self
+            .fs
+            .root_dir()
+            .create_file(rel(path))
+            .await
+            .map_err(map_err)?;
+        file.truncate().await.map_err(map_err)?;
+        file.write_all(bytes).await.map_err(map_err)?;
+        // Explicit flush so a failed directory-entry update is an error, not
+        // a silently dropped write (File's Drop swallows errors).
+        file.flush().await.map_err(map_err)
+    }
+
+    async fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.forget_stat(path);
+        self.close_read_of(path);
+        let mut file = self
+            .fs
+            .root_dir()
+            .create_file(rel(path))
+            .await
+            .map_err(map_err)?;
+        file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+        file.write_all(bytes).await.map_err(map_err)?;
+        file.flush().await.map_err(map_err)
+    }
+
+    async fn read_dir_inner(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        let root = self.fs.root_dir();
+        let dir = if rel(path).is_empty() {
+            root
+        } else {
+            root.open_dir(rel(path)).await.map_err(map_err)?
+        };
+        let mut iter = dir.iter();
+        while let Some(entry) = iter.next().await {
+            let entry = entry.map_err(map_err)?;
+            let name = entry.file_name();
+            // FAT subdirectories contain themselves and their parent;
+            // neither is a listable entry.
+            if name == "." || name == ".." {
+                continue;
+            }
+            visit(DirEntry {
+                name: &name,
+                is_dir: entry.is_dir(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn create_dir_inner(&mut self, path: &str) -> Result<(), StorageError> {
+        // create_dir succeeds when the directory already exists (trait
+        // contract) — embedded-fatfs's create_dir opens an existing one.
+        self.fs
+            .root_dir()
+            .create_dir(rel(path))
+            .await
+            .map(|_| ())
+            .map_err(map_err)
+    }
+
+    async fn exists_inner(&mut self, path: &str) -> bool {
+        self.fs.root_dir().exists(rel(path)).await.unwrap_or(false)
+    }
+}
+
+/// The **sync** face of the SD stack, for the UI/event paths that still
+/// speak the blocking `Storage` trait. Transparent over [`SdFs`] so one
+/// mounted stack serves both faces; each op runs the async inner to
+/// completion with `block_on` **while the caller already holds the env
+/// guard** — safe (the op depends on DMA interrupts, never on another
+/// task), and deliberately not implemented on `SdFs` itself so the blanket
+/// sync→async impl can't shadow the native async one below.
+#[repr(transparent)]
+pub struct SyncSdFs(pub SdFs);
+
+impl Storage for SyncSdFs {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.read_dir_inner(path, visit));
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.read_file_inner(path, buf));
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        result
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.read_at_inner(path, offset, buf));
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        let ms = start.elapsed().as_millis();
+        if ms > 150 {
+            println!("[DBG] perf sd read_at({offset}) {ms}ms {path}");
+        }
+        result
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.len_inner(path));
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.write_file_inner(path, bytes));
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        let ms = start.elapsed().as_millis();
+        if ms > 150 {
+            println!("[DBG] perf sd write_file({}) {ms}ms {path}", bytes.len());
+        }
+        result
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.append_file_inner(path, bytes));
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        let ms = start.elapsed().as_millis();
+        if ms > 150 {
+            println!("[DBG] perf sd append_file({}) {ms}ms {path}", bytes.len());
+        }
+        result
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.create_dir_inner(path));
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return false;
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.exists_inner(path));
+        account(&STATS.meta_us, start);
+        result
+    }
+}
+
+/// Strip the trait's leading `/` — embedded-fatfs paths are root-relative.
+fn rel(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
+/// Seek to `offset` clamped to the file's end (a stale saved position past
+/// EOF must read 0 bytes, not error — the reader self-heals on it; and a
+/// garbled offset past 4GiB would otherwise be a seek error, not a clamp),
+/// then fill `buf`.
+async fn read_span(file: &mut FsFile, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+    let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+    let want = offset.min(size);
+    file.seek(SeekFrom::Start(want)).await.map_err(map_err)?;
+    fill(file, buf).await
+}
+
+/// Read until `buf` is full or the file ends.
+async fn fill(file: &mut FsFile, buf: &mut [u8]) -> Result<usize, StorageError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..]).await.map_err(map_err)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// The byte window of the FAT filesystem on the card: the first MBR
+/// partition when sector 0 is an MBR, or the whole device when the card is
+/// formatted partitionless (a FAT boot sector starts with a jump opcode).
+async fn partition_window(stream: &mut BufStream<Card, 512>) -> Option<(u64, u64)> {
+    let mut sector = [0u8; 512];
+    stream.rewind().await.ok()?;
+    stream.read_exact(&mut sector).await.ok()?;
+    if sector.get(510..512) != Some(&[0x55, 0xAA]) {
+        println!("[SD] sector 0 has no boot signature");
+        return None;
+    }
+    // FAT boot sectors begin with a short jump (EB xx 90) or near jump (E9);
+    // an MBR begins with boot code that is neither.
+    if matches!(sector.first(), Some(0xEB) | Some(0xE9)) {
+        let end = 512 * 0x1_0000_0000u64; // whole device; StreamSlice clamps
+        return Some((0, end));
+    }
+    // First MBR partition entry: start LBA at 0x1C6, sector count at 0x1CA.
+    let lba = u32::from_le_bytes([sector[0x1C6], sector[0x1C7], sector[0x1C8], sector[0x1C9]]);
+    let count = u32::from_le_bytes([sector[0x1CA], sector[0x1CB], sector[0x1CC], sector[0x1CD]]);
+    if lba == 0 || count == 0 {
+        println!("[SD] MBR has no first partition");
+        return None;
+    }
+    let start = u64::from(lba) * 512;
+    let end = start + u64::from(count) * 512;
+    println!(
+        "[SD] partition 0: {} MiB at LBA {lba}",
+        u64::from(count) / 2048
+    );
+    Some((start, end))
+}
+
+fn map_err(e: FatError<IoError>) -> StorageError {
+    match e {
+        FatError::NotFound => StorageError::NotFound,
+        // Every other failure funnels here: log it, because the layers above
+        // collapse errors to three coarse variants.
+        other => {
+            println!("[SD] error: {other:?}");
+            StorageError::Io
+        }
+    }
+}
+
+/// The decode env's shared state: the mounted SD stack plus the session
+/// inflate pool, behind one executor-level mutex (#41 phase 3). Lock order
+/// everywhere: **ENV before APP** on the main task; the decode task takes
+/// APP only (its machines lock ENV internally, releasing between ops).
+pub type EnvMutex =
+    embassy_sync::mutex::Mutex<NoopRawMutex, (SyncSdFs, ferris_core::book::InflatePool)>;
+
+/// `Copy` handle the decode machines capture: locks the env per op-scope.
+#[derive(Clone, Copy)]
+pub struct FwEnv(pub &'static EnvMutex);
+
+/// One held env: storage + pool borrowed together.
+pub struct FwGuard<'a> {
+    guard: embassy_sync::mutex::MutexGuard<
+        'a,
+        NoopRawMutex,
+        (SyncSdFs, ferris_core::book::InflatePool),
+    >,
+}
+
+impl ferris_core::book::DecodeGuard for FwGuard<'_> {
+    type Stor = SdFs;
+
+    fn parts(&mut self) -> (&mut SdFs, &mut ferris_core::book::InflatePool) {
+        let (storage, pool) = &mut *self.guard;
+        (&mut storage.0, pool)
+    }
+
+    fn sync_parts(&mut self) -> (&mut dyn Storage, &mut ferris_core::book::InflatePool) {
+        let (storage, pool) = &mut *self.guard;
+        (storage, pool)
+    }
+}
+
+impl ferris_core::book::DecodeEnv for FwEnv {
+    type Stor = SdFs;
+    type Guard<'a> = FwGuard<'a>;
+
+    async fn lock(&self) -> FwGuard<'_> {
+        FwGuard {
+            guard: self.0.lock().await,
+        }
+    }
+}
+
+/// The native async face of [`SdFs`] — what the decode machines call. Same
+/// inners as the sync `Storage` impl, but awaited: while a DMA transfer is
+/// in flight the executor runs the UI instead of spinning.
+impl ferris_hal::AsyncStorage for SdFs {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.read_file_inner(path, buf).await;
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        result
+    }
+
+    async fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.read_at_inner(path, offset, buf).await;
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        result
+    }
+
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.len_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.write_file_inner(path, bytes).await;
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        result
+    }
+
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.append_file_inner(path, bytes).await;
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        result
+    }
+
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.create_dir_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    async fn exists(&mut self, path: &str) -> bool {
+        let Some(ready) = self.ready.as_mut() else {
+            return false;
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.exists_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
+    }
+}

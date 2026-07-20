@@ -75,12 +75,14 @@ impl ReaderActivity {
     /// done). Called by [`run_background`] exactly while a build exists.
     ///
     /// [`run_background`]: crate::activity::Activity::run_background
-    pub(super) fn step_decode(&mut self, storage: &mut dyn Storage) -> Background {
-        let Some(builder) = &mut self.build else {
-            return Background::default();
-        };
-        let (done_before, _) = builder.progress();
-        let step = match builder.step(storage, &mut self.pool) {
+    pub(super) fn apply_decode_step(
+        &mut self,
+        result: Result<crate::book::Step, crate::book::EpubError>,
+        done_before: usize,
+        done_after: usize,
+        storage: &mut dyn Storage,
+    ) -> Background {
+        let step = match result {
             Ok(step) => step,
             Err(error) => {
                 // Decode failed mid-book (a storage error, out of heap):
@@ -107,7 +109,6 @@ impl ReaderActivity {
                 };
             }
         };
-        let (done_after, _) = builder.progress();
         if done_after != done_before {
             // Forward progress: the stall (if any) is over — a future
             // error starts a fresh backoff budget.
@@ -193,7 +194,11 @@ impl ReaderActivity {
     /// re-arms the backoff (or exhausts the budget and leaves the stopped
     /// banner showing). Returns whether the visible page changed (the retry
     /// banner cleared, a missing picture filled in).
-    pub(super) fn resume_decode(&mut self, storage: &mut dyn Storage) -> bool {
+    pub(super) fn resume_decode(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> bool {
         let Some(retry) = &mut self.decode_retry else {
             return false;
         };
@@ -211,14 +216,14 @@ impl ReaderActivity {
         // visible ones reload within the decoding cap over the next slices).
         self.page_images = alloc::vec::Vec::new();
         self.prefetched_at = None;
-        match crate::book::open_epub(
+        match self.env.open_epub(
             &self.path,
             storage,
             false,
             self.content_width,
             target,
             crate::book::RestoreWindow::default(),
-            &mut self.pool,
+            pool,
         ) {
             Ok(prepared) => {
                 // `None` build = the marker says the book is complete after

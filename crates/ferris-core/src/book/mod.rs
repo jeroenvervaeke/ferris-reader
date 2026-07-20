@@ -25,12 +25,248 @@ mod epub;
 pub mod image;
 mod inflate;
 
-pub(crate) use inflate::InflatePool;
+pub use inflate::InflatePool;
 pub mod pagemap;
 
 use alloc::string::{String, ToString};
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
 
-use ferris_hal::{Storage, StorageError};
+use ferris_hal::{AsyncStorage, Storage, StorageError};
+
+/// Drive an **always-ready** future to completion synchronously — the bridge
+/// for sync callers (the UI-turn open path, idle backfill, host tests) into
+/// the async pipeline fns. Sound only for sync-backed storage (the blanket
+/// [`ferris_hal::AsyncStorage`] impl never suspends); passing a genuinely
+/// async backend through a sync path is a wiring bug this traps.
+pub(crate) fn drive<F: Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => unreachable!("sync-backed storage future suspended"),
+    }
+}
+
+/// The environment a decode machine captures at construction (#41): how the
+/// pipeline's futures reach **storage and the inflate pool** across
+/// suspensions. One lock guards both — a future locks per op-scope, holds
+/// the guard across that op's awaits only, and never across a slice
+/// boundary, so the UI's own storage access waits at most one op-scope, not
+/// one slice. Bundling the pool under the same lock is what makes the
+/// firmware deadlock-free by construction: there is exactly one lock, and
+/// every party `await`s it (nobody spin-blocks the executor for something
+/// another task holds).
+///
+/// Two families implement it: [`SyncEnv`] (host/emulator — an immediate
+/// `RefCell` borrow over the same `MemStorage` the harness drives, keeping
+/// tests deterministic) and the firmware's mutex-backed env over its async
+/// SD stack.
+pub trait DecodeEnv: Clone + 'static {
+    type Stor: AsyncStorage + ?Sized;
+    type Guard<'a>: DecodeGuard<Stor = Self::Stor>
+    where
+        Self: 'a;
+    #[allow(async_fn_in_trait)]
+    async fn lock(&self) -> Self::Guard<'_>;
+}
+
+/// One held decode environment: the storage backend and the session's
+/// [`InflatePool`], borrowed together.
+pub trait DecodeGuard {
+    type Stor: AsyncStorage + ?Sized;
+    fn parts(&mut self) -> (&mut Self::Stor, &mut InflatePool);
+    /// The same storage as a **sync** `dyn Storage` view, for the image pixel
+    /// decoders — they deliberately stay synchronous (their byte-readers
+    /// touch storage hundreds of times a slice; async-ifying them would
+    /// balloon every machine future), and both real backends carry a sync
+    /// surface anyway (the host is sync-native, the firmware's async stack
+    /// exposes a block-on shim over its own guard-held card).
+    fn sync_parts(&mut self) -> (&mut dyn Storage, &mut InflatePool);
+}
+
+/// The object-safe face of a [`DecodeEnv`] for the activity layer: `dyn
+/// Activity` dispatch cannot carry the env's generics, so machine
+/// construction goes through this erased factory instead. It **never
+/// locks** — it only clones the env into the machine futures (which lock
+/// later, when polled) — so it is safe to call while the caller already
+/// holds the env guard (the shell's normal state during a sync core call).
+pub trait EnvFactory {
+    /// [`open_epub`] with the factory's env captured into the build machine.
+    #[allow(clippy::too_many_arguments)]
+    fn open_epub(
+        &self,
+        epub_path: &str,
+        storage: &mut dyn Storage,
+        force: bool,
+        image_width: u32,
+        target: Option<(usize, u64)>,
+        window: RestoreWindow,
+        pool: &mut InflatePool,
+    ) -> Result<Prepared, EpubError>;
+
+    /// [`pagemap::MapBuilder::new`] with the factory's env captured.
+    #[allow(clippy::too_many_arguments)]
+    fn map_builder(
+        &self,
+        cache_dir: String,
+        marker: String,
+        content_width: u32,
+        page_height: u32,
+        body_font: crate::typography::Font,
+        storage: &mut dyn Storage,
+    ) -> Option<pagemap::MapBuilder>;
+
+    /// An owned clone for an activity to keep (the reader's decode-retry and
+    /// page-map build run long after the constructing call returned).
+    fn clone_box(&self) -> alloc::boxed::Box<dyn EnvFactory>;
+}
+
+impl<E: DecodeEnv> EnvFactory for E {
+    fn open_epub(
+        &self,
+        epub_path: &str,
+        storage: &mut dyn Storage,
+        force: bool,
+        image_width: u32,
+        target: Option<(usize, u64)>,
+        window: RestoreWindow,
+        pool: &mut InflatePool,
+    ) -> Result<Prepared, EpubError> {
+        open_epub(
+            epub_path,
+            storage,
+            force,
+            image_width,
+            target,
+            window,
+            pool,
+            self.clone(),
+        )
+    }
+
+    fn map_builder(
+        &self,
+        cache_dir: String,
+        marker: String,
+        content_width: u32,
+        page_height: u32,
+        body_font: crate::typography::Font,
+        storage: &mut dyn Storage,
+    ) -> Option<pagemap::MapBuilder> {
+        pagemap::MapBuilder::new(
+            cache_dir,
+            marker,
+            content_width,
+            page_height,
+            body_font,
+            storage,
+            self.clone(),
+        )
+    }
+
+    fn clone_box(&self) -> alloc::boxed::Box<dyn EnvFactory> {
+        alloc::boxed::Box::new(self.clone())
+    }
+}
+
+/// The host-side [`DecodeEnv`]: shared ownership of a sync storage plus the
+/// pool, lent by immediate `RefCell` borrow. The harness holds a clone for
+/// its own (sync) storage calls between slices; machines hold clones inside
+/// their futures. Single-threaded by construction (`Rc`), like everything
+/// host-side.
+pub struct SyncEnv<S> {
+    inner: alloc::rc::Rc<core::cell::RefCell<(S, InflatePool)>>,
+}
+
+impl<S> Clone for SyncEnv<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<S> SyncEnv<S> {
+    pub fn new(storage: S) -> Self {
+        Self {
+            inner: alloc::rc::Rc::new(core::cell::RefCell::new((storage, InflatePool::new()))),
+        }
+    }
+
+    /// Run `f` with the underlying storage and pool, synchronously — the
+    /// harness/UI-side access for everything that isn't the pipeline.
+    pub fn with_sync<T>(&self, f: impl FnOnce(&mut S, &mut InflatePool) -> T) -> T {
+        let mut inner = self.inner.borrow_mut();
+        let (storage, pool) = &mut *inner;
+        f(storage, pool)
+    }
+}
+
+impl<S: Storage + 'static> DecodeEnv for SyncEnv<S> {
+    type Stor = S;
+    type Guard<'a> = core::cell::RefMut<'a, (S, InflatePool)>;
+
+    async fn lock(&self) -> Self::Guard<'_> {
+        // Immediate: host machines only run inside a poll the harness
+        // issues, and the harness never holds its borrow across one.
+        self.inner.borrow_mut()
+    }
+}
+
+impl<S: Storage + 'static> DecodeGuard for core::cell::RefMut<'_, (S, InflatePool)> {
+    type Stor = S;
+
+    fn parts(&mut self) -> (&mut S, &mut InflatePool) {
+        let (storage, pool) = &mut **self;
+        (storage, pool)
+    }
+
+    fn sync_parts(&mut self) -> (&mut dyn Storage, &mut InflatePool) {
+        let (storage, pool) = &mut **self;
+        (storage, pool)
+    }
+}
+
+/// The harness side of [`SyncEnv`]: plain sync [`Storage`], so shells and
+/// tests pass `&mut SyncEnv<..>` anywhere `&mut dyn Storage` is expected.
+impl<S: Storage> Storage for SyncEnv<S> {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(ferris_hal::DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.read_dir(path, visit)
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.inner.borrow_mut().0.read_file(path, buf)
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        self.inner.borrow_mut().0.read_at(path, offset, buf)
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        self.inner.borrow_mut().0.len(path)
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.write_file(path, bytes)
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.append_file(path, bytes)
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.create_dir(path)
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        self.inner.borrow_mut().0.exists(path)
+    }
+}
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
@@ -71,7 +307,8 @@ pub struct Prepared {
 /// the whole prefix's. The local offset anchors the window and orders the
 /// target section's image decodes (the saved page's pictures first); it never
 /// changes what is decoded.
-pub fn open_epub(
+#[allow(clippy::too_many_arguments)] // mirrors the erased EnvFactory signature
+pub fn open_epub<E: DecodeEnv>(
     epub_path: &str,
     storage: &mut dyn Storage,
     force: bool,
@@ -79,6 +316,7 @@ pub fn open_epub(
     target: Option<(usize, u64)>,
     window: RestoreWindow,
     pool: &mut inflate::InflatePool,
+    env: E,
 ) -> Result<Prepared, EpubError> {
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -123,7 +361,7 @@ pub fn open_epub(
         extra: None,
     });
 
-    let epub = epub::Epub::open(epub_path, storage, pool)?;
+    let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
     let meta = epub.meta().clone();
     let total = epub.section_count();
     storage.create_dir(FERRIS_DIR)?;
@@ -139,7 +377,7 @@ pub fn open_epub(
     if resume.complete.min(total) >= total {
         // Nothing to decode (an empty book): record completion so later opens
         // take the fast path.
-        write_marker(&marker, total, total, None, storage)?;
+        drive(write_marker(&marker, total, total, None, storage))?;
         return Ok(Prepared {
             cache_dir: dir,
             marker,
@@ -169,6 +407,7 @@ pub fn open_epub(
         image_width,
         storage,
         records,
+        env,
     )?;
     // A fresh run (nothing cached at the cursor yet) commits the marker now,
     // so the reader's document can address the run's frontier immediately.
@@ -412,7 +651,8 @@ struct BuildPlan {
 }
 
 impl Builder {
-    fn new(
+    #[allow(clippy::too_many_arguments)] // construction wiring, one call site
+    fn new<E: DecodeEnv>(
         epub: epub::Epub,
         files: CacheFiles,
         total: usize,
@@ -420,6 +660,7 @@ impl Builder {
         image_width: u32,
         storage: &mut dyn Storage,
         records: alloc::vec::Vec<u8>,
+        env: E,
     ) -> Result<Self, EpubError> {
         let CacheFiles { dir, marker } = files;
         let sched = Schedule::new(total, plan, &dir, storage);
@@ -453,7 +694,7 @@ impl Builder {
             job_steps: 0,
         };
         let machine =
-            coro::StepMachine::new(move |io| run_build(io, run_state)).ok_or_else(|| {
+            coro::StepMachine::new(move |io| run_build(io, env, run_state)).ok_or_else(|| {
                 // The build machine's future is KBs of pipeline state; at the
                 // decode-retry trough it may not fit right now. Surfaced as
                 // OOM, the backoff retries when the heap breathes.
@@ -475,12 +716,29 @@ impl Builder {
     /// Advance the decode by one bounded slice (one inflate block). Completing a
     /// section writes its cache file and bumps the marker *after* the bytes are
     /// durable, so the marker never over-counts.
-    pub fn step(
+    /// [`step`](Builder::step) with a real waker: `Pending` while the slice
+    /// is suspended inside a storage op (the decode task's entry).
+    pub fn poll_step(
         &mut self,
-        storage: &mut dyn Storage,
-        pool: &mut inflate::InflatePool,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<Step, EpubError>> {
+        let polled = match self.machine.poll_slice(cx) {
+            core::task::Poll::Ready(polled) => polled,
+            core::task::Poll::Pending => return core::task::Poll::Pending,
+        };
+        core::task::Poll::Ready(self.absorb(polled))
+    }
+
+    pub fn step(&mut self) -> Result<Step, EpubError> {
+        let polled = self.machine.step();
+        self.absorb(polled)
+    }
+
+    fn absorb(
+        &mut self,
+        polled: coro::Polled<BuildYield, Result<BuildYield, EpubError>>,
     ) -> Result<Step, EpubError> {
-        let yielded = match self.machine.step(storage, pool) {
+        let yielded = match polled {
             coro::Polled::Yielded(y) | coro::Polled::Done(Ok(y)) => y,
             // The decode died mid-book. The caller drops the builder on the
             // first error (see the reader's background loop); the machine
@@ -556,7 +814,13 @@ impl Builder {
     /// immediately. (Section completions inside [`run_build`] commit their own
     /// marker updates.)
     fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        write_marker(&self.marker, self.complete, self.total, self.run, storage)
+        drive(write_marker(
+            &self.marker,
+            self.complete,
+            self.total,
+            self.run,
+            storage,
+        ))
     }
 
     /// Drive [`step`](Builder::step) until the first content is readable — the
@@ -565,10 +829,9 @@ impl Builder {
     /// background slices (#48 — the open decodes nothing synchronously); tests
     /// use it to stand a book up to the same point in one call.
     #[cfg(test)]
-    fn decode_first_page(&mut self, storage: &mut dyn Storage) -> Result<(), EpubError> {
-        let mut pool = inflate::InflatePool::new();
+    fn decode_first_page(&mut self) -> Result<(), EpubError> {
         loop {
-            let step = self.step(storage, &mut pool)?;
+            let step = self.step()?;
             if step.revealed || step.finished {
                 return Ok(());
             }
@@ -616,7 +879,7 @@ impl Schedule {
         };
         // Derive where the (possibly resumed) schedule stands — including a
         // window left half-covered by an interrupted build.
-        sched.cursor = sched.schedule_next(dir, storage);
+        sched.cursor = drive(sched.schedule_next(dir, storage));
         sched
     }
 
@@ -651,7 +914,12 @@ impl Schedule {
     /// section holds — what it consumed of a window budget (tracked while
     /// flushing, so no storage probe); `dir` is the cache directory the budget
     /// probes read.
-    fn advance_cursor(&mut self, flushed: u64, dir: &str, storage: &mut dyn Storage) {
+    async fn advance_cursor(
+        &mut self,
+        flushed: u64,
+        dir: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) {
         let flushed = flushed as i64;
         match &mut self.run {
             Some((start, len)) if self.cursor == *start + *len => {
@@ -681,7 +949,7 @@ impl Schedule {
                 self.run = None;
             }
         }
-        self.cursor = self.schedule_next(dir, storage);
+        self.cursor = self.schedule_next(dir, storage).await;
     }
 
     /// The next section the schedule decodes, given the current decoded set:
@@ -689,7 +957,11 @@ impl Schedule {
     /// backward window, the forward march to the end, and finally the prefix
     /// backfill. Pure over the builder's state, so a resumed build derives the
     /// exact same order.
-    fn schedule_next(&mut self, dir: &str, storage: &mut dyn Storage) -> usize {
+    async fn schedule_next(
+        &mut self,
+        dir: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> usize {
         let Some((start, len)) = self.run else {
             return self.complete; // sequential decode, or pure backfill
         };
@@ -709,7 +981,7 @@ impl Schedule {
         if len == 0 {
             return start; // a fresh run: the target section comes first
         }
-        self.ensure_window_budgets(dir, storage);
+        self.ensure_window_budgets(dir, storage).await;
         let (after, before) = self.window_budgets.unwrap_or((0, 0));
         if after > 0 && run_end < self.total {
             return run_end;
@@ -729,7 +1001,11 @@ impl Schedule {
     /// durable: `pages × APPROX_PAGE_BYTES`, less what the run already covers
     /// on each side of the saved place — so a resumed build never re-widens a
     /// window it had already covered. A handful of `len` probes, run once.
-    fn ensure_window_budgets(&mut self, dir: &str, storage: &mut dyn Storage) {
+    async fn ensure_window_budgets(
+        &mut self,
+        dir: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) {
         if self.window_budgets.is_some() {
             return;
         }
@@ -739,21 +1015,24 @@ impl Schedule {
         if section < start || section >= start + len {
             return; // the run doesn't cover the place (e.g. a stale marker run)
         }
-        let section_len = |storage: &mut dyn Storage, s: usize| {
-            storage.len(&section_file(dir, s)).unwrap_or(0) as i64
-        };
         let page = APPROX_PAGE_BYTES as i64;
         let mut after = self.window.pages_after as i64 * page
-            - (section_len(storage, section) - local as i64).max(0);
+            - (section_len(storage, dir, section).await - local as i64).max(0);
         for s in section + 1..start + len {
-            after -= section_len(storage, s);
+            after -= section_len(storage, dir, s).await;
         }
         let mut before = self.window.pages_before as i64 * page - local as i64;
         for s in start..section {
-            before -= section_len(storage, s);
+            before -= section_len(storage, dir, s).await;
         }
         self.window_budgets = Some((after, before));
     }
+}
+
+/// A cached section file's length in signed bytes (0 when absent) — the
+/// window-budget probes' unit.
+async fn section_len(storage: &mut (impl AsyncStorage + ?Sized), dir: &str, s: usize) -> i64 {
+    storage.len(&section_file(dir, s)).await.unwrap_or(0) as i64
 }
 
 /// The decode pipeline, as one `async fn` the compiler turns into a resumable
@@ -775,27 +1054,37 @@ impl Schedule {
 ///
 /// Completing a section writes its cache file and bumps the marker *after*
 /// the bytes are durable, so the marker never over-counts.
-async fn run_build(io: coro::Io<BuildYield>, mut run: Run) -> Result<BuildYield, EpubError> {
-    let result = run_build_inner(io, &mut run).await;
+async fn run_build<E: DecodeEnv>(
+    io: coro::Io<BuildYield>,
+    env: E,
+    mut run: Run,
+) -> Result<BuildYield, EpubError> {
+    let result = run_build_inner(io, &env, &mut run).await;
     if result.is_err() {
         // The build is about to be dropped by its machine: give the section's
         // checked-out DEFLATE window back to the caller-owned pool first, so
         // a retry's rebuild reuses it instead of re-carving ~43 KB from a
         // first-fit-shattered heap.
+        let mut g = env.lock().await;
+        let (_storage, pool) = g.parts();
         if let Some(section) = run.section.take() {
-            io.with(|_storage, pool| section.reclaim(pool));
+            section.reclaim(pool);
         }
         // The record buffer goes back too, so the retry's rebuild reuses it.
         // Only on failure: a *finished* build has no rebuild coming, and
         // parking ~20 KB in the pool for the rest of the session would dent
         // the reading-time image budget instead.
         let records = core::mem::take(&mut run.records);
-        io.with(|_storage, pool| pool.give_records(records));
+        pool.give_records(records);
     }
     result
 }
 
-async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<BuildYield, EpubError> {
+async fn run_build_inner<E: DecodeEnv>(
+    io: coro::Io<BuildYield>,
+    env: &E,
+    run: &mut Run,
+) -> Result<BuildYield, EpubError> {
     loop {
         // Decode the cursor section until it is durable in full, one bounded
         // slice at a time.
@@ -805,7 +1094,10 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
             // from flushing, so a tombstone only ever reaches disk when its
             // probe actually failed — never merely unresolved.
             while !run.pending_probes.is_empty() {
-                io.with(|storage, pool| run.resolve_probe(storage, pool));
+                {
+                    let mut g = env.lock().await;
+                    run.resolve_probe(&mut g).await;
+                }
                 io.pause(run.quiet()).await;
             }
             // An image pixel decode in flight takes next priority: one bounded
@@ -832,8 +1124,11 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
                 // The front job's decoder state lives here, across pauses,
                 // while it decodes; a failed init abandons the job (costing
                 // the slice, like any other slice).
-                let Some(mut build) = io.with(|storage, pool| run.init_front_image(storage, pool))
-                else {
+                let front = {
+                    let mut g = env.lock().await;
+                    run.init_front_image(&mut g).await
+                };
+                let Some(mut build) = front else {
                     run.image_jobs.pop_front();
                     io.pause(run.quiet()).await;
                     continue;
@@ -844,7 +1139,11 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
                     .map_or(0, |job| fnv32(job.name.as_bytes()));
                 run.job_steps = 0;
                 loop {
-                    let more = matches!(io.with(|storage, _pool| build.step(storage)), Ok(true));
+                    let more = {
+                        let mut g = env.lock().await;
+                        let (storage, _pool) = g.sync_parts();
+                        matches!(build.step(storage), Ok(true))
+                    };
                     run.job_steps = run.job_steps.saturating_add(1);
                     // The hostage cap: a healthy multi-megabyte chart costs a
                     // few hundred slices; an image still "in progress" after
@@ -862,7 +1161,11 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
                 }
                 // Done or abandoned either way: the job's windows go back to
                 // the pool for the next image (or the next section open).
-                io.with(|_storage, pool| build.reclaim(pool));
+                {
+                    let mut g = env.lock().await;
+                    let (_storage, pool) = g.parts();
+                    build.reclaim(pool);
+                }
             }
             // A text slice. `pending_probes` is empty here, so `records` holds
             // only resolved slots: flush the backlog *before* pumping more, so
@@ -871,22 +1174,32 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
             // slice's chunk queues any). A no-op at a fresh section.
             let mut revealed = false;
             if run.records.len() >= FLUSH_BYTES {
-                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
+                let mut g = env.lock().await;
+                let (storage, _pool) = g.parts();
+                revealed |= run.flush_records(storage).await?;
             }
             // `text_done` guards the reopen: after the early drop above (the
             // reader released for the image drain) the finished section must
             // not be reopened and re-pumped.
             if run.section.is_none() && !run.text_done {
-                io.with(|storage, pool| run.open_section(storage, pool))?;
+                let mut g = env.lock().await;
+                let (storage, pool) = g.parts();
+                run.open_section(storage, pool).await?;
             }
-            let more = io.with(|storage, pool| run.pump(storage, pool))?;
+            let more = {
+                let mut g = env.lock().await;
+                let (storage, pool) = g.parts();
+                run.pump(storage, pool).await?
+            };
             // Splice a placeholder record for any figures and queue every
             // image slot (figure and inline) for its paced dimension probe —
             // before any flush, while the recorded offsets still address
             // this buffer.
             run.embed_images();
             if run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES {
-                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
+                let mut g = env.lock().await;
+                let (storage, _pool) = g.parts();
+                revealed |= run.flush_records(storage).await?;
             }
             if more {
                 io.pause(run.slice(revealed, false)).await;
@@ -900,10 +1213,12 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
             // read.
             run.text_done = true;
             if run.pending_probes.is_empty() {
-                revealed |= io.with(|storage, _pool| run.flush_records(storage))?;
+                let mut g = env.lock().await;
+                let (storage, pool) = g.parts();
+                revealed |= run.flush_records(storage).await?;
                 if !run.section_written {
                     let path = section_file(&run.dir, run.sched.cursor);
-                    io.with(|storage, _pool| storage.write_file(&path, b""))?;
+                    storage.write_file(&path, b"").await?;
                     run.section_written = true;
                 }
                 // The section's text is durable and no probe needs its base
@@ -912,7 +1227,7 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
                 // decoders draw from. The queued jobs carry resolved archive
                 // entry names, so none of them needs the section again.
                 if let Some(section) = run.section.take() {
-                    io.with(|_storage, pool| section.reclaim(pool));
+                    section.reclaim(pool);
                 }
             }
             if !run.image_jobs.is_empty() || !run.pending_probes.is_empty() {
@@ -930,13 +1245,17 @@ async fn run_build_inner(io: coro::Io<BuildYield>, run: &mut Run) -> Result<Buil
         // Now the section is durable in full — commit the marker (bytes
         // before count). `text_done` resets so the next cursor section's
         // reopen (guarded above) fires.
-        if let Some(section) = run.section.take() {
-            io.with(|_storage, pool| section.reclaim(pool));
+        {
+            let mut g = env.lock().await;
+            let (storage, pool) = g.parts();
+            if let Some(section) = run.section.take() {
+                section.reclaim(pool);
+            }
+            run.text_done = false;
+            let flushed = run.section_flushed;
+            run.sched.advance_cursor(flushed, &run.dir, storage).await;
+            run.commit_marker(storage).await?;
         }
-        run.text_done = false;
-        let flushed = run.section_flushed;
-        io.with(|storage, _pool| run.sched.advance_cursor(flushed, &run.dir, storage));
-        io.with(|storage, _pool| run.commit_marker(storage))?;
         let finished = run.sched.is_finished();
         let yielded = run.slice(revealed, finished);
         if finished {
@@ -974,7 +1293,10 @@ impl Run {
     /// Persist the schedule (prefix count plus any out-of-order run) to the
     /// marker. Called after a section's bytes are durable, so the marker never
     /// over-counts.
-    fn commit_marker(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+    async fn commit_marker(
+        &self,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<(), StorageError> {
         write_marker(
             &self.marker,
             self.sched.complete,
@@ -982,15 +1304,19 @@ impl Run {
             self.sched.run,
             storage,
         )
+        .await
     }
 
     /// Open the cursor section for decoding, resetting the per-section state.
-    fn open_section(
+    async fn open_section(
         &mut self,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut inflate::InflatePool,
     ) -> Result<(), EpubError> {
-        let fresh = self.epub.section_text(self.sched.cursor, storage, pool)?;
+        let fresh = self
+            .epub
+            .section_text(self.sched.cursor, storage, pool)
+            .await?;
         self.section_written = false;
         self.section_flushed = 0;
         self.text_done = false;
@@ -1001,27 +1327,27 @@ impl Run {
 
     /// Pump one bounded chunk of the open section's text into `records` — a
     /// cheap no-op once the section has finished (`Ok(false)`).
-    fn pump(
+    async fn pump(
         &mut self,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut inflate::InflatePool,
     ) -> Result<bool, EpubError> {
         let Some(section) = self.section.as_mut() else {
             return Ok(false);
         };
-        section.pump(storage, pool, &mut self.records)
+        section.pump(storage, pool, &mut self.records).await
     }
 
     /// Build the front image job's decoder state (resolving its archive entry
     /// and parsing its headers). `None` abandons the job — the record already
     /// flows without pixels, and the reader shows a placeholder.
-    fn init_front_image(
-        &mut self,
-        storage: &mut dyn Storage,
-        pool: &mut inflate::InflatePool,
-    ) -> Option<image::ImageBuild> {
+    async fn init_front_image<G: DecodeGuard>(&mut self, g: &mut G) -> Option<image::ImageBuild> {
         let job = self.image_jobs.front()?;
-        let source = self.epub.image_source(&job.name, storage)?;
+        let source = {
+            let (storage, _pool) = g.parts();
+            self.epub.image_source(&job.name, storage).await?
+        };
+        let (storage, pool) = g.sync_parts();
         image::ImageBuild::new(source, storage, self.image_width, &job.path, pool).ok()
     }
 
@@ -1186,7 +1512,7 @@ impl Run {
     /// enqueuing the pixel decode. A failed probe leaves the slot a zeroed
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
-    fn resolve_probe(&mut self, storage: &mut dyn Storage, pool: &mut inflate::InflatePool) {
+    async fn resolve_probe<G: DecodeGuard>(&mut self, g: &mut G) {
         let Some((off, href)) = self.pending_probes.pop_front() else {
             return;
         };
@@ -1196,7 +1522,7 @@ impl Run {
             return;
         };
         let at = self.section_flushed + off as u64;
-        if let Some(reference) = self.image_ref(&base, &href, at, storage, pool) {
+        if let Some(reference) = self.image_ref(&base, &href, at, g).await {
             crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
         }
     }
@@ -1205,13 +1531,12 @@ impl Run {
     /// decoded `.fim` in the cache directory (same image referenced twice, or a
     /// resumed build), else decode and persist it now. `at` is the section-local
     /// byte offset of the referencing record (the queue's priority key).
-    fn image_ref(
+    async fn image_ref<G: DecodeGuard>(
         &mut self,
         base: &str,
         href: &str,
         at: u64,
-        storage: &mut dyn Storage,
-        pool: &mut inflate::InflatePool,
+        g: &mut G,
     ) -> Option<crate::doc::ImageRef> {
         // Resolve the href to its archive entry name *without* touching
         // storage, so the session cache below can skip both on-device costs of
@@ -1230,6 +1555,7 @@ impl Run {
             return Some(crate::doc::ImageRef { id, width, height });
         }
         let path = image::fim_path(&self.dir, id);
+        let (storage, _pool) = g.sync_parts();
         if let Some((width, height)) = image::stored_dims(&path, storage) {
             self.remember_image(id, width, height);
             return Some(crate::doc::ImageRef { id, width, height });
@@ -1237,7 +1563,11 @@ impl Run {
         // Probe the headers for the record's dimensions (no decoder state
         // built); the pixel decode runs later as bounded background slices,
         // one job's state alive at a time.
-        let source = self.epub.image_source(&name, storage)?;
+        let source = {
+            let (storage, _pool) = g.parts();
+            self.epub.image_source(&name, storage).await?
+        };
+        let (storage, pool) = g.sync_parts();
         let (width, height) = image::probe_dims(source, storage, self.image_width, pool).ok()?;
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
@@ -1272,15 +1602,18 @@ impl Run {
     /// truncates (replacing any leftover partial from an interrupted build), the
     /// rest append. Returns whether anything was written (so the caller knows the
     /// section file — the reader's decoded frontier — grew).
-    fn flush_records(&mut self, storage: &mut dyn Storage) -> Result<bool, EpubError> {
+    async fn flush_records(
+        &mut self,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<bool, EpubError> {
         if self.records.is_empty() {
             return Ok(false);
         }
         let path = section_file(&self.dir, self.sched.cursor);
         if self.section_written {
-            storage.append_file(&path, &self.records)?;
+            storage.append_file(&path, &self.records).await?;
         } else {
-            storage.write_file(&path, &self.records)?;
+            storage.write_file(&path, &self.records).await?;
             self.section_written = true;
         }
         self.section_flushed += self.records.len() as u64;
@@ -1288,13 +1621,6 @@ impl Run {
         Ok(true)
     }
 }
-
-// A `Builder` must be `Send`: it lives inside the reader activity, which the
-// pager requires to be `Send` (so the emulator can drive the app from threads).
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Builder>();
-};
 
 /// How many record bytes to accumulate before flushing to a section file.
 /// Each flush is one FAT path-open (~250-330 ms on the device regardless of
@@ -1523,12 +1849,12 @@ fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
 
 /// Stamp the marker with the current format, the section counts, and any
 /// out-of-order run.
-fn write_marker(
+async fn write_marker(
     marker: &str,
     complete: usize,
     total: usize,
     extra: Option<(usize, usize)>,
-    storage: &mut dyn Storage,
+    storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), StorageError> {
     let mut body = CACHE_FORMAT.to_string();
     body.push(' ');
@@ -1541,7 +1867,7 @@ fn write_marker(
         body.push(' ');
         body.push_str(&len.to_string());
     }
-    storage.write_file(marker, body.as_bytes())
+    storage.write_file(marker, body.as_bytes()).await
 }
 
 /// The per-book cache directory (`<CACHE_DIR>/<key>`).
@@ -1609,6 +1935,30 @@ mod tests {
     use crate::doc::Document;
     use crate::test_support::{CountingStorage, MemStorage, StorageOps};
 
+    /// Test passthroughs so the env-owned storage keeps the old call shapes:
+    /// clones of a [`SyncEnv`] alias one store, so the machines' writes are
+    /// visible to the test's own reads.
+    impl SyncEnv<MemStorage> {
+        fn seed(&mut self, path: &str, bytes: &[u8]) {
+            self.with_sync(|s, _| s.seed(path, bytes));
+        }
+
+        /// Snapshot of the file map (cloned — asserts only).
+        fn files(&self) -> std::collections::BTreeMap<String, std::vec::Vec<u8>> {
+            self.with_sync(|s, _| s.files.clone())
+        }
+
+        fn remove_file(&mut self, path: &str) {
+            self.with_sync(|s, _| s.files.remove(path));
+        }
+    }
+
+    impl SyncEnv<CountingStorage> {
+        fn take(&mut self) -> StorageOps {
+            self.with_sync(|s, _| s.take())
+        }
+    }
+
     /// A real EPUB fixture with two spine sections.
     fn sample_epub() -> std::vec::Vec<u8> {
         epub::tests::build_epub(&[
@@ -1623,9 +1973,9 @@ mod tests {
     /// Drive a prepared build to the first content reveal — what the reader's
     /// first background slices do after the sliced open (#48), which decodes
     /// nothing itself.
-    fn reveal_first_page(prepared: &mut Prepared, storage: &mut MemStorage) {
+    fn reveal_first_page(prepared: &mut Prepared, _storage: &mut SyncEnv<MemStorage>) {
         if let Some(builder) = &mut prepared.build {
-            builder.decode_first_page(storage).expect("first page");
+            builder.decode_first_page().expect("first page");
             if builder.is_finished() {
                 prepared.build = None;
             }
@@ -1634,11 +1984,10 @@ mod tests {
 
     /// Drive a prepared build to completion (the "read until the whole book is
     /// decoded" path).
-    fn drain(prepared: &mut Prepared, storage: &mut MemStorage) {
-        let mut pool = inflate::InflatePool::new();
+    fn drain(prepared: &mut Prepared, _storage: &mut SyncEnv<MemStorage>) {
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
-                builder.step(storage, &mut pool).expect("step");
+                builder.step().expect("step");
             }
         }
         prepared.build = None;
@@ -1646,7 +1995,7 @@ mod tests {
 
     /// Page the whole (decoded-so-far) cache back to a single string of block
     /// texts, one block per line.
-    fn decoded(storage: &mut MemStorage, prepared: &Prepared) -> String {
+    fn decoded(storage: &mut SyncEnv<MemStorage>, prepared: &Prepared) -> String {
         let mut doc =
             SectionedDocument::new(prepared.cache_dir.clone(), prepared.marker.clone(), storage);
         let mut out = String::new();
@@ -1666,12 +2015,13 @@ mod tests {
 
     #[test]
     fn decodes_first_section_on_open_then_the_rest_on_demand() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
 
         // A fresh open decodes nothing itself (#48 — the open turn stays
         // bounded); the first background slices reveal section 0 (the first
         // chapter) — enough to page — with a builder held for the rest.
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1680,6 +2030,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         assert!(prepared.build.is_some(), "the whole book remains to decode");
@@ -1708,8 +2059,9 @@ mod tests {
 
     #[test]
     fn a_complete_cache_is_reused_without_rebuilding() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1718,11 +2070,13 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
 
         // Reopening a fully-decoded book needs no builder and re-reads nothing.
+        let env = storage.clone();
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -1731,6 +2085,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
@@ -1741,11 +2096,12 @@ mod tests {
 
     #[test]
     fn a_reopen_resumes_from_the_marker_without_re_decoding_done_sections() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
 
         // Open + decode section 0 only (leave the builder mid-book), then "close"
         // by dropping the prepared build.
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1754,19 +2110,21 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
         assert!(prepared.build.is_some());
         let section0_path = section_file(&prepared.cache_dir, 0);
         let section0_before = storage
-            .files
+            .files()
             .get(&section0_path)
             .cloned()
             .expect("section 0");
         drop(prepared); // close mid-decode
 
         // Reopen: resumes from the marker (section 1), leaving section 0 untouched.
+        let env = storage.clone();
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -1775,11 +2133,12 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         assert!(reopened.build.is_some(), "still has section 1 to decode");
         assert_eq!(
-            storage.files.get(&section0_path),
+            storage.files().get(&section0_path),
             Some(&section0_before),
             "resume must not re-decode an already-cached section"
         );
@@ -1791,8 +2150,9 @@ mod tests {
 
     #[test]
     fn force_re_decodes_from_the_start() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1801,11 +2161,13 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
 
         // `force` ignores the complete cache and rebuilds from section 0.
+        let env = storage.clone();
         let mut forced = open_epub(
             "/book.epub",
             &mut storage,
@@ -1814,6 +2176,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("forced");
         assert!(forced.build.is_some(), "force re-decodes, so work remains");
@@ -1828,8 +2191,9 @@ mod tests {
         // "complete", and anything re-reading it mid-rebuild (the decode
         // retry after an error, most importantly) must not trust it — it
         // vouches for files the rebuild is about to truncate.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
+        let env = storage.clone();
         let mut first = open_epub(
             "/book.epub",
             &mut storage,
@@ -1838,12 +2202,15 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut first, &mut storage);
         let marker = first.marker.clone();
         let done = read_cache_state(&marker, &mut storage);
         assert!(done.complete >= done.total, "fully cached");
+
+        let env = storage.clone();
 
         let forced = open_epub(
             "/book.epub",
@@ -1853,6 +2220,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("force open");
         assert!(forced.build.is_some());
@@ -1866,14 +2234,19 @@ mod tests {
 
     #[test]
     fn a_stale_format_marker_forces_a_fresh_build() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
         let marker = cache_file(
-            &cache_key("/book.epub", storage.len("/book.epub").unwrap()),
+            &cache_key(
+                "/book.epub",
+                Storage::len(&mut storage, "/book.epub").unwrap(),
+            ),
             "don",
         );
         // A marker from an older cache format (v1 stored just the version).
         storage.seed(&marker, b"1");
+
+        let env = storage.clone();
 
         let mut prepared = open_epub(
             "/book.epub",
@@ -1883,6 +2256,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         // Rebuilt from scratch: builder present, marker re-stamped at the current
@@ -1890,7 +2264,7 @@ mod tests {
         assert!(prepared.build.is_some());
         drain(&mut prepared, &mut storage);
         assert!(decoded(&mut storage, &prepared).contains("Chapter One"));
-        let restamped = storage.files.get(&marker).expect("marker");
+        let restamped = storage.files().get(&marker).cloned().expect("marker");
         assert!(
             restamped.starts_with(std::format!("{CACHE_FORMAT} ").as_bytes()),
             "marker re-stamped at the current format: {restamped:?}"
@@ -1902,12 +2276,14 @@ mod tests {
         // A tiny cover section, then a large body section that needs several
         // flushes to decode — so the reader can page into it while it is still
         // decoding (the "second page after the cover" case).
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let big = std::format!("<p>{}</p>", "Frontier sentence. ".repeat(2000));
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub(&[("cover", "<p>Cover page.</p>"), ("body", &big)]),
         );
+
+        let env = storage.clone();
 
         let mut prepared = open_epub(
             "/book.epub",
@@ -1917,6 +2293,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         // First reveal: the cover (the sliced open's first landing).
@@ -1927,9 +2304,7 @@ mod tests {
             .expect("body section still to decode");
         // Flush the first part of the in-flight body section.
         loop {
-            let step = builder
-                .step(&mut storage, &mut inflate::InflatePool::new())
-                .expect("step");
+            let step = builder.step().expect("step");
             if step.revealed {
                 break;
             }
@@ -1953,7 +2328,7 @@ mod tests {
         // (the reader's landing after the sliced open) must skip past it and
         // decode into the first section that has text, so the reader never
         // settles on a blank "· Decoding… ·" page.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub(&[
@@ -1961,6 +2336,7 @@ mod tests {
                 ("body", "<p>Real reading content here.</p>"),
             ]),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -1969,6 +2345,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
@@ -1983,7 +2360,7 @@ mod tests {
     fn handles_an_empty_middle_section() {
         // A section whose XHTML has no prose decodes to an empty section file;
         // paging must cross it seamlessly (the SectionedDocument skips it).
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub(&[
@@ -1992,6 +2369,7 @@ mod tests {
                 ("three", "<p>Gamma.</p>"),
             ]),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2000,12 +2378,16 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
         // The empty section's file exists but is zero bytes.
         let empty = section_file(&prepared.cache_dir, 1);
-        assert_eq!(storage.files.get(&empty).map(|bytes| bytes.len()), Some(0));
+        assert_eq!(
+            storage.files().get(&empty).map(|bytes| bytes.len()),
+            Some(0)
+        );
         let text = decoded(&mut storage, &prepared);
         assert!(text.contains("Alpha."), "{text:?}");
         assert!(text.contains("Gamma."), "{text:?}");
@@ -2038,7 +2420,7 @@ mod tests {
 
     /// Every decoded block of the cache, flattened to `(kind, text)`.
     fn decoded_blocks(
-        storage: &mut MemStorage,
+        storage: &mut SyncEnv<MemStorage>,
         prepared: &Prepared,
     ) -> std::vec::Vec<(String, String)> {
         let mut doc =
@@ -2065,7 +2447,7 @@ mod tests {
 
     #[test]
     fn an_epub_image_becomes_a_record_between_its_paragraphs_and_a_fim_file() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         storage.seed(
             "/book.epub",
@@ -2074,6 +2456,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2082,6 +2465,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2098,8 +2482,8 @@ mod tests {
         assert_eq!(blocks[2], ("p".to_string(), "after".to_string()));
 
         // The pixel file exists in the cache directory and loads.
-        let fims: std::vec::Vec<&String> = storage
-            .files
+        let files_snapshot = storage.files();
+        let fims: std::vec::Vec<&String> = files_snapshot
             .keys()
             .filter(|k| k.ends_with(".fim"))
             .collect();
@@ -2115,7 +2499,7 @@ mod tests {
 
     #[test]
     fn the_same_image_referenced_twice_is_decoded_once() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         storage.seed(
             "/book.epub",
@@ -2127,6 +2511,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2135,6 +2520,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2143,13 +2529,17 @@ mod tests {
         let images: std::vec::Vec<_> = blocks.iter().filter(|(k, _)| k == "image").collect();
         assert_eq!(images.len(), 2, "both references page: {blocks:?}");
         assert_eq!(images[0], images[1], "same id and dims");
-        let fims = storage.files.keys().filter(|k| k.ends_with(".fim")).count();
+        let fims = storage
+            .files()
+            .keys()
+            .filter(|k| k.ends_with(".fim"))
+            .count();
         assert_eq!(fims, 1, "one pixel file for both references");
     }
 
     #[test]
     fn a_missing_or_undecodable_image_is_skipped_without_failing_the_book() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub_with_images(
@@ -2162,6 +2552,7 @@ mod tests {
                 &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2170,6 +2561,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2190,7 +2582,11 @@ mod tests {
             "text flows on around the zeroed tombstones"
         );
         assert_eq!(
-            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            storage
+                .files()
+                .keys()
+                .filter(|k| k.ends_with(".fim"))
+                .count(),
             0
         );
     }
@@ -2202,7 +2598,7 @@ mod tests {
     /// Every decoded block, flattened — so inline-image resolution can be
     /// asserted alongside block structure.
     fn decoded_blocks_inline(
-        storage: &mut MemStorage,
+        storage: &mut dyn Storage,
         prepared: &Prepared,
     ) -> std::vec::Vec<DecodedBlock> {
         let mut doc =
@@ -2238,7 +2634,7 @@ mod tests {
         // The `<img>` stays inside its paragraph (one block, a sentinel where
         // the image goes) rather than splitting the prose into three blocks —
         // and its dimensions resolve into the inline table.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         storage.seed(
             "/book.epub",
@@ -2247,6 +2643,7 @@ mod tests {
                 &[("pic.png", &png)],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2255,6 +2652,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2268,7 +2666,11 @@ mod tests {
         assert_eq!(at, "before".len() as u32, "anchored at the sentinel");
         assert_eq!((w, h), (4, 2), "resolved to the source size");
         assert_eq!(
-            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            storage
+                .files()
+                .keys()
+                .filter(|k| k.ends_with(".fim"))
+                .count(),
             1
         );
     }
@@ -2278,7 +2680,7 @@ mod tests {
         // The figure splices a record *before* the paragraph, shifting the
         // inline slot's byte offset. The builder must patch the shifted slot —
         // an off-by-one here would corrupt the paragraph record.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         storage.seed(
             "/book.epub",
@@ -2287,6 +2689,7 @@ mod tests {
                 &[("fig.png", &png), ("inl.png", &png)],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2295,6 +2698,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2314,7 +2718,7 @@ mod tests {
         // A mid-paragraph image that fails to decode leaves the paragraph whole
         // with no resolved inline entry — the sentinel is an invisible gap, the
         // prose flows on, and no pixel file is written.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub_with_images(
@@ -2322,6 +2726,7 @@ mod tests {
                 &[("bad.jpg", b"\xFF\xD8not really a jpeg")],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2330,6 +2735,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2339,7 +2745,11 @@ mod tests {
         assert_eq!(blocks[0].1, "a\u{FFFC}b");
         assert!(blocks[0].2.is_empty(), "the failed image is a tombstone");
         assert_eq!(
-            storage.files.keys().filter(|k| k.ends_with(".fim")).count(),
+            storage
+                .files()
+                .keys()
+                .filter(|k| k.ends_with(".fim"))
+                .count(),
             0
         );
     }
@@ -2367,8 +2777,9 @@ mod tests {
             &images,
         );
 
-        let mut storage = CountingStorage::default();
-        storage.inner.seed("/book.epub", &epub);
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| s.inner.seed("/book.epub", &epub));
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2377,6 +2788,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         storage.take(); // the open has its own budget, asserted elsewhere
@@ -2387,9 +2799,7 @@ mod tests {
         let mut worst_opens = 0u64;
         let mut steps = 0u32;
         loop {
-            let step = builder
-                .step(&mut storage, &mut inflate::InflatePool::new())
-                .expect("step");
+            let step = builder.step().expect("step");
             worst_opens = worst_opens.max(storage.take().opens);
             steps += 1;
             assert!(steps < 100_000, "must terminate");
@@ -2403,7 +2813,7 @@ mod tests {
              inline-image probes are not paced one per step"
         );
         // Every inline image still resolved.
-        let blocks = decoded_blocks_inline(&mut storage.inner, &prepared);
+        let blocks = decoded_blocks_inline(&mut storage, &prepared);
         let inline_total: usize = blocks.iter().map(|b| b.2.len()).sum();
         assert_eq!(inline_total, 8, "every inline image resolved: {blocks:?}");
     }
@@ -2451,7 +2861,7 @@ mod tests {
         let png = noise_png(1200, 1600);
         assert!(png.len() > 1024 * 1024, "fixture must exceed the old cap");
 
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let small = tiny_png();
         // `build_zip` DEFLATEs odd entries; the dummy first image parks the
         // big one on an odd index so it takes the streamed-inflate path.
@@ -2462,6 +2872,7 @@ mod tests {
                 &[("dummy.png", &small), ("big.png", &png)],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2470,6 +2881,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
@@ -2539,8 +2951,9 @@ mod tests {
         const MAX_BYTES_PER_STEP: u64 = 192 * 1024;
         const MAX_SCANNED_PER_STEP: u64 = 88;
 
-        let mut storage = CountingStorage::default();
-        storage.inner.seed("/book.epub", &hostile_image_epub());
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| s.inner.seed("/book.epub", &hostile_image_epub()));
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2549,6 +2962,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         storage.take(); // the open has its own (coarser) budget below
@@ -2557,9 +2971,7 @@ mod tests {
         let mut worst = StorageOps::default();
         let mut steps = 0u32;
         loop {
-            let step = builder
-                .step(&mut storage, &mut inflate::InflatePool::new())
-                .expect("step");
+            let step = builder.step().expect("step");
             let used = storage.take();
             worst.ops = worst.ops.max(used.ops);
             worst.opens = worst.opens.max(used.opens);
@@ -2604,8 +3016,9 @@ mod tests {
     fn opening_a_chart_heavy_book_stays_within_the_storage_io_budget() {
         const MAX_OPENS_ON_OPEN: u64 = 20;
 
-        let mut storage = CountingStorage::default();
-        storage.inner.seed("/book.epub", &hostile_image_epub());
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| s.inner.seed("/book.epub", &hostile_image_epub()));
+        let env = storage.clone();
         let _prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2614,6 +3027,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         let used = storage.take();
@@ -2626,7 +3040,7 @@ mod tests {
 
     #[test]
     fn a_resumed_build_reuses_the_decoded_image_of_a_committed_section() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         storage.seed(
             "/book.epub",
@@ -2640,6 +3054,7 @@ mod tests {
         );
         // Open, then drive the build until section 0 commits — which now
         // requires its image pixels to be fully written, not just its text.
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2648,6 +3063,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         let marker = prepared.marker.clone();
@@ -2655,21 +3071,21 @@ mod tests {
             let builder = prepared.build.as_mut().expect("build in progress");
             let mut guard = 0;
             while read_cache_state(&marker, &mut storage).complete < 1 {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "section 0 must commit");
             }
         }
         let fim_path = storage
-            .files
+            .files()
             .keys()
             .find(|k| k.ends_with(".fim"))
             .cloned()
             .expect("image decoded before the section committed");
-        let fim_before = storage.files.get(&fim_path).cloned().expect("fim");
+        let fim_before = storage.files().get(&fim_path).cloned().expect("fim");
         drop(prepared); // close mid-book
+
+        let env = storage.clone();
 
         let mut reopened = open_epub(
             "/book.epub",
@@ -2679,11 +3095,12 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
         assert_eq!(
-            storage.files.get(&fim_path),
+            storage.files().get(&fim_path),
             Some(&fim_before),
             "resume must not re-decode the image of a committed section"
         );
@@ -2699,7 +3116,7 @@ mod tests {
         // The input-responsiveness contract: a multi-megabyte figure must cost
         // many short background steps, not one monster step (which starved
         // button input for seconds on device).
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub_with_images(
@@ -2710,6 +3127,7 @@ mod tests {
                 ],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2718,14 +3136,13 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         let builder = prepared.build.as_mut().expect("build in progress");
         let mut steps = 0u32;
         loop {
-            let step = builder
-                .step(&mut storage, &mut inflate::InflatePool::new())
-                .expect("step");
+            let step = builder.step().expect("step");
             steps += 1;
             assert!(steps < 100_000, "must terminate");
             if step.finished {
@@ -2739,7 +3156,7 @@ mod tests {
 
     #[test]
     fn an_image_decode_interrupted_mid_slices_is_redone_on_resume() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub_with_images(
@@ -2750,6 +3167,7 @@ mod tests {
                 ],
             ),
         );
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2758,6 +3176,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         {
@@ -2765,16 +3184,14 @@ mod tests {
             // Step until the image's first batches hit storage, then stop —
             // a partial `.fim` with a valid header but missing rows.
             let mut guard = 0;
-            while !storage.files.keys().any(|k| k.ends_with(".fim")) {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+            while !storage.files().keys().any(|k| k.ends_with(".fim")) {
+                builder.step().expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "the image must start flushing");
             }
         }
         let fim_path = storage
-            .files
+            .files()
             .keys()
             .find(|k| k.ends_with(".fim"))
             .cloned()
@@ -2786,6 +3203,8 @@ mod tests {
         );
         drop(prepared); // close mid-image; the marker never advanced
 
+        let env = storage.clone();
+
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -2794,6 +3213,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
@@ -2811,8 +3231,8 @@ mod tests {
 
     #[test]
     fn marker_round_trips_with_and_without_an_extra_run() {
-        let mut storage = MemStorage::default();
-        write_marker("/m.don", 3, 10, Some((6, 2)), &mut storage).unwrap();
+        let mut storage = SyncEnv::new(MemStorage::default());
+        drive(write_marker("/m.don", 3, 10, Some((6, 2)), &mut storage)).unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
@@ -2821,7 +3241,7 @@ mod tests {
                 extra: Some((6, 2)),
             })
         );
-        write_marker("/m.don", 10, 10, None, &mut storage).unwrap();
+        drive(write_marker("/m.don", 10, 10, None, &mut storage)).unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
@@ -2844,7 +3264,7 @@ mod tests {
 
     #[test]
     fn a_nonsense_extra_run_is_dropped_but_the_prefix_is_kept() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         // Run overlapping the prefix, and one past the total: both dropped.
         for bad in [
             std::format!("{CACHE_FORMAT} 3 10 2 4"),
@@ -2909,9 +3329,9 @@ mod tests {
     }
 
     /// Which section cache files exist, by index.
-    fn cached_sections(storage: &MemStorage, dir: &str) -> std::vec::Vec<usize> {
+    fn cached_sections(storage: &SyncEnv<MemStorage>, dir: &str) -> std::vec::Vec<usize> {
         let mut present: std::vec::Vec<usize> = (0..8)
-            .filter(|&i| storage.files.contains_key(&section_file(dir, i)))
+            .filter(|&i| storage.files().contains_key(&section_file(dir, i)))
             .collect();
         present.sort_unstable();
         present
@@ -2919,8 +3339,9 @@ mod tests {
 
     #[test]
     fn a_targeted_open_decodes_the_saved_section_first_then_forward_then_back() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &four_section_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -2929,13 +3350,18 @@ mod tests {
             Some((2, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
 
         // The open committed the run to the marker and truncated the fresh
         // cursor's file, but decoded nothing (#48); the first reveal decodes
         // the target section (and only it) so the reader lands there.
-        let marker = storage.files.get(&prepared.marker).expect("marker");
+        let marker = storage
+            .files()
+            .get(&prepared.marker)
+            .cloned()
+            .expect("marker");
         assert_eq!(
             marker.as_slice(),
             std::format!("{CACHE_FORMAT} 0 4 2 0").as_bytes()
@@ -2943,7 +3369,7 @@ mod tests {
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&section_file(&prepared.cache_dir, 2))
                 .map(|bytes| bytes.len()),
             Some(0),
@@ -2951,7 +3377,11 @@ mod tests {
         );
         reveal_first_page(&mut prepared, &mut storage);
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
-        let marker = storage.files.get(&prepared.marker).expect("marker");
+        let marker = storage
+            .files()
+            .get(&prepared.marker)
+            .cloned()
+            .expect("marker");
         assert_eq!(
             marker.as_slice(),
             std::format!("{CACHE_FORMAT} 0 4 2 1").as_bytes()
@@ -2960,12 +3390,10 @@ mod tests {
         // The build then continues forward (section 3) before backfilling 0–1.
         let builder = prepared.build.as_mut().expect("build in progress");
         while !storage
-            .files
+            .files()
             .contains_key(&section_file(&prepared.cache_dir, 3))
         {
-            builder
-                .step(&mut storage, &mut inflate::InflatePool::new())
-                .expect("step");
+            builder.step().expect("step");
         }
         assert_eq!(
             cached_sections(&storage, &prepared.cache_dir),
@@ -2979,7 +3407,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
@@ -3007,14 +3435,15 @@ mod tests {
 
     /// Step `prepared`'s build to completion, recording each section index the
     /// moment its cache file first appears — the decode order.
-    fn decode_order(prepared: &mut Prepared, storage: &mut MemStorage) -> std::vec::Vec<usize> {
+    fn decode_order(
+        prepared: &mut Prepared,
+        storage: &mut SyncEnv<MemStorage>,
+    ) -> std::vec::Vec<usize> {
         let mut order: std::vec::Vec<usize> = cached_sections(storage, &prepared.cache_dir);
         if let Some(builder) = prepared.build.as_mut() {
             let mut guard = 0;
             while !builder.is_finished() {
-                builder
-                    .step(storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
                 for section in cached_sections(storage, &prepared.cache_dir) {
                     if !order.contains(&section) {
                         order.push(section);
@@ -3035,8 +3464,9 @@ mod tests {
         // the backward budget pulls section 2 in *before* the far tail — so
         // immediate Next and Prev both hit decoded content. Then the forward
         // march (5) and the backfill (0, 1).
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &six_chunky_sections_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3045,6 +3475,7 @@ mod tests {
             Some((3, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         assert_eq!(
@@ -3053,7 +3484,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
@@ -3065,8 +3496,9 @@ mod tests {
     fn the_restore_window_is_configurable() {
         // A backward-only window wide enough for the whole prefix: the build
         // walks backward from the place to the book start before going forward.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &six_chunky_sections_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3078,6 +3510,7 @@ mod tests {
                 pages_after: 0,
             },
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         assert_eq!(
@@ -3086,7 +3519,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
@@ -3099,8 +3532,9 @@ mod tests {
         // Interrupt right after the backward step decoded section 2 (marker run
         // `2 2` = sections 2–3); the reopened build must keep both and finish
         // the rest of the schedule.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &six_chunky_sections_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3112,6 +3546,7 @@ mod tests {
                 pages_after: 0,
             },
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         {
@@ -3121,9 +3556,7 @@ mod tests {
                 .and_then(|m| m.extra)
                 .is_none_or(|(start, _)| start > 2)
             {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
                 guard += 1;
                 assert!(guard < 200_000, "section 2 must prepend");
             }
@@ -3132,7 +3565,7 @@ mod tests {
             .iter()
             .map(|&s| {
                 storage
-                    .files
+                    .files()
                     .get(&section_file(&prepared.cache_dir, s))
                     .cloned()
                     .expect("covered section")
@@ -3140,6 +3573,7 @@ mod tests {
             .collect();
         drop(prepared);
 
+        let env = storage.clone();
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3151,19 +3585,20 @@ mod tests {
                 pages_after: 0,
             },
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
         for (i, &s) in [2usize, 3].iter().enumerate() {
             assert_eq!(
-                storage.files.get(&section_file(&reopened.cache_dir, s)),
+                storage.files().get(&section_file(&reopened.cache_dir, s)),
                 covered.get(i),
                 "resumed build must not re-decode covered section {s}"
             );
         }
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
@@ -3178,10 +3613,11 @@ mod tests {
         // at page 1, so section 0 must decode first — marching the run's tail
         // first left the open synchronously decoding the rest of the book
         // before any page showed.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &six_chunky_sections_epub());
         // First session: a targeted open revealing only its target section,
         // leaving the run unabsorbed.
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3190,6 +3626,7 @@ mod tests {
             Some((3, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         reveal_first_page(&mut prepared, &mut storage);
@@ -3199,10 +3636,11 @@ mod tests {
         // Second session: no saved place. The first reveal after the reopen
         // must produce section 0 — not resume the leftover run.
         let stale_run_bytes = storage
-            .files
+            .files()
             .get(&section_file(&cache_dir, 3))
             .cloned()
             .expect("session 1 flushed its target section");
+        let env = storage.clone();
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3211,26 +3649,27 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         reveal_first_page(&mut reopened, &mut storage);
         assert!(
-            storage.files.contains_key(&section_file(&cache_dir, 0)),
+            storage.files().contains_key(&section_file(&cache_dir, 0)),
             "section 0 flushes on the first reveal, so page 1 shows first"
         );
         assert_eq!(
-            storage.files.get(&section_file(&cache_dir, 3)),
+            storage.files().get(&section_file(&cache_dir, 3)),
             Some(&stale_run_bytes),
             "the open must not march the stale run before the start"
         );
         assert!(
-            !storage.files.contains_key(&section_file(&cache_dir, 5)),
+            !storage.files().contains_key(&section_file(&cache_dir, 5)),
             "the book's tail must not decode before the start"
         );
         drain(&mut reopened, &mut storage);
         assert_eq!(
             storage
-                .files
+                .files()
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
@@ -3242,8 +3681,9 @@ mod tests {
 
     #[test]
     fn an_interrupted_targeted_build_resumes_without_redoing_the_run() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &four_section_epub());
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3252,6 +3692,7 @@ mod tests {
             Some((2, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         {
@@ -3262,19 +3703,18 @@ mod tests {
                 .and_then(|m| m.extra)
                 .is_none_or(|(_, len)| len < 1)
             {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
                 guard += 1;
                 assert!(guard < 10_000, "section 2 must commit");
             }
         }
         let section2 = section_file(&prepared.cache_dir, 2);
-        let section2_bytes = storage.files.get(&section2).cloned().expect("section 2");
+        let section2_bytes = storage.files().get(&section2).cloned().expect("section 2");
         drop(prepared); // close mid-build
 
         // Reopen with the same saved place: the run resumes at section 3 —
         // section 2 is not re-decoded.
+        let env = storage.clone();
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3283,11 +3723,12 @@ mod tests {
             Some((2, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
         assert_eq!(
-            storage.files.get(&section2),
+            storage.files().get(&section2),
             Some(&section2_bytes),
             "the resumed run must not re-decode its committed section"
         );
@@ -3299,9 +3740,10 @@ mod tests {
 
     #[test]
     fn a_target_already_decoded_starts_no_run() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &four_section_epub());
         // Decode sections 0–1 sequentially, then stop.
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3310,15 +3752,14 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         {
             let builder = prepared.build.as_mut().expect("build");
             let mut guard = 0;
             while read_marker(&prepared.marker, &mut storage).map_or(0, |m| m.complete) < 2 {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
                 guard += 1;
                 assert!(guard < 10_000);
             }
@@ -3326,6 +3767,7 @@ mod tests {
         drop(prepared);
 
         // A saved place in already-cached section 1 resumes sequentially.
+        let env = storage.clone();
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3334,10 +3776,15 @@ mod tests {
             Some((1, 0)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         drain(&mut reopened, &mut storage);
-        let marker = storage.files.get(&reopened.marker).expect("marker");
+        let marker = storage
+            .files()
+            .get(&reopened.marker)
+            .cloned()
+            .expect("marker");
         assert_eq!(
             marker.as_slice(),
             std::format!("{CACHE_FORMAT} 4 4").as_bytes(),
@@ -3350,7 +3797,7 @@ mod tests {
         // Two figures in the target section — one early, one late. With the
         // saved place between them, the late figure (the one on the page being
         // restored) must reach its pixel decode first.
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let png = tiny_png();
         let filler = "The quick brown fox jumps over the lazy dog. ".repeat(60);
         let body = std::format!(
@@ -3365,6 +3812,7 @@ mod tests {
         );
         // Target: mid-section, past the filler's early records but before the
         // late figure — i.e. "the saved page shows the late figure".
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3373,16 +3821,15 @@ mod tests {
             Some((0, 1_000)),
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         let mut fims_in_order: std::vec::Vec<String> = std::vec::Vec::new();
         if let Some(builder) = prepared.build.as_mut() {
             let mut guard = 0;
             while !builder.is_finished() {
-                builder
-                    .step(&mut storage, &mut inflate::InflatePool::new())
-                    .expect("step");
-                for key in storage.files.keys() {
+                builder.step().expect("step");
+                for key in storage.files().keys() {
                     if key.ends_with(".fim") && !fims_in_order.iter().any(|k| k == key) {
                         fims_in_order.push(key.clone());
                     }
@@ -3437,10 +3884,12 @@ mod tests {
             .collect();
         let sections: std::vec::Vec<(&str, &str)> =
             bodies.iter().map(|b| ("s", b.as_str())).collect();
-        let mut storage = CountingStorage::default();
-        storage
-            .inner
-            .seed("/book.epub", &epub::tests::build_epub(&sections));
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| {
+            s.inner
+                .seed("/book.epub", &epub::tests::build_epub(&sections))
+        });
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3449,6 +3898,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain_counting(&mut prepared, &mut storage);
@@ -3496,12 +3946,10 @@ mod tests {
     }
 
     /// [`drain`] over a [`CountingStorage`] (the helper is typed to MemStorage).
-    fn drain_counting(prepared: &mut Prepared, storage: &mut CountingStorage) {
+    fn drain_counting(prepared: &mut Prepared, _storage: &mut SyncEnv<CountingStorage>) {
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
-                builder
-                    .step(storage, &mut inflate::InflatePool::new())
-                    .expect("step");
+                builder.step().expect("step");
             }
         }
         prepared.build = None;
@@ -3509,8 +3957,9 @@ mod tests {
 
     #[test]
     fn a_broken_epub_errors_and_writes_no_marker() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/bad.epub", b"not an epub");
+        let env = storage.clone();
         assert!(open_epub(
             "/bad.epub",
             &mut storage,
@@ -3519,13 +3968,14 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .is_err());
-        assert!(storage.files.keys().all(|k| !k.ends_with(".don")));
+        assert!(storage.files().keys().all(|k| !k.ends_with(".don")));
     }
 
     /// A titled EPUB fixture and its sidecar path on storage.
-    fn seed_titled_epub(storage: &mut MemStorage) -> String {
+    fn seed_titled_epub(storage: &mut SyncEnv<MemStorage>) -> String {
         storage.seed(
             "/book.epub",
             &epub::tests::build_epub_titled(
@@ -3534,14 +3984,16 @@ mod tests {
                 &[("s", "<p>Some body text.</p>")],
             ),
         );
-        let len = storage.len("/book.epub").expect("len");
+        let len = Storage::len(&mut *storage, "/book.epub").expect("len");
         cache_file(&cache_key("/book.epub", len), "met")
     }
 
     #[test]
     fn open_carries_the_metadata_and_writes_the_sidecar() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let met = seed_titled_epub(&mut storage);
+
+        let env = storage.clone();
 
         let prepared = open_epub(
             "/book.epub",
@@ -3551,12 +4003,13 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         assert_eq!(prepared.meta.title.as_deref(), Some("The Sidecar Papers"));
         assert_eq!(prepared.meta.author.as_deref(), Some("Ann Author"));
         assert_eq!(
-            storage.files.get(&met).map(|v| v.as_slice()),
+            storage.files().get(&met).map(|v| v.as_slice()),
             Some(b"The Sidecar Papers\nAnn Author\n".as_slice()),
             "sidecar written next to the marker"
         );
@@ -3564,8 +4017,9 @@ mod tests {
 
     #[test]
     fn a_complete_cache_serves_meta_from_the_sidecar_without_the_archive() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         seed_titled_epub(&mut storage);
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3574,14 +4028,16 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
 
         // Clobber the EPUB (same length, so the cache key still matches): a
         // fast-path reopen must not touch the archive, only the sidecar.
-        let len = storage.len("/book.epub").expect("len") as usize;
+        let len = Storage::len(&mut storage, "/book.epub").expect("len") as usize;
         storage.seed("/book.epub", &std::vec![0u8; len]);
+        let env = storage.clone();
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3590,6 +4046,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "complete cache reused");
@@ -3599,8 +4056,9 @@ mod tests {
 
     #[test]
     fn a_missing_sidecar_on_a_complete_cache_is_backfilled() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let met = seed_titled_epub(&mut storage);
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3609,11 +4067,14 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
         // A cache built by firmware that predates the sidecar.
-        storage.files.remove(&met);
+        storage.remove_file(&met);
+
+        let env = storage.clone();
 
         let reopened = open_epub(
             "/book.epub",
@@ -3623,6 +4084,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
@@ -3631,14 +4093,15 @@ mod tests {
             Some("The Sidecar Papers"),
             "metadata re-parsed from the archive"
         );
-        assert!(storage.files.contains_key(&met), "sidecar backfilled");
+        assert!(storage.files().contains_key(&met), "sidecar backfilled");
     }
 
     #[test]
     fn a_failed_backfill_parse_leaves_the_sidecar_missing_for_a_retry() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         let met = seed_titled_epub(&mut storage);
-        let original = storage.files.get("/book.epub").cloned().expect("epub");
+        let original = storage.files().get("/book.epub").cloned().expect("epub");
+        let env = storage.clone();
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
@@ -3647,15 +4110,17 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         drain(&mut prepared, &mut storage);
-        storage.files.remove(&met);
+        storage.remove_file(&met);
 
         // The backfill parse fails (the archive is garbage of the same
         // length): the open still succeeds, but no blank sidecar is cached —
         // "no metadata" must never be recorded from a failed read.
         storage.seed("/book.epub", &std::vec![0u8; original.len()]);
+        let env = storage.clone();
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
@@ -3664,17 +4129,19 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("reopen");
         assert!(reopened.build.is_none(), "cache still complete");
         assert_eq!(reopened.meta, BookMeta::default());
         assert!(
-            !storage.files.contains_key(&met),
+            !storage.files().contains_key(&met),
             "a failed parse must not cache a blank sidecar"
         );
 
         // Once the archive reads again, the next open backfills for real.
         storage.seed("/book.epub", &original);
+        let env = storage.clone();
         let healed = open_epub(
             "/book.epub",
             &mut storage,
@@ -3683,18 +4150,21 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("heal");
         assert_eq!(healed.meta.title.as_deref(), Some("The Sidecar Papers"));
-        assert!(storage.files.contains_key(&met), "sidecar backfilled");
+        assert!(storage.files().contains_key(&met), "sidecar backfilled");
     }
 
     #[test]
     fn a_book_without_metadata_writes_a_blank_sidecar() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         storage.seed("/book.epub", &sample_epub());
-        let len = storage.len("/book.epub").expect("len");
+        let len = Storage::len(&mut storage, "/book.epub").expect("len");
         let met = cache_file(&cache_key("/book.epub", len), "met");
+
+        let env = storage.clone();
 
         let prepared = open_epub(
             "/book.epub",
@@ -3704,11 +4174,12 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         assert_eq!(prepared.meta, BookMeta::default());
         assert_eq!(
-            storage.files.get(&met).map(|v| v.as_slice()),
+            storage.files().get(&met).map(|v| v.as_slice()),
             Some(b"\n\n".as_slice()),
             "blank sidecar recorded so later opens don't re-parse"
         );
@@ -3716,13 +4187,15 @@ mod tests {
 
     #[test]
     fn book_meta_reads_the_sidecar_and_is_none_before_any_open() {
-        let mut storage = MemStorage::default();
+        let mut storage = SyncEnv::new(MemStorage::default());
         seed_titled_epub(&mut storage);
         assert_eq!(
             book_meta("/book.epub", &mut storage),
             None,
             "no sidecar before the first open"
         );
+
+        let env = storage.clone();
 
         open_epub(
             "/book.epub",
@@ -3732,6 +4205,7 @@ mod tests {
             None,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),
+            env,
         )
         .expect("open");
         let meta = book_meta("/book.epub", &mut storage).expect("sidecar");

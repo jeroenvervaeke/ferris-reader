@@ -28,12 +28,8 @@
 
 mod bus;
 
-use core::cell::RefCell;
-
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{Input, Output};
-use esp_hal::spi::master::Spi;
-use esp_hal::Blocking;
 use esp_println::println;
 use ferris_hal::{EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
 
@@ -119,7 +115,7 @@ impl<'d> Uc8253X3Panel<'d> {
     /// Take the control pins and bring the controller up (reset + verbatim
     /// OEM init). The un-initialized driver state is never observable.
     pub async fn new(
-        bus: &'d RefCell<Spi<'d, Blocking>>,
+        bus: &'d crate::sdfs::SharedSpiBus,
         cs: Output<'d>,
         dc: Output<'d>,
         rst: Output<'d>,
@@ -147,33 +143,33 @@ impl<'d> Uc8253X3Panel<'d> {
             gray_lsb_written: false,
         };
         panel.bus.reset().await;
-        panel.init_controller()?;
+        panel.init_controller().await?;
         Ok(panel)
     }
 
-    fn load_bank(&mut self, bank: &LutBank) -> PanelResult {
-        self.bus.cmd_data(CMD_LUT_VCOM, &bank.vcom)?;
-        self.bus.cmd_data(CMD_LUT_WW, &bank.ww)?;
-        self.bus.cmd_data(CMD_LUT_BW, &bank.bw)?;
-        self.bus.cmd_data(CMD_LUT_WB, &bank.wb)?;
-        self.bus.cmd_data(CMD_LUT_BB, &bank.bb)
+    async fn load_bank(&mut self, bank: &LutBank) -> PanelResult {
+        self.bus.cmd_data(CMD_LUT_VCOM, &bank.vcom).await?;
+        self.bus.cmd_data(CMD_LUT_WW, &bank.ww).await?;
+        self.bus.cmd_data(CMD_LUT_BW, &bank.bw).await?;
+        self.bus.cmd_data(CMD_LUT_WB, &bank.wb).await?;
+        self.bus.cmd_data(CMD_LUT_BB, &bank.bb).await
     }
 
-    fn load_bank_cdi(&mut self, cdi: [u8; 2], bank: &LutBank) -> PanelResult {
-        self.bus.cmd_data(CMD_VCOM_DATA_INTERVAL, &cdi)?;
-        self.load_bank(bank)
+    async fn load_bank_cdi(&mut self, cdi: [u8; 2], bank: &LutBank) -> PanelResult {
+        self.bus.cmd_data(CMD_VCOM_DATA_INTERVAL, &cdi).await?;
+        self.load_bank(bank).await
     }
 
     async fn trigger_refresh(&mut self, power: PowerAfter) -> PanelResult {
         if !self.is_screen_on {
-            self.bus.cmd(CMD_POWER_ON)?;
+            self.bus.cmd(CMD_POWER_ON).await?;
             self.bus.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
-        self.bus.cmd(CMD_DISPLAY_REFRESH)?;
+        self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
         self.bus.wait_busy("X3_DRF").await?;
         if power == PowerAfter::PowerOff {
-            self.bus.cmd(CMD_POWER_OFF)?;
+            self.bus.cmd(CMD_POWER_OFF).await?;
             self.bus.wait_busy("X3_POF").await?;
             self.is_screen_on = false;
         }
@@ -182,46 +178,46 @@ impl<'d> Uc8253X3Panel<'d> {
 
     /// Verbatim OEM init (Uc8253X3Driver::initController). The resolution
     /// and gate/source bytes are the OEM values — do not recompute them.
-    fn init_controller(&mut self) -> PanelResult {
-        self.bus.cmd(CMD_PANEL_SETTING)?;
-        self.bus.data(0x3F)?;
-        self.bus.data(0x0A)?;
-        self.bus.cmd(CMD_RESOLUTION)?;
-        self.bus.data(0x03)?;
-        self.bus.data(0x18)?;
-        self.bus.data(0x02)?;
-        self.bus.data(0x58)?;
-        self.bus.cmd(CMD_GATE_SOURCE_START)?;
-        self.bus.data(0x00)?;
-        self.bus.data(0x00)?;
-        self.bus.data(0x00)?;
-        self.bus.data(0x00)?;
-        self.bus.cmd(CMD_POWER_OFF_SEQ)?;
-        self.bus.data(0x20)?;
-        self.bus.cmd(CMD_POWER_SETTING)?;
-        self.bus.data(0x07)?;
-        self.bus.data(0x17)?;
-        self.bus.data(0x3F)?;
-        self.bus.data(0x3F)?;
-        self.bus.data(0x17)?;
-        self.bus.cmd(CMD_VCOM_DC)?;
-        self.bus.data(0x24)?;
-        self.bus.cmd(CMD_BOOSTER_SOFT_START)?;
-        self.bus.data(0x25)?;
-        self.bus.data(0x25)?;
-        self.bus.data(0x3C)?;
-        self.bus.data(0x37)?;
-        self.bus.cmd(CMD_PLL_CONTROL)?;
-        self.bus.data(0x09)?;
-        self.bus.cmd(CMD_LV_SELECTION)?;
-        self.bus.data(0x02)?;
+    async fn init_controller(&mut self) -> PanelResult {
+        self.bus.cmd(CMD_PANEL_SETTING).await?;
+        self.bus.data(0x3F).await?;
+        self.bus.data(0x0A).await?;
+        self.bus.cmd(CMD_RESOLUTION).await?;
+        self.bus.data(0x03).await?;
+        self.bus.data(0x18).await?;
+        self.bus.data(0x02).await?;
+        self.bus.data(0x58).await?;
+        self.bus.cmd(CMD_GATE_SOURCE_START).await?;
+        self.bus.data(0x00).await?;
+        self.bus.data(0x00).await?;
+        self.bus.data(0x00).await?;
+        self.bus.data(0x00).await?;
+        self.bus.cmd(CMD_POWER_OFF_SEQ).await?;
+        self.bus.data(0x20).await?;
+        self.bus.cmd(CMD_POWER_SETTING).await?;
+        self.bus.data(0x07).await?;
+        self.bus.data(0x17).await?;
+        self.bus.data(0x3F).await?;
+        self.bus.data(0x3F).await?;
+        self.bus.data(0x17).await?;
+        self.bus.cmd(CMD_VCOM_DC).await?;
+        self.bus.data(0x24).await?;
+        self.bus.cmd(CMD_BOOSTER_SOFT_START).await?;
+        self.bus.data(0x25).await?;
+        self.bus.data(0x25).await?;
+        self.bus.data(0x3C).await?;
+        self.bus.data(0x37).await?;
+        self.bus.cmd(CMD_PLL_CONTROL).await?;
+        self.bus.data(0x09).await?;
+        self.bus.cmd(CMD_LV_SELECTION).await?;
+        self.bus.data(0x02).await?;
 
         // UC8253 has no auto-write RAM clear: fill both planes white so the
         // first differential refresh diffs against white, not stale content.
-        self.bus.fill_plane(CMD_DTM1, 0xFF)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
-        self.bus.fill_plane(CMD_DTM2, 0xFF)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
+        self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
 
         self.is_screen_on = false;
         Ok(())
@@ -244,22 +240,22 @@ impl<'d> Uc8253X3Panel<'d> {
             (y_end & 0xFF) as u8,
             0x01,
         ];
-        self.load_bank_cdi(CDI_SCRUB, &luts::NORMAL)?;
-        self.bus.cmd(CMD_PARTIAL_IN)?;
-        self.bus.cmd_data(CMD_PARTIAL_WINDOW, &win)?;
-        self.bus.send_plane_flipped(CMD_DTM2, frame)?;
-        self.bus.cmd(CMD_PARTIAL_OUT)?;
+        self.load_bank_cdi(CDI_SCRUB, &luts::NORMAL).await?;
+        self.bus.cmd(CMD_PARTIAL_IN).await?;
+        self.bus.cmd_data(CMD_PARTIAL_WINDOW, &win).await?;
+        self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
+        self.bus.cmd(CMD_PARTIAL_OUT).await?;
         self.trigger_refresh(PowerAfter::StayOn).await
     }
 
     /// First differential after a full garbles on X3; spend a no-op fast
     /// settle of the just-displayed frame so the next diff is clean.
     async fn post_full_settle_refresh(&mut self, frame: &[u8], power: PowerAfter) -> PanelResult {
-        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST)?;
-        self.bus.send_plane_flipped(CMD_DTM2, frame)?;
+        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST).await?;
+        self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         self.trigger_refresh(power).await?;
-        self.bus.send_plane_flipped(CMD_DTM1, frame)?;
-        self.bus.cmd(CMD_DATA_STOP)
+        self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
+        self.bus.cmd(CMD_DATA_STOP).await
     }
 
     /// Present a frame: one refresh transaction. Port of
@@ -302,30 +298,30 @@ impl<'d> Uc8253X3Panel<'d> {
 
         if do_full_sync {
             // FULL OEM bank from a white DTM1 baseline.
-            self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FULL)?;
-            self.bus.fill_plane(CMD_DTM1, 0xFF)?;
-            self.bus.cmd(CMD_DATA_STOP)?;
-            self.bus.send_plane_flipped(CMD_DTM2, frame)?;
+            self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FULL).await?;
+            self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+            self.bus.cmd(CMD_DATA_STOP).await?;
+            self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         } else if do_half_sync {
             // HALF scrub: drive every pixel to target ignoring DTM1.
-            self.load_bank_cdi(CDI_SCRUB, &luts::HALF)?;
-            self.bus.send_plane_flipped(CMD_DTM2, frame)?;
+            self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
+            self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         } else {
             // FAST turbo differential; DTM1 retains the previous frame.
-            self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST)?;
-            self.bus.send_plane_flipped(CMD_DTM2, frame)?;
+            self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST).await?;
+            self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         }
 
         // A full sync re-powers the charge pump even if already on.
         if !self.is_screen_on || do_full_sync {
-            self.bus.cmd(CMD_POWER_ON)?;
+            self.bus.cmd(CMD_POWER_ON).await?;
             self.bus.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
-        self.bus.cmd(CMD_DISPLAY_REFRESH)?;
+        self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
         self.bus.wait_busy("X3_DRF").await?;
         if power == PowerAfter::PowerOff {
-            self.bus.cmd(CMD_POWER_OFF)?;
+            self.bus.cmd(CMD_POWER_OFF).await?;
             self.bus.wait_busy("X3_POF").await?;
             self.is_screen_on = false;
         }
@@ -339,8 +335,8 @@ impl<'d> Uc8253X3Panel<'d> {
         }
 
         // Sync DTM1 ("old" RAM) with the current frame for the next fast diff.
-        self.bus.send_plane_flipped(CMD_DTM1, frame)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
         self.red_ram_synced = true;
         // Both DTM planes now hold a BW frame, not nudge planes (SDK: clears
         // lsbValid here so an aborted gray sequence can't pin state forever).
@@ -363,11 +359,11 @@ impl<'d> Uc8253X3Panel<'d> {
     /// never comes through here.
     async fn grayscale_revert(&mut self) -> PanelResult {
         self.in_grayscale_mode = false;
-        self.bus.fill_plane(CMD_DTM1, 0xFF)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
-        self.bus.fill_plane(CMD_DTM2, 0xFF)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
-        self.load_bank_cdi(CDI_SCRUB, &luts::HALF)?;
+        self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
+        self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
+        self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
         self.trigger_refresh(PowerAfter::StayOn).await?;
         self.gray_lsb_written = false;
         self.red_ram_synced = true;
@@ -399,8 +395,8 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             GrayPlane::Lsb => CMD_DTM1,
             GrayPlane::Msb => CMD_DTM2,
         };
-        self.bus.send_plane_raw(ram_cmd, frame.bits())?;
-        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.send_plane_raw(ram_cmd, frame.bits()).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
         if plane == GrayPlane::Lsb {
             self.gray_lsb_written = true;
             // DTM1 no longer mirrors the displayed frame: if the sequence is
@@ -419,7 +415,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             println!("[PANEL] refresh_gray skipped: no LSB plane written");
             return Ok(());
         }
-        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC)?;
+        self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC).await?;
         self.trigger_refresh(PowerAfter::StayOn).await?;
         self.in_grayscale_mode = true;
         self.gray_lsb_written = false;
@@ -436,10 +432,10 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             "rebase frame rendered for a different panel geometry"
         );
         let frame = frame.bits();
-        self.bus.send_plane_flipped(CMD_DTM2, frame)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
-        self.bus.send_plane_flipped(CMD_DTM1, frame)?;
-        self.bus.cmd(CMD_DATA_STOP)?;
+        self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
+        self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
+        self.bus.cmd(CMD_DATA_STOP).await?;
         self.in_grayscale_mode = false;
         self.gray_lsb_written = false;
         self.red_ram_synced = true;
@@ -454,11 +450,11 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
     /// trusting flags.
     async fn deep_sleep(mut self) -> Result<SleepingUc8253X3Panel<'d>, PanelError> {
         if self.is_screen_on {
-            self.bus.cmd(CMD_POWER_OFF)?;
+            self.bus.cmd(CMD_POWER_OFF).await?;
             self.bus.wait_busy("X3_POF").await?;
         }
-        self.bus.cmd(CMD_DEEP_SLEEP)?;
-        self.bus.data(0xA5)?;
+        self.bus.cmd(CMD_DEEP_SLEEP).await?;
+        self.bus.data(0xA5).await?;
         Ok(SleepingUc8253X3Panel { bus: self.bus })
     }
 }

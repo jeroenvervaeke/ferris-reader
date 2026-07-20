@@ -202,7 +202,11 @@ impl ReaderActivity {
     /// Prev — whose first run after an open absorbs the one-off history
     /// rebuild into this background slice, making the user's own first Prev a
     /// pop — then the pinned Next returns exactly to the visible page.
-    pub(super) fn prefetch_neighbor_images(&mut self, storage: &mut dyn Storage) -> bool {
+    pub(super) fn prefetch_neighbor_images(
+        &mut self,
+        storage: &mut dyn Storage,
+        _pool: &mut crate::book::InflatePool,
+    ) -> bool {
         // Visible page first: any placeholder whose pixels have since become
         // loadable fills in here — the catch-all for every "background went
         // idle with an empty box on screen" path (two distinct ones were
@@ -292,7 +296,11 @@ impl ReaderActivity {
     /// call so a big cover never stalls input for long; when the page's images
     /// are all present or attempted, the page is marked done and the loop
     /// moves on.
-    pub(super) fn backfill_page_image(&mut self, storage: &mut dyn Storage) -> bool {
+    pub(super) fn backfill_page_image(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> bool {
         let (Some(dir), Some(pager)) = (self.image_dir.as_deref(), self.pager.as_ref()) else {
             return false;
         };
@@ -308,14 +316,8 @@ impl ReaderActivity {
             self.backfilled_at = self.pager.as_ref().map(|p| p.position());
             return false;
         };
-        let outcome = crate::book::backfill_image(
-            &self.path,
-            dir,
-            self.content_width,
-            id,
-            &mut self.pool,
-            storage,
-        );
+        let outcome =
+            crate::book::backfill_image(&self.path, dir, self.content_width, id, pool, storage);
         self.backfill_diag = (id, outcome);
         if outcome != crate::book::Backfill::Ok {
             // Unbackfillable (hash miss, broken image): remember so the loop

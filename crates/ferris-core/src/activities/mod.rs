@@ -63,12 +63,15 @@ impl ActivityState {
     /// against it at construction (the reader); `settings` is the app's live
     /// copy, for activities that display or edit it; `storage` lets
     /// browse/recents/reader screens read their content on entry.
+    #[allow(clippy::too_many_arguments)] // construction wiring, one site
     pub fn create(
         kind: ActivityKind,
         model: DeviceModel,
         settings: &Settings,
         clock: Option<Clock>,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
     ) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
@@ -93,6 +96,8 @@ impl ActivityState {
                 settings.font_size,
                 settings.image_tones,
                 storage,
+                pool,
+                env,
             ))),
         }
     }
@@ -155,8 +160,19 @@ impl ActivityState {
         self.as_dyn().has_background_work()
     }
 
-    pub fn run_background(&mut self, storage: &mut dyn Storage) -> crate::activity::Background {
-        self.as_dyn_mut().run_background(storage)
+    pub fn poll_machines(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<crate::activity::Background> {
+        self.as_dyn_mut().poll_machines(cx)
+    }
+
+    pub fn run_background(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> crate::activity::Background {
+        self.as_dyn_mut().run_background(storage, pool)
     }
 
     /// Propagate a settings change committed by a child activity, so this

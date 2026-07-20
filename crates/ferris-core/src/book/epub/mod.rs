@@ -23,7 +23,7 @@ mod zip;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use ferris_hal::{Storage, StorageError};
+use ferris_hal::{AsyncStorage, Storage, StorageError};
 
 use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
@@ -108,15 +108,17 @@ impl From<StorageError> for EpubError {
 impl Epub {
     /// Open the EPUB at `path`: read the container, stream the OPF, and resolve
     /// the spine to existing content entries.
-    pub fn open(
+    pub async fn open(
         path: &str,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, EpubError> {
-        let archive = Archive::open(path, storage)?;
+        let archive = Archive::open(path, storage).await?;
 
         // The container is tiny; read it whole. It names the OPF file.
-        let container = archive.read_small(CONTAINER, SMALL_CAP, storage, pool)?;
+        let container = archive
+            .read_small(CONTAINER, SMALL_CAP, storage, pool)
+            .await?;
         let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
         if !archive.has(&opf_path) {
             return Err(EpubError::Malformed);
@@ -125,13 +127,15 @@ impl Epub {
         // The OPF may be large (image-heavy manifests); stream it.
         let mut parser = OpfParser::new();
         let mut utf8 = Utf8Reassembler::new();
-        archive.stream(&opf_path, storage, pool, &mut |bytes| {
-            if !utf8.feed(bytes, &mut |text| parser.push(text)) {
-                parser.out_of_memory = true;
-                return false;
-            }
-            true
-        })?;
+        archive
+            .stream(&opf_path, storage, pool, &mut |bytes| {
+                if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+                    parser.out_of_memory = true;
+                    return false;
+                }
+                true
+            })
+            .await?;
         utf8.finish();
         if parser.out_of_memory {
             crate::book::inflate::mark(20);
@@ -168,7 +172,7 @@ impl Epub {
         let mut emphasis = Emphasis::default();
         for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
             let name = resolve(base, href);
-            let Ok(mut bytes) = archive.read_small(&name, SMALL_CAP, storage, pool) else {
+            let Ok(mut bytes) = archive.read_small(&name, SMALL_CAP, storage, pool).await else {
                 continue;
             };
             emphasis.parse_into_bytes(&mut bytes);
@@ -204,14 +208,17 @@ impl Epub {
     }
 
     /// Begin streaming section `idx` as block records.
-    pub fn section_text(
+    pub async fn section_text(
         &self,
         idx: usize,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<SectionText, EpubError> {
         let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
-        let reader = self.archive.open_entry_at(entry_index, storage, pool)?;
+        let reader = self
+            .archive
+            .open_entry_at(entry_index, storage, pool)
+            .await?;
         let emphasis = match self.emphasis.try_clone() {
             Some(copy) => copy,
             None => {
@@ -247,10 +254,14 @@ impl Epub {
     /// [`image_name`](Epub::image_name)) for the decoder. `None` when the
     /// entry doesn't exist or can't be read — the caller then simply emits no
     /// image block.
-    pub fn image_source(&self, name: &str, storage: &mut dyn Storage) -> Option<image::Source> {
+    pub async fn image_source(
+        &self,
+        name: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Option<image::Source> {
         // Either way the decoder gets a streaming byte window — a DEFLATEd
         // multi-megabyte chart is inflated as it is pulled, never buffered.
-        let source = match self.archive.raw_entry(name, storage).ok()? {
+        let source = match self.archive.raw_entry(name, storage).await.ok()? {
             RawEntry::Stored(w) => image::Source::File {
                 path: w.path,
                 offset: w.offset,
@@ -303,10 +314,10 @@ pub fn backfill_image(
     if image::stored_dims(&fim, storage).is_some() {
         return Backfill::Ok; // already decoded (by the build, or a prior backfill)
     }
-    let Ok(archive) = Archive::open(epub_path, storage) else {
+    let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
         return Backfill::ArchiveError;
     };
-    let source = match archive.raw_entry_by_id(id, storage) {
+    let source = match crate::book::drive(archive.raw_entry_by_id(id, storage)) {
         Ok(Some(RawEntry::Stored(w))) => image::Source::File {
             path: w.path,
             offset: w.offset,
@@ -391,9 +402,9 @@ impl SectionText {
         }
     }
 
-    pub fn pump(
+    pub async fn pump(
         &mut self,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
         out: &mut Vec<u8>,
     ) -> Result<bool, EpubError> {
@@ -424,13 +435,15 @@ impl SectionText {
             return Ok(false);
         };
         let mut feed_oom = false;
-        let more = entry_reader.pump(storage, &mut |bytes| {
-            if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
-                feed_oom = true;
-                return false;
-            }
-            true
-        })?;
+        let more = entry_reader
+            .pump(storage, &mut |bytes| {
+                if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
+                    feed_oom = true;
+                    return false;
+                }
+                true
+            })
+            .await?;
         if feed_oom {
             return Err(EpubError::OutOfMemory);
         }
@@ -466,15 +479,16 @@ impl SectionText {
 pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMeta, EpubError> {
     // A transient sidecar-backfill read at open time: a throwaway pool is fine.
     let mut pool = crate::book::inflate::InflatePool::new();
-    let archive = Archive::open(path, storage)?;
-    let container = archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool)?;
+    let archive = crate::book::drive(Archive::open(path, storage))?;
+    let container =
+        crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool))?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
     if !archive.has(&opf_path) {
         return Err(EpubError::Malformed);
     }
     let mut parser = OpfParser::new();
     let mut utf8 = Utf8Reassembler::new();
-    archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
+    crate::book::drive(archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
         if !utf8.feed(bytes, &mut |text| parser.push(text)) {
             parser.out_of_memory = true;
             return false;
@@ -482,7 +496,7 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
         // The dc block sits at the top of the OPF; once it closes there is
         // nothing left to find, so skip the (possibly huge) manifest.
         !parser.meta_done
-    })?;
+    }))?;
     utf8.finish();
     if parser.out_of_memory {
         return Err(EpubError::OutOfMemory);
@@ -1216,11 +1230,9 @@ pub(crate) mod tests {
     ) -> Vec<(String, crate::doc::InlineStyle)> {
         let mut records = Vec::new();
         let mut pool = crate::book::inflate::InflatePool::new();
-        let mut section = epub.section_text(0, storage, &mut pool).expect("section");
-        while section
-            .pump(storage, &mut pool, &mut records)
-            .expect("pump")
-        {}
+        let mut section =
+            crate::book::drive(epub.section_text(0, storage, &mut pool)).expect("section");
+        while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump") {}
         let mut decode_storage = MemStorage::default();
         decode_storage.seed("/d.fbk", &records);
         let mut doc = StructuredDocument::new("/d.fbk".to_string());
@@ -1267,11 +1279,11 @@ pub(crate) mod tests {
                 "<p>plain <span class=\"i\">slanted</span></p>",
             ),
         );
-        let epub = Epub::open(
+        let epub = crate::book::drive(Epub::open(
             "/book.epub",
             &mut storage,
             &mut crate::book::inflate::InflatePool::new(),
-        )
+        ))
         .expect("open");
         assert_eq!(
             epub.rule_count(),
@@ -1294,11 +1306,11 @@ pub(crate) mod tests {
         let mut records = Vec::new();
         for idx in 0..epub.section_count() {
             let mut pool = crate::book::inflate::InflatePool::new();
-            let mut section = epub.section_text(idx, storage, &mut pool).expect("section");
-            while section
-                .pump(storage, &mut pool, &mut records)
-                .expect("pump")
-            {}
+            let mut section =
+                crate::book::drive(epub.section_text(idx, storage, &mut pool)).expect("section");
+            while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump")
+            {
+            }
         }
 
         let mut decode_storage = MemStorage::default();
@@ -1332,11 +1344,11 @@ pub(crate) mod tests {
                 ("two", "<p>Second body &amp; more.</p>"),
             ]),
         );
-        let epub = Epub::open(
+        let epub = crate::book::drive(Epub::open(
             "/book.epub",
             &mut storage,
             &mut crate::book::inflate::InflatePool::new(),
-        )
+        ))
         .expect("open epub");
         assert_eq!(epub.section_count(), 2);
         let text = full_text(&epub, &mut storage);
@@ -1390,11 +1402,11 @@ pub(crate) mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/x.epub", b"definitely not a zip");
         assert!(matches!(
-            Epub::open(
+            crate::book::drive(Epub::open(
                 "/x.epub",
                 &mut storage,
                 &mut crate::book::inflate::InflatePool::new()
-            ),
+            )),
             Err(EpubError::Zip(_))
         ));
     }
@@ -1518,11 +1530,11 @@ pub(crate) mod tests {
             "/book.epub",
             &build_epub_titled("Carried Along", "By Hand", &[("s", "<p>Body.</p>")]),
         );
-        let epub = Epub::open(
+        let epub = crate::book::drive(Epub::open(
             "/book.epub",
             &mut storage,
             &mut crate::book::inflate::InflatePool::new(),
-        )
+        ))
         .expect("open");
         assert_eq!(epub.meta().title.as_deref(), Some("Carried Along"));
         assert_eq!(epub.meta().author.as_deref(), Some("By Hand"));

@@ -1,10 +1,18 @@
 //! The X3's 4-wire SPI transport (freeink-sdk `EpdBus.cpp`).
 //!
-//! [`EpdBus`] owns the bus and control pins and nothing else: command/data
-//! framing, reset timing, the two-phase busy wait, and bottom-up plane
-//! transmission. The UC8253 refresh state machine ([`super::Uc8253X3Panel`])
-//! is the only place controller bookkeeping lives, so a bus-timing fix and a
+//! [`EpdBus`] owns the control pins and nothing else: command/data framing,
+//! reset timing, the two-phase busy wait, and bottom-up plane transmission.
+//! The UC8253 refresh state machine ([`super::Uc8253X3Panel`]) is the only
+//! place controller bookkeeping lives, so a bus-timing fix and a
 //! waveform/ghosting fix touch different types.
+//!
+//! The SPI bus itself is the async, DMA-backed bus shared with the SD card
+//! (#41), behind an embassy mutex. The panel locks it **raw** per burst —
+//! its DC pin flips mid-transaction (command byte low, data bytes high),
+//! which the `SpiDevice` transaction model can't express — applies its own
+//! 16MHz config (the SD side runs the bus faster through its own per-device
+//! config), does its writes, and releases. Bursts never hold the lock across
+//! a busy wait, so SD traffic interleaves with refreshes.
 //!
 //! Deliberate differences from the C++ original:
 //! - Busy/settle waits are `async` (Embassy timers), so the input task keeps
@@ -16,14 +24,16 @@
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
 
-use core::cell::RefCell;
-
 use embassy_time::{Duration, Instant, Timer};
+use embedded_hal_async::spi::SpiBus;
 use esp_hal::gpio::{Input, Level, Output};
-use esp_hal::spi::master::Spi;
-use esp_hal::Blocking;
+use esp_hal::spi::master::Config;
+use esp_hal::spi::Mode;
+use esp_hal::time::Rate;
 use esp_println::println;
 use ferris_hal::{DeviceModel, PanelGeometry};
+
+use crate::sdfs::SharedSpiBus;
 
 /// Everything that can go wrong talking to the panel. A `BusyTimeout` means
 /// the controller stopped answering mid-refresh — continuing to stream
@@ -50,26 +60,51 @@ pub const GEOMETRY: PanelGeometry = DeviceModel::X3.geometry();
 const HEIGHT: usize = GEOMETRY.height as usize;
 const STRIDE: usize = GEOMETRY.stride();
 
-/// The X3's 4-wire SPI transport (freeink-sdk `EpdBus.cpp`): command/data
-/// framing, reset timing, the two-phase busy wait, and bottom-up plane
-/// transmission. Owns only the bus and control pins — no controller state —
-/// so the UC8253 refresh state machine ([`super::Uc8253X3Panel`]) is the only
-/// place that bookkeeping lives.
+/// The panel's bus rate: the UC8253 driver default (freeink-sdk
+/// `Uc8253X3Driver::spiHz`). Applied per burst — the SD card runs the shared
+/// bus at its own rate through its per-device config.
+const PANEL_MHZ: u32 = 16;
+
+/// The X3's 4-wire SPI transport: command/data framing, reset timing, the
+/// two-phase busy wait, and bottom-up plane transmission. Owns only the
+/// control pins — no controller state.
 pub struct EpdBus<'d> {
-    /// The SPI bus, shared with the SD card (same SCLK/MOSI/MISO, distinct
-    /// CS — see `board.rs`). This driver asserts its own CS and only
-    /// borrows the bus inside synchronous bursts, never across an `await`,
-    /// so the borrow can't collide with the SD card's accesses.
-    bus: &'d RefCell<Spi<'d, Blocking>>,
+    /// The shared async SPI bus (see module docs for the locking story).
+    bus: &'d SharedSpiBus,
     cs: Output<'d>,
     dc: Output<'d>,
     rst: Output<'d>,
     busy: Input<'d>,
 }
 
+/// Lock the shared bus for one CS burst, applying the panel's config (the
+/// previous user may have left the bus at the SD card's rate). A free
+/// function so the guard borrows only the bus reference, leaving `&mut self`
+/// free for the CS/DC pin writes inside the burst.
+async fn lock_for_panel(
+    bus: &SharedSpiBus,
+) -> Result<
+    embassy_sync::mutex::MutexGuard<
+        '_,
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        esp_hal::spi::master::SpiDmaBus<'static, esp_hal::Async>,
+    >,
+    PanelError,
+> {
+    let mut spi = bus.lock().await;
+    embassy_embedded_hal::SetConfig::set_config(
+        &mut *spi,
+        &Config::default()
+            .with_frequency(Rate::from_mhz(PANEL_MHZ))
+            .with_mode(Mode::_0),
+    )
+    .map_err(|_| PanelError::Spi(esp_hal::spi::Error::Unsupported))?;
+    Ok(spi)
+}
+
 impl<'d> EpdBus<'d> {
     pub fn new(
-        bus: &'d RefCell<Spi<'d, Blocking>>,
+        bus: &'d SharedSpiBus,
         cs: Output<'d>,
         dc: Output<'d>,
         rst: Output<'d>,
@@ -84,30 +119,32 @@ impl<'d> EpdBus<'d> {
         }
     }
 
-    pub fn cmd(&mut self, c: u8) -> PanelResult {
+    pub async fn cmd(&mut self, c: u8) -> PanelResult {
+        let mut spi = lock_for_panel(self.bus).await?;
         self.dc.set_low();
         self.cs.set_low();
-        let result = self.bus.borrow_mut().write(&[c]);
+        let result = SpiBus::write(&mut *spi, &[c]).await;
         self.cs.set_high(); // release CS even on error
         result.map_err(PanelError::Spi)
     }
 
-    pub fn data(&mut self, d: u8) -> PanelResult {
+    pub async fn data(&mut self, d: u8) -> PanelResult {
+        let mut spi = lock_for_panel(self.bus).await?;
         self.dc.set_high();
         self.cs.set_low();
-        let result = self.bus.borrow_mut().write(&[d]);
+        let result = SpiBus::write(&mut *spi, &[d]).await;
         self.cs.set_high();
         result.map_err(PanelError::Spi)
     }
 
-    pub fn cmd_data(&mut self, c: u8, d: &[u8]) -> PanelResult {
+    pub async fn cmd_data(&mut self, c: u8, d: &[u8]) -> PanelResult {
+        let mut spi = lock_for_panel(self.bus).await?;
         self.cs.set_low();
         self.dc.set_low();
-        let mut spi = self.bus.borrow_mut();
-        let mut result = spi.write(&[c]);
+        let mut result = SpiBus::write(&mut *spi, &[c]).await;
         if result.is_ok() && !d.is_empty() {
             self.dc.set_high();
-            result = spi.write(d);
+            result = SpiBus::write(&mut *spi, d).await;
         }
         drop(spi);
         self.cs.set_high();
@@ -116,34 +153,58 @@ impl<'d> EpdBus<'d> {
 
     /// EpdBus::sendPlaneFlipped: rows transmitted bottom-first in one CS-low
     /// burst — plus our black/white inversion (see module docs).
-    pub fn send_plane_flipped(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
-        self.send_plane_bottom_up(ram_cmd, frame, true)
+    pub async fn send_plane_flipped(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
+        self.send_plane_bottom_up(ram_cmd, frame, true).await
     }
 
     /// Bottom-first plane transmission *without* the black/white inversion —
     /// for the grayscale nudge planes, whose bits mean "pixel participates in
     /// the gray drive" (wire bit 1 = update), not ink. Inverting them like a
     /// BW frame would drive exactly the wrong pixels.
-    pub fn send_plane_raw(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
-        self.send_plane_bottom_up(ram_cmd, frame, false)
+    pub async fn send_plane_raw(&mut self, ram_cmd: u8, frame: &[u8]) -> PanelResult {
+        self.send_plane_bottom_up(ram_cmd, frame, false).await
     }
 
-    fn send_plane_bottom_up(&mut self, ram_cmd: u8, frame: &[u8], invert: bool) -> PanelResult {
-        self.cmd(ram_cmd)?;
+    async fn send_plane_bottom_up(
+        &mut self,
+        ram_cmd: u8,
+        frame: &[u8],
+        invert: bool,
+    ) -> PanelResult {
+        self.cmd(ram_cmd).await?;
+        let mut spi = lock_for_panel(self.bus).await?;
         self.cs.set_low();
         self.dc.set_high();
-        let mut spi = self.bus.borrow_mut();
-        let mut row_buf = [0u8; STRIDE];
+        // Rows batched so each DMA transfer carries several; a per-row
+        // 66-byte transfer would pay the DMA setup cost ~800 times a frame.
+        const BATCH_ROWS: usize = 16;
+        let mut batch = [0u8; STRIDE * BATCH_ROWS];
+        let mut in_batch = 0;
         let mut result = Ok(());
         for row in frame.chunks_exact(STRIDE).rev() {
-            for (dst, src) in row_buf.iter_mut().zip(row) {
-                // BW frames: core bit=1 black -> UC8253 bit=1 white.
-                *dst = if invert { !*src } else { *src };
+            let start = in_batch * STRIDE;
+            if let Some(dst) = batch.get_mut(start..start + STRIDE) {
+                for (dst, src) in dst.iter_mut().zip(row) {
+                    // BW frames: core bit=1 black -> UC8253 bit=1 white.
+                    *dst = if invert { !*src } else { *src };
+                }
             }
-            result = spi.write(&row_buf);
-            if result.is_err() {
-                break;
+            in_batch += 1;
+            if in_batch == BATCH_ROWS {
+                result = SpiBus::write(&mut *spi, &batch).await;
+                in_batch = 0;
+                if result.is_err() {
+                    break;
+                }
             }
+        }
+        if result.is_ok() && in_batch > 0 {
+            if let Some(tail) = batch.get(..in_batch * STRIDE) {
+                result = SpiBus::write(&mut *spi, tail).await;
+            }
+        }
+        if result.is_ok() {
+            result = SpiBus::flush(&mut *spi).await;
         }
         drop(spi);
         self.cs.set_high();
@@ -151,18 +212,29 @@ impl<'d> EpdBus<'d> {
     }
 
     /// EpdBus::fillPlane. 0xFF = all white in UC8253 plane polarity.
-    pub fn fill_plane(&mut self, ram_cmd: u8, fill: u8) -> PanelResult {
-        let row = [fill; STRIDE];
-        self.cmd(ram_cmd)?;
+    pub async fn fill_plane(&mut self, ram_cmd: u8, fill: u8) -> PanelResult {
+        self.cmd(ram_cmd).await?;
+        let mut spi = lock_for_panel(self.bus).await?;
         self.cs.set_low();
         self.dc.set_high();
-        let mut spi = self.bus.borrow_mut();
+        // Same batching as plane sends: fewer, larger DMA transfers.
+        const BATCH_ROWS: usize = 16;
+        let batch = [fill; STRIDE * BATCH_ROWS];
         let mut result = Ok(());
-        for _ in 0..HEIGHT {
-            result = spi.write(&row);
+        let mut remaining = HEIGHT;
+        while remaining > 0 {
+            let rows = remaining.min(BATCH_ROWS);
+            match batch.get(..rows * STRIDE) {
+                Some(chunk) => result = SpiBus::write(&mut *spi, chunk).await,
+                None => break,
+            }
             if result.is_err() {
                 break;
             }
+            remaining -= rows;
+        }
+        if result.is_ok() {
+            result = SpiBus::flush(&mut *spi).await;
         }
         drop(spi);
         self.cs.set_high();

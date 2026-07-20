@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferris_core::Rotation;
@@ -85,14 +85,24 @@ fn main() {
     println!("SD card root: {}", sd_root.display());
     let storage = Box::new(DirStorage::new(sd_root));
 
-    let emulator = Arc::new(Mutex::new(Emulator::with_storage(device, storage)));
+    let mut emulator = Emulator::with_storage(device, storage);
+
+    // Timer threads never touch the emulator (it is deliberately not `Send`
+    // since the async decode work #41): they send pulses the single-threaded
+    // serve loop below applies between requests.
+    enum Pulse {
+        FinishBoot,
+        Dwell,
+        Clock(Clock),
+    }
+    let (pulse_tx, pulse_rx) = mpsc::channel::<Pulse>();
 
     // Seed a plausible battery so the indicator shows in the demo, on models
     // that have a fuel gauge (X3). Static — there is no live control here; the
     // device reads the real BQ27220. ponytail: add a level control if the demo
     // ever needs to show the indicator at other charge levels.
     if device.model.caps().fuel_gauge {
-        let _ = emulator.lock().unwrap().set_battery(BatteryReading {
+        let _ = emulator.set_battery(BatteryReading {
             percent: 76,
             millivolts: 3900,
             milliamps: -120,
@@ -103,24 +113,20 @@ fn main() {
     // `--gray` then lands straight on the grayscale test card (the twin of
     // the on-device serial `gray` command).
     {
-        let emulator = Arc::clone(&emulator);
+        let tx = pulse_tx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(BOOT_SPLASH);
-            let mut emu = emulator.lock().unwrap();
-            emu.finish_boot();
-            if open_gray {
-                emu.open_gray_card();
-            }
+            let _ = tx.send(Pulse::FinishBoot);
         });
     }
 
     // The dwell heartbeat the firmware's periodic ticker provides on device:
     // lets the reader's background autosave fire interactively too.
     {
-        let emulator = Arc::clone(&emulator);
+        let tx = pulse_tx.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(DWELL_TICK);
-            emulator.lock().unwrap().tick();
+            let _ = tx.send(Pulse::Dwell);
         });
     }
 
@@ -129,15 +135,10 @@ fn main() {
     // UTC — deriving local time would need a timezone dependency; add one if the
     // demo needs wall-clock local time rather than a live ticking clock.
     if device.model.caps().rtc {
-        let emulator = Arc::clone(&emulator);
+        let tx = pulse_tx.clone();
         std::thread::spawn(move || loop {
             if let Some(clock) = host_utc_clock() {
-                let mut emu = emulator.lock().unwrap();
-                // Once the user sets the clock in Settings, stop overwriting it
-                // (no writable chip here, so the set value only lives in-app).
-                if !emu.clock_overridden() {
-                    let _ = emu.set_clock(clock);
-                }
+                let _ = tx.send(Pulse::Clock(clock));
             }
             std::thread::sleep(CLOCK_POLL);
         });
@@ -150,19 +151,48 @@ fn main() {
         device.model.name()
     );
 
-    for stream in listener.incoming().flatten() {
-        let emulator = Arc::clone(&emulator);
-        std::thread::spawn(move || {
-            if let Err(e) = handle(stream, &emulator) {
-                // Client disconnects land here too; log rather than die so
-                // real bugs (encoding failures) stay visible.
-                eprintln!("connection error: {e}");
+    // Single-threaded serve loop: connections handled inline (a local demo
+    // tool serves one browser), timer pulses applied between requests.
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    loop {
+        while let Ok(pulse) = pulse_rx.try_recv() {
+            match pulse {
+                Pulse::FinishBoot => {
+                    emulator.finish_boot();
+                    if open_gray {
+                        emulator.open_gray_card();
+                    }
+                }
+                Pulse::Dwell => emulator.tick(),
+                Pulse::Clock(clock) => {
+                    // Once the user sets the clock in Settings, stop
+                    // overwriting it (no writable chip here, so the set value
+                    // only lives in-app).
+                    if !emulator.clock_overridden() {
+                        let _ = emulator.set_clock(clock);
+                    }
+                }
             }
-        });
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Err(e) = handle(stream, &mut emulator) {
+                    // Client disconnects land here too; log rather than die so
+                    // real bugs (encoding failures) stay visible.
+                    eprintln!("connection error: {e}");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => eprintln!("accept error: {e}"),
+        }
     }
 }
 
-fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, emulator: &mut Emulator) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -192,8 +222,8 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
 
     match (method, path) {
         ("GET", "/") => {
-            let emu = emulator.lock().unwrap();
-            let html = index_html(&emu);
+            let emu = &mut *emulator;
+            let html = index_html(emu);
             respond(
                 &mut stream,
                 "200 OK",
@@ -203,14 +233,14 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
         }
         ("GET", "/frame.png") => {
             let png = {
-                let emu = emulator.lock().unwrap();
+                let emu = &mut *emulator;
                 emu.gray_frame().to_png()
             };
             respond(&mut stream, "200 OK", "image/png", &png)
         }
         ("GET", "/status") => {
             let json = {
-                let emu = emulator.lock().unwrap();
+                let emu = &mut *emulator;
                 format!(
                     "{{\"device\":\"{}\",\"activity\":\"{}\",\"rotation\":\"{:?}\",\"refreshes\":{},\"busy_ms\":{},\"sleeping\":{}}}",
                     emu.profile().model.name(),
@@ -226,8 +256,8 @@ fn handle(mut stream: TcpStream, emulator: &Mutex<Emulator>) -> std::io::Result<
         ("POST", "/input") => {
             let key = query.strip_prefix("b=").unwrap_or("");
             let ok = {
-                let mut emu = emulator.lock().unwrap();
-                apply_input(&mut emu, key)
+                let emu = &mut *emulator;
+                apply_input(emu, key)
             };
             if ok {
                 respond(&mut stream, "200 OK", "text/plain", b"ok")

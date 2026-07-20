@@ -91,6 +91,119 @@ pub trait Storage {
     fn exists(&mut self, path: &str) -> bool;
 }
 
+/// The **async** file-storage boundary the decode pipeline runs on (#41).
+/// Same contract as [`Storage`], op for op — but every method is awaitable,
+/// so a shell whose backend is truly asynchronous (the firmware's DMA-backed
+/// SD stack) can run other tasks while a transfer is in flight, instead of
+/// blocking the executor for the whole op.
+///
+/// Only the decode pipeline (the background build machinery) speaks this
+/// trait; the UI/event paths stay on the sync [`Storage`]. Every sync
+/// backend gets this trait for free through the blanket impl below — its
+/// futures are always immediately ready, which is exactly what keeps the
+/// emulator deterministic (a `StepMachine` poll still completes one whole
+/// bounded slice; nothing ever suspends mid-op on the host).
+///
+/// Not dyn-compatible (async methods): pipeline code is generic over it.
+/// Deliberately **not** `Send`-bounded: the firmware runs one thread-mode
+/// executor (embassy `spawn` needs no `Send`) and host tests own their app
+/// per test thread — a `Send` bound here would also break the blanket impl
+/// for `dyn Storage` callers below.
+#[allow(async_fn_in_trait)]
+pub trait AsyncStorage {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError>;
+    async fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError>;
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError>;
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError>;
+    async fn exists(&mut self, path: &str) -> bool;
+}
+
+/// Every sync backend is a valid async backend whose ops complete
+/// immediately — the emulator's `MemStorage`, the tests' fault-injection
+/// wrappers, `&mut dyn Storage` call sites, and any shell that has not gone
+/// async yet.
+impl<S: Storage + ?Sized> AsyncStorage for S {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        Storage::read_file(self, path, buf)
+    }
+
+    async fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        Storage::read_at(self, path, offset, buf)
+    }
+
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        Storage::len(self, path)
+    }
+
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Storage::write_file(self, path, bytes)
+    }
+
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Storage::append_file(self, path, bytes)
+    }
+
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        Storage::create_dir(self, path)
+    }
+
+    async fn exists(&mut self, path: &str) -> bool {
+        Storage::exists(self, path)
+    }
+}
+
+/// Boxed storages forward — what lets a shell keep `Box<dyn Storage>` while
+/// wrapping it in the host decode env.
+impl<T: Storage + ?Sized> Storage for alloc::boxed::Box<T> {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        (**self).read_dir(path, visit)
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        (**self).read_file(path, buf)
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        (**self).read_at(path, offset, buf)
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        (**self).len(path)
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).write_file(path, bytes)
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).append_file(path, bytes)
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        (**self).create_dir(path)
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        (**self).exists(path)
+    }
+}
+
 /// Upper bound on the settings blob size, shared by shells (buffer sizing)
 /// and the schema (encode capacity). Generous: the blob is currently well
 /// under 16 bytes.

@@ -24,6 +24,14 @@ pub struct Ctx<'a> {
     /// persist through this; `render` must not touch it (renders stay a
     /// pure function of activity state).
     pub storage: &'a mut dyn Storage,
+    /// The session-lifetime DEFLATE window pool. Lives beside the storage in
+    /// the shell's decode env (#41); the shell derives both from one held
+    /// guard for the duration of the call.
+    pub pool: &'a mut crate::book::InflatePool,
+    /// The erased decode env — what machine construction captures so build
+    /// futures can reach storage on their own later (see
+    /// [`crate::book::EnvFactory`]).
+    pub env: &'a dyn crate::book::EnvFactory,
 }
 
 impl Ctx<'_> {
@@ -248,7 +256,22 @@ pub trait Activity {
     /// *not* an event, so it never flows through the activity state machine or
     /// carries time into the core. Only the reader implements it (streaming an
     /// EPUB's block cache while the user reads).
-    fn run_background(&mut self, _storage: &mut dyn Storage) -> Background {
+    fn run_background(
+        &mut self,
+        _storage: &mut dyn Storage,
+        _pool: &mut crate::book::InflatePool,
+    ) -> Background {
         Background::default()
+    }
+
+    /// Advance the activity's decode machines by one poll — **no storage or
+    /// pool**: machines carry their env, so the shell calls this outside any
+    /// storage borrow (the host: a noop waker outside the env's `RefCell`;
+    /// the firmware: the decode task, under a short App lock, with a real
+    /// waker). Outcomes needing storage (landing the first page, persisting
+    /// the map) are stashed and applied by the next
+    /// [`run_background`](Activity::run_background) call.
+    fn poll_machines(&mut self, _cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
+        core::task::Poll::Ready(Background::default())
     }
 }

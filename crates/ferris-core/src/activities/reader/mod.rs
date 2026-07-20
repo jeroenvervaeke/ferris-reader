@@ -145,7 +145,7 @@ pub struct ReaderActivity {
     /// what keeps the ~43 KB window alive across build deaths, so a retry
     /// never has to re-carve it from a first-fit-shattered heap (the exact
     /// OutOfMemory that exhausted five straight retry attempts on device).
-    pool: InflatePool,
+    env: alloc::boxed::Box<dyn crate::book::EnvFactory>,
     /// The wrap width images and rebuilt decoders use — the decode retry's
     /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
     /// absent under the disable-cache debug mode, and the retry borrowing it
@@ -171,6 +171,16 @@ pub struct ReaderActivity {
     /// one transient SD error killed the whole build with no retry, no log,
     /// and no banner. See [`resume_decode`](Self::resume_decode).
     decode_retry: Option<DecodeRetry>,
+    /// A decode-machine outcome waiting for storage: recorded by
+    /// `poll_machines` (which runs storage-free), applied by the next
+    /// `run_background` (which has storage).
+    pending_step: Option<(
+        Result<crate::book::Step, crate::book::EpubError>,
+        usize,
+        usize,
+    )>,
+    /// The page-map build finished; persist it on the next storage slice.
+    map_done: bool,
     /// The page whose dropped images have all been backfilled (or attempted) —
     /// `None` (or stale, after a page change) means the background loop should
     /// check the visible page for images the fragmented decode dropped and
@@ -199,6 +209,7 @@ impl ReaderActivity {
     /// panel's four tones and B&W-collapsed images (see [`ImageTones`]).
     ///
     /// [`run_background`]: Activity::run_background
+    #[allow(clippy::too_many_arguments)] // the open-time facts arrive together
     pub fn open(
         path: String,
         model: DeviceModel,
@@ -206,6 +217,8 @@ impl ReaderActivity {
         font_size: ReadSize,
         image_tones: ImageTones,
         storage: &mut dyn Storage,
+        pool: &mut InflatePool,
+        env: &dyn crate::book::EnvFactory,
     ) -> Self {
         let mut title = display_name(&path).to_string();
         // The book reads in the Luxi serif face at the chosen size; headings
@@ -219,19 +232,14 @@ impl ReaderActivity {
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let mut pool = InflatePool::new();
-        // Carve the pool's session-lifetime blocks (window, decode buffers,
-        // record buffer) out of the still-whole heap before the open starts
-        // fragmenting it — mid-session these sizes stop being available as
-        // contiguous holes.
-        crate::book::warm_pool(&mut pool);
         let (content, notice) = resolve_content(
             &path,
             disable_cache,
             content_width,
             target,
             storage,
-            &mut pool,
+            pool,
+            env,
         );
         let mut build = None;
         let mut map_ctx = None;
@@ -387,12 +395,14 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
-            pool,
+            env: env.clone_box(),
             content_width,
             last_decode_error: None,
             restore_bucket_shown: None,
             fail_stamp: (0, 0),
             decode_retry: None,
+            pending_step: None,
+            map_done: false,
             backfilled_at: None,
             backfill_failed: Vec::new(),
             backfill_diag: (0, crate::book::Backfill::Ok),
@@ -485,13 +495,15 @@ impl ReaderActivity {
     /// is cached yet. A no-op otherwise, so it is safe to call on open and again
     /// when decoding completes.
     fn ensure_map_build(&mut self, storage: &mut dyn Storage) {
+        // (constructed through the erased env so the machine can reach
+        // storage on its own once the shell polls it)
         if self.have_map || self.build.is_some() || self.map_build.is_some() {
             return;
         }
         let Some(ctx) = &self.map_ctx else {
             return; // a .txt or a notice: no cache directory to hold a map
         };
-        self.map_build = MapBuilder::new(
+        self.map_build = self.env.map_builder(
             ctx.cache_dir.clone(),
             ctx.marker.clone(),
             ctx.content_width,
@@ -631,7 +643,50 @@ impl Activity for ReaderActivity {
             || self.wants_image_backfill()
     }
 
-    fn run_background(&mut self, storage: &mut dyn Storage) -> Background {
+    fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
+        use core::task::Poll;
+        // An unapplied outcome parks the machines until `run_background`
+        // (which owns storage) consumes it — outcomes are never coalesced.
+        if self.pending_step.is_some() || self.map_done {
+            return Poll::Ready(Background {
+                repaint: false,
+                more: true,
+            });
+        }
+        if let Some(builder) = &mut self.build {
+            let (done_before, _) = builder.progress();
+            return match builder.poll_step(cx) {
+                Poll::Ready(result) => {
+                    let (done_after, _) = builder.progress();
+                    self.pending_step = Some((result, done_before, done_after));
+                    Poll::Ready(Background {
+                        repaint: false,
+                        more: true,
+                    })
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        if let Some(map) = &mut self.map_build {
+            return match map.poll_step(cx) {
+                Poll::Ready(done) => {
+                    self.map_done = done;
+                    Poll::Ready(Background {
+                        repaint: false,
+                        more: true,
+                    })
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        Poll::Ready(Background::default())
+    }
+
+    fn run_background(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> Background {
         // Phase 0 — a *triggered* place-save (the turn cap, the dwell
         // heartbeat) jumps the queue: one small write, so a long decode can't
         // postpone the bookmark indefinitely. The idle-instant save instead
@@ -649,25 +704,33 @@ impl Activity for ReaderActivity {
         // and decodes nothing itself (#48), so a transient SD hiccup costs
         // only the wait, never the already-cached prefix.
         if self.decode_retry.as_ref().is_some_and(|r| r.due) {
-            let repaint = self.resume_decode(storage);
+            let repaint = self.resume_decode(storage, pool);
             return Background {
                 repaint,
                 more: self.has_background_work(),
             };
         }
 
-        // Phase 1 — decode the EPUB into its block cache, one slice at a time
-        // (see [`step_decode`](Self::step_decode)). When it finishes, the
-        // page-map build starts.
+        // Phase 1 — apply the decode machine's latest outcome (the machine
+        // itself is advanced storage-free by [`poll_machines`]; this slice
+        // owns the storage-touching reactions: landing the first page,
+        // scheduling retries, progress repaints).
+        if let Some((result, done_before, done_after)) = self.pending_step.take() {
+            return self.apply_decode_step(result, done_before, done_after, storage);
+        }
         if self.build.is_some() {
-            return self.step_decode(storage);
+            // Machine mid-flight with nothing to apply yet.
+            return Background {
+                repaint: false,
+                more: true,
+            };
         }
 
         // Phase 2 — warm the neighbouring pages' images so the next turn costs
         // no storage walks. One slice per page change, ahead of the map build:
         // it improves the *current* session, the map only the next open.
         if self.wants_prefetch() {
-            let repaint = self.prefetch_neighbor_images(storage);
+            let repaint = self.prefetch_neighbor_images(storage, pool);
             return Background {
                 repaint,
                 more: self.map_build.is_some(),
@@ -688,11 +751,14 @@ impl Activity for ReaderActivity {
         // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
-            let done = self
-                .map_build
-                .as_mut()
-                .is_none_or(|b| b.step(storage, &mut self.pool));
-            if done {
+            let done = core::mem::take(&mut self.map_done);
+            if !done {
+                return Background {
+                    repaint: false,
+                    more: true,
+                };
+            }
+            {
                 if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
                     if builder.is_complete() {
                         // Best-effort: a storage failure just leaves no map, so the
@@ -721,7 +787,7 @@ impl Activity for ReaderActivity {
         // the trough; #53). One image per slice so a big cover never stalls
         // input for long.
         if self.wants_image_backfill() {
-            let repaint = self.backfill_page_image(storage);
+            let repaint = self.backfill_page_image(storage, pool);
             return Background {
                 repaint,
                 more: self.has_background_work(),

@@ -61,7 +61,7 @@ pub mod state_paths;
 pub mod typography;
 
 mod activities;
-mod book;
+pub mod book;
 mod refresh;
 mod ui;
 

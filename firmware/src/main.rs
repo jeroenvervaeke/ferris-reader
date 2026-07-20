@@ -14,6 +14,7 @@
 //! input task. Grayscale is the next display phase.
 
 #![no_std]
+#![recursion_limit = "256"]
 #![no_main]
 
 extern crate alloc;
@@ -30,9 +31,8 @@ mod luts;
 mod panel;
 mod probe;
 mod runner;
-mod sd;
-
-use core::cell::RefCell;
+mod sdfs;
+mod sdstats;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker, Timer};
@@ -72,8 +72,7 @@ static ALLOCATOR: OomTraceAlloc = OomTraceAlloc;
 
 /// Gates [`OomTraceAlloc::report`]. Flipped by the `trace on|off` serial
 /// command (alongside the render trace) — see [`runner`](crate::runner).
-pub static OOM_TRACE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub static OOM_TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Failures smaller than this are not worth the serial noise: every recorded
 /// device death was a ≥896-byte request (see ferris-core's trough model).
@@ -102,8 +101,7 @@ impl OomTraceAlloc {
 
     /// Whether a refused allocation of `size` should be reported now.
     fn should_report(size: usize) -> bool {
-        size >= OOM_TRACE_MIN
-            && OOM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
+        size >= OOM_TRACE_MIN && OOM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -316,22 +314,30 @@ async fn main(spawner: Spawner) {
 
     // ---- Shared SPI bus: UC8253 display + SD card --------------------------
     // Pins from the shared Xteink pin map (freeink-sdk BoardConfig.h);
-    // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz). The two
-    // devices share SCLK/MOSI/MISO and differ only by CS; board::init owns
-    // that story.
+    // The bus is async with DMA (#41): SD transfers are awaited by the
+    // executor instead of stuffing the FIFO with the CPU, and the panel's
+    // plane pushes ride the same DMA. Per-device rates are applied at use
+    // (panel 16MHz per burst, SD 25MHz per transaction); the initial config
+    // here is just a valid placeholder.
     let spi_config = esp_hal::spi::master::Config::default()
         .with_frequency(Rate::from_mhz(16))
         .with_mode(Mode::_0);
+    let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = esp_hal::dma_buffers!(4096);
+    let dma_rx = esp_hal::dma::DmaRxBuf::new(rx_descriptors, rx_buffer).expect("dma rx buf");
+    let dma_tx = esp_hal::dma::DmaTxBuf::new(tx_descriptors, tx_buffer).expect("dma tx buf");
     let spi = Spi::new(peripherals.SPI2, spi_config)
         .expect("spi config")
         .with_sck(peripherals.GPIO8)
         .with_mosi(peripherals.GPIO10)
-        .with_miso(peripherals.GPIO7);
-    // 'static home for the shared bus: Spi<'static> is invariant in its
-    // lifetime, so a &RefCell around it can only be &'static.
-    static SPI_BUS: static_cell::StaticCell<RefCell<Spi<'static, esp_hal::Blocking>>> =
+        .with_miso(peripherals.GPIO7)
+        .with_dma(peripherals.DMA_CH0)
+        .with_buffers(dma_rx, dma_tx)
+        .into_async();
+    // 'static home for the shared bus: the SD stack's sticky file handles
+    // borrow the mounted filesystem, which borrows this mutex.
+    static SPI_BUS: static_cell::StaticCell<crate::sdfs::SharedSpiBus> =
         static_cell::StaticCell::new();
-    let spi_bus = SPI_BUS.init(RefCell::new(spi));
+    let spi_bus = SPI_BUS.init(embassy_sync::mutex::Mutex::new(spi));
     let display_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
@@ -342,7 +348,7 @@ async fn main(spawner: Spawner) {
     );
     let sd_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
 
-    let mut board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
+    let board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
         Ok(board) => board,
         Err(e) => panic!("UC8253 init failed: {e:?}"),
     };
@@ -350,23 +356,42 @@ async fn main(spawner: Spawner) {
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
     spawner.spawn(dwell_ticker().expect("dwell ticker task pool"));
 
-    // ---- Settings ----------------------------------------------------------
-    // Settings live on the SD card.
-    // Absent or corrupt (first boot, no card) -> defaults.
-    let settings = Settings::load_from(&mut board.storage).unwrap_or_default();
-    println!("[SETTINGS] loaded: {settings:?}");
+    // ---- Decode environment (#41 phase 3) ---------------------------------
+    // The SD stack and the session inflate pool live behind one mutex the
+    // decode machines and the main loop share. The pool's session-lifetime
+    // blocks are carved now, while the heap is whole (#53).
+    let mut pool = ferris_core::book::InflatePool::new();
+    ferris_core::book::warm_pool(&mut pool);
+    static ENV: static_cell::StaticCell<sdfs::EnvMutex> = static_cell::StaticCell::new();
+    let env_mutex: &'static sdfs::EnvMutex = ENV.init(embassy_sync::mutex::Mutex::new((
+        sdfs::SyncSdFs(board.storage),
+        pool,
+    )));
+    let factory = sdfs::FwEnv(env_mutex);
 
-    // ---- Application ------------------------------------------------------
-    // Hardcoded X3 (this build targets the X3; capabilities derive from the
-    // model in ferris-hal, cross-checked by the probe above). The buffer
-    // takes its geometry from the panel, so the pair cannot disagree.
-    let app = App::new(
-        Ctx {
-            model: DeviceModel::X3,
-            storage: &mut board.storage,
-        },
-        settings,
-    );
+    // ---- Settings + application -------------------------------------------
+    // Settings live on the SD card (absent/corrupt -> defaults). Hardcoded
+    // X3; the buffer takes its geometry from the panel, so the pair cannot
+    // disagree.
+    let app = {
+        let mut env = env_mutex.lock().await;
+        let (storage, pool) = &mut *env;
+        let settings = Settings::load_from(storage).unwrap_or_default();
+        println!("[SETTINGS] loaded: {settings:?}");
+        App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage,
+                pool,
+                env: &factory,
+            },
+            settings,
+        )
+    };
+    static APP: static_cell::StaticCell<runner::AppMutex> = static_cell::StaticCell::new();
+    let app_mutex: &'static runner::AppMutex = APP.init(embassy_sync::mutex::Mutex::new(app));
+    static KICK: runner::DecodeKick = runner::DecodeKick::new();
+    spawner.spawn(runner::decode_task(app_mutex, &KICK).expect("decode task pool"));
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
 
     // Serial debug channel: read commands from the same USB-Serial-JTAG the
@@ -383,14 +408,15 @@ async fn main(spawner: Spawner) {
     // esp-backtrace prints where it died; a production build would reset
     // and re-init the panel instead.
     match runner::run_app(
-        app,
+        app_mutex,
+        env_mutex,
+        &KICK,
         &EVENTS,
         &CLOCK_SET,
         &mut fb,
         // By value: the sleep/wake typestate consumes and re-creates the
         // panel, so the loop owns it (see `ferris_hal::PanelSlot`).
         board.panel,
-        &mut board.storage,
         debug_rx,
         debug_tx,
     )

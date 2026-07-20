@@ -98,7 +98,12 @@ impl App {
     /// in per event and render).
     #[must_use]
     pub fn new(ctx: Ctx, settings: Settings) -> Self {
-        let Ctx { model, storage } = ctx;
+        let Ctx {
+            model,
+            storage,
+            pool,
+            env,
+        } = ctx;
         let mut refresh = RefreshPolicy::default();
         // The boot splash needs an initial full paint.
         refresh.request(Some(RefreshMode::Full));
@@ -106,7 +111,15 @@ impl App {
             model,
             settings,
             settings_dirty: false,
-            root: ActivityState::create(ActivityKind::Boot, model, &settings, None, storage),
+            root: ActivityState::create(
+                ActivityKind::Boot,
+                model,
+                &settings,
+                None,
+                storage,
+                pool,
+                env,
+            ),
             overlay: heapless::Vec::new(),
             refresh,
             battery: None,
@@ -217,7 +230,12 @@ impl App {
     /// reaches it. A navigation like any push (Fast, counting, presented
     /// immediately); dropped while asleep, like every other input, and if the
     /// card is already on top (so a repeated `gray` doesn't stack copies).
-    pub fn open_gray_card(&mut self, storage: &mut dyn Storage) {
+    pub fn open_gray_card(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
+    ) {
         if self.sleeping || matches!(self.top(), ActivityState::GrayCard(_)) {
             return;
         }
@@ -227,6 +245,8 @@ impl App {
             &self.settings,
             self.clock,
             storage,
+            pool,
+            env,
         ));
         debug_assert!(pushed.is_ok(), "activity stack overflow: gray card dropped");
         if pushed.is_ok() {
@@ -317,7 +337,13 @@ impl App {
     /// within a few operations. A no-op event costs nothing. `storage` is
     /// the user-visible file store, passed through to activities that
     /// browse or persist there.
-    pub fn handle_event(&mut self, event: Event, storage: &mut dyn Storage) {
+    pub fn handle_event(
+        &mut self,
+        event: Event,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
+    ) {
         // Battery samples are ambient device state, not input: store the latest
         // and stop here — activities never see them, and the indicator repaints
         // lazily with the next real screen update (see `set_battery`). Stored
@@ -379,6 +405,8 @@ impl App {
         let ctx = Ctx {
             model: self.model,
             storage: &mut *storage,
+            pool: &mut *pool,
+            env,
         };
         match self.top_mut().on_event(ctx, event) {
             // A screen's own update: a quiet in-place Fast (cursor move, value
@@ -411,6 +439,8 @@ impl App {
                     &self.settings,
                     self.clock,
                     storage,
+                    pool,
+                    env,
                 ));
                 debug_assert!(
                     pushed.is_ok(),
@@ -434,8 +464,15 @@ impl App {
                 }
             }
             Outcome::Replace(kind) => {
-                *self.top_mut() =
-                    ActivityState::create(kind, self.model, &self.settings, self.clock, storage);
+                *self.top_mut() = ActivityState::create(
+                    kind,
+                    self.model,
+                    &self.settings,
+                    self.clock,
+                    storage,
+                    pool,
+                    env,
+                );
                 self.navigated = true;
                 self.refresh.request(Some(RefreshMode::Fast));
             }
@@ -505,8 +542,26 @@ impl App {
     /// calls this during idle time). A repaint request is a Fast differential —
     /// background work never forces a Full flash; the refresh-frequency policy
     /// still escalates a Fast streak on its own schedule.
-    pub fn run_background(&mut self, storage: &mut dyn Storage) {
-        let background = self.top_mut().run_background(storage);
+    /// Advance the top activity's decode machines by one poll — storage-free
+    /// (machines carry their env). The firmware's decode task calls this with
+    /// a real waker under a short App lock; the host harness with a noop
+    /// waker. `Ready(true)` means `run_background` has outcomes to apply.
+    pub fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
+        if self.sleeping {
+            return core::task::Poll::Ready(false);
+        }
+        match self.top_mut().poll_machines(cx) {
+            core::task::Poll::Ready(background) => core::task::Poll::Ready(background.more),
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
+    }
+
+    pub fn run_background(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) {
+        let background = self.top_mut().run_background(storage, pool);
         if background.repaint {
             // Quiet: background repaints (a restore landing on the saved page, a
             // decode-progress percent stepping) must never advance the ghost-
@@ -733,11 +788,21 @@ mod tests {
     use super::*;
     use crate::test_support::MemStorage;
 
-    fn app(storage: &mut MemStorage) -> App {
+    fn handle(app: &mut App, event: Event, storage: &mut crate::book::SyncEnv<MemStorage>) {
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        app.handle_event(event, storage, &mut pool, &env);
+    }
+
+    fn app(storage: &mut crate::book::SyncEnv<MemStorage>) -> App {
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
         App::new(
             Ctx {
                 model: DeviceModel::X3,
                 storage,
+                pool: &mut pool,
+                env: &env,
             },
             Settings::default(),
         )
@@ -745,32 +810,48 @@ mod tests {
 
     #[test]
     fn take_navigated_reports_route_changes_and_clears_on_read() {
-        let mut storage = MemStorage::default();
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let mut app = app(&mut storage);
 
         // Boot completing replaces the root with home: a route change.
-        app.handle_event(Event::Tick, &mut storage);
+        handle(&mut app, Event::Tick, &mut storage);
         assert!(app.take_navigated(), "boot -> home is a navigation");
         assert!(!app.take_navigated(), "cleared on read");
 
         // Moving the home selection stays on the same screen.
-        app.handle_event(InputEvent::Press(Button::Down).into(), &mut storage);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Down).into(),
+            &mut storage,
+        );
         assert!(
             !app.take_navigated(),
             "an in-screen cursor move is not a navigation"
         );
 
         // Entering the Library pushes an activity.
-        app.handle_event(InputEvent::Press(Button::Up).into(), &mut storage);
-        app.handle_event(InputEvent::Press(Button::Confirm).into(), &mut storage);
+        handle(&mut app, InputEvent::Press(Button::Up).into(), &mut storage);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Confirm).into(),
+            &mut storage,
+        );
         assert!(app.take_navigated(), "a push is a navigation");
 
         // Backing out pops.
-        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Back).into(),
+            &mut storage,
+        );
         assert!(app.take_navigated(), "a pop is a navigation");
 
         // Back at the root: popping nothing is a no-op, not a navigation.
-        app.handle_event(InputEvent::Press(Button::Back).into(), &mut storage);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Back).into(),
+            &mut storage,
+        );
         assert!(!app.take_navigated(), "a root pop changes no route");
     }
 }

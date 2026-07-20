@@ -82,7 +82,7 @@ impl Activity for LibraryActivity {
     }
 
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
-        let Ctx { model, storage } = ctx;
+        let Ctx { model, storage, .. } = ctx;
         match event {
             Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
                 stay_if(self.browser.move_selection(true))
