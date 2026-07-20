@@ -28,9 +28,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::render::Ink;
-
-use crate::render::Element;
+use crate::render::{Element, ImageData, Ink};
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
@@ -94,13 +92,14 @@ pub enum Widget<'a> {
     /// height.
     Band { color: Ink },
     /// A 4-level gray image, scaled down to fit the content width if it is
-    /// wider. `data` borrows the preloaded pixels for the visible page; absent,
-    /// the painter draws a placeholder box of the same laid-out size.
+    /// wider. `data` names where the pixels come from (resident, banded from
+    /// disk, or missing — see [`ImageData`]); missing, the painter draws a
+    /// placeholder box of the same laid-out size.
     Image {
         id: u32,
         w: u32,
         h: u32,
-        data: Option<&'a crate::render::GrayImage>,
+        data: ImageData<'a>,
     },
     /// Empty vertical space.
     Spacer { height: u32 },
@@ -150,13 +149,13 @@ pub enum Widget<'a> {
 pub enum LineFrag<'a> {
     Text(Segment<'a>),
     /// An inline image at its stored `w`×`h`, flowing on the text baseline.
-    /// `data` borrows the preloaded pixels for the visible page; absent, the
-    /// painter draws a placeholder box of the same size.
+    /// `data` names where the pixels come from (see [`ImageData`]); missing,
+    /// the painter draws a placeholder box of the same size.
     Image {
         id: u32,
         w: u32,
         h: u32,
-        data: Option<&'a crate::render::GrayImage>,
+        data: ImageData<'a>,
     },
 }
 
@@ -771,7 +770,7 @@ mod tests {
             id: 1,
             w: 200,
             h: 100,
-            data: None,
+            data: ImageData::Missing,
         };
         assert_eq!(w.measure(100), 50);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
@@ -799,7 +798,7 @@ mod tests {
                     id: 1,
                     w: 18,
                     h: 20,
-                    data: None,
+                    data: ImageData::Missing,
                 },
             ],
         };
@@ -834,7 +833,7 @@ mod tests {
                 id: 1,
                 w: 18,
                 h: tall,
-                data: None,
+                data: ImageData::Missing,
             }],
         };
         let rect_h = w.measure(400);

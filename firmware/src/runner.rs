@@ -175,7 +175,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
     let mut trace = false;
 
     // Initial boot splash paint.
-    app.render_if_needed(fb, &mut panel).await?;
+    app.render_if_needed(fb, &mut panel, storage).await?;
     tx.begin();
     let _ = writeln!(
         tx,
@@ -317,7 +317,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                     slot = slot.sync(false).await?;
                 }
                 if let Some(panel) = slot.awake_mut() {
-                    let rendered = app.render_if_needed(fb, panel).await?;
+                    let rendered = app.render_if_needed(fb, panel, storage).await?;
                     if trace {
                         if let Some(mode) = rendered {
                             // `fb=` fingerprints the exact frame pushed to the

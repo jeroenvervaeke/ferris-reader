@@ -216,7 +216,7 @@ fn reading_line<'a>(
     index: usize,
     text: &'a str,
     font: Font,
-    image_data: impl Fn(u32) -> Option<&'a crate::render::GrayImage>,
+    image_data: impl Fn(u32) -> crate::render::ImageData<'a>,
 ) -> Option<Widget<'a>> {
     let fragments = pager.line_fragments(index);
     // Fast path: a plain line with no inline images renders as one Text widget.

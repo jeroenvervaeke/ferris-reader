@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 
 use ferris_hal::Storage;
 
+use crate::book::image::BandImage;
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
-use crate::render::GrayImage;
+use crate::render::{GrayImage, ImageData, ToneMap};
 use crate::settings::ImageTones;
 
 use super::ReaderActivity;
@@ -33,13 +34,47 @@ const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 16 * 1024;
 /// with headroom while every real figure stays comfortably above it.
 const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
 
+/// One entry of the reader's per-page image cache: either the decoded pixels
+/// themselves (small images, under the byte budget) or a [`BandImage`] handle
+/// the renderer streams from the `.fim` at draw time (images the budget — or
+/// the fragmented heap — can't hold whole; #57).
+pub(super) enum PageImage {
+    Resident(GrayImage),
+    Banded(BandImage),
+}
+
+impl PageImage {
+    /// Heap bytes this entry holds against the page-image budget. A banded
+    /// entry keeps its pixels on the card — its handle costs no budget.
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            PageImage::Resident(image) => image.byte_len(),
+            PageImage::Banded(_) => 0,
+        }
+    }
+
+    /// The draw-time view of this entry.
+    fn data(&self) -> ImageData<'_> {
+        match self {
+            PageImage::Resident(image) => ImageData::Resident(image),
+            PageImage::Banded(band) => ImageData::Banded(band),
+        }
+    }
+}
+
 impl ReaderActivity {
-    /// The preloaded pixels for image `id` on the visible page, if any.
-    pub(super) fn page_image(&self, id: u32) -> Option<&GrayImage> {
+    /// The pixels for image `id` on the visible page — resident, banded, or
+    /// missing (see [`ImageData`]).
+    pub(super) fn page_image(&self, id: u32) -> ImageData<'_> {
         self.page_images
             .iter()
             .find(|(image_id, _)| *image_id == id)
-            .map(|(_, image)| image)
+            .map_or(ImageData::Missing, |(_, image)| image.data())
+    }
+
+    /// Whether image `id` has drawable pixels (resident or banded).
+    pub(super) fn has_page_image(&self, id: u32) -> bool {
+        !self.page_image(id).is_missing()
     }
 
     /// Reload [`page_images`](ReaderActivity::page_images) to match the visible
@@ -63,12 +98,18 @@ impl ReaderActivity {
             return false;
         };
         let wanted = page_image_ids(pager);
-        if wanted.iter().all(|&id| self.page_image(id).is_some()) {
+        if wanted.iter().all(|&id| self.has_page_image(id)) {
             // Every visible image is loaded. Keep the warm spares only while
             // storage-idle — during a decode (or its retry) the inflate
             // windows own that heap, exactly as before the prefetch existed.
             if self.build.is_some() || self.decode_retry.is_some() {
                 self.page_images.retain(|(id, _)| wanted.contains(id));
+            } else {
+                // Idle: entries banded under the decode-time budget squeeze
+                // upgrade to resident now that the full budget applies —
+                // pixel-identical (no repaint owed), but a resident present
+                // stops paying the per-pass `.fim` reads.
+                self.upgrade_banded_images(storage);
             }
             return false;
         }
@@ -81,13 +122,12 @@ impl ReaderActivity {
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
         for id in wanted {
-            if self.page_image(id).is_some() {
+            if self.has_page_image(id) {
                 continue;
             }
-            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
-                continue; // not decoded yet, unreadable, or over budget
+            let Some(image) = load_page_image(dir, id, self.image_tones, budget, storage) else {
+                continue; // not decoded yet, or unreadable
             };
-            apply_tones(self.image_tones, &mut image);
             budget = budget.saturating_sub(image.byte_len());
             if self.page_images.try_reserve(1).is_ok() {
                 self.page_images.push((id, image));
@@ -95,6 +135,38 @@ impl ReaderActivity {
             }
         }
         gained
+    }
+
+    /// Re-load banded entries as resident where the idle budget allows. An
+    /// image first seen while the decode's 16 KB squeeze was on gets banded
+    /// (that is what lets it show mid-decode at all); once the decode ends
+    /// the full budget usually fits it, and resident pixels turn every later
+    /// present of the page from storage reads back into a RAM blit. A load
+    /// the budget — or the still-fragmented heap — refuses just stays
+    /// banded: the picture keeps rendering either way.
+    fn upgrade_banded_images(&mut self, storage: &mut dyn Storage) {
+        let Some(dir) = self.image_dir.as_deref() else {
+            return;
+        };
+        let tones = self.image_tones;
+        let cap = self.image_bytes_cap();
+        let mut budget =
+            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
+        for (id, entry) in &mut self.page_images {
+            let PageImage::Banded(band) = &*entry else {
+                continue;
+            };
+            let payload = GrayImage::stride(band.width()) * band.height() as usize;
+            if payload > budget {
+                continue; // genuinely large — banding is its permanent home
+            }
+            let Some(mut image) = crate::book::image::load(dir, *id, budget, storage) else {
+                continue;
+            };
+            image.apply_tone(tone_map(tones, image.height()));
+            budget = budget.saturating_sub(image.byte_len());
+            *entry = PageImage::Resident(image);
+        }
     }
 
     /// The background loop owes a prefetch pass: the book is fully decoded and
@@ -162,13 +234,12 @@ impl ReaderActivity {
         let mut budget =
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
         for id in wanted {
-            if self.page_image(id).is_some() {
+            if self.has_page_image(id) {
                 continue;
             }
-            let Some(mut image) = crate::book::image::load(dir, id, budget, storage) else {
-                continue; // not decoded yet, unreadable, or doesn't fit
+            let Some(image) = load_page_image(dir, id, self.image_tones, budget, storage) else {
+                continue; // not decoded yet, or unreadable
             };
-            apply_tones(self.image_tones, &mut image);
             budget = budget.saturating_sub(image.byte_len());
             if self.page_images.try_reserve(1).is_ok() {
                 self.page_images.push((id, image));
@@ -210,7 +281,7 @@ impl ReaderActivity {
             && self.backfilled_at != Some(pager.position())
             && page_image_ids(pager)
                 .into_iter()
-                .any(|id| self.page_image(id).is_none())
+                .any(|id| !self.has_page_image(id))
     }
 
     /// Re-decode one image the fragmented cold decode dropped, now that the
@@ -226,7 +297,7 @@ impl ReaderActivity {
             return false;
         };
         let target = page_image_ids(pager).into_iter().find(|&id| {
-            self.page_image(id).is_none()
+            !self.has_page_image(id)
                 && !self.backfill_failed.contains(&id)
                 && crate::book::image::stored_dims(&crate::book::image::fim_path(dir, id), storage)
                     .is_none()
@@ -261,20 +332,43 @@ impl ReaderActivity {
     }
 }
 
-/// Apply the image-tones setting to a freshly loaded image, so the page
-/// presents in one refresh (see [`ImageTones`]). Small (equation-sized)
-/// images *darken* — their grays are stroke antialiasing, and thresholding
-/// erases the light half of every stroke (unreadable on device) — while
-/// large figures under "B&W" *threshold*, keeping dithered midtones as
-/// black/white texture.
-fn apply_tones(tones: ImageTones, image: &mut GrayImage) {
-    let small = image.height() <= SMALL_IMAGE_BW_MAX_HEIGHT;
+/// Load the [`PageImage`] entry for image `id`: the decoded pixels resident
+/// when they fit `budget` (the fast path — a page turn onto them touches no
+/// storage), else a [`BandImage`] handle the renderer streams from the `.fim`
+/// at draw time. `None` exactly when the `.fim` is missing or incomplete
+/// (not decoded yet), so the placeholder/backfill machinery still applies.
+fn load_page_image(
+    dir: &str,
+    id: u32,
+    tones: ImageTones,
+    budget: usize,
+    storage: &mut dyn Storage,
+) -> Option<PageImage> {
+    if let Some(mut image) = crate::book::image::load(dir, id, budget, storage) {
+        image.apply_tone(tone_map(tones, image.height()));
+        return Some(PageImage::Resident(image));
+    }
+    // Over the budget, or the fragmented heap refused the whole bitmap — the
+    // full-page-cover case (#57): band it from disk instead of dropping to a
+    // placeholder.
+    let band = BandImage::open(dir, id, storage, |_, height| tone_map(tones, height))?;
+    Some(PageImage::Banded(band))
+}
+
+/// The [`ToneMap`] the image-tones setting applies to an image of `height`,
+/// shared by the resident and banded load paths so both render identically
+/// (see [`ImageTones`]). Small (equation-sized) images *darken* — their grays
+/// are stroke antialiasing, and thresholding erases the light half of every
+/// stroke (unreadable on device) — while large figures under "B&W"
+/// *threshold*, keeping dithered midtones as black/white texture.
+fn tone_map(tones: ImageTones, height: u16) -> ToneMap {
+    let small = height <= SMALL_IMAGE_BW_MAX_HEIGHT;
     match tones {
-        ImageTones::Gray => {}
-        ImageTones::BwAll if small => image.darken_to_bw(),
-        ImageTones::BwAll => image.collapse_to_bw(),
-        ImageTones::BwSmall if small => image.darken_to_bw(),
-        ImageTones::BwSmall => {}
+        ImageTones::Gray => ToneMap::Keep,
+        ImageTones::BwAll if small => ToneMap::Darken,
+        ImageTones::BwAll => ToneMap::Collapse,
+        ImageTones::BwSmall if small => ToneMap::Darken,
+        ImageTones::BwSmall => ToneMap::Keep,
     }
 }
 
@@ -328,6 +422,12 @@ mod tests {
         ]
     }
 
+    /// The resident load path in miniature: resolve the tone map for the
+    /// image's height and apply it.
+    fn apply_tones(tones: ImageTones, image: &mut GrayImage) {
+        image.apply_tone(tone_map(tones, image.height()));
+    }
+
     #[test]
     fn gray_mode_keeps_all_four_tones() {
         let mut image = ramp(SMALL_IMAGE_BW_MAX_HEIGHT + 1);
@@ -365,5 +465,49 @@ mod tests {
         apply_tones(ImageTones::BwSmall, &mut large);
         assert_eq!(levels(&large), [0, 1, 2, 3]);
         assert!(large.has_gray());
+    }
+
+    #[test]
+    fn tone_map_matches_the_setting_and_size_matrix() {
+        let small = SMALL_IMAGE_BW_MAX_HEIGHT;
+        let large = SMALL_IMAGE_BW_MAX_HEIGHT + 1;
+        assert_eq!(tone_map(ImageTones::Gray, small), ToneMap::Keep);
+        assert_eq!(tone_map(ImageTones::Gray, large), ToneMap::Keep);
+        assert_eq!(tone_map(ImageTones::BwAll, small), ToneMap::Darken);
+        assert_eq!(tone_map(ImageTones::BwAll, large), ToneMap::Collapse);
+        assert_eq!(tone_map(ImageTones::BwSmall, small), ToneMap::Darken);
+        assert_eq!(tone_map(ImageTones::BwSmall, large), ToneMap::Keep);
+    }
+
+    #[test]
+    fn load_page_image_bands_an_image_the_budget_refuses() {
+        extern crate std;
+        use crate::book::image::GrayWriter;
+        use crate::test_support::MemStorage;
+
+        // Store a 16x8 gray image (all mid-gray) as a .fim, then load it with
+        // a budget below its payload: the entry must come back banded, not
+        // missing — and carry the gray flag the tone map keeps.
+        let mut storage = MemStorage::default();
+        let mut writer =
+            GrayWriter::new(16, 8, 16, &crate::book::image::fim_path("/c", 5)).expect("writer");
+        for _ in 0..8 {
+            writer.push_row(&[128u8; 16], &mut storage).expect("row");
+        }
+        writer.finish(&mut storage).expect("finish");
+
+        let banded =
+            load_page_image("/c", 5, ImageTones::Gray, 0, &mut storage).expect("banded fallback");
+        assert_eq!(banded.byte_len(), 0, "a banded entry costs no budget");
+        assert!(matches!(banded.data(), ImageData::Banded(band) if band.has_gray()));
+
+        // With budget, the same image loads resident.
+        let resident = load_page_image("/c", 5, ImageTones::Gray, usize::MAX, &mut storage)
+            .expect("resident load");
+        assert!(matches!(resident.data(), ImageData::Resident(_)));
+        assert!(resident.byte_len() > 0);
+
+        // A missing image is neither.
+        assert!(load_page_image("/c", 99, ImageTones::Gray, usize::MAX, &mut storage).is_none());
     }
 }

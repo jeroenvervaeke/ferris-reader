@@ -169,7 +169,7 @@ fn a_transient_storage_outage_is_retried_and_the_decode_completes() {
     // The first page's picture filled in without any user input — no frozen
     // placeholder once the decode (however it got there) is complete.
     let image_loaded = emu.scene().iter().any(|e| match e {
-        Element::Image { data, .. } => data.is_some(),
+        Element::Image { data, .. } => !data.is_missing(),
         _ => false,
     });
     assert!(

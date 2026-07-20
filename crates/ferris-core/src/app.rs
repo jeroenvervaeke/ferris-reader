@@ -80,6 +80,14 @@ pub struct App {
     /// which would map [`ferris_hal::Orientation`] to a `Rotation` and call
     /// [`set_rotation`](Self::set_rotation).
     rotation: Rotation,
+    /// Session-lifetime scratch for the banded image draw (one band of `.fim`
+    /// rows, ≤ [`BandImage::BAND_SCRATCH_BYTES`](crate::book::image::BandImage)).
+    /// Carved once at boot while the heap is whole and reused by every render
+    /// pass, so presenting a banded page allocates nothing — banded presents
+    /// run *mid-decode* (a cover during "Decoding N%"), exactly the trough
+    /// where transient allocations kept failing (#53). Best-effort: an empty
+    /// vec just means the draw fills it lazily on first use.
+    band_scratch: Vec<u8>,
 }
 
 impl App {
@@ -107,6 +115,7 @@ impl App {
             navigated: false,
             sleeping: false,
             rotation: Rotation::default(),
+            band_scratch: crate::render::warm_band_scratch(),
         }
     }
 
@@ -593,11 +602,14 @@ impl App {
 
     /// Render the top activity and present it on the panel, if anything
     /// requested it. Returns the refresh mode used, if any; errors are the
-    /// panel's transport errors.
+    /// panel's transport errors. `storage` is read at paint time only for
+    /// banded images (a large picture streams from its `.fim` per pass —
+    /// #57); every other element paints from the scene alone.
     pub async fn render_if_needed<P: EinkPanel>(
         &mut self,
         fb: &mut FrameBuffer,
         panel: &mut P,
+        storage: &mut dyn Storage,
     ) -> Result<Option<RefreshMode>, P::Error> {
         // Note on sleep: the sleep-entry event queues the badge paint *and*
         // sets `sleeping`, so rendering is legal while the flag is up — the
@@ -620,15 +632,21 @@ impl App {
         // touches pixels.
         let (width, height) = fb.size();
         let dimensions = Dimensions { width, height };
+        // The element list borrows `self` for the whole present, so the band
+        // scratch is taken out first (a plain move — no allocation) and put
+        // back after the last pass.
+        let mut scratch = core::mem::take(&mut self.band_scratch);
         let elements = self.scene(dimensions);
         if elements.is_empty() {
             // Scene assembly could not allocate (see `scene`): put the
             // consumed refresh back and paint nothing — the next turn
             // retries, when the decode slice that owned the heap has ended.
+            drop(elements);
+            self.band_scratch = scratch;
             self.refresh.request(Some(mode));
             return Ok(None);
         }
-        execute(&elements, fb);
+        execute(&elements, fb, storage, &mut scratch);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;
         }
@@ -640,22 +658,27 @@ impl App {
         // `content_hash`/`shot` keep describing the pushed base, and hands the
         // panel the bits it needs to re-sync its RAM (`rebase_gray`) for the
         // next differential.
-        if crate::render::uses_gray(&elements) {
+        let render_gray = crate::render::uses_gray(&elements);
+        if render_gray {
             use crate::render::{execute_pass, RenderPass};
             use ferris_hal::GrayPlane;
-            execute_pass(&elements, fb, RenderPass::GrayLsb);
+            execute_pass(&elements, fb, RenderPass::GrayLsb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
             }
-            execute_pass(&elements, fb, RenderPass::GrayMsb);
+            execute_pass(&elements, fb, RenderPass::GrayMsb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Msb, frame).await?;
             }
             panel.refresh_gray().await?;
-            execute(&elements, fb);
+            execute(&elements, fb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.rebase_gray(frame).await?;
             }
+        }
+        drop(elements);
+        self.band_scratch = scratch;
+        if render_gray {
             self.refresh.note_gray_presented();
         }
         Ok(Some(mode))

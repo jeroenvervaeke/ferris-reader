@@ -50,7 +50,7 @@ fn image_box(emu: &Emulator) -> (i32, i32, u32, u32, bool) {
         .filter_map(|e| match e {
             Element::Image {
                 x, y, w, h, data, ..
-            } => Some((*x, *y, *w, *h, data.is_some())),
+            } => Some((*x, *y, *w, *h, !data.is_missing())),
             _ => None,
         })
         .collect();
@@ -411,4 +411,114 @@ fn a_wide_image_lays_out_scaled_to_the_content_width() {
     assert!(w > screen_w / 2, "fills the content width");
     // Aspect preserved through decode-time scaling (1200x300 = 4:1).
     assert_eq!(h, w / 4, "aspect kept: {w}x{h}");
+}
+
+#[test]
+fn a_full_page_image_over_the_resident_budget_renders_banded_from_disk() {
+    use ferris_core::render::ImageData;
+
+    // 480x1600 (the MAX_TARGET_HEIGHT ceiling) at the X3's content width
+    // decodes 1:1 into a 192 KB .fim — past the 128 KB resident budget and
+    // bigger than the device's whole free heap, the acceptance case #57
+    // names as "today impossible". The reader must fall back to a banded
+    // entry drawn straight from the file, not a placeholder box.
+    let emu = open_book(&common::epub_bytes_with_images(
+        &[("s", "<img src=\"big.png\"/><p>Prose after the picture.</p>")],
+        &[("big.png", &common::noise_png(480, 1600))],
+    ));
+    let scene = emu.scene();
+    let image = scene
+        .iter()
+        .find_map(|e| match e {
+            Element::Image {
+                x, y, w, h, data, ..
+            } => Some((*x, *y, *w, *h, *data)),
+            _ => None,
+        })
+        .expect("the image is on the first page");
+    let (x, y, w, h, data) = image;
+    assert_eq!((w, h), (480, 1600), "stored 1:1 at the content width");
+    assert!(
+        matches!(data, ImageData::Banded(_)),
+        "over-budget pixels must ride banded, got {data:?}"
+    );
+
+    // Real pixels on the glass, not the white-bodied placeholder: noise inks
+    // roughly 3 in 4 pixels in the BW base (levels 0-2 paint black). Probe
+    // the visible interior of the box.
+    let mut black = 0u32;
+    let mut probed = 0u32;
+    for py in (y + 2)..(y + 300) {
+        for px in (x + 2)..(x + w as i32 - 2) {
+            probed += 1;
+            black += u32::from(emu.pixel(px as u32, py as u32));
+        }
+    }
+    assert!(
+        black > probed / 2,
+        "banded interior barely inked ({black}/{probed}) — placeholder?"
+    );
+
+    // And the grayscale planes rendered from the same band reads: both gray
+    // tones appear in the composed frame.
+    let mut dark = false;
+    let mut light = false;
+    for py in (y + 2)..(y + 300) {
+        for px in (x + 2)..(x + w as i32 - 2) {
+            match emu.gray_pixel(px as u32, py as u32) {
+                DARK_GRAY => dark = true,
+                LIGHT_GRAY => light = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        dark && light,
+        "noise must show both gray tones (banded gray planes)"
+    );
+    assert!(
+        emu.gray_refreshes() >= 1,
+        "the gray pass presented the page"
+    );
+}
+
+#[test]
+fn a_banded_page_survives_page_turns_and_redraws_from_disk() {
+    use ferris_core::render::ImageData;
+
+    let long_tail: String = (0..40).map(|i| format!("<p>Paragraph {i}.</p>")).collect();
+    let mut emu = open_book(&common::epub_bytes_with_images(
+        &[("s", &format!("<img src=\"big.png\"/>{long_tail}"))],
+        &[("big.png", &common::noise_png(480, 1200))],
+    ));
+
+    // Away to a text page and back: the banded entry must redraw the picture
+    // (the pixels live on storage, so nothing to "lose" to eviction).
+    emu.press(Button::Down);
+    assert!(
+        emu.scene()
+            .iter()
+            .all(|e| !matches!(e, Element::Image { .. })),
+        "next page is text-only"
+    );
+    emu.press(Button::Up);
+    let scene = emu.scene();
+    let (x, y, data) = scene
+        .iter()
+        .find_map(|e| match e {
+            Element::Image { x, y, data, .. } => Some((*x, *y, *data)),
+            _ => None,
+        })
+        .expect("the image page again");
+    assert!(matches!(data, ImageData::Banded(_)));
+    let mut black = 0u32;
+    for py in (y + 2)..(y + 100) {
+        for px in (x + 2)..(x + 200) {
+            black += u32::from(emu.pixel(px as u32, py as u32));
+        }
+    }
+    assert!(
+        black > 98 * 198 / 2,
+        "the picture redrew after the return turn"
+    );
 }

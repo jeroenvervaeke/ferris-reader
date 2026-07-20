@@ -70,7 +70,7 @@ pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
                 w,
                 h,
                 id,
-                data: None,
+                data: crate::render::ImageData::Missing,
             },
         })
         .collect()
