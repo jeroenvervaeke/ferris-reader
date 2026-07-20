@@ -27,6 +27,9 @@ use ferris_hal::DeviceModel;
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
+use ferris_hal::Storage;
+
+use crate::book::image::BandImage;
 use crate::framebuffer::FrameBuffer;
 use crate::typography::{
     font_renderer, needs_supplement, supplement_renderer, Align, Font, Slant, Weight,
@@ -131,9 +134,7 @@ impl GrayImage {
         if bits.len() != Self::stride(width) * height as usize {
             return None;
         }
-        let has_gray = bits
-            .iter()
-            .any(|&byte| (0..4).any(|shift| matches!((byte >> (shift * 2)) & 0b11, 1 | 2)));
+        let has_gray = bits.iter().copied().any(packed_byte_has_gray);
         Some(Self {
             width,
             height,
@@ -181,7 +182,7 @@ impl GrayImage {
     /// two-level dither — and antialiased glyph edges snap to the nearer
     /// extreme.
     pub fn collapse_to_bw(&mut self) {
-        self.remap_grays(|level| if level == 1 { 0 } else { 3 });
+        self.apply_tone(ToneMap::Collapse);
     }
 
     /// Collapse both grays to *black* in place — every non-white pixel inks —
@@ -192,27 +193,24 @@ impl GrayImage {
     /// every stroke (measured on device: small formulas became unreadable).
     /// Darkening thickens instead — bold but legible.
     pub fn darken_to_bw(&mut self) {
-        self.remap_grays(|_| 0);
+        self.apply_tone(ToneMap::Darken);
     }
 
-    /// Rewrite the two gray levels through `map` (black and white always keep
-    /// their level) and clear the gray flag.
-    fn remap_grays(&mut self, map: impl Fn(u8) -> u8) {
-        if !self.has_gray {
+    /// Rewrite the pixels through `tone` in place (see [`ToneMap`]) and clear
+    /// the gray flag — the resident-image side of the image-tones setting.
+    pub fn apply_tone(&mut self, tone: ToneMap) {
+        if tone == ToneMap::Keep || !self.has_gray {
             return;
         }
-        for byte in &mut self.bits {
-            let mut collapsed = 0u8;
-            for field in 0..4 {
-                let level = match (*byte >> (field * 2)) & 0b11 {
-                    gray @ (1 | 2) => map(gray),
-                    keep => keep,
-                };
-                collapsed |= level << (field * 2);
-            }
-            *byte = collapsed;
-        }
+        tone.apply(&mut self.bits);
         self.has_gray = false;
+    }
+
+    /// One packed row of pixels, or `None` past the bottom edge.
+    pub(crate) fn row(&self, y: u16) -> Option<&[u8]> {
+        let stride = Self::stride(self.width);
+        let start = y as usize * stride;
+        self.bits.get(start..start + stride)
     }
 
     /// The 2-bit level (0 black … 3 white) at `(x, y)`; white outside bounds.
@@ -221,22 +219,75 @@ impl GrayImage {
         if x >= self.width || y >= self.height {
             return LEVEL_WHITE;
         }
-        let idx = y as usize * Self::stride(self.width) + x as usize / 4;
-        let shift = (3 - (x as usize % 4)) * 2;
-        self.bits
-            .get(idx)
-            .map_or(LEVEL_WHITE, |byte| (byte >> shift) & 0b11)
+        self.row(y)
+            .map_or(LEVEL_WHITE, |row| packed_row_level(row, x))
     }
 
     /// The [`Ink`] a level renders as: the 4-level palette in luminance order.
     #[must_use]
     pub fn ink_at(&self, x: u16, y: u16) -> Ink {
-        match self.level(x, y) {
-            0 => Ink::Black,
-            1 => Ink::DarkGray,
-            2 => Ink::LightGray,
-            _ => Ink::White,
+        ink_for_level(self.level(x, y))
+    }
+}
+
+/// How an image's two gray levels are rewritten for the image-tones setting —
+/// shared by the resident path ([`GrayImage::apply_tone`], once at load) and
+/// the banded path ([`BandImage`], per band read), so both render identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneMap {
+    /// Keep all four levels (the grayscale passes lift them on the glass).
+    Keep,
+    /// Threshold: dark gray → black, light gray → white.
+    Collapse,
+    /// Ink both grays black (thin-stroke equation images).
+    Darken,
+}
+
+impl ToneMap {
+    /// Remap every pixel of the packed 2bpp `bytes` in place (black and white
+    /// always keep their level). `Keep` touches nothing.
+    pub fn apply(self, bytes: &mut [u8]) {
+        let map: fn(u8) -> u8 = match self {
+            ToneMap::Keep => return,
+            ToneMap::Collapse => |level| if level == 1 { 0 } else { 3 },
+            ToneMap::Darken => |_| 0,
+        };
+        for byte in bytes {
+            let mut remapped = 0u8;
+            for field in 0..4 {
+                let level = match (*byte >> (field * 2)) & 0b11 {
+                    gray @ (1 | 2) => map(gray),
+                    keep => keep,
+                };
+                remapped |= level << (field * 2);
+            }
+            *byte = remapped;
         }
+    }
+}
+
+/// Whether any of a packed byte's 4 pixels is a gray level (1 or 2).
+pub(crate) fn packed_byte_has_gray(byte: u8) -> bool {
+    (0..4).any(|shift| matches!((byte >> (shift * 2)) & 0b11, 1 | 2))
+}
+
+/// The 2-bit level of pixel `x` within one packed 2bpp row (MSB-first, 4
+/// pixels per byte); white past the row's end.
+#[must_use]
+pub(crate) fn packed_row_level(row: &[u8], x: u16) -> u8 {
+    let shift = (3 - (x as usize % 4)) * 2;
+    row.get(x as usize / 4)
+        .map_or(LEVEL_WHITE, |byte| (byte >> shift) & 0b11)
+}
+
+/// The [`Ink`] a 2-bit level renders as.
+#[must_use]
+pub(crate) fn ink_for_level(level: u8) -> Ink {
+    match level {
+        0 => Ink::Black,
+        1 => Ink::DarkGray,
+        2 => Ink::LightGray,
+        _ => Ink::White,
     }
 }
 
@@ -323,27 +374,89 @@ pub enum Element<'a> {
         color: Ink,
     },
     /// A 4-level gray image blitted into the box `(x, y, w, h)`, identified by
-    /// its cache id. `data` borrows the decoded pixels the reader preloaded for
-    /// the visible page; when it is absent (pixels not cached yet, load failed,
-    /// or over the page's image budget) `execute` draws a bordered placeholder
-    /// of the laid-out size instead, so the page geometry stays truthful.
+    /// its cache id. `data` names where the pixels come from (see
+    /// [`ImageData`]); when they are missing (not decoded yet, or the load
+    /// failed) `execute` draws a bordered placeholder of the laid-out size
+    /// instead, so the page geometry stays truthful.
     Image {
         x: i32,
         y: i32,
         w: u32,
         h: u32,
         id: u32,
-        data: Option<&'a GrayImage>,
+        data: ImageData<'a>,
     },
+}
+
+/// Where an [`Element::Image`]'s pixels come from at draw time.
+///
+/// Small images ride resident in the reader's page cache and blit from RAM;
+/// an image too large for that budget is *banded* — `execute` reads it from
+/// its `.fim` cache file one bounded strip of rows at a time, so no draw ever
+/// needs an allocation proportional to the image (a full-page cover is ~85 KB
+/// contiguous, which a post-decode fragmented heap simply does not have; #57).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageData<'a> {
+    /// No pixels available — draws the bordered placeholder box.
+    Missing,
+    /// Decoded pixels resident in RAM (the reader's page-image cache).
+    Resident(&'a GrayImage),
+    /// Pixels banded straight from the `.fim` file at draw time.
+    Banded(&'a BandImage),
+}
+
+impl ImageData<'_> {
+    /// Whether the draw falls back to the placeholder box.
+    #[must_use]
+    pub fn is_missing(&self) -> bool {
+        matches!(self, ImageData::Missing)
+    }
+
+    /// Whether drawing these pixels needs the grayscale passes.
+    #[must_use]
+    pub fn has_gray(&self) -> bool {
+        match self {
+            ImageData::Missing => false,
+            ImageData::Resident(image) => image.has_gray(),
+            ImageData::Banded(band) => band.has_gray(),
+        }
+    }
 }
 
 /// Paint a screen layout onto the framebuffer: clear to white paper, then draw
 /// each element in order. The single bridge from layout to pixels — everything
 /// upstream stays testable data. This is the BW base pass; a screen carrying
 /// gray ink is additionally lowered into its two nudge planes with
-/// [`execute_pass`].
-pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
-    execute_pass(elements, fb, RenderPass::Bw);
+/// [`execute_pass`]. `storage` and `scratch` are only touched for banded
+/// images ([`ImageData::Banded`]) — every other element paints from the scene
+/// alone. `scratch` is the caller's reusable band buffer (the app's
+/// session-lifetime [`warm_band_scratch`]); passing it in is what keeps a
+/// banded present allocation-free.
+pub fn execute(
+    elements: &[Element<'_>],
+    fb: &mut FrameBuffer,
+    storage: &mut dyn Storage,
+    scratch: &mut alloc::vec::Vec<u8>,
+) {
+    execute_pass(elements, fb, RenderPass::Bw, storage, scratch);
+}
+
+/// The session-lifetime scratch buffer for banded image draws, carved while
+/// the heap is whole (boot) so no render pass ever has to allocate it against
+/// a fragmented heap — the same warm-at-open discipline as
+/// [`warm_pool`](crate::book::warm_pool). Best-effort: on a refused carve the
+/// returned vec is empty and the first banded draw fills it lazily (or draws
+/// the placeholder if even that fails).
+#[must_use]
+pub fn warm_band_scratch() -> alloc::vec::Vec<u8> {
+    let mut scratch = alloc::vec::Vec::new();
+    if scratch
+        .try_reserve_exact(BandImage::BAND_SCRATCH_BYTES)
+        .is_ok()
+    {
+        scratch.resize(BandImage::BAND_SCRATCH_BYTES, 0);
+    }
+    scratch
 }
 
 /// Whether any element paints in a gray tone — i.e. presenting this scene
@@ -352,7 +465,7 @@ pub fn execute(elements: &[Element<'_>], fb: &mut FrameBuffer) {
 pub fn uses_gray(elements: &[Element<'_>]) -> bool {
     elements.iter().any(|element| match element {
         Element::Fill { color, .. } | Element::Text { color, .. } => color.is_gray(),
-        Element::Image { data, .. } => data.is_some_and(|image| image.has_gray()),
+        Element::Image { data, .. } => data.has_gray(),
         Element::FillRounded { .. } | Element::TabOutline { .. } => false,
     })
 }
@@ -362,7 +475,13 @@ pub fn uses_gray(elements: &[Element<'_>]) -> bool {
 /// same clear serves both meanings — then lowers each element's [`Ink`]
 /// through [`Ink::for_pass`] and draws in order, letting later white/knockout
 /// elements unflag pixels exactly as they un-ink them in the base pass.
-pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: RenderPass) {
+pub fn execute_pass(
+    elements: &[Element<'_>],
+    fb: &mut FrameBuffer,
+    pass: RenderPass,
+    storage: &mut dyn Storage,
+    scratch: &mut alloc::vec::Vec<u8>,
+) {
     fb.clear_white();
     for element in elements {
         match element {
@@ -425,7 +544,7 @@ pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: Render
                 y,
                 w,
                 h,
-                data: Some(image),
+                data: ImageData::Resident(image),
                 ..
             } => draw_image(fb, image, *x, *y, *w, *h, pass),
             Element::Image {
@@ -433,23 +552,33 @@ pub fn execute_pass(elements: &[Element<'_>], fb: &mut FrameBuffer, pass: Render
                 y,
                 w,
                 h,
-                data: None,
+                data: ImageData::Banded(band),
                 ..
-            } => {
-                // No pixels available (not preloaded, load failed, or over the
-                // page's image budget): an outlined box of the laid-out size, so
-                // pages that reserve image space read correctly on glass.
-                let style = PrimitiveStyleBuilder::new()
-                    .fill_color(Ink::White.for_pass(pass))
-                    .stroke_color(Ink::Black.for_pass(pass))
-                    .stroke_width(1)
-                    .build();
-                let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
-                    .into_styled(style)
-                    .draw(fb);
-            }
+            } => draw_banded_image(fb, band, *x, *y, *w, *h, pass, storage, scratch),
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
+                data: ImageData::Missing,
+                ..
+            } => draw_image_placeholder(fb, *x, *y, *w, *h, pass),
         }
     }
+}
+
+/// The bordered box an image draws as when its pixels are unavailable (not
+/// decoded yet, or unreadable at draw time), so pages that reserve image
+/// space read correctly on glass.
+fn draw_image_placeholder(fb: &mut FrameBuffer, x: i32, y: i32, w: u32, h: u32, pass: RenderPass) {
+    let style = PrimitiveStyleBuilder::new()
+        .fill_color(Ink::White.for_pass(pass))
+        .stroke_color(Ink::Black.for_pass(pass))
+        .stroke_width(1)
+        .build();
+    let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
+        .into_styled(style)
+        .draw(fb);
 }
 
 /// Blit a [`GrayImage`] into the box `(x, y, w, h)` for one render pass:
@@ -475,19 +604,113 @@ fn draw_image(
         if py < 0 {
             continue;
         }
-        // Nearest source row for this destination row (dy * src_h / h).
-        let sy = ((dy as u64 * image.height() as u64) / h as u64).min(u64::from(image.height() - 1))
-            as u16;
-        for dx in 0..w {
-            let px = x + dx as i32;
-            if px < 0 {
-                continue;
-            }
-            let sx = ((dx as u64 * image.width() as u64) / w as u64)
-                .min(u64::from(image.width() - 1)) as u16;
-            let color = image.ink_at(sx, sy).for_pass(pass);
-            fb.set_pixel(px as u32, py as u32, color == BinaryColor::On);
+        let sy = source_row(dy, image.height(), h);
+        let Some(row) = image.row(sy) else { continue };
+        blit_image_row(fb, row, image.width(), x, py, w, pass);
+    }
+}
+
+/// Blit a [`BandImage`] into the box `(x, y, w, h)` for one render pass —
+/// pixel-identical to [`draw_image`] on the same `.fim`, but reading the rows
+/// from storage one bounded band at a time instead of a resident bitmap, so
+/// the draw's peak scratch is [`BandImage::BAND_SCRATCH_BYTES`] regardless of
+/// image size (#57). Destination rows walk top to bottom, so their source
+/// rows are non-decreasing and each band is read exactly once per pass.
+///
+/// `scratch` is the caller's reusable band buffer ([`warm_band_scratch`]):
+/// the steady state allocates nothing — banded presents run mid-decode, the
+/// heap trough where transient allocations kept failing (#53). An
+/// under-sized `scratch` (a refused boot warm) is topped up lazily here,
+/// once, and keeps its capacity for every later draw.
+///
+/// Failure degrades, never breaks the frame: a refused scratch fill draws
+/// the placeholder box; a band read failing mid-draw (a decode racing the
+/// file) leaves the remaining rows on the cleared paper and the next present
+/// retries.
+#[allow(clippy::too_many_arguments)]
+fn draw_banded_image(
+    fb: &mut FrameBuffer,
+    band: &BandImage,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pass: RenderPass,
+    storage: &mut dyn Storage,
+    scratch: &mut alloc::vec::Vec<u8>,
+) {
+    if w == 0 || h == 0 || band.width() == 0 || band.height() == 0 {
+        return;
+    }
+    let stride = GrayImage::stride(band.width());
+    let band_rows = (BandImage::BAND_SCRATCH_BYTES / stride).clamp(1, band.height() as usize);
+    let want = stride * band_rows;
+    if scratch.len() < want {
+        // `want` never exceeds BAND_SCRATCH_BYTES (stride is bounded by
+        // MAX_SRC_WIDTH), so this tops the buffer up at most once per session.
+        if scratch.try_reserve_exact(want - scratch.len()).is_err() {
+            draw_image_placeholder(fb, x, y, w, h, pass);
+            return;
         }
+        scratch.resize(want, 0);
+    }
+    let buf = scratch;
+    // The source rows currently in `buf`: [loaded_start, loaded_start+loaded).
+    let mut loaded_start: u16 = 0;
+    let mut loaded: usize = 0;
+    for dy in 0..h {
+        let py = y + dy as i32;
+        if py < 0 {
+            continue;
+        }
+        let sy = source_row(dy, band.height(), h);
+        if loaded == 0 || u32::from(sy) >= u32::from(loaded_start) + loaded as u32 {
+            let rows = band_rows.min((band.height() - sy) as usize);
+            let Some(chunk) = buf.get_mut(..stride * rows) else {
+                return;
+            };
+            if !band.read_rows(sy, chunk, storage) {
+                return;
+            }
+            loaded_start = sy;
+            loaded = rows;
+        }
+        let start = (sy - loaded_start) as usize * stride;
+        let Some(row) = buf.get(start..start + stride) else {
+            return;
+        };
+        blit_image_row(fb, row, band.width(), x, py, w, pass);
+    }
+}
+
+/// Nearest source row for destination row `dy` of a `src_h`-tall image drawn
+/// `h` tall (`dy * src_h / h`, clamped into range).
+fn source_row(dy: u32, src_h: u16, h: u32) -> u16 {
+    ((u64::from(dy) * u64::from(src_h)) / u64::from(h)).min(u64::from(src_h - 1)) as u16
+}
+
+/// Blit one destination row of an image from one packed 2bpp source row:
+/// nearest-neighbour sample each destination pixel's level and write its
+/// pass-lowered colour. Shared by the resident and banded draws, so the two
+/// paths cannot diverge in sampling or tone lowering.
+fn blit_image_row(
+    fb: &mut FrameBuffer,
+    row: &[u8],
+    src_w: u16,
+    x: i32,
+    py: i32,
+    w: u32,
+    pass: RenderPass,
+) {
+    for dx in 0..w {
+        let px = x + dx as i32;
+        if px < 0 {
+            continue;
+        }
+        let sx =
+            ((u64::from(dx) * u64::from(src_w)) / u64::from(w)).min(u64::from(src_w - 1)) as u16;
+        let color = ink_for_level(packed_row_level(row, sx)).for_pass(pass);
+        fb.set_pixel(px as u32, py as u32, color == BinaryColor::On);
     }
 }
 
@@ -679,6 +902,8 @@ mod tests {
     use super::*;
     use ferris_hal::DeviceModel;
 
+    use crate::test_support::MemStorage;
+
     use crate::framebuffer::Rotation;
 
     fn black_pixels(fb: &FrameBuffer) -> u32 {
@@ -773,7 +998,13 @@ mod tests {
             },
         ];
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute_pass(&elements, &mut fb, RenderPass::GrayLsb);
+        execute_pass(
+            &elements,
+            &mut fb,
+            RenderPass::GrayLsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         let lsb_flags = black_pixels(&fb);
         assert!(lsb_flags > 0, "the dark-gray band flags the LSB plane");
         assert!(
@@ -782,11 +1013,22 @@ mod tests {
         );
         // The same scene in the MSB pass flags the identical set (dark gray
         // flags both planes; nothing light-gray here).
-        execute_pass(&elements, &mut fb, RenderPass::GrayMsb);
+        execute_pass(
+            &elements,
+            &mut fb,
+            RenderPass::GrayMsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(black_pixels(&fb), lsb_flags);
         // And in the BW base the band paints black, so the gray drive has its
         // black starting state.
-        execute(&elements, &mut fb);
+        execute(
+            &elements,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(
             black_pixels(&fb),
             lsb_flags,
@@ -804,13 +1046,25 @@ mod tests {
             color: Ink::LightGray,
         }];
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute_pass(&elements, &mut fb, RenderPass::GrayLsb);
+        execute_pass(
+            &elements,
+            &mut fb,
+            RenderPass::GrayLsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(
             black_pixels(&fb),
             0,
             "light gray stays out of the LSB plane"
         );
-        execute_pass(&elements, &mut fb, RenderPass::GrayMsb);
+        execute_pass(
+            &elements,
+            &mut fb,
+            RenderPass::GrayMsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(black_pixels(&fb), 100, "light gray fills the MSB plane");
     }
 
@@ -828,6 +1082,8 @@ mod tests {
                 color: Ink::Black,
             }],
             &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
         );
         assert!(!fb.pixel(0, 0), "execute clears to white before drawing");
         assert!(fb.pixel(10, 20), "fill corner inked");
@@ -851,6 +1107,8 @@ mod tests {
                 color: Ink::Black,
             }],
             &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
         );
         assert!(black_pixels(&fb) > 0, "glyphs put ink on the page");
     }
@@ -877,6 +1135,8 @@ mod tests {
                     color: Ink::Black,
                 }],
                 &mut fb,
+                &mut MemStorage::default(),
+                &mut alloc::vec::Vec::new(),
             );
             assert!(
                 black_pixels(&fb) > 0,
@@ -914,6 +1174,8 @@ mod tests {
                         color: Ink::Black,
                     }],
                     &mut fb,
+                    &mut MemStorage::default(),
+                    &mut alloc::vec::Vec::new(),
                 );
                 assert!(
                     black_pixels(&fb) > 0,
@@ -944,6 +1206,8 @@ mod tests {
                     color: Ink::Black,
                 }],
                 &mut fb,
+                &mut MemStorage::default(),
+                &mut alloc::vec::Vec::new(),
             );
             let geometry = DeviceModel::X4.geometry();
             let rightmost = (0..geometry.width)
@@ -980,6 +1244,8 @@ mod tests {
                     color: Ink::Black,
                 }],
                 &mut fb,
+                &mut MemStorage::default(),
+                &mut alloc::vec::Vec::new(),
             );
             black_pixels(&fb)
         };
@@ -1009,6 +1275,8 @@ mod tests {
                     color: Ink::Black,
                 }],
                 &mut fb,
+                &mut MemStorage::default(),
+                &mut alloc::vec::Vec::new(),
             );
             black_pixels(&fb)
         };
@@ -1030,9 +1298,11 @@ mod tests {
                 w: 20,
                 h: 12,
                 id: 7,
-                data: None,
+                data: ImageData::Missing,
             }],
             &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
         );
         // The outline is inked (corners on the border) but the interior is not.
         assert!(fb.pixel(10, 10), "top-left corner of the border is inked");
@@ -1131,11 +1401,16 @@ mod tests {
             w: 4,
             h: 1,
             id: 1,
-            data: Some(&img),
+            data: ImageData::Resident(&img),
         }];
         // BW base: black + both grays ink; white does not.
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute(&element, &mut fb);
+        execute(
+            &element,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(
             (0..4)
                 .map(|x| fb.pixel(x, 0))
@@ -1143,7 +1418,13 @@ mod tests {
             alloc::vec![true, true, true, false]
         );
         // LSB plane: dark gray only.
-        execute_pass(&element, &mut fb, RenderPass::GrayLsb);
+        execute_pass(
+            &element,
+            &mut fb,
+            RenderPass::GrayLsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(
             (0..4)
                 .map(|x| fb.pixel(x, 0))
@@ -1151,7 +1432,13 @@ mod tests {
             alloc::vec![false, true, false, false]
         );
         // MSB plane: both grays.
-        execute_pass(&element, &mut fb, RenderPass::GrayMsb);
+        execute_pass(
+            &element,
+            &mut fb,
+            RenderPass::GrayMsb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert_eq!(
             (0..4)
                 .map(|x| fb.pixel(x, 0))
@@ -1178,9 +1465,11 @@ mod tests {
                 w: 4,
                 h: 1,
                 id: 1,
-                data: Some(&img),
+                data: ImageData::Resident(&img),
             }],
             &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
         );
         assert_eq!(
             (0..4)
@@ -1208,11 +1497,16 @@ mod tests {
                 w: 4,
                 h: 1,
                 id: 1,
-                data: Some(&img),
+                data: ImageData::Resident(&img),
             },
         ];
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute(&elements, &mut fb);
+        execute(
+            &elements,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
         assert!(!fb.pixel(0, 0), "white image pixel knocks out the fill");
         assert!(fb.pixel(4, 0), "the fill outside the image stays black");
     }
@@ -1229,8 +1523,217 @@ mod tests {
             id: 1,
             data,
         };
-        assert!(uses_gray(&[element(Some(&gray))]));
-        assert!(!uses_gray(&[element(Some(&bw))]));
-        assert!(!uses_gray(&[element(None)]), "a placeholder is pure BW");
+        assert!(uses_gray(&[element(ImageData::Resident(&gray))]));
+        assert!(!uses_gray(&[element(ImageData::Resident(&bw))]));
+        assert!(
+            !uses_gray(&[element(ImageData::Missing)]),
+            "a placeholder is pure BW"
+        );
+    }
+
+    /// Seed a `.fim` for image `id` under `dir` whose pixel at `(x, y)` is
+    /// `level_fn(x, y)`, and return its resident twin for comparison draws.
+    fn seed_fim(
+        storage: &mut MemStorage,
+        dir: &str,
+        id: u32,
+        width: u16,
+        height: u16,
+        level_fn: impl Fn(u16, u16) -> u8,
+    ) -> GrayImage {
+        let stride = GrayImage::stride(width);
+        let mut bits = alloc::vec::Vec::new();
+        for y in 0..height {
+            let mut row = alloc::vec![0u8; stride];
+            for x in 0..width {
+                let shift = (3 - (x as usize % 4)) * 2;
+                row[x as usize / 4] |= (level_fn(x, y) & 0b11) << shift;
+            }
+            bits.extend_from_slice(&row);
+        }
+        let mut fim = alloc::vec![b'F', 1];
+        fim.extend_from_slice(&width.to_le_bytes());
+        fim.extend_from_slice(&height.to_le_bytes());
+        fim.extend_from_slice(&bits);
+        storage.seed(&crate::book::image::fim_path(dir, id), &fim);
+        GrayImage::new(width, height, bits).expect("well-sized")
+    }
+
+    fn framebuffer_pixels(fb: &FrameBuffer) -> alloc::vec::Vec<bool> {
+        let (w, h) = fb.size();
+        (0..h)
+            .flat_map(|y| (0..w).map(move |xy| (xy, y)))
+            .map(|(x, y)| fb.pixel(x, y))
+            .collect()
+    }
+
+    #[test]
+    fn banded_image_draws_pixel_identical_to_resident_in_every_pass() {
+        // 480 wide (stride 120) by 100 tall: several BAND_SCRATCH_BYTES bands,
+        // so the band-window advance itself is exercised — with a level
+        // pattern that differs across both axes.
+        let mut storage = MemStorage::default();
+        let resident = seed_fim(&mut storage, "/c", 7, 480, 100, |x, y| ((x + y) % 4) as u8);
+        let band = BandImage::open("/c", 7, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        assert!(band.has_gray(), "the ramp pattern carries grays");
+
+        // 1:1, downscale, and upscale destinations, through all three passes.
+        for (w, h) in [(480u32, 100u32), (201, 43), (480, 240)] {
+            for pass in [RenderPass::Bw, RenderPass::GrayLsb, RenderPass::GrayMsb] {
+                let element = |data| {
+                    [Element::Image {
+                        x: 3,
+                        y: 5,
+                        w,
+                        h,
+                        id: 7,
+                        data,
+                    }]
+                };
+                let mut resident_fb =
+                    FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+                execute_pass(
+                    &element(ImageData::Resident(&resident)),
+                    &mut resident_fb,
+                    pass,
+                    &mut MemStorage::default(),
+                    &mut alloc::vec::Vec::new(),
+                );
+                let mut banded_fb =
+                    FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+                execute_pass(
+                    &element(ImageData::Banded(&band)),
+                    &mut banded_fb,
+                    pass,
+                    &mut storage,
+                    &mut alloc::vec::Vec::new(),
+                );
+                assert_eq!(
+                    framebuffer_pixels(&resident_fb),
+                    framebuffer_pixels(&banded_fb),
+                    "banded and resident draws diverged at {w}x{h} in {pass:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn banded_image_applies_its_tone_map_like_the_resident_path() {
+        let mut storage = MemStorage::default();
+        let mut resident = seed_fim(&mut storage, "/c", 3, 480, 40, |x, y| ((x + y) % 4) as u8);
+        resident.collapse_to_bw();
+        let band = BandImage::open("/c", 3, &mut storage, |_, _| ToneMap::Collapse).expect("open");
+        assert!(!band.has_gray(), "a collapsing tone needs no gray pass");
+
+        let element = |data| {
+            [Element::Image {
+                x: 0,
+                y: 0,
+                w: 480,
+                h: 40,
+                id: 3,
+                data,
+            }]
+        };
+        let mut resident_fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &element(ImageData::Resident(&resident)),
+            &mut resident_fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
+        let mut banded_fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &element(ImageData::Banded(&band)),
+            &mut banded_fb,
+            &mut storage,
+            &mut alloc::vec::Vec::new(),
+        );
+        assert_eq!(
+            framebuffer_pixels(&resident_fb),
+            framebuffer_pixels(&banded_fb),
+            "the banded tone remap diverged from the resident collapse"
+        );
+    }
+
+    #[test]
+    fn uses_gray_reads_a_banded_images_precomputed_flag() {
+        let mut storage = MemStorage::default();
+        seed_fim(&mut storage, "/c", 9, 8, 4, |_, _| 1);
+        let gray = BandImage::open("/c", 9, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let darkened =
+            BandImage::open("/c", 9, &mut storage, |_, _| ToneMap::Darken).expect("open");
+        let element = |data| Element::Image {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 4,
+            id: 9,
+            data,
+        };
+        assert!(uses_gray(&[element(ImageData::Banded(&gray))]));
+        assert!(!uses_gray(&[element(ImageData::Banded(&darkened))]));
+    }
+
+    #[test]
+    fn banded_draws_reuse_the_callers_scratch_without_regrowing() {
+        let mut storage = MemStorage::default();
+        seed_fim(&mut storage, "/c", 11, 480, 100, |x, y| ((x + y) % 4) as u8);
+        let band = BandImage::open("/c", 11, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let element = [Element::Image {
+            x: 0,
+            y: 0,
+            w: 480,
+            h: 100,
+            id: 11,
+            data: ImageData::Banded(&band),
+        }];
+
+        // The warmed session buffer: every pass reuses the same allocation.
+        let mut scratch = warm_band_scratch();
+        assert_eq!(scratch.len(), BandImage::BAND_SCRATCH_BYTES, "boot warm");
+        let ptr = scratch.as_ptr();
+        let cap = scratch.capacity();
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        for pass in [RenderPass::Bw, RenderPass::GrayLsb, RenderPass::GrayMsb] {
+            execute_pass(&element, &mut fb, pass, &mut storage, &mut scratch);
+        }
+        assert_eq!(scratch.as_ptr(), ptr, "passes must not reallocate scratch");
+        assert_eq!(scratch.capacity(), cap, "scratch never regrows");
+
+        // A refused boot warm (empty vec) fills lazily, once, and still
+        // draws the same pixels as the warmed path.
+        execute(&element, &mut fb, &mut storage, &mut scratch);
+        let warmed = framebuffer_pixels(&fb);
+        let mut lazy = alloc::vec::Vec::new();
+        let mut lazy_fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(&element, &mut lazy_fb, &mut storage, &mut lazy);
+        assert!(!lazy.is_empty(), "lazy top-up filled the buffer");
+        assert_eq!(framebuffer_pixels(&lazy_fb), warmed);
+    }
+
+    #[test]
+    fn banded_draw_survives_the_file_vanishing_mid_session() {
+        // The `.fim` disappearing between open and draw (a decode rewriting
+        // it) must degrade to un-drawn rows, never a panic or torn sampling.
+        let mut storage = MemStorage::default();
+        seed_fim(&mut storage, "/c", 4, 16, 8, |_, _| 0);
+        let band = BandImage::open("/c", 4, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        storage.files.clear();
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &[Element::Image {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 8,
+                id: 4,
+                data: ImageData::Banded(&band),
+            }],
+            &mut fb,
+            &mut storage,
+            &mut alloc::vec::Vec::new(),
+        );
+        assert_eq!(black_pixels(&fb), 0, "no rows drawn, no stray ink");
     }
 }

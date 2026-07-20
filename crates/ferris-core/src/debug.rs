@@ -183,7 +183,11 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
                     } => write!(
                         w,
                         " img#{id:08x}:{iw}x{ih}{}",
-                        if data.is_some() { "" } else { "(pending)" }
+                        match data {
+                            crate::render::ImageData::Missing => "(pending)",
+                            crate::render::ImageData::Resident(_) => "",
+                            crate::render::ImageData::Banded(_) => "(banded)",
+                        }
                     )?,
                 }
             }
@@ -199,7 +203,11 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
         } => writeln!(
             w,
             "Image h={h} id={id} src={iw}x{ih} pixels={}",
-            if data.is_some() { "loaded" } else { "none" }
+            match data {
+                crate::render::ImageData::Missing => "none",
+                crate::render::ImageData::Resident(_) => "loaded",
+                crate::render::ImageData::Banded(_) => "banded",
+            }
         ),
         Widget::Spacer { height } => writeln!(w, "Spacer h={height}"),
         Widget::Highlight {

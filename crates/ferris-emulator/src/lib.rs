@@ -414,7 +414,11 @@ impl Emulator {
             );
             return;
         };
-        let result = expect_ready(self.app.render_if_needed(&mut self.fb, panel));
+        let result = expect_ready(self.app.render_if_needed(
+            &mut self.fb,
+            panel,
+            &mut *self.storage,
+        ));
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 

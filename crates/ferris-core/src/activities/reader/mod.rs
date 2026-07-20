@@ -35,7 +35,7 @@ use crate::doc::text::TextDocument;
 use crate::doc::{Document, Position};
 use crate::layout::Widget;
 use crate::progress::Progress;
-use crate::render::{GrayImage, RenderCtx};
+use crate::render::RenderCtx;
 use crate::settings::ImageTones;
 use crate::typography::{Font, ReadSize};
 
@@ -99,11 +99,13 @@ pub struct ReaderActivity {
     /// device every cold image load costs two FAT path walks (~450 ms), which
     /// made turning onto an equation-dense page take a second — so images are
     /// loaded off-turn where possible ([`prefetch_neighbor_images`]) and kept
-    /// when the page turns away. An image missing here (not decoded yet, load
-    /// failed, over budget) draws as a placeholder box.
+    /// when the page turns away. An image too large for the budget rides as a
+    /// banded entry instead — drawn straight from its `.fim` at render time
+    /// (#57) — so only a picture that is *not decoded yet* draws as a
+    /// placeholder box.
     ///
     /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
-    page_images: Vec<(u32, GrayImage)>,
+    page_images: Vec<(u32, images::PageImage)>,
     /// The page whose prev/next neighbours have already been prefetched into
     /// [`page_images`](Self::page_images) — `None` (or stale, after any page
     /// change) means the background loop owes a prefetch pass.

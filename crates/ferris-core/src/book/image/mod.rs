@@ -38,7 +38,7 @@ use ferris_hal::Storage;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use crate::render::GrayImage;
+use crate::render::{GrayImage, ToneMap};
 
 /// Why an image could not be decoded. Every variant degrades to "this image
 /// renders as nothing / a placeholder" — an image never fails a book.
@@ -323,6 +323,153 @@ pub fn stored_dims(path: &str, storage: &mut dyn Storage) -> Option<(u16, u16)> 
     let (width, height) = parse_header(header.get(..n)?)?;
     let expected = FIM_HEADER as u64 + (GrayImage::stride(width) as u64) * u64::from(height);
     (storage.len(path).ok()? == expected).then_some((width, height))
+}
+
+/// A large image rendered in bands straight from its `.fim` file — the
+/// disk-side twin of a resident [`GrayImage`]. Holds only the file's path,
+/// its dimensions, and how its tones lower ([`ToneMap`]); the pixels stay on
+/// the card and the renderer pulls them one bounded strip of rows at a time
+/// ([`read_rows`](Self::read_rows)). This is what lets a full-page cover
+/// (~85 KB packed — more contiguous heap than a post-decode fragmented free
+/// list ever has) show at full resolution (#57).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BandImage {
+    path: String,
+    width: u16,
+    height: u16,
+    /// Whether drawing needs the grayscale passes, with `tone` already
+    /// accounted for — precomputed at [`open`](Self::open) so the render
+    /// path's gray decision stays storage-free.
+    has_gray: bool,
+    tone: ToneMap,
+}
+
+impl BandImage {
+    /// Scratch ceiling for one band of rows — both the renderer's draw buffer
+    /// and the open-time gray scan size themselves under this. Small enough
+    /// that the fragmented post-decode heap always has the hole, large enough
+    /// that a full-width band still spans dozens of rows (~34 at 480 px).
+    pub const BAND_SCRATCH_BYTES: usize = 4096;
+
+    /// Open the *complete* `.fim` for image `id` without loading its pixels:
+    /// probe the stored dimensions (a partial or missing file fails, exactly
+    /// like [`stored_dims`]), resolve the tone map for those dimensions via
+    /// `tone_for`, and — only when the tones keep gray — scan the file in
+    /// bounded chunks for any gray pixel, stopping at the first hit (a
+    /// dithered image grays within its first rows). A scan that cannot read
+    /// or allocate reports gray conservatively: a needless grayscale pass
+    /// costs one slow refresh, while the opposite error would render gray
+    /// pixels as solid black.
+    pub fn open(
+        dir: &str,
+        id: u32,
+        storage: &mut dyn Storage,
+        tone_for: impl FnOnce(u16, u16) -> ToneMap,
+    ) -> Option<Self> {
+        let path = fim_path(dir, id);
+        let (width, height) = stored_dims(&path, storage)?;
+        let tone = tone_for(width, height);
+        let has_gray = match tone {
+            ToneMap::Keep => scan_has_gray(&path, width, height, storage),
+            ToneMap::Collapse | ToneMap::Darken => false,
+        };
+        Some(Self {
+            path,
+            width,
+            height,
+            has_gray,
+            tone,
+        })
+    }
+
+    /// Stored width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Stored height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// Whether drawing this image needs the grayscale passes (tone map
+    /// already applied).
+    #[must_use]
+    pub fn has_gray(&self) -> bool {
+        self.has_gray
+    }
+
+    /// Read the packed rows starting at row `y` into `buf` (whose length must
+    /// be a whole number of rows) and apply the tone map, so callers see
+    /// exactly the pixels a resident load would hold. `false` when storage
+    /// could not produce every requested byte — the caller abandons the draw
+    /// and a later present retries.
+    pub fn read_rows(&self, y: u16, buf: &mut [u8], storage: &mut dyn Storage) -> bool {
+        let stride = GrayImage::stride(self.width);
+        debug_assert!(buf.len().is_multiple_of(stride.max(1)));
+        let offset = FIM_HEADER as u64 + u64::from(y) * stride as u64;
+        match storage.read_at(&self.path, offset, buf) {
+            Ok(n) if n == buf.len() => {
+                self.tone.apply(buf);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The debug scene dump prints elements via `Debug`; keep the same compact
+/// shape as [`GrayImage`]'s, plus the banded marker.
+impl core::fmt::Debug for BandImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "BandImage({}x{}{})",
+            self.width,
+            self.height,
+            if self.has_gray { " gray" } else { "" }
+        )
+    }
+}
+
+/// Whether the `.fim` at `path` holds any gray pixel, scanning in bounded
+/// chunks with an early exit on the first hit. Read or allocation failures
+/// report `true` (see [`BandImage::open`] for why conservative-gray is the
+/// safe direction).
+fn scan_has_gray(path: &str, width: u16, height: u16, storage: &mut dyn Storage) -> bool {
+    let total = GrayImage::stride(width) * height as usize;
+    let chunk = BandImage::BAND_SCRATCH_BYTES.min(total).max(1);
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(chunk).is_err() {
+        return true;
+    }
+    buf.resize(chunk, 0);
+    let mut offset = FIM_HEADER as u64;
+    let mut remaining = total;
+    while remaining > 0 {
+        let want = chunk.min(remaining);
+        let Some(dst) = buf.get_mut(..want) else {
+            return true;
+        };
+        let Ok(n) = storage.read_at(path, offset, dst) else {
+            return true;
+        };
+        if n == 0 {
+            return true;
+        }
+        if dst.get(..n).is_some_and(|read| {
+            read.iter()
+                .copied()
+                .any(crate::render::packed_byte_has_gray)
+        }) {
+            return true;
+        }
+        offset += n as u64;
+        remaining -= n;
+    }
+    false
 }
 
 /// Load a `.fim` file as a [`GrayImage`], or `None` when it is missing,
@@ -1261,6 +1408,89 @@ mod tests {
             assert!(total <= data.len(), "must terminate");
         };
         assert_eq!(err, ImageError::Corrupt);
+    }
+
+    #[test]
+    fn band_image_opens_only_a_complete_fim() {
+        let fim = writer_output(6, 3, 100, 128);
+        let mut storage = MemStorage::default();
+        storage.seed(&fim_path("/c", 1), &fim);
+        let band =
+            BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Keep).expect("complete file");
+        assert_eq!((band.width(), band.height()), (6, 3));
+
+        // Truncated (a decode died mid-write): refused, like `stored_dims`.
+        let mut partial = fim.clone();
+        partial.pop();
+        storage.seed(&fim_path("/c", 2), &partial);
+        assert!(BandImage::open("/c", 2, &mut storage, |_, _| ToneMap::Keep).is_none());
+        // Missing entirely.
+        assert!(BandImage::open("/c", 3, &mut storage, |_, _| ToneMap::Keep).is_none());
+    }
+
+    #[test]
+    fn band_image_open_hands_the_stored_dims_to_the_tone_resolver() {
+        let fim = writer_output(6, 3, 100, 128);
+        let mut storage = MemStorage::default();
+        storage.seed(&fim_path("/c", 1), &fim);
+        let mut seen = None;
+        BandImage::open("/c", 1, &mut storage, |w, h| {
+            seen = Some((w, h));
+            ToneMap::Keep
+        })
+        .expect("open");
+        assert_eq!(seen, Some((6, 3)));
+    }
+
+    #[test]
+    fn band_image_gray_flag_reflects_pixels_and_tone() {
+        let mut storage = MemStorage::default();
+        // Mid-gray content: gray under Keep, not under a collapsing tone.
+        storage.seed(&fim_path("/c", 1), &writer_output(8, 4, 100, 128));
+        let kept = BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        assert!(kept.has_gray());
+        let collapsed =
+            BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Collapse).expect("open");
+        assert!(!collapsed.has_gray());
+        // Pure black content: no gray even under Keep.
+        storage.seed(&fim_path("/c", 2), &writer_output(8, 4, 100, 0));
+        let bw = BandImage::open("/c", 2, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        assert!(!bw.has_gray());
+    }
+
+    #[test]
+    fn band_image_reads_tone_mapped_rows_at_any_offset() {
+        // Rows striped black/white by parity; a darkening tone must leave
+        // them unchanged (no grays), and each row read must land on the
+        // stripe its offset names.
+        let (w, h) = (480usize, 40u16);
+        let mut storage = MemStorage::default();
+        let mut writer =
+            GrayWriter::new(w, h as usize, w as u32, &fim_path("/c", 5)).expect("writer");
+        for y in 0..h {
+            let tone = if y % 2 == 0 { 0u8 } else { 255 };
+            writer
+                .push_row(&std::vec![tone; w], &mut storage)
+                .expect("push");
+        }
+        writer.finish(&mut storage).expect("finish");
+
+        let band = BandImage::open("/c", 5, &mut storage, |_, _| ToneMap::Darken).expect("open");
+        let stride = GrayImage::stride(w as u16);
+        let mut buf = std::vec![0u8; stride * 3];
+        for start in [0u16, 17, h - 3] {
+            assert!(
+                band.read_rows(start, &mut buf, &mut storage),
+                "read {start}"
+            );
+            for row in 0..3u16 {
+                let byte = buf[row as usize * stride];
+                let want = if (start + row) % 2 == 0 { 0x00 } else { 0xFF };
+                assert_eq!(byte, want, "row {} content", start + row);
+            }
+        }
+        // Past the end: storage cannot produce every byte — refused.
+        assert!(!band.read_rows(h - 1, &mut buf, &mut storage));
     }
 
     #[test]

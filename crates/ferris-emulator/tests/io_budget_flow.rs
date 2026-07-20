@@ -392,7 +392,7 @@ fn turning_onto_a_prefetched_image_page_opens_no_image_files() {
             .scene()
             .iter()
             .filter_map(|e| match e {
-                Element::Image { data, .. } => Some(data.is_some()),
+                Element::Image { data, .. } => Some(!data.is_missing()),
                 _ => None,
             })
             .collect();
@@ -432,7 +432,7 @@ fn turning_onto_a_prefetched_image_page_opens_no_image_files() {
             used.opens
         );
         let all_loaded = h.emu.scene().iter().all(|e| match e {
-            Element::Image { data, .. } => data.is_some(),
+            Element::Image { data, .. } => !data.is_missing(),
             _ => true,
         });
         assert!(
