@@ -27,7 +27,7 @@
 //! height, little-endian u16s) followed by the packed rows — exactly the buffer
 //! [`GrayImage::new`] wraps.
 
-mod jpeg;
+pub(crate) mod jpeg;
 mod png;
 
 use alloc::boxed::Box;
@@ -194,7 +194,19 @@ impl ImageBuild {
         let build = (|reader: &mut ByteReader| {
             Ok(match reader.peek2(storage)? {
                 [0xFF, 0xD8] => {
-                    Build::Jpeg(try_boxed(jpeg::begin(reader, storage, max_width, path)?)?)
+                    let value = jpeg::begin(reader, storage, max_width, path)?;
+                    // Reuse the warmed spare box's storage — overwriting it in
+                    // place costs no allocation (the reader's whole point). Only
+                    // a cold session with no spare warmed falls back to a fresh
+                    // fallible box.
+                    let boxed = match pool.take_jpeg_build() {
+                        Some(mut spare) => {
+                            *spare = value;
+                            spare
+                        }
+                        None => try_boxed(value)?,
+                    };
+                    Build::Jpeg(boxed)
                 }
                 [0x89, b'P'] => Build::Png(try_boxed(png::begin(
                     reader, storage, max_width, path, pool,
@@ -229,7 +241,13 @@ impl ImageBuild {
         self.reader.reclaim(pool);
         match self.build {
             Build::Png(png) => png.reclaim(pool),
-            Build::Jpeg(_) => {}
+            Build::Jpeg(mut jpeg) => {
+                // Free the finished image's resident buffers (luma, scaler,
+                // flush) but keep the ~4.4 KB box storage for the next job:
+                // reset to the empty placeholder, then park it.
+                *jpeg = jpeg::JpegBuild::empty();
+                pool.give_jpeg_build(jpeg);
+            }
         }
     }
 
@@ -621,6 +639,27 @@ pub(crate) struct GrayWriter {
 const FIM_FLUSH: usize = 8192;
 
 impl GrayWriter {
+    /// A zero-sized writer holding no buffers — the placeholder inside a
+    /// warmed, pooled [`JpegBuild`](jpeg::JpegBuild) box before a real image
+    /// overwrites it. Allocates nothing; every real writer comes from
+    /// [`new`](GrayWriter::new).
+    pub(crate) fn empty() -> Self {
+        Self {
+            path: String::new(),
+            created: false,
+            src_w: 0,
+            src_h: 0,
+            target_w: 0,
+            target_h: 0,
+            acc: Vec::new(),
+            col_count: Vec::new(),
+            rows_in_bucket: 0,
+            src_y: 0,
+            target_y: 0,
+            out: Vec::new(),
+        }
+    }
+
     /// A writer scaling `src_w` × `src_h` down to fit `max_width` (never up),
     /// with the output height capped at [`MAX_TARGET_HEIGHT`] (aspect kept),
     /// streaming into the file at `path`.
@@ -816,6 +855,54 @@ mod tests {
         }
         writer.finish(&mut storage).expect("finish");
         storage.files.get("/t.fim").expect("written").clone()
+    }
+
+    /// A JPEG fixture from the shared corpus.
+    fn jpeg_fixture(name: &str) -> Vec<u8> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/images")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"))
+    }
+
+    #[test]
+    fn the_jpeg_build_box_is_pooled_and_reused_across_jobs() {
+        // A fresh pool holds no spare. Run two JPEG jobs: the first allocates
+        // its build box and parks it on reclaim; the second must reuse that
+        // *same* allocation — the #53 per-image trough box this reuse removes.
+        let mut pool = crate::book::inflate::InflatePool::new();
+        assert!(
+            pool.take_jpeg_build().is_none(),
+            "a fresh pool has no spare box"
+        );
+
+        let bytes = jpeg_fixture("flat-white-64x48.jpg");
+        let mut storage = MemStorage::default();
+
+        // Run one JPEG job and return the address of the box parked afterwards.
+        let mut run_job = || {
+            storage.seed("/src.jpg", &bytes);
+            let source = Source::File {
+                path: "/src.jpg".to_string(),
+                offset: 0,
+                len: bytes.len() as u64,
+            };
+            let mut build = ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool)
+                .expect("jpeg build");
+            while build.step(&mut storage).expect("step") {}
+            build.reclaim(&mut pool);
+            let parked = pool.take_jpeg_build().expect("box parked after reclaim");
+            let addr = core::ptr::addr_of!(*parked) as usize;
+            pool.give_jpeg_build(parked);
+            addr
+        };
+
+        let first = run_job();
+        assert_eq!(
+            run_job(),
+            first,
+            "the second job reused the first job's box"
+        );
     }
 
     #[test]

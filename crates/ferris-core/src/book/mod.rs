@@ -1328,6 +1328,13 @@ struct CacheFiles {
 /// Pre-allocate the pool's session-lifetime blocks (DEFLATE window, decode
 /// buffers, record buffer) while the heap is whole — see
 /// [`InflatePool::warm`]. Call when a reading session begins.
+///
+/// The spare JPEG build box is *not* warmed here: it would be standing waste
+/// for a `.txt` or a PNG-only book, which never decode a JPEG. Its slot fills
+/// lazily from the first JPEG job's give-back instead (see
+/// [`InflatePool::give_jpeg_build`]), so jobs 2..N reuse it while job 1 pays
+/// at most one fallible box (degrading that one image at the trough — never a
+/// panic).
 pub fn warm_pool(pool: &mut inflate::InflatePool) {
     pool.warm(RECORD_CAPACITY, epub::ZIP_IN_CHUNK, epub::ZIP_OUT_CHUNK);
 }

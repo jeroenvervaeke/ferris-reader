@@ -24,6 +24,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::DataFormat;
 
+use super::image::jpeg::JpegBuild;
+
 /// Windows kept warm. One: the section reader and the image source never
 /// coexist (the reader retires before the image drain), so a single warm
 /// window serves the high-frequency takes — every section open, every
@@ -51,6 +53,17 @@ pub(crate) struct InflatePool {
     /// asked the shredded mid-book heap for one contiguous ~20 KB block and
     /// deterministically failed (`alloc_site=12`, ~106 KB free-but-scattered).
     records: Option<Vec<u8>>,
+    /// A warmed, empty JPEG build box (see [`JpegBuild`] type docs): its
+    /// inline Huffman/quant tables make it the ~4.4 KB the tracer pinned as
+    /// the trough's fatal per-image allocation. One image build is alive at a
+    /// time, so a single spare serves every JPEG job — [`take`]d, overwritten
+    /// in place by `begin`, and reset-and-[`give`]n back at the job's end.
+    /// The pool only holds the storage; the resident-image buffers are freed
+    /// before give-back.
+    ///
+    /// [`take`]: Self::take_jpeg_build
+    /// [`give`]: Self::give_jpeg_build
+    image_build: Option<Box<JpegBuild>>,
 }
 
 impl InflatePool {
@@ -59,6 +72,24 @@ impl InflatePool {
             slots: [None],
             bufs: None,
             records: None,
+            image_build: None,
+        }
+    }
+
+    /// The warmed JPEG build box, if one is parked — an empty placeholder the
+    /// caller overwrites in place (reusing its ~4.4 KB storage) before
+    /// stepping. `None` when none is warmed yet or one is already out on a job.
+    pub fn take_jpeg_build(&mut self) -> Option<Box<JpegBuild>> {
+        self.image_build.take()
+    }
+
+    /// Return the JPEG build box for the next job. The caller resets it to
+    /// [`JpegBuild::empty`] first, so the pool never holds a finished image's
+    /// resident buffers between jobs. A second give (the pool already holds
+    /// one) just drops the extra.
+    pub fn give_jpeg_build(&mut self, build: Box<JpegBuild>) {
+        if self.image_build.is_none() {
+            self.image_build = Some(build);
         }
     }
 
