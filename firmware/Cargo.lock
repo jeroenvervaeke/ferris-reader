@@ -904,6 +904,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferris-blockstream"
+version = "0.1.0"
+dependencies = [
+ "aligned",
+ "block-device-driver",
+ "embedded-io-async 0.7.0",
+]
+
+[[package]]
 name = "ferris-core"
 version = "0.1.0"
 dependencies = [
@@ -936,6 +945,7 @@ dependencies = [
  "esp-hal",
  "esp-println",
  "esp-rtos",
+ "ferris-blockstream",
  "ferris-core",
  "ferris-hal",
  "ferris-input",

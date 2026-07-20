@@ -13,6 +13,8 @@ license = "MIT"
 ferris-hal = { path = "../crates/ferris-hal" }
 ferris-input = { path = "../crates/ferris-input" }
 ferris-core = { path = "../crates/ferris-core" }
+# Multi-block-batching BufStream replacement for the SD stack (#60).
+ferris-blockstream = { path = "../crates/ferris-blockstream" }
 
 # esp-hal and esp-rtos are release-paired; keep these pinned together
 # (see esp-rs release notes when bumping). esp-rtos provides the Embassy

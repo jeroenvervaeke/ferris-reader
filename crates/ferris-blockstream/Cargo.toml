@@ -1,0 +1,15 @@
+[package]
+name = "ferris-blockstream"
+description = "Block-device stream adapter that batches contiguous full-block spans into multi-block transfers (#60)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aligned = "0.4"
+block-device-driver = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
+embedded-io-async = "0.7"
+
+[dev-dependencies]
+embassy-futures = "0.1"

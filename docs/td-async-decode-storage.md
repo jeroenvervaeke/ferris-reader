@@ -132,3 +132,38 @@ machine holds only its env guard, released when its op completes).
 event handling; the decode task holds APP while the machine internally
 locks ENV) — single consistent order, no AB/BA deadlock, and machines never
 need extraction from the Reader.
+
+## Multi-block batching (#60, measured)
+
+The write/read path issued single-block SD commands: `BufStream` bypasses
+its one-sector cache only when an *entire* transfer is block-aligned, so a
+misaligned head or partial tail (every cache-record append) degraded to one
+CMD24/CMD17 per 512 bytes, paying the card's fixed program latency per op.
+`ferris-blockstream::BatchStream` replaces it: head (cached RMW) → middle
+(one CMD25/CMD18 multi-block transfer straight from/to the caller's buffer,
+via sdspi's existing multi-block path) → tail (cached), with a dirty-cache
+flush guard before overlapping direct reads and cache invalidation under
+overlapping direct writes.
+
+Measured (X3, cache-disabled cold opens of the 16-section reference EPUB,
+same book A/B, `status` polling gated on `build=`, 2s granularity):
+
+| metric | master (single-block) | BatchStream |
+|---|---|---|
+| cold open | ~22s | ~19s (two runs) |
+| page turn during decode | 130-160ms tail (issue #60) | 42-80ms, `sd_w=0` in the input path |
+
+Zero `[SD] error` lines across all runs; paging + position restore verified
+from framebuffer captures.
+
+Notes for #62 (decode read-ahead):
+
+- No persistent CMD18 cursor across `read()` calls — each call is a complete
+  multi-block transaction, so there is no open-stream state a dropped future
+  could strand (`sdspi` already spans one transaction per SPI burst; a
+  cross-call cursor would also pin the shared display bus contract). #62's
+  double buffer can add per-file cursor state at the sdspi layer without
+  fighting this: `BatchStream` keeps no cross-call read state beyond the
+  one-sector cache.
+- 4KB `IN_CHUNK` reads at 4KB-aligned offsets pass through as one 8-block
+  CMD18 each — the shape #62 will issue back-to-back.
