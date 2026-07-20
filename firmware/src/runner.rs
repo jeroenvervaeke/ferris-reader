@@ -19,6 +19,7 @@ use core::fmt::{self, Write};
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
@@ -32,6 +33,8 @@ use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer};
 use ferris_hal::{Clock, EinkPanel, PanelSlot, Storage};
+
+use crate::sdfs::{EnvMutex, FwEnv};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
 /// for a human mashing buttons while a refresh is in flight.
@@ -48,6 +51,41 @@ const SENSOR_POLL: Duration = Duration::from_secs(20);
 /// The input event channel type shared between the input driver (producer)
 /// and [`run_app`] (consumer).
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
+
+/// The application state, shared between the main loop and the decode task
+/// (#41 phase 3). Lock order everywhere: **ENV before APP** on the main
+/// task; the decode task takes APP alone per machine poll (machines lock
+/// ENV internally and release between ops).
+pub type AppMutex = embassy_sync::mutex::Mutex<NoopRawMutex, App>;
+
+/// Wakes the decode task when new background work may exist (a book opened,
+/// an event handled). Coalescing — only "look again" matters.
+pub type DecodeKick = Signal<CriticalSectionRawMutex, ()>;
+
+/// The decode task: advances the reader's build/page-map machines with a
+/// real waker, so a machine suspended inside an SD transfer parks *here*
+/// while the executor serves the UI. Holds the app lock across one machine
+/// poll — a poll spans at most one op-scope, so the main loop's wait for
+/// the app is bounded by roughly one SD op, not one decode slice (#41's
+/// goal). Outcomes are applied (with storage) by the main loop's background
+/// arm; `yield_now` keeps this task strictly below input in priority.
+#[embassy_executor::task]
+pub async fn decode_task(app: &'static AppMutex, kick: &'static DecodeKick) {
+    loop {
+        kick.wait().await;
+        loop {
+            let more = {
+                let mut app = app.lock().await;
+                core::future::poll_fn(|cx| app.poll_machines(cx)).await
+            };
+            if !more {
+                break;
+            }
+            // Outcomes wait for the main loop's storage slice; input first.
+            yield_now().await;
+        }
+    }
+}
 
 /// Carries a user-set time from [`run_app`] to [`sensor_task`], which owns the
 /// I2C bus and so is the only task that can write the RTC. A `Signal` (not a
@@ -160,22 +198,29 @@ enum LoopAction {
 /// channel (the core swallows everything but the Power wake press, and
 /// `has_background_work` is false, so the executor parks between events).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_app<'d, P: EinkPanel, S: Storage>(
-    mut app: App,
+pub async fn run_app<'d, P: EinkPanel>(
+    app_mutex: &'static AppMutex,
+    env_mutex: &'static EnvMutex,
+    kick: &'static DecodeKick,
     events: &'static EventChannel,
     clock_set: &'static ClockSetSignal,
     fb: &mut FrameBuffer,
     mut panel: P,
-    storage: &mut S,
     mut rx: UsbSerialJtagRx<'d, Blocking>,
     tx: UsbSerialJtagTx<'d, Blocking>,
 ) -> Result<core::convert::Infallible, P::Error> {
     let mut tx = DebugTx { tx, give_up: false };
     let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
     let mut trace = false;
+    let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
-    app.render_if_needed(fb, &mut panel, storage).await?;
+    {
+        let mut env = env_mutex.lock().await;
+        let (storage, _pool) = &mut *env;
+        let mut app = app_mutex.lock().await;
+        app.render_if_needed(fb, &mut panel, storage).await?;
+    }
     tx.begin();
     let _ = writeln!(
         tx,
@@ -193,7 +238,11 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         let deadline = presenter
             .pending_since()
             .map(|since| since + RENDER_DEBOUNCE);
-        let has_background = app.has_background_work();
+        let has_background = app_mutex.lock().await.has_background_work();
+        if has_background {
+            // Keep the decode task chewing while the loop parks on input.
+            kick.signal(());
+        }
         // Four racing wake sources, highest priority first:
         //  1. an input event (button or sensor sample) off the channel,
         //  2. a typed serial debug command,
@@ -233,6 +282,12 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             Either4::Fourth(()) => LoopAction::Background,
         };
 
+        // Lock order: ENV before APP (see [`AppMutex`]). The env wait is
+        // bounded by one in-flight machine op; the app wait by one machine
+        // poll — together, the one-SD-op input latency #41 targets.
+        let mut env = env_mutex.lock().await;
+        let (storage, pool) = &mut *env;
+        let mut app = app_mutex.lock().await;
         let was_sleeping = app.is_sleeping();
         let wake = match &action {
             LoopAction::Event(_) => Wake::Event,
@@ -255,7 +310,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         let perf_t0 = Instant::now();
         match action {
             LoopAction::Event(event) => {
-                app.handle_event(event, storage);
+                app.handle_event(event, storage, pool, &factory);
                 // Drain any presses that piled up in the channel while the last
                 // repaint was in flight and fold them into this same debounce,
                 // so the burst lands as one frame. State updates here
@@ -263,7 +318,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 // `try_receive` is non-blocking, so this stops the instant the
                 // channel is empty.
                 while let Ok(event) = events.try_receive() {
-                    app.handle_event(event, storage);
+                    app.handle_event(event, storage, pool, &factory);
                 }
             }
             LoopAction::Command(command) => match command {
@@ -272,11 +327,13 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
                 }
                 other => {
                     tx.begin();
-                    handle_command(other, &mut app, fb, &mut tx, storage, &mut trace);
+                    handle_command(
+                        other, &mut app, fb, &mut tx, storage, pool, &factory, &mut trace,
+                    );
                     tx.flush();
                 }
             },
-            LoopAction::Background => app.run_background(storage),
+            LoopAction::Background => app.run_background(storage, pool),
             LoopAction::Render => {}
         }
         let perf_ms = perf_t0.elapsed().as_millis();
@@ -379,7 +436,16 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
         // Answer a deferred screen query now that the frame above is on glass.
         if let Some(query) = deferred_query {
             tx.begin();
-            handle_command(Ok(query), &mut app, fb, &mut tx, storage, &mut trace);
+            handle_command(
+                Ok(query),
+                &mut app,
+                fb,
+                &mut tx,
+                storage,
+                pool,
+                &factory,
+                &mut trace,
+            );
             tx.flush();
         }
     }
@@ -469,12 +535,15 @@ async fn next_command(
     }
 }
 
-fn handle_command<S: Storage>(
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
     command: Result<DebugCommand, &'static str>,
     app: &mut App,
     fb: &FrameBuffer,
     tx: &mut DebugTx<'_>,
-    storage: &mut S,
+    storage: &mut dyn Storage,
+    pool: &mut ferris_core::book::InflatePool,
+    factory: &dyn ferris_core::book::EnvFactory,
     trace: &mut bool,
 ) {
     let command = match command {
@@ -488,7 +557,7 @@ fn handle_command<S: Storage>(
         // Injected as a physical press, so the app's front-button remap runs
         // exactly as it would for the real ADC-ladder input.
         DebugCommand::Inject(input) => {
-            app.handle_event(Event::Input(input), storage);
+            app.handle_event(Event::Input(input), storage, pool, factory);
             let _ = writeln!(tx, "[DBG] injected {input:?}");
         }
         DebugCommand::Scene => {
@@ -530,14 +599,14 @@ fn handle_command<S: Storage>(
         // Delivered exactly like a DS3231 poll would, so the clock indicator and
         // its minute-rollover repaint are testable without the real chip.
         DebugCommand::Clock(clock) => {
-            app.handle_event(Event::Clock(clock), storage);
+            app.handle_event(Event::Clock(clock), storage, pool, factory);
             let _ = writeln!(tx, "[DBG] time {:02}:{:02}", clock.hour(), clock.minute());
         }
         // Pushes the grayscale test card; `press back` leaves it. The present
         // that follows runs the full base → planes → gray-refresh → rebase
         // sequence on the panel.
         DebugCommand::Gray => {
-            app.open_gray_card(storage);
+            app.open_gray_card(storage, pool, factory);
             let _ = writeln!(tx, "[DBG] gray card opened");
         }
         DebugCommand::Status => {

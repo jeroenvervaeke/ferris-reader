@@ -348,7 +348,7 @@ async fn main(spawner: Spawner) {
     );
     let sd_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
 
-    let mut board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
+    let board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
         Ok(board) => board,
         Err(e) => panic!("UC8253 init failed: {e:?}"),
     };
@@ -356,23 +356,42 @@ async fn main(spawner: Spawner) {
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
     spawner.spawn(dwell_ticker().expect("dwell ticker task pool"));
 
-    // ---- Settings ----------------------------------------------------------
-    // Settings live on the SD card.
-    // Absent or corrupt (first boot, no card) -> defaults.
-    let settings = Settings::load_from(&mut board.storage).unwrap_or_default();
-    println!("[SETTINGS] loaded: {settings:?}");
+    // ---- Decode environment (#41 phase 3) ---------------------------------
+    // The SD stack and the session inflate pool live behind one mutex the
+    // decode machines and the main loop share. The pool's session-lifetime
+    // blocks are carved now, while the heap is whole (#53).
+    let mut pool = ferris_core::book::InflatePool::new();
+    ferris_core::book::warm_pool(&mut pool);
+    static ENV: static_cell::StaticCell<sdfs::EnvMutex> = static_cell::StaticCell::new();
+    let env_mutex: &'static sdfs::EnvMutex = ENV.init(embassy_sync::mutex::Mutex::new((
+        sdfs::SyncSdFs(board.storage),
+        pool,
+    )));
+    let factory = sdfs::FwEnv(env_mutex);
 
-    // ---- Application ------------------------------------------------------
-    // Hardcoded X3 (this build targets the X3; capabilities derive from the
-    // model in ferris-hal, cross-checked by the probe above). The buffer
-    // takes its geometry from the panel, so the pair cannot disagree.
-    let app = App::new(
-        Ctx {
-            model: DeviceModel::X3,
-            storage: &mut board.storage,
-        },
-        settings,
-    );
+    // ---- Settings + application -------------------------------------------
+    // Settings live on the SD card (absent/corrupt -> defaults). Hardcoded
+    // X3; the buffer takes its geometry from the panel, so the pair cannot
+    // disagree.
+    let app = {
+        let mut env = env_mutex.lock().await;
+        let (storage, pool) = &mut *env;
+        let settings = Settings::load_from(storage).unwrap_or_default();
+        println!("[SETTINGS] loaded: {settings:?}");
+        App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage,
+                pool,
+                env: &factory,
+            },
+            settings,
+        )
+    };
+    static APP: static_cell::StaticCell<runner::AppMutex> = static_cell::StaticCell::new();
+    let app_mutex: &'static runner::AppMutex = APP.init(embassy_sync::mutex::Mutex::new(app));
+    static KICK: runner::DecodeKick = runner::DecodeKick::new();
+    spawner.spawn(runner::decode_task(app_mutex, &KICK).expect("decode task pool"));
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
 
     // Serial debug channel: read commands from the same USB-Serial-JTAG the
@@ -389,14 +408,15 @@ async fn main(spawner: Spawner) {
     // esp-backtrace prints where it died; a production build would reset
     // and re-init the panel instead.
     match runner::run_app(
-        app,
+        app_mutex,
+        env_mutex,
+        &KICK,
         &EVENTS,
         &CLOCK_SET,
         &mut fb,
         // By value: the sleep/wake typestate consumes and re-creates the
         // panel, so the loop owns it (see `ferris_hal::PanelSlot`).
         board.panel,
-        &mut board.storage,
         debug_rx,
         debug_tx,
     )

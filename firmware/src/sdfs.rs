@@ -398,13 +398,23 @@ impl Ready {
     }
 }
 
-impl Storage for SdFs {
+/// The **sync** face of the SD stack, for the UI/event paths that still
+/// speak the blocking `Storage` trait. Transparent over [`SdFs`] so one
+/// mounted stack serves both faces; each op runs the async inner to
+/// completion with `block_on` **while the caller already holds the env
+/// guard** — safe (the op depends on DMA interrupts, never on another
+/// task), and deliberately not implemented on `SdFs` itself so the blanket
+/// sync→async impl can't shadow the native async one below.
+#[repr(transparent)]
+pub struct SyncSdFs(pub SdFs);
+
+impl Storage for SyncSdFs {
     fn read_dir(
         &mut self,
         path: &str,
         visit: &mut dyn FnMut(DirEntry<'_>),
     ) -> Result<(), StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -414,7 +424,7 @@ impl Storage for SdFs {
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -427,7 +437,7 @@ impl Storage for SdFs {
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -444,7 +454,7 @@ impl Storage for SdFs {
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -454,7 +464,7 @@ impl Storage for SdFs {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -471,7 +481,7 @@ impl Storage for SdFs {
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -488,7 +498,7 @@ impl Storage for SdFs {
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return Err(StorageError::NotAvailable);
         };
         let start = embassy_time::Instant::now();
@@ -498,7 +508,7 @@ impl Storage for SdFs {
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        let Some(ready) = self.ready.as_mut() else {
+        let Some(ready) = self.0.ready.as_mut() else {
             return false;
         };
         let start = embassy_time::Instant::now();
@@ -579,5 +589,142 @@ fn map_err(e: FatError<IoError>) -> StorageError {
             println!("[SD] error: {other:?}");
             StorageError::Io
         }
+    }
+}
+
+/// The decode env's shared state: the mounted SD stack plus the session
+/// inflate pool, behind one executor-level mutex (#41 phase 3). Lock order
+/// everywhere: **ENV before APP** on the main task; the decode task takes
+/// APP only (its machines lock ENV internally, releasing between ops).
+pub type EnvMutex =
+    embassy_sync::mutex::Mutex<NoopRawMutex, (SyncSdFs, ferris_core::book::InflatePool)>;
+
+/// `Copy` handle the decode machines capture: locks the env per op-scope.
+#[derive(Clone, Copy)]
+pub struct FwEnv(pub &'static EnvMutex);
+
+/// One held env: storage + pool borrowed together.
+pub struct FwGuard<'a> {
+    guard: embassy_sync::mutex::MutexGuard<
+        'a,
+        NoopRawMutex,
+        (SyncSdFs, ferris_core::book::InflatePool),
+    >,
+}
+
+impl ferris_core::book::DecodeGuard for FwGuard<'_> {
+    type Stor = SdFs;
+
+    fn parts(&mut self) -> (&mut SdFs, &mut ferris_core::book::InflatePool) {
+        let (storage, pool) = &mut *self.guard;
+        (&mut storage.0, pool)
+    }
+
+    fn sync_parts(&mut self) -> (&mut dyn Storage, &mut ferris_core::book::InflatePool) {
+        let (storage, pool) = &mut *self.guard;
+        (storage, pool)
+    }
+}
+
+impl ferris_core::book::DecodeEnv for FwEnv {
+    type Stor = SdFs;
+    type Guard<'a> = FwGuard<'a>;
+
+    async fn lock(&self) -> FwGuard<'_> {
+        FwGuard {
+            guard: self.0.lock().await,
+        }
+    }
+}
+
+/// The native async face of [`SdFs`] — what the decode machines call. Same
+/// inners as the sync `Storage` impl, but awaited: while a DMA transfer is
+/// in flight the executor runs the UI instead of spinning.
+impl ferris_hal::AsyncStorage for SdFs {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.read_file_inner(path, buf).await;
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        result
+    }
+
+    async fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.read_at_inner(path, offset, buf).await;
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            account_bytes(&STATS.read_bytes, n);
+        }
+        result
+    }
+
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.len_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.write_file_inner(path, bytes).await;
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        result
+    }
+
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.append_file_inner(path, bytes).await;
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        result
+    }
+
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.create_dir_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
+    }
+
+    async fn exists(&mut self, path: &str) -> bool {
+        let Some(ready) = self.ready.as_mut() else {
+            return false;
+        };
+        let start = embassy_time::Instant::now();
+        let result = ready.exists_inner(path).await;
+        account(&STATS.meta_us, start);
+        result
     }
 }
