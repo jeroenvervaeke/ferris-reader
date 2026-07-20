@@ -14,6 +14,7 @@
 //! input task. Grayscale is the next display phase.
 
 #![no_std]
+#![recursion_limit = "256"]
 #![no_main]
 
 extern crate alloc;
@@ -30,9 +31,8 @@ mod luts;
 mod panel;
 mod probe;
 mod runner;
-mod sd;
-
-use core::cell::RefCell;
+mod sdfs;
+mod sdstats;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker, Timer};
@@ -314,22 +314,30 @@ async fn main(spawner: Spawner) {
 
     // ---- Shared SPI bus: UC8253 display + SD card --------------------------
     // Pins from the shared Xteink pin map (freeink-sdk BoardConfig.h);
-    // 16MHz is the UC8253 driver default (Uc8253X3Driver::spiHz). The two
-    // devices share SCLK/MOSI/MISO and differ only by CS; board::init owns
-    // that story.
+    // The bus is async with DMA (#41): SD transfers are awaited by the
+    // executor instead of stuffing the FIFO with the CPU, and the panel's
+    // plane pushes ride the same DMA. Per-device rates are applied at use
+    // (panel 16MHz per burst, SD 25MHz per transaction); the initial config
+    // here is just a valid placeholder.
     let spi_config = esp_hal::spi::master::Config::default()
         .with_frequency(Rate::from_mhz(16))
         .with_mode(Mode::_0);
+    let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = esp_hal::dma_buffers!(4096);
+    let dma_rx = esp_hal::dma::DmaRxBuf::new(rx_descriptors, rx_buffer).expect("dma rx buf");
+    let dma_tx = esp_hal::dma::DmaTxBuf::new(tx_descriptors, tx_buffer).expect("dma tx buf");
     let spi = Spi::new(peripherals.SPI2, spi_config)
         .expect("spi config")
         .with_sck(peripherals.GPIO8)
         .with_mosi(peripherals.GPIO10)
-        .with_miso(peripherals.GPIO7);
-    // 'static home for the shared bus: Spi<'static> is invariant in its
-    // lifetime, so a &RefCell around it can only be &'static.
-    static SPI_BUS: static_cell::StaticCell<RefCell<Spi<'static, esp_hal::Blocking>>> =
+        .with_miso(peripherals.GPIO7)
+        .with_dma(peripherals.DMA_CH0)
+        .with_buffers(dma_rx, dma_tx)
+        .into_async();
+    // 'static home for the shared bus: the SD stack's sticky file handles
+    // borrow the mounted filesystem, which borrows this mutex.
+    static SPI_BUS: static_cell::StaticCell<crate::sdfs::SharedSpiBus> =
         static_cell::StaticCell::new();
-    let spi_bus = SPI_BUS.init(RefCell::new(spi));
+    let spi_bus = SPI_BUS.init(embassy_sync::mutex::Mutex::new(spi));
     let display_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());

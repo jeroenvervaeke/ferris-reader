@@ -34,12 +34,22 @@ embassy-sync = "0.8"
 embassy-futures = "0.1"
 nb = "1.1"
 
-# SD card stack: embedded-sdmmc drives the card over SPI and its FAT
-# volume (0.9 is the first release that reads long file names —
-# iterate_dir_lfn — which book libraries need); embedded-hal-bus shares
-# the single SPI bus between the display and the SD card (they share
-# SCLK/MOSI/MISO, only CS differs — freeink-sdk BoardConfig.h).
-embedded-sdmmc = { version = "0.9.0", default-features = false }
+# SD card stack (#41 async rewrite): sdspi drives the card over async SPI
+# (DMA transfers awaited by the executor) and embedded-fatfs is the async
+# FAT volume on top. Unreleased on crates.io — pinned to the reviewed rev.
+# The display and SD share one SPI bus (same SCLK/MOSI/MISO, distinct CS —
+# freeink-sdk BoardConfig.h): the bus lives in an embassy-sync mutex; the
+# SD side takes an embassy-embedded-hal SpiDevice over it, the panel locks
+# it raw per burst (its DC framing needs mid-transaction GPIO writes).
+sdspi = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
+embedded-fatfs = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112", default-features = false, features = ["alloc", "lfn", "unicode"] }
+block-device-adapters = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
+# 0.6 = the exact version esp-hal 1.1.1 implements SetConfig against (a
+# second copy would carry incompatible trait definitions).
+embassy-embedded-hal = { version = "0.6", default-features = false }
+embedded-io-async = "0.7"
+embedded-hal-async = "1.0"
+aligned = "0.4"
 # riscv32imc has no atomic read-modify-write; portable-atomic (already in the
 # tree via esp-hal) polyfills fetch_add for the SD perf accounting.
 portable-atomic = { version = "1", default-features = false }

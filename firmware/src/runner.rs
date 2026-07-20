@@ -251,7 +251,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             LoopAction::Render => "render",
         };
         // Reset the SD accounting so the take below covers this action only.
-        let _ = crate::sd::take_stats();
+        let _ = crate::sdstats::take_stats();
         let perf_t0 = Instant::now();
         match action {
             LoopAction::Event(event) => {
@@ -286,7 +286,7 @@ pub async fn run_app<'d, P: EinkPanel, S: Storage>(
             // `sd_m` is metadata (path walks, len, existence). What's left of
             // `perf_ms` is decode/layout CPU — the ceiling any I/O overlap
             // (#41) could recover.
-            let (r_us, r_bytes, w_us, w_bytes, m_us) = crate::sd::take_stats();
+            let (r_us, r_bytes, w_us, w_bytes, m_us) = crate::sdstats::take_stats();
             println!(
                 "[DBG] perf {perf_label} {perf_ms}ms sd_r={}ms/{}B sd_w={}ms/{}B sd_m={}ms bg={} heap_free={}",
                 r_us / 1000,
