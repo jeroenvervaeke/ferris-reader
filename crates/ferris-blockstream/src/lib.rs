@@ -248,7 +248,6 @@ impl<T: BlockDevice<SIZE>, const SIZE: usize> Seek for BatchStream<T, SIZE> {
 mod tests {
     use super::*;
     use aligned::{A1, A4};
-    use core::convert::Infallible;
     use core::marker::PhantomData;
     use embassy_futures::block_on;
 
@@ -261,10 +260,16 @@ mod tests {
         Write { block: u32, count: usize },
     }
 
-    /// Vec-backed block device that logs every transfer.
+    /// The mock's injected device failure.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DeviceError;
+
+    /// Vec-backed block device that logs every transfer. `fail_writes`
+    /// makes writes error (after logging) until cleared.
     struct MockDevice<A> {
         data: Vec<u8>,
         ops: Vec<Op>,
+        fail_writes: bool,
         _align: PhantomData<A>,
     }
 
@@ -274,20 +279,21 @@ mod tests {
             Self {
                 data: (0..blocks * BLOCK).map(pattern).collect(),
                 ops: Vec::new(),
+                fail_writes: false,
                 _align: PhantomData,
             }
         }
     }
 
     impl<A: aligned::Alignment> BlockDevice<512> for MockDevice<A> {
-        type Error = Infallible;
+        type Error = DeviceError;
         type Align = A;
 
         async fn read(
             &mut self,
             block_address: u32,
             data: &mut [Aligned<A, [u8; 512]>],
-        ) -> Result<(), Infallible> {
+        ) -> Result<(), DeviceError> {
             self.ops.push(Op::Read {
                 block: block_address,
                 count: data.len(),
@@ -303,11 +309,14 @@ mod tests {
             &mut self,
             block_address: u32,
             data: &[Aligned<A, [u8; 512]>],
-        ) -> Result<(), Infallible> {
+        ) -> Result<(), DeviceError> {
             self.ops.push(Op::Write {
                 block: block_address,
                 count: data.len(),
             });
+            if self.fail_writes {
+                return Err(DeviceError);
+            }
             for (i, src) in data.iter().enumerate() {
                 let start = (block_address as usize + i) * BLOCK;
                 self.data[start..start + BLOCK].copy_from_slice(&src[..]);
@@ -315,7 +324,7 @@ mod tests {
             Ok(())
         }
 
-        async fn size(&mut self) -> Result<u64, Infallible> {
+        async fn size(&mut self) -> Result<u64, DeviceError> {
             Ok(self.data.len() as u64)
         }
     }
@@ -430,6 +439,30 @@ mod tests {
             .iter()
             .enumerate()
             .all(|(i, &b)| b == pattern(708 + i)));
+    }
+
+    #[test]
+    fn test_failed_flush_stays_dirty_and_retries() {
+        let mut s = stream(2);
+        block_on(s.write(&[0xEE; 10])).unwrap();
+        s.inner.fail_writes = true;
+        assert_eq!(
+            block_on(embedded_io_async::Write::flush(&mut s)),
+            Err(BatchStreamError::Io(DeviceError))
+        );
+        // The block stayed dirty: a retried flush writes it again and the
+        // data lands.
+        s.inner.fail_writes = false;
+        block_on(embedded_io_async::Write::flush(&mut s)).unwrap();
+        assert_eq!(
+            s.inner.ops,
+            vec![
+                Op::Read { block: 0, count: 1 },  // RMW load
+                Op::Write { block: 0, count: 1 }, // failed attempt
+                Op::Write { block: 0, count: 1 }, // successful retry
+            ]
+        );
+        assert!(s.inner.data[..10].iter().all(|&b| b == 0xEE));
     }
 
     #[test]
