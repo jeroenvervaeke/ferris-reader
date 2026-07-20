@@ -40,6 +40,9 @@ nb = "1.1"
 # the single SPI bus between the display and the SD card (they share
 # SCLK/MOSI/MISO, only CS differs — freeink-sdk BoardConfig.h).
 embedded-sdmmc = { version = "0.9.0", default-features = false }
+# riscv32imc has no atomic read-modify-write; portable-atomic (already in the
+# tree via esp-hal) polyfills fetch_add for the SD perf accounting.
+portable-atomic = { version = "1", default-features = false }
 embedded-hal-bus = "0.3"
 embedded-hal = "1.0"
 heapless = "0.9"

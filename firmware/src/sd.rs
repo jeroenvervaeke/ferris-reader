@@ -15,6 +15,7 @@
 //! speed, so hot-inserting a card generally needs a reboot.
 
 use core::fmt::Write as _;
+use core::sync::atomic::Ordering::Relaxed;
 
 use embedded_hal_bus::spi::RefCellDevice;
 use embedded_sdmmc::{
@@ -27,6 +28,7 @@ use esp_hal::spi::master::Spi;
 use esp_hal::Blocking;
 use esp_println::println;
 use ferris_hal::{DirEntry, Storage, StorageError};
+use portable_atomic::AtomicU32;
 
 type SpiDev<'d> = RefCellDevice<'d, Spi<'d, Blocking>, Output<'d>, Delay>;
 type Card<'d> = SdCard<SpiDev<'d>, Delay>;
@@ -35,6 +37,48 @@ type Dir<'a, 'd> = Directory<'a, Card<'d>, FixedTime, 4, 4, 1>;
 /// Bytes of stack backing the long-file-name decoder: 255 UTF-16 code
 /// units re-encode to at most 3 bytes each in UTF-8.
 const LFN_BUFFER_BYTES: usize = 768;
+
+/// Cumulative SD accounting since the last [`take_stats`] call: how much of
+/// a main-loop action was spent inside the blocking SD driver, split into
+/// data reads / data writes / metadata (path walks, length, existence). The
+/// runner resets this per action and folds it into the `[DBG] perf` line, so
+/// a decode slice's wall time is attributable to I/O vs CPU on real hardware
+/// (the evidence #41's overlap proposal was re-scoped against: CPU is ~9% of
+/// a long decode slice, so I/O/CPU overlap has no headroom — per-op FAT
+/// walks and the card's write-program latency are where the time goes).
+struct SdStats {
+    read_us: AtomicU32,
+    read_bytes: AtomicU32,
+    write_us: AtomicU32,
+    write_bytes: AtomicU32,
+    meta_us: AtomicU32,
+}
+
+static STATS: SdStats = SdStats {
+    read_us: AtomicU32::new(0),
+    read_bytes: AtomicU32::new(0),
+    write_us: AtomicU32::new(0),
+    write_bytes: AtomicU32::new(0),
+    meta_us: AtomicU32::new(0),
+};
+
+/// Snapshot-and-reset the SD accounting:
+/// `(read_us, read_bytes, write_us, write_bytes, meta_us)`.
+pub fn take_stats() -> (u32, u32, u32, u32, u32) {
+    (
+        STATS.read_us.swap(0, Relaxed),
+        STATS.read_bytes.swap(0, Relaxed),
+        STATS.write_us.swap(0, Relaxed),
+        STATS.write_bytes.swap(0, Relaxed),
+        STATS.meta_us.swap(0, Relaxed),
+    )
+}
+
+/// Add the wall time since `start` to `bucket`.
+fn account(bucket: &AtomicU32, start: embassy_time::Instant) {
+    let us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+    bucket.fetch_add(us, Relaxed);
+}
 
 /// FAT timestamps for files we create, fixed until the RTC is wired up
 /// (roadmap: device services phase).
@@ -76,6 +120,14 @@ pub struct SdStorage<'d> {
     volume: Option<RawVolume>,
     /// The sticky read handles, most recently used first.
     reads: heapless::Vec<ReadHandle, MAX_STICKY_READS>,
+    /// Path and length of the last one-shot [`Storage::read_file`] target.
+    /// The image reuse probe (`stored_dims`) reads a `.fim`'s 6-byte header
+    /// and immediately `len`s the same path — without this, each probe pays
+    /// *two* full FAT directory walks (~48ms on hardware, once per unique
+    /// image per session: the dominant recurring cost of an image-heavy
+    /// cold build, measured at ~2s of a ~17s decode). The one-shot open
+    /// already knows the length; remember it and serve `len` from it.
+    last_stat: Option<(heapless::String<MAX_STICKY_PATH>, u64)>,
 }
 
 impl<'d> SdStorage<'d> {
@@ -86,6 +138,19 @@ impl<'d> SdStorage<'d> {
             volume_mgr: VolumeManager::new(card, FixedTime),
             volume: None,
             reads: heapless::Vec::new(),
+            last_stat: None,
+        }
+    }
+
+    /// Forget the remembered length for `path`, if that is the one held —
+    /// any write to the path makes it stale.
+    fn forget_stat(&mut self, path: &str) {
+        if self
+            .last_stat
+            .as_ref()
+            .is_some_and(|(known, _)| known.as_str() == path)
+        {
+            self.last_stat = None;
         }
     }
 
@@ -147,6 +212,7 @@ impl<'d> SdStorage<'d> {
     }
 
     fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.forget_stat(path);
         // Drop this file's sticky read handle first: the write rewrites its
         // cluster chain and length, which would leave that handle's cached
         // chain stale and make later reads return wrong bytes. Handles on
@@ -173,6 +239,7 @@ impl<'d> SdStorage<'d> {
     }
 
     fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        self.forget_stat(path);
         // Drop only this file's sticky read handle (see `write_file`).
         self.close_read_of(path);
         self.with_root(|root| {
@@ -194,6 +261,7 @@ impl<'d> SdStorage<'d> {
     /// re-acquires from scratch (matching the old per-operation behaviour).
     fn invalidate(&mut self) {
         self.close_reads();
+        self.last_stat = None;
         if let Some(volume) = self.volume.take() {
             let _ = self.volume_mgr.close_volume(volume);
         }
@@ -262,10 +330,8 @@ impl<'d> SdStorage<'d> {
         }
         Ok(filled)
     }
-}
 
-impl Storage for SdStorage<'_> {
-    fn read_dir(
+    fn read_dir_inner(
         &mut self,
         path: &str,
         visit: &mut dyn FnMut(DirEntry<'_>),
@@ -300,17 +366,58 @@ impl Storage for SdStorage<'_> {
         })
     }
 
-    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
-        // Same double-open hazard as `len`: release the sticky handle if one
-        // holds this path (the reader's image loads go through here while a
-        // build may hold the same `.fim` open).
-        self.close_read_of(path);
+    fn len_inner(&mut self, path: &str) -> Result<u64, StorageError> {
+        // A sticky read handle may hold this very file open, and
+        // embedded-sdmmc refuses to open a file twice — a fresh open here would
+        // error, which callers' `unwrap_or(0)` fallbacks then turned into a
+        // phantom zero-length section (corrupting `SectionedDocument`'s offset
+        // table and the page-map's cache-length stamp). Serve the length from
+        // the already-open handle instead; nothing appends to a stickily-read
+        // file without closing that handle first (see `write_file`).
+        if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
+            return self
+                .volume_mgr
+                .file_length(handle.file)
+                .map(u64::from)
+                .map_err(map_err);
+        }
+        // The probe pair: `read_file` just opened this path and saw its
+        // length — no second walk (see `last_stat`).
+        if let Some((known, length)) = &self.last_stat {
+            if known.as_str() == path {
+                return Ok(*length);
+            }
+        }
         self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
             let file = dir
                 .open_file_in_dir(&short, Mode::ReadOnly)
                 .map_err(map_err)?;
+            Ok(u64::from(file.length()))
+        })
+    }
+
+    /// The body of [`Storage::read_file`]. A path a sticky read handle
+    /// already holds open is served through that handle — embedded-sdmmc
+    /// refuses double opens, and closing the handle instead (the old
+    /// behaviour) forfeited its warm FAT position. Otherwise a one-shot
+    /// open, deliberately **not** inserted into the sticky table:
+    /// `stored_dims` probes a different `.fim` per image reference, and
+    /// inserting each would churn the archive/section handles out (the
+    /// contract documented at that call site). The open's observed length is
+    /// remembered for the `len` call that follows a probe (see `last_stat`).
+    fn read_file_inner(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if self.reads.iter().any(|h| h.path.as_str() == path) {
+            return self.read_at_inner(path, 0, buf);
+        }
+        let result = self.with_root(|root| {
+            let (dir, name) = walk_to_parent(root, path)?;
+            let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
+            let file = dir
+                .open_file_in_dir(&short, Mode::ReadOnly)
+                .map_err(map_err)?;
+            let length = u64::from(file.length());
             let mut filled = 0;
             while filled < buf.len() {
                 let n = file.read(&mut buf[filled..]).map_err(map_err)?;
@@ -319,8 +426,42 @@ impl Storage for SdStorage<'_> {
                 }
                 filled += n;
             }
-            Ok(filled)
-        })
+            Ok((filled, length))
+        });
+        if let Ok((_, length)) = result {
+            if let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) {
+                self.last_stat = Some((key, length));
+            }
+        }
+        result.map(|(filled, _)| filled)
+    }
+}
+
+impl Storage for SdStorage<'_> {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        let __start = embassy_time::Instant::now();
+        let __result = self.read_dir_inner(path, visit);
+        account(&STATS.meta_us, __start);
+        __result
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        let start = embassy_time::Instant::now();
+        let result = self.read_file_inner(path, buf);
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            STATS
+                .read_bytes
+                .fetch_add(u32::try_from(n).unwrap_or(u32::MAX), Relaxed);
+        }
+        if matches!(result, Err(StorageError::NotAvailable)) {
+            self.invalidate();
+        }
+        result
     }
 
     /// Streaming read, keyed to a **sticky** open file handle.
@@ -338,6 +479,12 @@ impl Storage for SdStorage<'_> {
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
         let start = embassy_time::Instant::now();
         let result = self.read_at_inner(path, offset, buf);
+        account(&STATS.read_us, start);
+        if let Ok(n) = result {
+            STATS
+                .read_bytes
+                .fetch_add(u32::try_from(n).unwrap_or(u32::MAX), Relaxed);
+        }
         let ms = start.elapsed().as_millis();
         if ms > 150 {
             println!("[DBG] perf sd read_at({offset}) {ms}ms {path}");
@@ -349,33 +496,21 @@ impl Storage for SdStorage<'_> {
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        // A sticky read handle may hold this very file open, and
-        // embedded-sdmmc refuses to open a file twice — a fresh open here would
-        // error, which callers' `unwrap_or(0)` fallbacks then turned into a
-        // phantom zero-length section (corrupting `SectionedDocument`'s offset
-        // table and the page-map's cache-length stamp). Serve the length from
-        // the already-open handle instead; nothing appends to a stickily-read
-        // file without closing that handle first (see `write_file`).
-        if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
-            return self
-                .volume_mgr
-                .file_length(handle.file)
-                .map(u64::from)
-                .map_err(map_err);
-        }
-        self.with_root(|root| {
-            let (dir, name) = walk_to_parent(root, path)?;
-            let short = resolve(&dir, name)?.ok_or(StorageError::NotFound)?;
-            let file = dir
-                .open_file_in_dir(&short, Mode::ReadOnly)
-                .map_err(map_err)?;
-            Ok(u64::from(file.length()))
-        })
+        let __start = embassy_time::Instant::now();
+        let __result = self.len_inner(path);
+        account(&STATS.meta_us, __start);
+        __result
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let __start = embassy_time::Instant::now();
         let __result = self.write_file_inner(path, bytes);
+        account(&STATS.write_us, __start);
+        if __result.is_ok() {
+            STATS
+                .write_bytes
+                .fetch_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX), Relaxed);
+        }
         let __ms = __start.elapsed().as_millis();
         if __ms > 150 {
             println!("[DBG] perf sd write_file({}) {__ms}ms {path}", bytes.len());
@@ -386,6 +521,12 @@ impl Storage for SdStorage<'_> {
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let __start = embassy_time::Instant::now();
         let __result = self.append_file_inner(path, bytes);
+        account(&STATS.write_us, __start);
+        if __result.is_ok() {
+            STATS
+                .write_bytes
+                .fetch_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX), Relaxed);
+        }
         let __ms = __start.elapsed().as_millis();
         if __ms > 150 {
             println!("[DBG] perf sd append_file({}) {__ms}ms {path}", bytes.len());
@@ -394,27 +535,34 @@ impl Storage for SdStorage<'_> {
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        let __start = embassy_time::Instant::now();
         // Directory mutation: drop every sticky handle — a new directory can
         // relocate/extend directory clusters in ways an open handle's cached
         // walk state must not survive.
         self.close_reads();
-        self.with_root(|root| {
+        let __result = self.with_root(|root| {
             let (dir, name) = walk_to_parent(root, path)?;
             if resolve(&dir, name)?.is_some() {
                 return Ok(()); // exists — the trait contract's success case
             }
             dir.make_dir_in_dir(name).map_err(map_err)
-        })
+        });
+        account(&STATS.meta_us, __start);
+        __result
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        self.with_root(|root| {
-            let (dir, name) = walk_to_parent(root, path)?;
-            resolve(&dir, name)
-        })
-        .ok()
-        .flatten()
-        .is_some()
+        let __start = embassy_time::Instant::now();
+        let __result = self
+            .with_root(|root| {
+                let (dir, name) = walk_to_parent(root, path)?;
+                resolve(&dir, name)
+            })
+            .ok()
+            .flatten()
+            .is_some();
+        account(&STATS.meta_us, __start);
+        __result
     }
 }
 

@@ -72,8 +72,7 @@ static ALLOCATOR: OomTraceAlloc = OomTraceAlloc;
 
 /// Gates [`OomTraceAlloc::report`]. Flipped by the `trace on|off` serial
 /// command (alongside the render trace) — see [`runner`](crate::runner).
-pub static OOM_TRACE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub static OOM_TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Failures smaller than this are not worth the serial noise: every recorded
 /// device death was a ≥896-byte request (see ferris-core's trough model).
@@ -102,8 +101,7 @@ impl OomTraceAlloc {
 
     /// Whether a refused allocation of `size` should be reported now.
     fn should_report(size: usize) -> bool {
-        size >= OOM_TRACE_MIN
-            && OOM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
+        size >= OOM_TRACE_MIN && OOM_TRACE.load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 

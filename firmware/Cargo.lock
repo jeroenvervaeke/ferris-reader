@@ -903,6 +903,7 @@ dependencies = [
  "ferris-input",
  "heapless 0.9.3",
  "nb 1.1.0",
+ "portable-atomic",
  "static_cell",
 ]
 
