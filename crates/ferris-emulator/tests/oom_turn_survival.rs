@@ -49,6 +49,20 @@ const TIGHT_HOLE: usize = 896;
 /// does not.
 const MID_HOLE: usize = 6 * 1024;
 
+/// The depleting trough: one big-hole *budget* per window. Big allocations
+/// are granted first-come until they have consumed the budget, then refused —
+/// the shape behind the device's final #53 panic: a job's own *fallible*
+/// 8 KB reserve succeeded (and ate the last big hole), so the *infallible*
+/// ~4.4 KB Box right after it died. No flat threshold can express that —
+/// any window admitting the earlier, larger fallible reserve admits the
+/// smaller Box too. Sized to fit one such reserve but not the whole
+/// job-start sequence.
+const WINDOW_BUDGET: usize = 13 * 1024;
+
+/// Small holes always survive, in every armed mode (the trough's free list
+/// is shredded, not empty).
+const SMALL_HOLE: usize = 896;
+
 /// How many refused allocations to remember for the failure report.
 const FAIL_LOG: usize = 32;
 
@@ -56,13 +70,30 @@ struct Capping;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// The current window's biggest-available-hole size (allocations at or above
-/// it fail while armed).
+/// it fail while armed). `usize::MAX` = budget mode: grant from
+/// [`BUDGET_LEFT`] instead.
 static HOLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Remaining big-hole bytes in a budget-mode window.
+static BUDGET_LEFT: AtomicUsize = AtomicUsize::new(0);
 static FAILED_SIZES: [AtomicUsize; FAIL_LOG] = [const { AtomicUsize::new(0) }; FAIL_LOG];
 static FAILED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn should_fail(size: usize) -> bool {
-    if !ARMED.load(Ordering::Relaxed) || size < HOLE.load(Ordering::Relaxed) {
+    if !ARMED.load(Ordering::Relaxed) || size < SMALL_HOLE {
+        return false;
+    }
+    let hole = HOLE.load(Ordering::Relaxed);
+    if hole == usize::MAX {
+        // Budget mode: grant while the window's big holes last.
+        if BUDGET_LEFT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(size)
+            })
+            .is_ok()
+        {
+            return false;
+        }
+    } else if size < hole {
         return false;
     }
     let n = FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -222,6 +253,15 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
     // spans many background slices with big inflate transients.
     let tiny = common::bw_png(24, 16);
     let chart = common::noise_png(1200, 1600);
+    // Real JPEGs from the shared corpus: starting a JPEG job boxes the whole
+    // decoder state (Huffman tables inline, ~4.4 KB) — the infallible Box the
+    // on-device tracer pinned as #53's final panic. PNG-only fixtures never
+    // reached that allocation.
+    let jpeg = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/images/gradient-444-96x64.jpg"),
+    )
+    .expect("jpeg fixture");
     // Every paragraph is one short display line carrying many fragments —
     // style flips and two inline images — so a full page lowers to well over
     // a hundred positioned elements (the equation-dense-page shape).
@@ -244,23 +284,34 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
             "<p>eq <img src=\"data:image/png;base64,{payload}\"/> tail</p>"
         ));
     }
-    let charts = "<p>a</p><img src=\"c1.png\"/><p>b</p><img src=\"c2.png\"/>\
-                  <p>c</p><img src=\"c3.png\"/><p>d</p>";
+    // Sixteen distinct JPEG entries (same bytes, unique names → unique image
+    // ids → sixteen separate decode-job starts): each start boxes a decoder,
+    // so the starts sample every trough-window phase deterministically.
+    let mut charts = String::from(
+        "<p>a</p><img src=\"c1.png\"/><p>b</p>\
+                                   <img src=\"c3.png\"/><p>c</p>",
+    );
+    for j in 0..16 {
+        charts.push_str(&format!("<img src=\"j{j}.jpg\"/><p>x{j}</p>"));
+    }
     let mut images: Vec<(String, &[u8])> = (0..60)
         .map(|i| (format!("t{i}.png"), tiny.as_slice()))
         .collect();
-    for name in ["c1.png", "c2.png", "c3.png"] {
+    for name in ["c1.png", "c3.png"] {
         images.push((name.to_string(), chart.as_slice()));
+    }
+    for j in 0..16 {
+        images.push((format!("j{j}.jpg"), jpeg.as_slice()));
     }
     let book = {
         let image_refs: Vec<(&str, &[u8])> = images.iter().map(|(n, b)| (n.as_str(), *b)).collect();
         common::epub_bytes_with_images(
             &[
                 ("front", &dense),
-                ("charts", charts),
+                ("charts", &charts),
                 ("middle", &dense),
                 ("deep", &dense),
-                ("tail", charts),
+                ("tail", &charts),
             ],
             &image_refs,
         )
@@ -268,7 +319,7 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
     let mut seed = FsStorage::new(root.clone());
     seed.write_file("/pictures.epub", &book).expect("seed book");
     drop(images);
-    drop((book, dense, tiny, chart));
+    drop((book, dense, charts, tiny, chart, jpeg));
 
     // Session 1, uncapped: read deep into the book and leave, so a place well
     // past the first sections persists.
@@ -305,6 +356,12 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
         Emulator::with_storage(DeviceProfile::x3(), Box::new(FsStorage::new(root.clone())));
     emu.finish_boot();
     emu.retain_latest_frame_only();
+    // Warm the panel model's gray-plane buffers on the healthy heap (same as
+    // `memory_budget`): on the device they are panel RAM, not heap, and the
+    // first gray present would otherwise be a frame-sized host allocation
+    // inside an armed window.
+    emu.open_gray_card();
+    emu.press(Button::Back);
     emu.press(Button::Confirm); // Home -> Library
 
     emu.press(Button::Confirm); // book -> reader, cold decode starts
@@ -318,14 +375,26 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
     while emu.has_background_work() && slices < 200_000 {
         // Weave the heap through trough shapes: tight (nothing ≥896 B —
         // guards must fail-and-skip), mid (reserves succeed, doublings past
-        // them die), healthy (the decode breathes and progresses).
-        match (slices / 8) % 3 {
+        // them die), depleting (early big reserves succeed and *consume* the
+        // window — a later infallible allocation dies), healthy (the decode
+        // breathes and progresses).
+        match (slices / 8) % 4 {
             0 => {
                 HOLE.store(TIGHT_HOLE, Ordering::Relaxed);
                 ARMED.store(true, Ordering::Relaxed);
             }
             1 => {
                 HOLE.store(MID_HOLE, Ordering::Relaxed);
+                ARMED.store(true, Ordering::Relaxed);
+            }
+            2 => {
+                // The budget refreshes every *slice*: the depletion the
+                // device showed happened within one job-start sequence — a
+                // fallible 8 KB reserve succeeded, consuming the region an
+                // infallible ~4.4 KB Box needed a moment later, in the same
+                // slice.
+                BUDGET_LEFT.store(WINDOW_BUDGET, Ordering::Relaxed);
+                HOLE.store(usize::MAX, Ordering::Relaxed);
                 ARMED.store(true, Ordering::Relaxed);
             }
             _ => ARMED.store(false, Ordering::Relaxed),
