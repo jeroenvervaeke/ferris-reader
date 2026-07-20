@@ -83,3 +83,36 @@ out of the Reader activity into it; Reader keeps command/status handles).
   (target: bounded by one SD op, not one slice).
 - Cold-open wall time: no regression beyond phase-1's known stack cost;
   tune `BufStream` sector batching / multi-block reads if needed.
+
+## Phase 2 App-boundary design (settled during implementation)
+
+- `dyn Activity` stays object-safe: no generics on trait methods. The env
+  reaches machine construction through an **erased factory**:
+  `book::EnvFactory` (object-safe: `open_epub`, `map_builder`, `clone_box`),
+  blanket-implemented for every `DecodeEnv` — the factory never locks, it
+  only clones the env into the machine futures (locking later, when polled),
+  so it is safe to call while the caller already holds the env guard.
+- **Pool lives only in the env.** `Reader.pool` is removed. `Ctx` gains
+  `pool: &'a mut InflatePool` and `env: &'a dyn EnvFactory` next to
+  `storage` — the shell derives storage+pool from ONE held env guard
+  (host: `SyncEnv::with_sync`; firmware: the main task locks the env, then
+  calls sync core with the guard's parts). `App::handle_event` and
+  `App::run_background` gain the pool (+ App stores a `Box<dyn EnvFactory>`
+  from `App::new`); `Activity::run_background(storage, pool)`.
+- Reader stores `Box<dyn EnvFactory>` (cloned from Ctx at construction) for
+  the decode-retry and map-build in `run_background`.
+- `Builder::step()`/`MapBuilder::step()` take no storage/pool (machines own
+  their env); `poll_slice(cx)` is the decode task's entry.
+- Image pixel decoders stay **sync** (`&mut dyn Storage` via
+  `DecodeGuard::sync_parts()`): their byte-readers touch storage hundreds of
+  times per slice, and both real backends have a sync surface. Bounded
+  blocking per refill, measured in Phase 4.
+- Machines/App are no longer `Send` (single-executor firmware; host tests own
+  their App per thread) — the old assertions were removed deliberately.
+- Firmware Phase 3 sketch: `static ENV: Mutex<NoopRawMutex, (SdFs,
+  InflatePool)>`; `FwEnv` Copy handle implementing `DecodeEnv` (guard =
+  mutex guard; `sync_parts` = block-on shim over the held card) — the main
+  task always `lock().await`s before sync core calls; the decode task owns
+  the Builder (taken from the reader via a shell handoff), polls
+  `poll_slice` with a real waker, and posts progress back over the event
+  channel.
