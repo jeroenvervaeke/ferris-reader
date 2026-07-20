@@ -33,12 +33,13 @@ pub(super) fn resolve_content(
     target: Option<(usize, u64)>,
     storage: &mut dyn Storage,
     pool: &mut InflatePool,
+    env: &dyn crate::book::EnvFactory,
 ) -> (Option<Content>, Option<&'static str>) {
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
         Format::Epub => {
-            match crate::book::open_epub(
+            match env.open_epub(
                 path,
                 storage,
                 disable_cache,
@@ -108,28 +109,45 @@ mod tests {
 
     #[test]
     fn resolve_content_pages_a_txt_directly() {
-        let mut storage = MemStorage::default();
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let env = storage.clone();
         let mut pool = InflatePool::new();
-        let (content, notice) =
-            resolve_content("/Books/a.txt", false, 480, None, &mut storage, &mut pool);
+        let (content, notice) = resolve_content(
+            "/Books/a.txt",
+            false,
+            480,
+            None,
+            &mut storage,
+            &mut pool,
+            &env,
+        );
         assert!(notice.is_none());
         assert!(matches!(content, Some(Content::Text(path)) if path == "/Books/a.txt"));
     }
 
     #[test]
     fn resolve_content_shows_a_notice_for_markdown() {
-        let mut storage = MemStorage::default();
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let env = storage.clone();
         let mut pool = InflatePool::new();
-        let (content, notice) =
-            resolve_content("/Books/a.md", false, 480, None, &mut storage, &mut pool);
+        let (content, notice) = resolve_content(
+            "/Books/a.md",
+            false,
+            480,
+            None,
+            &mut storage,
+            &mut pool,
+            &env,
+        );
         assert!(content.is_none());
         assert_eq!(notice, Some("Markdown support coming soon"));
     }
 
     #[test]
     fn resolve_content_degrades_a_broken_epub_to_a_notice() {
-        let mut storage = MemStorage::default();
-        storage.seed("/Books/broken.epub", b"this is not a zip archive");
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        storage.with_sync(|s, _| s.seed("/Books/broken.epub", b"this is not a zip archive"));
+        let env = storage.clone();
         let mut pool = InflatePool::new();
         let (content, notice) = resolve_content(
             "/Books/broken.epub",
@@ -138,6 +156,7 @@ mod tests {
             None,
             &mut storage,
             &mut pool,
+            &env,
         );
         assert!(content.is_none());
         assert_eq!(notice, Some("Can't open this EPUB"));

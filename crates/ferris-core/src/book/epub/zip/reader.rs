@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ferris_hal::Storage;
+use ferris_hal::AsyncStorage;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
@@ -95,9 +95,9 @@ impl EntryReader {
     /// `Ok(false)` at end of entry or once `sink` returns `false`. `sink`
     /// receives the bytes produced this step (empty steps are possible while
     /// the decoder consumes input).
-    pub fn pump(
+    pub async fn pump(
         &mut self,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<bool, ZipError> {
         if self.done {
@@ -111,7 +111,7 @@ impl EntryReader {
             let Some(dst) = self.in_buf.get_mut(..want) else {
                 return Err(ZipError::Corrupt);
             };
-            let n = storage.read_at(&self.path, self.src, dst)?;
+            let n = storage.read_at(&self.path, self.src, dst).await?;
             if n == 0 {
                 return Err(ZipError::Corrupt); // truncated compressed data
             }

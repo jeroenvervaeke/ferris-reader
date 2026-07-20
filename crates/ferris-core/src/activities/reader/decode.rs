@@ -80,7 +80,8 @@ impl ReaderActivity {
             return Background::default();
         };
         let (done_before, _) = builder.progress();
-        let step = match builder.step(storage, &mut self.pool) {
+        let _ = storage;
+        let step = match builder.step() {
             Ok(step) => step,
             Err(error) => {
                 // Decode failed mid-book (a storage error, out of heap):
@@ -193,7 +194,11 @@ impl ReaderActivity {
     /// re-arms the backoff (or exhausts the budget and leaves the stopped
     /// banner showing). Returns whether the visible page changed (the retry
     /// banner cleared, a missing picture filled in).
-    pub(super) fn resume_decode(&mut self, storage: &mut dyn Storage) -> bool {
+    pub(super) fn resume_decode(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> bool {
         let Some(retry) = &mut self.decode_retry else {
             return false;
         };
@@ -211,14 +216,14 @@ impl ReaderActivity {
         // visible ones reload within the decoding cap over the next slices).
         self.page_images = alloc::vec::Vec::new();
         self.prefetched_at = None;
-        match crate::book::open_epub(
+        match self.env.open_epub(
             &self.path,
             storage,
             false,
             self.content_width,
             target,
             crate::book::RestoreWindow::default(),
-            &mut self.pool,
+            pool,
         ) {
             Ok(prepared) => {
                 // `None` build = the marker says the book is complete after

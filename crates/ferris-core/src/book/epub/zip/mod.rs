@@ -26,7 +26,7 @@ mod reader;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ferris_hal::{Storage, StorageError};
+use ferris_hal::{AsyncStorage, StorageError};
 
 use crate::book::inflate::InflatePool;
 
@@ -124,10 +124,13 @@ impl From<StorageError> for ZipError {
 
 impl Archive {
     /// Parse the central directory of the ZIP at `path`.
-    pub fn open(path: &str, storage: &mut dyn Storage) -> Result<Self, ZipError> {
-        let size = storage.len(path)?;
-        let eocd = find_eocd(path, size, storage)?;
-        let (entries, binary_index) = read_directory(path, &eocd, storage)?;
+    pub async fn open(
+        path: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<Self, ZipError> {
+        let size = storage.len(path).await?;
+        let eocd = find_eocd(path, size, storage).await?;
+        let (entries, binary_index) = read_directory(path, &eocd, storage).await?;
         Ok(Self {
             path: String::from(path),
             entries,
@@ -160,11 +163,11 @@ impl Archive {
     /// Read a whole (small) entry into memory — for the container manifest and
     /// the OPF, which are a few KB. `cap` bounds the decompressed size so a
     /// hostile entry can't exhaust the heap.
-    pub fn read_small(
+    pub async fn read_small(
         &self,
         name: &str,
         cap: usize,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut InflatePool,
     ) -> Result<Vec<u8>, ZipError> {
         let mut out = Vec::new();
@@ -180,7 +183,8 @@ impl Archive {
             }
             out.extend_from_slice(chunk);
             true
-        })?;
+        })
+        .await?;
         if let Some(err) = fail {
             return Err(err);
         }
@@ -192,18 +196,21 @@ impl Archive {
     /// needs the storage mid-decode (the small manifest reads). To interleave
     /// decode with writes to the *same* storage — the text-cache build — drive
     /// an [`EntryReader`] with [`open_entry`](Archive::open_entry) instead.
-    pub fn stream(
+    pub async fn stream(
         &self,
         name: &str,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut InflatePool,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), ZipError> {
-        let mut reader = self.open_entry(name, storage, pool)?;
-        let result = (|| {
-            while reader.pump(storage, sink)? {}
-            Ok(())
-        })();
+        let mut reader = self.open_entry(name, storage, pool).await?;
+        let result = loop {
+            match reader.pump(storage, sink).await {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
         // The window goes back for the next open-time read (or the build).
         reader.reclaim(pool);
         result
@@ -213,33 +220,33 @@ impl Archive {
     /// [`EntryReader::pump`] reads at most one compressed chunk and emits one
     /// decompressed block, so a caller can flush that block to storage between
     /// pumps without ever holding two `&mut Storage` borrows at once.
-    pub fn open_entry(
+    pub async fn open_entry(
         &self,
         name: &str,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entry(name).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage, pool)
+        self.open_entry_ref(entry, storage, pool).await
     }
 
     /// Like [`open_entry`](Archive::open_entry) but addressed by the entry index
     /// (from [`entry_index`](Archive::entry_index)), so a caller holding indices
     /// need not carry the entry names too.
-    pub fn open_entry_at(
+    pub async fn open_entry_at(
         &self,
         index: usize,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         let entry = self.entries.get(index).ok_or(ZipError::NotFound)?;
-        self.open_entry_ref(entry, storage, pool)
+        self.open_entry_ref(entry, storage, pool).await
     }
 
-    fn open_entry_ref(
+    async fn open_entry_ref(
         &self,
         entry: &Entry,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut InflatePool,
     ) -> Result<EntryReader, ZipError> {
         if entry.encrypted {
@@ -248,7 +255,7 @@ impl Archive {
         if entry.method != METHOD_STORE && entry.method != METHOD_DEFLATE {
             return Err(ZipError::Unsupported);
         }
-        let data_start = self.entry_data_start(entry, storage)?;
+        let data_start = self.entry_data_start(entry, storage).await?;
         EntryReader::new(
             self.path.clone(),
             entry.method,
@@ -271,16 +278,21 @@ impl Archive {
     /// of image names would exhaust the device heap — the reason the list is
     /// filtered), so a miss re-scans the central directory from storage: a
     /// bounded rolling read, paid once per unique image at cache-build time.
-    pub fn raw_entry(&self, name: &str, storage: &mut dyn Storage) -> Result<RawEntry, ZipError> {
+    pub async fn raw_entry(
+        &self,
+        name: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<RawEntry, ZipError> {
         let found;
         let entry = match self.entry(name) {
             Some(entry) => entry,
             None => {
                 // Fast path: the compact index (name-verified). Fallback: a
                 // full central-directory re-scan.
-                found = match self.indexed_entry(name, storage)? {
+                found = match self.indexed_entry(name, storage).await? {
                     Some(entry) => entry,
-                    None => scan_for(&self.path, &self.eocd, name, storage)?
+                    None => scan_for(&self.path, &self.eocd, name, storage)
+                        .await?
                         .ok_or(ZipError::NotFound)?,
                 };
                 &found
@@ -294,7 +306,7 @@ impl Archive {
             METHOD_DEFLATE => RawEntry::Deflated,
             _ => return Err(ZipError::Unsupported),
         };
-        let offset = self.entry_data_start(entry, storage)?;
+        let offset = self.entry_data_start(entry, storage).await?;
         Ok(make(EntryWindow {
             path: self.path.clone(),
             offset,
@@ -313,10 +325,10 @@ impl Archive {
     /// wrong picture, vanishingly rare), never a crash. Entries past
     /// [`MAX_BINARY_INDEX`] aren't indexed and so aren't backfillable, matching
     /// the decode path that also skipped them.
-    pub fn raw_entry_by_id(
+    pub async fn raw_entry_by_id(
         &self,
         id: u32,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<Option<RawEntry>, ZipError> {
         let Some(hit) = self.binary_index.iter().find(|e| e.name_hash == id) else {
             return Ok(None);
@@ -336,7 +348,7 @@ impl Archive {
             comp_size: hit.comp_size,
             local_offset: hit.local_offset,
         };
-        let offset = self.entry_data_start(&entry, storage)?;
+        let offset = self.entry_data_start(&entry, storage).await?;
         Ok(Some(make(EntryWindow {
             path: self.path.clone(),
             offset,
@@ -348,10 +360,10 @@ impl Archive {
     /// verify the name stored in the entry's local file header matches, so a
     /// hash collision can never serve the wrong bytes. `Ok(None)` = not
     /// indexed (or a collision): the caller re-scans the directory.
-    fn indexed_entry(
+    async fn indexed_entry(
         &self,
         name: &str,
-        storage: &mut dyn Storage,
+        storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<Option<Entry>, ZipError> {
         let hash = name_hash(name);
         let hit = self
@@ -369,7 +381,7 @@ impl Archive {
         let Some(buf) = header.get_mut(..want) else {
             return Ok(None);
         };
-        let n = storage.read_at(&self.path, hit.local_offset, buf)?;
+        let n = storage.read_at(&self.path, hit.local_offset, buf).await?;
         if n < want || u32_le(&header, 0) != Some(SIG_LOCAL) {
             return Ok(None);
         }
@@ -390,9 +402,15 @@ impl Archive {
     /// The byte offset where an entry's (compressed) data begins. The local
     /// header repeats the name/extra lengths, which may differ from the central
     /// directory's, so they must be read here rather than assumed.
-    fn entry_data_start(&self, entry: &Entry, storage: &mut dyn Storage) -> Result<u64, ZipError> {
+    async fn entry_data_start(
+        &self,
+        entry: &Entry,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<u64, ZipError> {
         let mut header = [0u8; LOCAL_HEADER_LEN];
-        let n = storage.read_at(&self.path, entry.local_offset, &mut header)?;
+        let n = storage
+            .read_at(&self.path, entry.local_offset, &mut header)
+            .await?;
         if n < LOCAL_HEADER_LEN || u32_le(&header, 0) != Some(SIG_LOCAL) {
             return Err(ZipError::Corrupt);
         }
@@ -465,14 +483,18 @@ struct Eocd {
 }
 
 /// Scan the file tail for the end-of-central-directory record.
-fn find_eocd(path: &str, size: u64, storage: &mut dyn Storage) -> Result<Eocd, ZipError> {
+async fn find_eocd(
+    path: &str,
+    size: u64,
+    storage: &mut (impl AsyncStorage + ?Sized),
+) -> Result<Eocd, ZipError> {
     if size < EOCD_LEN as u64 {
         return Err(ZipError::NotAZip);
     }
     let scan = (size.min(EOCD_SCAN as u64)) as usize;
     let mut tail = alloc_bytes(scan)?;
     let start = size - scan as u64;
-    let n = storage.read_at(path, start, &mut tail)?;
+    let n = storage.read_at(path, start, &mut tail).await?;
     if n < EOCD_LEN {
         return Err(ZipError::NotAZip);
     }
@@ -505,10 +527,10 @@ fn find_eocd(path: &str, size: u64, storage: &mut dyn Storage) -> Result<Eocd, Z
 /// entries by name and indexing the decodable binary entries compactly (one
 /// walk serves both). Never buffers more than one chunk plus one header at a
 /// time.
-fn read_directory(
+async fn read_directory(
     path: &str,
     eocd: &Eocd,
-    storage: &mut dyn Storage,
+    storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(Vec<Entry>, Vec<BinEntry>), ZipError> {
     let mut entries = Vec::new();
     let mut index = Vec::new();
@@ -538,7 +560,8 @@ fn read_directory(
             }
         }
         true
-    })?;
+    })
+    .await?;
     match failure {
         Some(err) => Err(err),
         None => Ok((entries, index)),
@@ -547,11 +570,11 @@ fn read_directory(
 
 /// Find one entry by exact name with a fresh directory scan — the on-demand
 /// lookup for binary entries the resident list deliberately omits.
-fn scan_for(
+async fn scan_for(
     path: &str,
     eocd: &Eocd,
     wanted: &str,
-    storage: &mut dyn Storage,
+    storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<Option<Entry>, ZipError> {
     let mut hit = None;
     scan_directory(path, eocd, storage, &mut |name, entry| {
@@ -563,7 +586,8 @@ fn scan_for(
             return false; // stop the walk
         }
         true
-    })?;
+    })
+    .await?;
     Ok(hit)
 }
 
@@ -571,10 +595,10 @@ fn scan_for(
 /// name only valid for the call) in a rolling buffer — one chunk plus one
 /// header resident at a time. `visit` returns `false` to stop early. Records
 /// with zip64 sentinels or a non-UTF-8 name are skipped, not surfaced.
-fn scan_directory(
+async fn scan_directory(
     path: &str,
     eocd: &Eocd,
-    storage: &mut dyn Storage,
+    storage: &mut (impl AsyncStorage + ?Sized),
     visit: &mut dyn FnMut(&str, Entry) -> bool,
 ) -> Result<(), ZipError> {
     let mut buf: Vec<u8> = Vec::new();
@@ -591,7 +615,8 @@ fn scan_directory(
             &mut chunk,
             CDIR_HEADER_LEN,
             storage,
-        )?;
+        )
+        .await?;
         if buf.len() < CDIR_HEADER_LEN || u32_le(&buf, 0) != Some(SIG_CDIR) {
             return Err(ZipError::Corrupt);
         }
@@ -614,7 +639,8 @@ fn scan_directory(
             &mut chunk,
             total,
             storage,
-        )?;
+        )
+        .await?;
         if buf.len() < total {
             return Err(ZipError::Corrupt);
         }
@@ -647,14 +673,14 @@ fn scan_directory(
 /// Grow `buf` to at least `need` bytes by pulling more of the central directory
 /// from storage (bounded by its declared size). A short read before `need` is
 /// left for the caller to detect.
-fn fill(
+async fn fill(
     path: &str,
     eocd: &Eocd,
     buf: &mut Vec<u8>,
     dir_read: &mut u64,
     chunk: &mut [u8],
     need: usize,
-    storage: &mut dyn Storage,
+    storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), ZipError> {
     while buf.len() < need && *dir_read < eocd.directory_size {
         let want = (eocd.directory_size - *dir_read).min(chunk.len() as u64) as usize;
@@ -663,7 +689,9 @@ fn fill(
         let Some(dst) = chunk.get_mut(..want) else {
             break;
         };
-        let n = storage.read_at(path, eocd.directory_offset + *dir_read, dst)?;
+        let n = storage
+            .read_at(path, eocd.directory_offset + *dir_read, dst)
+            .await?;
         if n == 0 {
             break;
         }
@@ -726,6 +754,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::test_support::MemStorage;
+    use ferris_hal::Storage;
 
     /// Build a minimal ZIP in memory: a STORE entry and a DEFLATE entry, with a
     /// well-formed central directory. Enough to exercise the real parse + both
@@ -790,12 +819,13 @@ pub(crate) mod tests {
 
     fn read_all(archive: &Archive, name: &str, storage: &mut MemStorage) -> Vec<u8> {
         let mut out = Vec::new();
-        archive
-            .stream(name, storage, &mut InflatePool::new(), &mut |chunk| {
+        crate::book::drive(
+            archive.stream(name, storage, &mut InflatePool::new(), &mut |chunk| {
                 out.extend_from_slice(chunk);
                 true
-            })
-            .expect("stream entry");
+            }),
+        )
+        .expect("stream entry");
         out
     }
 
@@ -810,7 +840,7 @@ pub(crate) mod tests {
             "/book.epub",
             &build_zip(&[("OPS/a.xhtml", b"stored bytes"), ("OPS/b.xhtml", &big)]),
         );
-        let archive = Archive::open("/book.epub", &mut storage).expect("open");
+        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
         assert_eq!(
             read_all(&archive, "OPS/a.xhtml", &mut storage),
             b"stored bytes"
@@ -830,7 +860,7 @@ pub(crate) mod tests {
                 ("fonts/serif.otf", b"OTTO"),
             ]),
         );
-        let archive = Archive::open("/book.epub", &mut storage).expect("open");
+        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
         assert!(archive.has("OPS/ch1.xhtml"));
         assert!(
             archive.has("OPS/style.css"),
@@ -843,15 +873,15 @@ pub(crate) mod tests {
             "images stay out of the resident list"
         );
         assert!(
-            archive.raw_entry("images/cover.jpg", &mut storage).is_ok(),
+            crate::book::drive(archive.raw_entry("images/cover.jpg", &mut storage)).is_ok(),
             "the on-demand scan still finds them"
         );
         assert!(
-            archive.raw_entry("fonts/serif.otf", &mut storage).is_ok(),
+            crate::book::drive(archive.raw_entry("fonts/serif.otf", &mut storage)).is_ok(),
             "the scan is name-based, not extension-filtered"
         );
         assert_eq!(
-            archive.raw_entry("images/missing.jpg", &mut storage).err(),
+            crate::book::drive(archive.raw_entry("images/missing.jpg", &mut storage)).err(),
             Some(ZipError::NotFound)
         );
     }
@@ -865,26 +895,22 @@ pub(crate) mod tests {
             "/book.epub",
             &build_zip(&[("a.jpg", payload.as_slice()), ("b.png", payload.as_slice())]),
         );
-        let archive = Archive::open("/book.epub", &mut storage).expect("open");
-        match archive.raw_entry("a.jpg", &mut storage).expect("stored") {
+        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        match crate::book::drive(archive.raw_entry("a.jpg", &mut storage)).expect("stored") {
             RawEntry::Stored(w) => {
                 assert_eq!(w.len as usize, payload.len(), "STORE keeps the exact size");
                 let mut window = std::vec![0u8; w.len as usize];
-                storage
-                    .read_at(&w.path, w.offset, &mut window)
-                    .expect("window");
+                Storage::read_at(&mut storage, &w.path, w.offset, &mut window).expect("window");
                 assert_eq!(window, payload, "offset addresses the entry bytes");
             }
             RawEntry::Deflated(_) => panic!("a STOREd entry must not read as deflated"),
         }
-        match archive.raw_entry("b.png", &mut storage).expect("deflated") {
+        match crate::book::drive(archive.raw_entry("b.png", &mut storage)).expect("deflated") {
             RawEntry::Deflated(w) => {
                 // The window is the *compressed* stream; inflating it yields
                 // the payload (the image reader does this incrementally).
                 let mut compressed = std::vec![0u8; w.len as usize];
-                storage
-                    .read_at(&w.path, w.offset, &mut compressed)
-                    .expect("window");
+                Storage::read_at(&mut storage, &w.path, w.offset, &mut compressed).expect("window");
                 let inflated = miniz_oxide::inflate::decompress_to_vec(&compressed)
                     .expect("valid deflate stream");
                 assert_eq!(inflated, payload);
@@ -892,7 +918,7 @@ pub(crate) mod tests {
             RawEntry::Stored(_) => panic!("a DEFLATEd entry must read as deflated"),
         }
         assert_eq!(
-            archive.raw_entry("missing.png", &mut storage).err(),
+            crate::book::drive(archive.raw_entry("missing.png", &mut storage)).err(),
             Some(ZipError::NotFound)
         );
     }
@@ -901,10 +927,15 @@ pub(crate) mod tests {
     fn missing_entry_is_not_found() {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", &build_zip(&[("OPS/ch1.xhtml", b"<p>hi</p>")]));
-        let archive = Archive::open("/book.epub", &mut storage).expect("open");
+        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
         let mut sink = |_: &[u8]| true;
         assert_eq!(
-            archive.stream("nope", &mut storage, &mut InflatePool::new(), &mut sink),
+            crate::book::drive(archive.stream(
+                "nope",
+                &mut storage,
+                &mut InflatePool::new(),
+                &mut sink
+            )),
             Err(ZipError::NotFound)
         );
     }
@@ -914,7 +945,7 @@ pub(crate) mod tests {
         let mut storage = MemStorage::default();
         storage.seed("/book.epub", b"not a zip file at all, just some bytes");
         assert!(matches!(
-            Archive::open("/book.epub", &mut storage),
+            crate::book::drive(Archive::open("/book.epub", &mut storage)),
             Err(ZipError::NotAZip)
         ));
     }

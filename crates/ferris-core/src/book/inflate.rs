@@ -39,7 +39,7 @@ const SLOTS: usize = 1;
 
 /// See the module docs. One per [`Builder`](crate::book::Builder), dropped
 /// with it, so the windows never dent the reading-time image budget.
-pub(crate) struct InflatePool {
+pub struct InflatePool {
     slots: [Option<Box<InflateState>>; SLOTS],
     /// One entry reader's decode buffers (compressed-in, inflated-out), kept
     /// warm for the same reason as the window: every section open re-carved

@@ -1,8 +1,6 @@
 //! The file-storage boundary: the [`Storage`] trait, its entry/error types,
 //! and the settings-blob size bound shells and the schema share.
 
-use core::future::Future;
-
 /// Errors reported by a [`Storage`] backend. Coarse on purpose: the UI can
 /// only tell the user "no card" or "that failed", so finer distinctions
 /// would be dead weight (backends log their own details).
@@ -107,39 +105,31 @@ pub trait Storage {
 /// bounded slice; nothing ever suspends mid-op on the host).
 ///
 /// Not dyn-compatible (async methods): pipeline code is generic over it.
-/// The `impl Future + Send` spelling (rather than `async fn`) is what lets
-/// the pipeline's boxed machine futures keep their `Send` bound.
-pub trait AsyncStorage: Send {
-    fn read_file(
-        &mut self,
-        path: &str,
-        buf: &mut [u8],
-    ) -> impl Future<Output = Result<usize, StorageError>> + Send;
-    fn read_at(
+/// Deliberately **not** `Send`-bounded: the firmware runs one thread-mode
+/// executor (embassy `spawn` needs no `Send`) and host tests own their app
+/// per test thread — a `Send` bound here would also break the blanket impl
+/// for `dyn Storage` callers below.
+#[allow(async_fn_in_trait)]
+pub trait AsyncStorage {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError>;
+    async fn read_at(
         &mut self,
         path: &str,
         offset: u64,
         buf: &mut [u8],
-    ) -> impl Future<Output = Result<usize, StorageError>> + Send;
-    fn len(&mut self, path: &str) -> impl Future<Output = Result<u64, StorageError>> + Send;
-    fn write_file(
-        &mut self,
-        path: &str,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), StorageError>> + Send;
-    fn append_file(
-        &mut self,
-        path: &str,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), StorageError>> + Send;
-    fn create_dir(&mut self, path: &str) -> impl Future<Output = Result<(), StorageError>> + Send;
-    fn exists(&mut self, path: &str) -> impl Future<Output = bool> + Send;
+    ) -> Result<usize, StorageError>;
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError>;
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError>;
+    async fn exists(&mut self, path: &str) -> bool;
 }
 
 /// Every sync backend is a valid async backend whose ops complete
 /// immediately — the emulator's `MemStorage`, the tests' fault-injection
-/// wrappers, and any shell that has not gone async yet.
-impl<S: Storage + Send + ?Sized> AsyncStorage for S {
+/// wrappers, `&mut dyn Storage` call sites, and any shell that has not gone
+/// async yet.
+impl<S: Storage + ?Sized> AsyncStorage for S {
     async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
         Storage::read_file(self, path, buf)
     }

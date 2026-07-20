@@ -1,39 +1,27 @@
 //! Manually-polled coroutines: the decode pipeline's `async fn`s, driven one
-//! bounded slice per [`StepMachine::step`] call.
+//! bounded slice per [`StepMachine::poll_slice`] call.
 //!
 //! The pipeline's resumable state machines (the EPUB [`Builder`], the image
 //! decode loop, the page-map [`MapBuilder`]) are written as `async fn`s — the
-//! *compiler* generates the continuation state — but nothing here is an
-//! executor: a `StepMachine` polls its future exactly once per `step`,
-//! synchronously and deterministically, so the shells and the emulator drive
-//! the pipeline exactly like the hand-rolled `step()`s before it.
+//! *compiler* generates the continuation state. Since #41 their storage and
+//! pool access goes through a [`DecodeEnv`] captured at construction: the
+//! future locks it per op-scope (`env.lock().await`), holds the guard across
+//! that op's awaits only, and never across a [`pause`](Io::pause) — so
+//! nothing else waits on the env while a machine sits parked between slices.
 //!
-//! **The storage lend.** The core's contract passes `&mut dyn Storage` into
-//! every call rather than owning it, and other code (the reader's pager) uses
-//! the same storage *between* slices — so the future cannot borrow storage for
-//! its whole life. Instead, `step` parks a pointer to the caller's storage in a
-//! shared [`Slot`] for exactly the duration of one poll, and the future's
-//! [`Io`] handle borrows it back inside [`Io::with`]. The caller's
-//! [`InflatePool`] rides the same lend: the ~43 KB DEFLATE window must be
-//! owned *outside* the coroutine (a build death frees everything the future
-//! holds, and re-allocating the window from a first-fit-shattered heap is
-//! exactly the OutOfMemory that exhausted the decode retry on device), so the
-//! pool lives in the reader and is loaned per slice alongside storage. This is the one unsafe
-//! corner of the crate; the invariants are spelled out on each `unsafe` block
-//! and are all local to this module:
+//! A machine polled with a real waker (the firmware's decode task) suspends
+//! inside an SD transfer and resumes when the DMA completes, so the executor
+//! runs the UI meanwhile. On the host the storage backend is always-ready
+//! (the blanket [`ferris_hal::AsyncStorage`] impl over sync storage), so one
+//! poll still completes one whole bounded slice — the emulator's
+//! step-by-step harness stays deterministic ([`StepMachine::step`]).
 //!
-//! - the parked pointer is set immediately before `poll` and cleared
-//!   immediately after, so it never outlives the `step` call that parked it;
-//! - the future only runs inside `poll`, so `Io::with` can only execute while
-//!   the pointer is parked and the caller's `&mut` borrow is live;
-//! - `with` *takes* the pointer for the closure's duration, so a nested lend
-//!   cannot alias the exclusive borrow (it panics — a bug trap, same design as
-//!   `RefCell`, and unreachable from the module's actual call graph);
-//! - the slot is boxed and never replaced, so the future's pointer to it stays
-//!   valid however the owning `StepMachine` moves.
+//! With the env owning both storage and pool, this module keeps no lend
+//! machinery at all: the one shared cell is the slice's yielded value.
 //!
 //! [`Builder`]: super::Builder
 //! [`MapBuilder`]: super::pagemap::MapBuilder
+//! [`DecodeEnv`]: super::DecodeEnv
 
 use alloc::boxed::Box;
 use core::cell::Cell;
@@ -42,45 +30,47 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 
-use ferris_hal::Storage;
-
-use crate::book::inflate::InflatePool;
-
-/// One [`StepMachine::step`] outcome: the value the future yielded for this
-/// slice, its final result, or nothing because it already finished earlier.
+/// One completed [`StepMachine::poll_slice`] outcome: the value the future
+/// yielded for this slice, its final result, or nothing because it already
+/// finished earlier. (A poll that suspends mid-storage-op instead returns
+/// `Poll::Pending` from `poll_slice` itself — only possible under a truly
+/// async backend.)
 pub(crate) enum Polled<Y, R> {
     /// The future suspended at a [`pause`](Io::pause): one bounded slice ran.
     Yielded(Y),
-    /// The future completed this slice; later `step`s return [`Polled::Idle`].
+    /// The future completed this slice; later polls return [`Polled::Idle`].
     Done(R),
-    /// The future had already completed on an earlier `step`.
+    /// The future had already completed on an earlier poll.
     Idle,
 }
 
 /// A pipeline coroutine: an `async fn` state machine plus the [`Slot`] its
-/// [`Io`] handle lends storage through. Drive it with [`step`]; drop it to
-/// abandon the work (dropping the future frees all its held state).
+/// [`Io`] handle yields values through. Drive it with [`poll_slice`]; drop
+/// it to abandon the work (dropping the future frees all its held state —
+/// pooled buffers it took go back through reclaim paths before completion,
+/// and the pool itself lives in the env, outside the future, per #53).
 ///
-/// [`step`]: StepMachine::step
+/// [`poll_slice`]: StepMachine::poll_slice
 pub(crate) struct StepMachine<Y, R> {
     /// Boxed for address stability: the future holds a [`NonNull`] to it.
     slot: Box<Slot<Y>>,
     /// `None` once the future has completed.
-    future: Option<Pin<Box<dyn Future<Output = R> + Send>>>,
+    future: Option<Pin<Box<dyn Future<Output = R>>>>,
 }
 
 impl<Y, R> StepMachine<Y, R> {
-    /// Wrap the future built by `f` — an `async fn` taking the [`Io`] handle it
-    /// will lend storage and yield slices through. `None` when the heap cannot
-    /// hold the machine: the future is the *whole* pipeline's state (KBs), it
-    /// is rebuilt at every decode-retry, and boxing it infallibly at the
-    /// decode trough was a #53 panic — the probes (freed immediately, their
-    /// holes reused by the allocations right after, the `InflatePool::take`
-    /// pattern) turn that into an error the caller degrades on.
+    /// Wrap the future built by `f` — an `async fn` taking the [`Io`] handle
+    /// it will yield slices through (its storage/pool env is captured by the
+    /// closure itself). `None` when the heap cannot hold the machine: the
+    /// future is the *whole* pipeline's state (KBs), it is rebuilt at every
+    /// decode-retry, and boxing it infallibly at the decode trough was a #53
+    /// panic — the probes (freed immediately, their holes reused by the
+    /// allocations right after) turn that into an error the caller degrades
+    /// on.
     pub fn new<F, Fut>(f: F) -> Option<Self>
     where
         F: FnOnce(Io<Y>) -> Fut,
-        Fut: Future<Output = R> + Send + 'static,
+        Fut: Future<Output = R> + 'static,
     {
         let probe = |len: usize| {
             let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
@@ -88,8 +78,6 @@ impl<Y, R> StepMachine<Y, R> {
         };
         probe(core::mem::size_of::<Slot<Y>>())?;
         let slot = Box::new(Slot {
-            storage: Cell::new(None),
-            pool: Cell::new(None),
             yielded: Cell::new(None),
         });
         let io = Io {
@@ -103,59 +91,48 @@ impl<Y, R> StepMachine<Y, R> {
         })
     }
 
-    /// Advance one bounded slice: lend `storage` and the decode `pool` to the
-    /// future for one poll.
-    pub fn step(&mut self, storage: &mut dyn Storage, pool: &mut InflatePool) -> Polled<Y, R> {
+    /// Advance the machine by one poll. `Poll::Ready` carries a completed
+    /// slice (or completion); `Poll::Pending` means the future suspended
+    /// inside a storage op — the waker in `cx` fires when it can progress.
+    /// An always-ready backend (the host) never returns `Pending`.
+    pub fn poll_slice(&mut self, cx: &mut Context<'_>) -> Poll<Polled<Y, R>> {
         let Some(future) = self.future.as_mut() else {
-            return Polled::Idle;
+            return Poll::Ready(Polled::Idle);
         };
-        // Launder the caller's borrows to the slot's `'static`-bound pointer
-        // types for the duration of this poll.
-        //
-        // SAFETY: both pointers are cleared before this function returns, so
-        // they never outlive the `&mut` borrows they were made from; the
-        // future (the only reader) only runs inside the `poll` below.
-        let parked: NonNull<dyn Storage> =
-            unsafe { core::mem::transmute::<NonNull<dyn Storage + '_>, _>(NonNull::from(storage)) };
-        let parked_pool: NonNull<InflatePool> = NonNull::from(pool);
-        self.slot.storage.set(Some(parked));
-        self.slot.pool.set(Some(parked_pool));
-        let mut cx = Context::from_waker(Waker::noop());
-        let polled = future.as_mut().poll(&mut cx);
-        self.slot.storage.set(None);
-        self.slot.pool.set(None);
-        match polled {
+        match future.as_mut().poll(cx) {
             Poll::Ready(result) => {
                 self.future = None;
-                Polled::Done(result)
+                Poll::Ready(Polled::Done(result))
             }
             Poll::Pending => match self.slot.yielded.take() {
-                Some(yielded) => Polled::Yielded(yielded),
-                None => {
-                    // Unreachable: `Io::pause` is the only pending await in the
-                    // pipeline's futures, and it always deposits its value.
-                    // Degrade to "finished" rather than freeze the device.
-                    debug_assert!(false, "future suspended without a pause value");
-                    self.future = None;
-                    Polled::Idle
-                }
+                Some(yielded) => Poll::Ready(Polled::Yielded(yielded)),
+                // No pause value: the future is suspended inside a storage
+                // op (a real await under an async backend).
+                None => Poll::Pending,
             },
+        }
+    }
+
+    /// One deterministic slice for always-ready backends (the host): polls
+    /// with a no-op waker and treats a suspension as a bug (the blanket sync
+    /// [`ferris_hal::AsyncStorage`] impl never suspends).
+    pub fn step(&mut self) -> Polled<Y, R> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match self.poll_slice(&mut cx) {
+            Poll::Ready(polled) => polled,
+            Poll::Pending => {
+                // Unreachable with a sync-backed env. Degrade to "finished"
+                // rather than freeze the caller.
+                debug_assert!(false, "sync-backed machine suspended mid-op");
+                self.future = None;
+                Polled::Idle
+            }
         }
     }
 }
 
-// SAFETY: the slot's cells are only touched from `step` (under `&mut self`)
-// and from the future during the poll `step` issues — the machine owns both
-// ends, so they move between threads together and are never accessed from two
-// threads at once. The parked storage pointer never outlives its `step` call
-// (cleared before returning), so no cross-thread storage access exists either.
-unsafe impl<Y: Send, R> Send for StepMachine<Y, R> {}
-
-/// The future-side handle: borrow the lent storage with [`with`](Io::with),
-/// end a bounded slice with [`pause`](Io::pause). `Copy`, so `pause` can take
-/// it by value — a future then never holds a *reference* to it across an
-/// await, which is what lets the futures stay `Send` without `Io` being
-/// `Sync`.
+/// The future-side handle: end a bounded slice with [`pause`](Io::pause).
+/// `Copy`, so `pause` can take it by value.
 pub(crate) struct Io<Y> {
     slot: NonNull<Slot<Y>>,
 }
@@ -169,52 +146,21 @@ impl<Y> Clone for Io<Y> {
 impl<Y> Copy for Io<Y> {}
 
 impl<Y> Io<Y> {
-    /// Run `f` with the storage the current [`StepMachine::step`] call lent.
-    ///
-    /// # Panics
-    ///
-    /// If called while the lend is already taken (a nested `with`) or outside a
-    /// poll — both are pipeline bugs, impossible in its actual call graph; the
-    /// panic is the bug trap that keeps the exclusive borrow sound.
-    pub fn with<T>(&self, f: impl FnOnce(&mut dyn Storage, &mut InflatePool) -> T) -> T {
-        // SAFETY: the slot is boxed by the owning machine and outlives the
-        // future holding this handle; see the module docs.
-        let slot = unsafe { self.slot.as_ref() };
-        let Some(mut storage) = slot.storage.take() else {
-            panic!("storage lend taken twice or outside a poll");
-        };
-        let Some(mut pool) = slot.pool.take() else {
-            slot.storage.set(Some(storage));
-            panic!("pool lend taken twice or outside a poll");
-        };
-        // SAFETY: both pointers were parked by the running `step` call from
-        // live `&mut` borrows, and taking them out of the cells above makes
-        // this the only path to them until they are put back.
-        let out = f(unsafe { storage.as_mut() }, unsafe { pool.as_mut() });
-        slot.storage.set(Some(storage));
-        slot.pool.set(Some(pool));
-        out
-    }
-
     /// End the current bounded slice: deposit `yielded` as this slice's value
-    /// and suspend until the next [`StepMachine::step`] call.
+    /// and suspend until the next poll.
     pub async fn pause(self, yielded: Y) {
-        // SAFETY: as in `with` — the slot outlives the future.
+        // SAFETY: the slot is boxed by the owning machine and outlives the
+        // future holding this handle (the machine owns both and drops the
+        // future first).
         let slot = unsafe { self.slot.as_ref() };
         slot.yielded.set(Some(yielded));
         Pause { paused: false }.await;
     }
 }
 
-// SAFETY: the handle is only ever used by the future its machine owns, during
-// polls the machine issues — see the `Send` rationale on `StepMachine`.
-unsafe impl<Y: Send> Send for Io<Y> {}
-
-/// What a [`StepMachine`] and its future share: the per-poll storage lend and
-/// the value the future yielded for the slice that just ran.
+/// What a [`StepMachine`] and its future share: the value the future yielded
+/// for the slice that just ran.
 struct Slot<Y> {
-    storage: Cell<Option<NonNull<dyn Storage>>>,
-    pool: Cell<Option<NonNull<InflatePool>>>,
     yielded: Cell<Option<Y>>,
 }
 
@@ -242,16 +188,21 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::book::{DecodeEnv, DecodeGuard, SyncEnv};
     use crate::test_support::MemStorage;
+    use ferris_hal::AsyncStorage as _;
 
-    /// A machine that writes one file per slice and yields the slice index.
-    fn counting_machine(slices: u32) -> StepMachine<u32, u32> {
+    /// A machine that writes one file per slice (through its captured env)
+    /// and yields the slice index.
+    fn counting_machine(env: SyncEnv<MemStorage>, slices: u32) -> StepMachine<u32, u32> {
         StepMachine::new(move |io| async move {
             for i in 0..slices {
-                io.with(|storage, _pool| {
+                {
+                    let mut guard = env.lock().await;
+                    let (storage, _pool) = guard.parts();
                     let path = std::format!("/slice-{i}");
-                    storage.write_file(&path, &[i as u8]).unwrap();
-                });
+                    storage.write_file(&path, &[i as u8]).await.unwrap();
+                }
                 io.pause(i).await;
             }
             slices
@@ -261,51 +212,17 @@ mod tests {
 
     #[test]
     fn yields_once_per_slice_then_completes_then_idles() {
-        let mut storage = MemStorage::default();
-        let mut pool = InflatePool::new();
-        let mut machine = counting_machine(2);
-        assert!(matches!(
-            machine.step(&mut storage, &mut pool),
-            Polled::Yielded(0)
-        ));
-        assert!(matches!(
-            machine.step(&mut storage, &mut pool),
-            Polled::Yielded(1)
-        ));
-        assert!(matches!(
-            machine.step(&mut storage, &mut pool),
-            Polled::Done(2)
-        ));
-        assert!(matches!(
-            machine.step(&mut storage, &mut pool),
-            Polled::Idle
-        ));
-        assert_eq!(storage.files.len(), 2, "one write per slice");
-    }
-
-    #[test]
-    fn each_step_lends_the_storage_passed_to_that_step() {
-        let mut first = MemStorage::default();
-        let mut second = MemStorage::default();
-        let mut pool = InflatePool::new();
-        let mut machine = counting_machine(1);
-        assert!(matches!(
-            machine.step(&mut first, &mut pool),
-            Polled::Yielded(0)
-        ));
-        assert!(matches!(
-            machine.step(&mut second, &mut pool),
-            Polled::Done(1)
-        ));
-        assert!(first.files.contains_key("/slice-0"));
-        assert!(second.files.is_empty(), "second slice wrote nothing");
-    }
-
-    #[test]
-    fn a_machine_is_send() {
-        fn assert_send<T: Send>(_: &T) {}
-        let machine = counting_machine(1);
-        assert_send(&machine);
+        let env = SyncEnv::new(MemStorage::default());
+        let mut machine = counting_machine(env.clone(), 2);
+        assert!(matches!(machine.step(), Polled::Yielded(0)));
+        assert!(matches!(machine.step(), Polled::Yielded(1)));
+        assert!(matches!(machine.step(), Polled::Done(2)));
+        assert!(matches!(machine.step(), Polled::Idle));
+        assert_eq!(
+            env.with_sync(|storage, _pool| storage.files.len()),
+            2,
+            "one write per slice"
+        );
     }
 
     #[test]
@@ -325,12 +242,7 @@ mod tests {
             }
         })
         .expect("test heap holds the machine");
-        let mut storage = MemStorage::default();
-        let mut pool = InflatePool::new();
-        assert!(matches!(
-            machine.step(&mut storage, &mut pool),
-            Polled::Yielded(())
-        ));
+        assert!(matches!(machine.step(), Polled::Yielded(())));
         drop(machine);
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }

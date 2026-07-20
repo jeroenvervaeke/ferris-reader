@@ -327,9 +327,13 @@ mod tests {
 
     fn press(activity: &mut SetClockActivity, button: Button) -> Outcome {
         let mut storage = crate::test_support::MemStorage::default();
+        let env = crate::book::SyncEnv::new(crate::test_support::MemStorage::default());
+        let mut pool = crate::book::InflatePool::new();
         let ctx = Ctx {
             model: ferris_hal::DeviceModel::X3,
             storage: &mut storage,
+            pool: &mut pool,
+            env: &env,
         };
         activity.on_event(ctx, Event::Input(InputEvent::Press(button)))
     }

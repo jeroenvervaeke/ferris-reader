@@ -224,6 +224,7 @@ impl MapBuilder {
         page_height: u32,
         body_font: Font,
         storage: &mut dyn Storage,
+        env: impl crate::book::DecodeEnv,
     ) -> Option<MapBuilder> {
         let doc = Box::new(SectionedDocument::new(cache_dir, marker, storage));
         let pager = Pager::open(doc, content_width, page_height, body_font, storage);
@@ -235,16 +236,20 @@ impl MapBuilder {
         let mut starts = Vec::new();
         starts.try_reserve(PAGES_PER_STEP).ok()?;
         starts.push(pager.position()); // the first page
-        Self::from_pager(pager, starts)
+        Self::from_pager(pager, starts, env)
     }
 
     /// Wrap an already-open pager (and the page starts collected so far) in a
     /// build machine — the tail of [`new`](MapBuilder::new), separate so tests
     /// can drive a custom pager. `None` when the heap cannot hold the machine
     /// (the map is an accelerator; no map just means a slower next open).
-    fn from_pager(pager: Pager, starts: Vec<Position>) -> Option<MapBuilder> {
+    fn from_pager(
+        pager: Pager,
+        starts: Vec<Position>,
+        env: impl crate::book::DecodeEnv,
+    ) -> Option<MapBuilder> {
         Some(MapBuilder {
-            machine: StepMachine::new(move |io| run_map(io, pager, starts))?,
+            machine: StepMachine::new(move |io| run_map(io, env, pager, starts))?,
             outcome: None,
         })
     }
@@ -252,12 +257,8 @@ impl MapBuilder {
     /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
     /// finished (reached the end of the book, overflowed the page cap, or hit a
     /// read error).
-    pub fn step(
-        &mut self,
-        storage: &mut dyn Storage,
-        pool: &mut crate::book::inflate::InflatePool,
-    ) -> bool {
-        match self.machine.step(storage, pool) {
+    pub fn step(&mut self) -> bool {
+        match self.machine.step() {
             Polled::Yielded(()) => false,
             Polled::Done(outcome) => {
                 self.outcome = Some(outcome);
@@ -291,10 +292,21 @@ impl MapBuilder {
 /// (overflow past [`MAX_MAP_PAGES`], a read error mid-book) still returns its
 /// starts, flagged incomplete — a partial map would mis-resume, so only a
 /// complete one is ever persisted.
-async fn run_map(io: Io<()>, mut pager: Pager, mut starts: Vec<Position>) -> MapOutcome {
+async fn run_map<E: crate::book::DecodeEnv>(
+    io: Io<()>,
+    env: E,
+    mut pager: Pager,
+    mut starts: Vec<Position>,
+) -> MapOutcome {
+    use crate::book::DecodeGuard as _;
     loop {
         for _ in 0..PAGES_PER_STEP {
-            if !io.with(|storage, _pool| pager.next_page(storage)) {
+            let advanced = {
+                let mut g = env.lock().await;
+                let (storage, _pool) = g.sync_parts();
+                pager.next_page(storage)
+            };
+            if !advanced {
                 // End of the book — unless a read error ended the layout early,
                 // in which case the map is only a truncated prefix.
                 let complete = !pager.errored();
@@ -321,12 +333,6 @@ async fn run_map(io: Io<()>, mut pager: Pager, mut starts: Vec<Position>) -> Map
         io.pause(()).await;
     }
 }
-
-// `MapBuilder` lives in the reader activity, which must be `Send` (the pager is).
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<MapBuilder>();
-};
 
 /// The page-map file path within a book's cache directory.
 fn map_path(cache_dir: &str) -> String {
@@ -537,8 +543,9 @@ mod tests {
         let body: std::string::String = (0..60)
             .map(|i| std::format!("Paragraph {i} with a handful of words to wrap.\n\n"))
             .collect();
-        let mut storage = MemStorage::default();
-        storage.seed("/b.txt", body.as_bytes());
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        storage.with_sync(|s, _| s.seed("/b.txt", body.as_bytes()));
+        let env = storage.clone();
 
         // The truth: page starts by paging a normal pager to the end.
         let width = 200;
@@ -558,10 +565,10 @@ mod tests {
         // The builder, driven over the same file, must record exactly those.
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
         let pager = Pager::open(doc, width, height, Font::Body, &mut storage);
-        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()])
-            .expect("test heap holds the machine");
-        let mut pool = crate::book::inflate::InflatePool::new();
-        while !builder.step(&mut storage, &mut pool) {}
+        let mut builder =
+            MapBuilder::from_pager(pager, std::vec![Position::default()], env.clone())
+                .expect("test heap holds the machine");
+        while !builder.step() {}
         assert!(builder.is_complete(), "a small book maps fully");
         assert_eq!(builder.starts(), expected.as_slice());
     }
@@ -629,10 +636,11 @@ mod tests {
         inner.seed("/b.txt", body.as_bytes());
         // Enough reads to lay out the first page (via Pager::open) and a few build
         // steps, then the card "vanishes" mid-build.
-        let mut storage = FlakyStorage {
+        let mut storage = crate::book::SyncEnv::new(FlakyStorage {
             inner,
             reads_left: 20,
-        };
+        });
+        let env = storage.clone();
 
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
         let pager = Pager::open(
@@ -642,11 +650,11 @@ mod tests {
             Font::Body,
             &mut storage,
         );
-        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()])
-            .expect("test heap holds the machine");
-        let mut pool = crate::book::inflate::InflatePool::new();
+        let mut builder =
+            MapBuilder::from_pager(pager, std::vec![Position::default()], env.clone())
+                .expect("test heap holds the machine");
         let mut guard = 0;
-        while !builder.step(&mut storage, &mut pool) {
+        while !builder.step() {
             guard += 1;
             assert!(guard < 10_000, "build must terminate on error");
         }

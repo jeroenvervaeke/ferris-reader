@@ -69,6 +69,8 @@ impl ActivityState {
         settings: &Settings,
         clock: Option<Clock>,
         storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
     ) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
@@ -93,6 +95,8 @@ impl ActivityState {
                 settings.font_size,
                 settings.image_tones,
                 storage,
+                pool,
+                env,
             ))),
         }
     }
@@ -155,8 +159,12 @@ impl ActivityState {
         self.as_dyn().has_background_work()
     }
 
-    pub fn run_background(&mut self, storage: &mut dyn Storage) -> crate::activity::Background {
-        self.as_dyn_mut().run_background(storage)
+    pub fn run_background(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> crate::activity::Background {
+        self.as_dyn_mut().run_background(storage, pool)
     }
 
     /// Propagate a settings change committed by a child activity, so this
