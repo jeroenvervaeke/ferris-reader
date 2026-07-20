@@ -52,6 +52,79 @@ use crate::runner::{ClockSetSignal, EventChannel};
 // Pull in the panic handler (prints a backtrace over the same serial).
 use esp_backtrace as _;
 
+/// The global allocator: `esp_alloc::HEAP` behind a tracing shim. A *failed*
+/// allocation of [`OOM_TRACE_MIN`] bytes or more prints its size and the
+/// return addresses found in a fresh window of the live stack **before** the
+/// infallible caller panics — the panic-time stackdump is polluted by the
+/// panic machinery's own frames and by stale stack bytes, which made the #53
+/// residual site unattributable from two full captures. Successful
+/// allocations pay one null-check.
+#[global_allocator]
+static ALLOCATOR: OomTraceAlloc = OomTraceAlloc;
+
+/// Failures smaller than this are not worth the serial noise: every recorded
+/// device death was a ≥896-byte request (see ferris-core's trough model).
+const OOM_TRACE_MIN: usize = 512;
+
+struct OomTraceAlloc;
+
+impl OomTraceAlloc {
+    fn report(size: usize) {
+        let sp: usize;
+        // SAFETY: reading the stack pointer register has no side effects.
+        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp) };
+        println!("[OOMTRACE] failed allocation size={size}");
+        // Walk a window of the live stack above this frame and print every
+        // word that looks like a code address: the allocating call chain,
+        // uncluttered by panic frames (we run *before* the panic).
+        for i in 0..256usize {
+            let addr = sp + i * 4;
+            // SAFETY: the stack extends well past a 1 KB window above sp.
+            let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+            if (0x4200_0000..0x4280_0000).contains(&word) {
+                println!("[OOMTRACE] ra {word:#010x}");
+            }
+        }
+    }
+}
+
+// SAFETY: delegates entirely to `esp_alloc::HEAP` (the allocator this shim
+// wraps); the shim itself performs no allocation on any path.
+unsafe impl core::alloc::GlobalAlloc for OomTraceAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.alloc(layout) };
+        if p.is_null() && layout.size() >= OOM_TRACE_MIN {
+            Self::report(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        unsafe { esp_alloc::HEAP.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.alloc_zeroed(layout) };
+        if p.is_null() && layout.size() >= OOM_TRACE_MIN {
+            Self::report(layout.size());
+        }
+        p
+    }
+
+    unsafe fn realloc(
+        &self,
+        ptr: *mut u8,
+        layout: core::alloc::Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        let p = unsafe { esp_alloc::HEAP.realloc(ptr, layout, new_size) };
+        if p.is_null() && new_size >= OOM_TRACE_MIN {
+            Self::report(new_size);
+        }
+        p
+    }
+}
+
 /// Input events flow from the input/tick tasks into the app loop through here.
 static EVENTS: EventChannel = EventChannel::new();
 
