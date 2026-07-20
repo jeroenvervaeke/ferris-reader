@@ -39,6 +39,7 @@ const SLOTS: usize = 1;
 
 /// See the module docs. One per [`Builder`](crate::book::Builder), dropped
 /// with it, so the windows never dent the reading-time image budget.
+#[derive(Default)]
 pub struct InflatePool {
     slots: [Option<Box<InflateState>>; SLOTS],
     /// One entry reader's decode buffers (compressed-in, inflated-out), kept
@@ -79,7 +80,7 @@ impl InflatePool {
     /// The warmed JPEG build box, if one is parked — an empty placeholder the
     /// caller overwrites in place (reusing its ~4.4 KB storage) before
     /// stepping. `None` when none is warmed yet or one is already out on a job.
-    pub fn take_jpeg_build(&mut self) -> Option<Box<JpegBuild>> {
+    pub(crate) fn take_jpeg_build(&mut self) -> Option<Box<JpegBuild>> {
         self.image_build.take()
     }
 
@@ -87,7 +88,7 @@ impl InflatePool {
     /// [`JpegBuild::empty`] first, so the pool never holds a finished image's
     /// resident buffers between jobs. A second give (the pool already holds
     /// one) just drops the extra.
-    pub fn give_jpeg_build(&mut self, build: Box<JpegBuild>) {
+    pub(crate) fn give_jpeg_build(&mut self, build: Box<JpegBuild>) {
         if self.image_build.is_none() {
             self.image_build = Some(build);
         }

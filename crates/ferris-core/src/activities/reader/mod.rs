@@ -171,6 +171,16 @@ pub struct ReaderActivity {
     /// one transient SD error killed the whole build with no retry, no log,
     /// and no banner. See [`resume_decode`](Self::resume_decode).
     decode_retry: Option<DecodeRetry>,
+    /// A decode-machine outcome waiting for storage: recorded by
+    /// `poll_machines` (which runs storage-free), applied by the next
+    /// `run_background` (which has storage).
+    pending_step: Option<(
+        Result<crate::book::Step, crate::book::EpubError>,
+        usize,
+        usize,
+    )>,
+    /// The page-map build finished; persist it on the next storage slice.
+    map_done: bool,
     /// The page whose dropped images have all been backfilled (or attempted) —
     /// `None` (or stale, after a page change) means the background loop should
     /// check the visible page for images the fragmented decode dropped and
@@ -199,6 +209,7 @@ impl ReaderActivity {
     /// panel's four tones and B&W-collapsed images (see [`ImageTones`]).
     ///
     /// [`run_background`]: Activity::run_background
+    #[allow(clippy::too_many_arguments)] // the open-time facts arrive together
     pub fn open(
         path: String,
         model: DeviceModel,
@@ -390,6 +401,8 @@ impl ReaderActivity {
             restore_bucket_shown: None,
             fail_stamp: (0, 0),
             decode_retry: None,
+            pending_step: None,
+            map_done: false,
             backfilled_at: None,
             backfill_failed: Vec::new(),
             backfill_diag: (0, crate::book::Backfill::Ok),
@@ -630,6 +643,45 @@ impl Activity for ReaderActivity {
             || self.wants_image_backfill()
     }
 
+    fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
+        use core::task::Poll;
+        // An unapplied outcome parks the machines until `run_background`
+        // (which owns storage) consumes it — outcomes are never coalesced.
+        if self.pending_step.is_some() || self.map_done {
+            return Poll::Ready(Background {
+                repaint: false,
+                more: true,
+            });
+        }
+        if let Some(builder) = &mut self.build {
+            let (done_before, _) = builder.progress();
+            return match builder.poll_step(cx) {
+                Poll::Ready(result) => {
+                    let (done_after, _) = builder.progress();
+                    self.pending_step = Some((result, done_before, done_after));
+                    Poll::Ready(Background {
+                        repaint: false,
+                        more: true,
+                    })
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        if let Some(map) = &mut self.map_build {
+            return match map.poll_step(cx) {
+                Poll::Ready(done) => {
+                    self.map_done = done;
+                    Poll::Ready(Background {
+                        repaint: false,
+                        more: true,
+                    })
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        Poll::Ready(Background::default())
+    }
+
     fn run_background(
         &mut self,
         storage: &mut dyn Storage,
@@ -659,11 +711,19 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 1 — decode the EPUB into its block cache, one slice at a time
-        // (see [`step_decode`](Self::step_decode)). When it finishes, the
-        // page-map build starts.
+        // Phase 1 — apply the decode machine's latest outcome (the machine
+        // itself is advanced storage-free by [`poll_machines`]; this slice
+        // owns the storage-touching reactions: landing the first page,
+        // scheduling retries, progress repaints).
+        if let Some((result, done_before, done_after)) = self.pending_step.take() {
+            return self.apply_decode_step(result, done_before, done_after, storage);
+        }
         if self.build.is_some() {
-            return self.step_decode(storage);
+            // Machine mid-flight with nothing to apply yet.
+            return Background {
+                repaint: false,
+                more: true,
+            };
         }
 
         // Phase 2 — warm the neighbouring pages' images so the next turn costs
@@ -691,8 +751,14 @@ impl Activity for ReaderActivity {
         // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
         // accelerates the *next* open, so the live session is untouched.
         if self.map_build.is_some() {
-            let done = self.map_build.as_mut().is_none_or(|b| b.step());
-            if done {
+            let done = core::mem::take(&mut self.map_done);
+            if !done {
+                return Background {
+                    repaint: false,
+                    more: true,
+                };
+            }
+            {
                 if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
                     if builder.is_complete() {
                         // Best-effort: a storage failure just leaves no map, so the

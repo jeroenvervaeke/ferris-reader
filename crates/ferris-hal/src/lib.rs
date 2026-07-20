@@ -12,6 +12,8 @@
 
 #![no_std]
 
+extern crate alloc;
+
 mod clock;
 mod device;
 mod display;

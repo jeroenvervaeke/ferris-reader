@@ -263,4 +263,15 @@ pub trait Activity {
     ) -> Background {
         Background::default()
     }
+
+    /// Advance the activity's decode machines by one poll — **no storage or
+    /// pool**: machines carry their env, so the shell calls this outside any
+    /// storage borrow (the host: a noop waker outside the env's `RefCell`;
+    /// the firmware: the decode task, under a short App lock, with a real
+    /// waker). Outcomes needing storage (landing the first page, persisting
+    /// the map) are stashed and applied by the next
+    /// [`run_background`](Activity::run_background) call.
+    fn poll_machines(&mut self, _cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
+        core::task::Poll::Ready(Background::default())
+    }
 }

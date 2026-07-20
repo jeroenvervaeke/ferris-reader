@@ -542,6 +542,20 @@ impl App {
     /// calls this during idle time). A repaint request is a Fast differential —
     /// background work never forces a Full flash; the refresh-frequency policy
     /// still escalates a Fast streak on its own schedule.
+    /// Advance the top activity's decode machines by one poll — storage-free
+    /// (machines carry their env). The firmware's decode task calls this with
+    /// a real waker under a short App lock; the host harness with a noop
+    /// waker. `Ready(true)` means `run_background` has outcomes to apply.
+    pub fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
+        if self.sleeping {
+            return core::task::Poll::Ready(false);
+        }
+        match self.top_mut().poll_machines(cx) {
+            core::task::Poll::Ready(background) => core::task::Poll::Ready(background.more),
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
+    }
+
     pub fn run_background(
         &mut self,
         storage: &mut dyn Storage,

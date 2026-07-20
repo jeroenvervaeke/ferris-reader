@@ -193,7 +193,10 @@ mod tests {
     use ferris_hal::AsyncStorage as _;
 
     /// A machine that writes one file per slice (through its captured env)
-    /// and yields the slice index.
+    /// and yields the slice index. (The `RefCell` guard across the always-
+    /// ready await mirrors exactly what the pipeline does through its
+    /// generic guards — safe on the host by construction.)
+    #[allow(clippy::await_holding_refcell_ref)]
     fn counting_machine(env: SyncEnv<MemStorage>, slices: u32) -> StepMachine<u32, u32> {
         StepMachine::new(move |io| async move {
             for i in 0..slices {

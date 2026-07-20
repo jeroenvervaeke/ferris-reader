@@ -164,6 +164,46 @@ impl<S: Storage + ?Sized> AsyncStorage for S {
     }
 }
 
+/// Boxed storages forward — what lets a shell keep `Box<dyn Storage>` while
+/// wrapping it in the host decode env.
+impl<T: Storage + ?Sized> Storage for alloc::boxed::Box<T> {
+    fn read_dir(
+        &mut self,
+        path: &str,
+        visit: &mut dyn FnMut(DirEntry<'_>),
+    ) -> Result<(), StorageError> {
+        (**self).read_dir(path, visit)
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        (**self).read_file(path, buf)
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        (**self).read_at(path, offset, buf)
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        (**self).len(path)
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).write_file(path, bytes)
+    }
+
+    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).append_file(path, bytes)
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        (**self).create_dir(path)
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        (**self).exists(path)
+    }
+}
+
 /// Upper bound on the settings blob size, shared by shells (buffer sizing)
 /// and the schema (encode capacity). Generous: the blob is currently well
 /// under 16 bytes.

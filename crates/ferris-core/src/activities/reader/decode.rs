@@ -75,13 +75,14 @@ impl ReaderActivity {
     /// done). Called by [`run_background`] exactly while a build exists.
     ///
     /// [`run_background`]: crate::activity::Activity::run_background
-    pub(super) fn step_decode(&mut self, storage: &mut dyn Storage) -> Background {
-        let Some(builder) = &mut self.build else {
-            return Background::default();
-        };
-        let (done_before, _) = builder.progress();
-        let _ = storage;
-        let step = match builder.step() {
+    pub(super) fn apply_decode_step(
+        &mut self,
+        result: Result<crate::book::Step, crate::book::EpubError>,
+        done_before: usize,
+        done_after: usize,
+        storage: &mut dyn Storage,
+    ) -> Background {
+        let step = match result {
             Ok(step) => step,
             Err(error) => {
                 // Decode failed mid-book (a storage error, out of heap):
@@ -108,7 +109,6 @@ impl ReaderActivity {
                 };
             }
         };
-        let (done_after, _) = builder.progress();
         if done_after != done_before {
             // Forward progress: the stall (if any) is over — a future
             // error starts a fresh backoff budget.

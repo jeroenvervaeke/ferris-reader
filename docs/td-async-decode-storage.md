@@ -116,3 +116,19 @@ out of the Reader activity into it; Reader keeps command/status handles).
   the Builder (taken from the reader via a shell handoff), polls
   `poll_slice` with a real waker, and posts progress back over the event
   channel.
+
+## Machine stepping entry (finalized)
+
+`Activity::run_background(storage, pool)` keeps only the **non-machine**
+phases (saves, retry-reopen, prefetch, backfill). Machine stepping is a new
+object-safe entry `poll_machines(&mut self, cx) -> Poll<Background>`
+(App forwards): machines are self-sufficient (env captured), so this takes
+no storage/pool — the host harness calls it with a noop waker outside any
+env borrow (no RefCell re-entry), and the firmware decode task calls it
+under a short `APP` async-mutex lock (`poll_slice` is a manual poll: the
+App lock is held only for the synchronous part of one poll; a suspended
+machine holds only its env guard, released when its op completes).
+**Lock order everywhere: APP → ENV** (main task takes APP before ENV for
+event handling; the decode task holds APP while the machine internally
+locks ENV) — single consistent order, no AB/BA deadlock, and machines never
+need extraction from the Reader.

@@ -257,8 +257,21 @@ impl MapBuilder {
     /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
     /// finished (reached the end of the book, overflowed the page cap, or hit a
     /// read error).
+    /// [`step`](MapBuilder::step) with a real waker (the decode task's entry).
+    pub fn poll_step(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
+        match self.machine.poll_slice(cx) {
+            core::task::Poll::Ready(polled) => core::task::Poll::Ready(self.absorb(polled)),
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
+    }
+
     pub fn step(&mut self) -> bool {
-        match self.machine.step() {
+        let polled = self.machine.step();
+        self.absorb(polled)
+    }
+
+    fn absorb(&mut self, polled: Polled<(), MapOutcome>) -> bool {
+        match polled {
             Polled::Yielded(()) => false,
             Polled::Done(outcome) => {
                 self.outcome = Some(outcome);

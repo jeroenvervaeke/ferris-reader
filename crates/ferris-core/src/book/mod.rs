@@ -307,6 +307,7 @@ pub struct Prepared {
 /// the whole prefix's. The local offset anchors the window and orders the
 /// target section's image decodes (the saved page's pictures first); it never
 /// changes what is decoded.
+#[allow(clippy::too_many_arguments)] // mirrors the erased EnvFactory signature
 pub fn open_epub<E: DecodeEnv>(
     epub_path: &str,
     storage: &mut dyn Storage,
@@ -650,6 +651,7 @@ struct BuildPlan {
 }
 
 impl Builder {
+    #[allow(clippy::too_many_arguments)] // construction wiring, one call site
     fn new<E: DecodeEnv>(
         epub: epub::Epub,
         files: CacheFiles,
@@ -714,8 +716,29 @@ impl Builder {
     /// Advance the decode by one bounded slice (one inflate block). Completing a
     /// section writes its cache file and bumps the marker *after* the bytes are
     /// durable, so the marker never over-counts.
+    /// [`step`](Builder::step) with a real waker: `Pending` while the slice
+    /// is suspended inside a storage op (the decode task's entry).
+    pub fn poll_step(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<Step, EpubError>> {
+        let polled = match self.machine.poll_slice(cx) {
+            core::task::Poll::Ready(polled) => polled,
+            core::task::Poll::Pending => return core::task::Poll::Pending,
+        };
+        core::task::Poll::Ready(self.absorb(polled))
+    }
+
     pub fn step(&mut self) -> Result<Step, EpubError> {
-        let yielded = match self.machine.step() {
+        let polled = self.machine.step();
+        self.absorb(polled)
+    }
+
+    fn absorb(
+        &mut self,
+        polled: coro::Polled<BuildYield, Result<BuildYield, EpubError>>,
+    ) -> Result<Step, EpubError> {
+        let yielded = match polled {
             coro::Polled::Yielded(y) | coro::Polled::Done(Ok(y)) => y,
             // The decode died mid-book. The caller drops the builder on the
             // first error (see the reader's background loop); the machine
@@ -1931,14 +1954,6 @@ mod tests {
     }
 
     impl SyncEnv<CountingStorage> {
-        fn seed(&mut self, path: &str, bytes: &[u8]) {
-            self.with_sync(|s, _| s.inner.seed(path, bytes));
-        }
-
-        fn files(&self) -> std::collections::BTreeMap<String, std::vec::Vec<u8>> {
-            self.with_sync(|s, _| s.inner.files.clone())
-        }
-
         fn take(&mut self) -> StorageOps {
             self.with_sync(|s, _| s.take())
         }
@@ -1958,7 +1973,7 @@ mod tests {
     /// Drive a prepared build to the first content reveal — what the reader's
     /// first background slices do after the sliced open (#48), which decodes
     /// nothing itself.
-    fn reveal_first_page(prepared: &mut Prepared, storage: &mut SyncEnv<MemStorage>) {
+    fn reveal_first_page(prepared: &mut Prepared, _storage: &mut SyncEnv<MemStorage>) {
         if let Some(builder) = &mut prepared.build {
             builder.decode_first_page().expect("first page");
             if builder.is_finished() {
@@ -1969,8 +1984,7 @@ mod tests {
 
     /// Drive a prepared build to completion (the "read until the whole book is
     /// decoded" path).
-    fn drain(prepared: &mut Prepared, storage: &mut SyncEnv<MemStorage>) {
-        let mut pool = inflate::InflatePool::new();
+    fn drain(prepared: &mut Prepared, _storage: &mut SyncEnv<MemStorage>) {
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
                 builder.step().expect("step");
@@ -3932,7 +3946,7 @@ mod tests {
     }
 
     /// [`drain`] over a [`CountingStorage`] (the helper is typed to MemStorage).
-    fn drain_counting(prepared: &mut Prepared, storage: &mut SyncEnv<CountingStorage>) {
+    fn drain_counting(prepared: &mut Prepared, _storage: &mut SyncEnv<CountingStorage>) {
         if let Some(builder) = &mut prepared.build {
             while !builder.is_finished() {
                 builder.step().expect("step");

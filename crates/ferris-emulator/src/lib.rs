@@ -12,6 +12,7 @@
 //! - **Interactive** (`ferris-emulator` binary): serves the screen and
 //!   buttons to a browser so a human can click through the UI.
 
+mod env;
 mod paced;
 mod panel;
 mod profile;
@@ -31,6 +32,7 @@ use ferris_hal::{
     BatteryReading, Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage,
 };
 
+pub use env::HostEnv;
 pub use paced::PacedEmulator;
 pub use panel::{EmulatedPanel, GrayOverlay, RecordedFrame, SleepingEmulatedPanel};
 pub use profile::{DeviceProfile, RefreshTimings};
@@ -137,7 +139,7 @@ pub struct Emulator {
     /// `None` only transiently inside [`Self::sync_panel`] (the consuming
     /// transition needs ownership), never observable elsewhere.
     panel: Option<PanelSlot<EmulatedPanel>>,
-    storage: Box<dyn Storage + Send>,
+    env: HostEnv,
     /// True once the user has set the clock in Settings. The interactive
     /// front-end's host-time thread stops pushing readings after this, so a
     /// manually-set time sticks (there is no writable chip to persist it to,
@@ -154,23 +156,30 @@ impl Emulator {
     /// does with the SD card. Settings load from it here (corrupt or
     /// absent → defaults) and every change an activity commits is
     /// persisted back to it.
-    pub fn with_storage(profile: DeviceProfile, mut storage: Box<dyn Storage + Send>) -> Self {
-        let settings = Settings::load_from(&mut *storage).unwrap_or_default();
+    pub fn with_storage(profile: DeviceProfile, storage: Box<dyn Storage + Send>) -> Self {
+        let env = HostEnv::new(storage);
+        let factory = env.clone();
+        let settings = env.with_sync(|s, _| Settings::load_from(s).unwrap_or_default());
         let panel = EmulatedPanel::new(profile);
-        let mut emu = Self {
-            profile,
-            app: App::new(
+        let app = env.with_sync(|s, pool| {
+            App::new(
                 Ctx {
                     model: profile.model,
-                    storage: &mut *storage,
+                    storage: s,
+                    pool,
+                    env: &factory,
                 },
                 settings,
-            ),
+            )
+        });
+        let mut emu = Self {
+            profile,
+            app,
             // The buffer takes its geometry from the panel, so the pair
             // cannot disagree about dimensions.
             fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
             panel: Some(PanelSlot::Awake(panel)),
-            storage,
+            env,
             clock_overridden: false,
         };
         // Paint the boot splash, like the shell does on power-on.
@@ -180,7 +189,7 @@ impl Emulator {
 
     /// The storage medium, for seeding and asserting file state in tests.
     pub fn storage(&mut self) -> &mut dyn Storage {
-        &mut *self.storage
+        &mut self.env
     }
 
     /// The app's live settings — for asserting persistence and remap state.
@@ -230,7 +239,9 @@ impl Emulator {
     /// debug command (see [`ferris_core::App::open_gray_card`]). Presents the
     /// full gray sequence at once; `press(Button::Back)` leaves the card.
     pub fn open_gray_card(&mut self) {
-        self.app.open_gray_card(&mut *self.storage);
+        let factory = self.env.clone();
+        let env = self.env.clone();
+        env.with_sync(|s, pool| self.app.open_gray_card(s, pool, &factory));
         self.settle();
     }
 
@@ -299,7 +310,7 @@ impl Emulator {
         if !self.app.has_background_work() {
             return false;
         }
-        self.app.run_background(&mut *self.storage);
+        self.background_slice();
         self.present();
         self.app.has_background_work()
     }
@@ -319,13 +330,20 @@ impl Emulator {
     /// separates the two so the shared presentation policy decides when the
     /// frame lands, exactly like the firmware loop.
     pub(crate) fn feed(&mut self, event: Event) {
-        self.app.handle_event(event, &mut *self.storage);
+        let factory = self.env.clone();
+        let env = self.env.clone();
+        env.with_sync(|s, pool| self.app.handle_event(event, s, pool, &factory));
     }
 
     /// One bounded background slice without presenting — the paced
     /// counterpart of [`Self::step_background`].
     pub(crate) fn background_slice(&mut self) {
-        self.app.run_background(&mut *self.storage);
+        // Machines first (storage-free — outside any env borrow, so their
+        // env locking can't collide), then the storage-applying phases.
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let _ = self.app.poll_machines(&mut cx);
+        let env = self.env.clone();
+        env.with_sync(|s, pool| self.app.run_background(s, pool));
     }
 
     /// [`App::take_navigated`], for the paced harness's observations.
@@ -347,7 +365,7 @@ impl Emulator {
     /// wins), so the batch persists the same final state a single render would.
     fn dispatch_burst(&mut self, events: impl IntoIterator<Item = Event>) {
         for event in events {
-            self.app.handle_event(event, &mut *self.storage);
+            self.feed(event);
         }
         self.settle();
     }
@@ -361,7 +379,7 @@ impl Emulator {
         // Persist committed settings changes, exactly like the firmware shell
         // does at the end of a loop iteration.
         if let Some(settings) = self.app.take_dirty_settings() {
-            if let Err(e) = settings.save_to(&mut *self.storage) {
+            if let Err(e) = settings.save_to(&mut self.env) {
                 eprintln!("settings save failed: {e:?}");
             }
         }
@@ -414,11 +432,10 @@ impl Emulator {
             );
             return;
         };
-        let result = expect_ready(self.app.render_if_needed(
-            &mut self.fb,
-            panel,
-            &mut *self.storage,
-        ));
+        let result = expect_ready(
+            self.app
+                .render_if_needed(&mut self.fb, panel, &mut self.env),
+        );
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 
