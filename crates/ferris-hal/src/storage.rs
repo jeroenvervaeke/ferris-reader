@@ -1,6 +1,8 @@
 //! The file-storage boundary: the [`Storage`] trait, its entry/error types,
 //! and the settings-blob size bound shells and the schema share.
 
+use core::future::Future;
+
 /// Errors reported by a [`Storage`] backend. Coarse on purpose: the UI can
 /// only tell the user "no card" or "that failed", so finer distinctions
 /// would be dead weight (backends log their own details).
@@ -89,6 +91,87 @@ pub trait Storage {
     /// tell (no card) report false — callers treating "unknown" as "gone"
     /// is the right default for its one use, pruning recent-book entries.
     fn exists(&mut self, path: &str) -> bool;
+}
+
+/// The **async** file-storage boundary the decode pipeline runs on (#41).
+/// Same contract as [`Storage`], op for op — but every method is awaitable,
+/// so a shell whose backend is truly asynchronous (the firmware's DMA-backed
+/// SD stack) can run other tasks while a transfer is in flight, instead of
+/// blocking the executor for the whole op.
+///
+/// Only the decode pipeline (the background build machinery) speaks this
+/// trait; the UI/event paths stay on the sync [`Storage`]. Every sync
+/// backend gets this trait for free through the blanket impl below — its
+/// futures are always immediately ready, which is exactly what keeps the
+/// emulator deterministic (a `StepMachine` poll still completes one whole
+/// bounded slice; nothing ever suspends mid-op on the host).
+///
+/// Not dyn-compatible (async methods): pipeline code is generic over it.
+/// The `impl Future + Send` spelling (rather than `async fn`) is what lets
+/// the pipeline's boxed machine futures keep their `Send` bound.
+pub trait AsyncStorage: Send {
+    fn read_file(
+        &mut self,
+        path: &str,
+        buf: &mut [u8],
+    ) -> impl Future<Output = Result<usize, StorageError>> + Send;
+    fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> impl Future<Output = Result<usize, StorageError>> + Send;
+    fn len(&mut self, path: &str) -> impl Future<Output = Result<u64, StorageError>> + Send;
+    fn write_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+    fn append_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+    fn create_dir(&mut self, path: &str) -> impl Future<Output = Result<(), StorageError>> + Send;
+    fn exists(&mut self, path: &str) -> impl Future<Output = bool> + Send;
+}
+
+/// Every sync backend is a valid async backend whose ops complete
+/// immediately — the emulator's `MemStorage`, the tests' fault-injection
+/// wrappers, and any shell that has not gone async yet.
+impl<S: Storage + Send + ?Sized> AsyncStorage for S {
+    async fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        Storage::read_file(self, path, buf)
+    }
+
+    async fn read_at(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
+        Storage::read_at(self, path, offset, buf)
+    }
+
+    async fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        Storage::len(self, path)
+    }
+
+    async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Storage::write_file(self, path, bytes)
+    }
+
+    async fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Storage::append_file(self, path, bytes)
+    }
+
+    async fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
+        Storage::create_dir(self, path)
+    }
+
+    async fn exists(&mut self, path: &str) -> bool {
+        Storage::exists(self, path)
+    }
 }
 
 /// Upper bound on the settings blob size, shared by shells (buffer sizing)

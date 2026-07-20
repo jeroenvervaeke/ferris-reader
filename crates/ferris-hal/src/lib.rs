@@ -26,4 +26,4 @@ pub use display::{EinkPanel, GrayPlane, PackedFrame, PanelSlot, RefreshMode, Sle
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
 pub use power::BatteryReading;
-pub use storage::{DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};
+pub use storage::{AsyncStorage, DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};
