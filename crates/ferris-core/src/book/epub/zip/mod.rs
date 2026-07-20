@@ -302,6 +302,48 @@ impl Archive {
         }))
     }
 
+    /// Locate a binary entry by its FNV-1a name hash — the image content id the
+    /// cache keys off (`id == name_hash(entry name)`). For the reader's
+    /// post-build image backfill, which knows a dropped image only by its id
+    /// (from the cached block record), never its name. Uses the compact binary
+    /// index alone, so it costs no directory re-scan; `None` when no indexed
+    /// entry hashes to `id`. Unlike [`raw_entry`](Self::raw_entry) it cannot
+    /// verify the entry's name (the caller has none), so a 32-bit hash
+    /// collision would decode the colliding image instead — harmless (one
+    /// wrong picture, vanishingly rare), never a crash. Entries past
+    /// [`MAX_BINARY_INDEX`] aren't indexed and so aren't backfillable, matching
+    /// the decode path that also skipped them.
+    pub fn raw_entry_by_id(
+        &self,
+        id: u32,
+        storage: &mut dyn Storage,
+    ) -> Result<Option<RawEntry>, ZipError> {
+        let Some(hit) = self.binary_index.iter().find(|e| e.name_hash == id) else {
+            return Ok(None);
+        };
+        if hit.encrypted {
+            return Ok(None);
+        }
+        let make = match hit.method {
+            METHOD_STORE => RawEntry::Stored,
+            METHOD_DEFLATE => RawEntry::Deflated,
+            _ => return Ok(None),
+        };
+        let entry = Entry {
+            name: String::new(),
+            method: hit.method,
+            encrypted: hit.encrypted,
+            comp_size: hit.comp_size,
+            local_offset: hit.local_offset,
+        };
+        let offset = self.entry_data_start(&entry, storage)?;
+        Ok(Some(make(EntryWindow {
+            path: self.path.clone(),
+            offset,
+            len: hit.comp_size,
+        })))
+    }
+
     /// Look `name` up in the compact binary index and — on a hash hit —
     /// verify the name stored in the entry's local file header matches, so a
     /// hash collision can never serve the wrong bytes. `Ok(None)` = not
