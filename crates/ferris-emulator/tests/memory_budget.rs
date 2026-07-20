@@ -178,10 +178,15 @@ impl Storage for FsStorage {
 /// standing peak than mid-build transients against a shredded free list — a
 /// 158.3 KB standing config still died on a ~40 KB record-buffer regrow.
 /// The current bound admits the wider record headroom that makes that regrow
-/// impossible (standing +4 KB for a transient -40 KB, a clear trade) and is
-/// calibrated just above the measured peak so any further growth fails this
-/// test before it reaches the glass.
-const MAX_DECODE_HEAP_DELTA: usize = 164 * 1000;
+/// impossible (standing +4 KB for a transient -40 KB, a clear trade) plus the
+/// session-warmed JPEG build box (~5 KB host `JpegBuild`): warming it is what
+/// keeps an image-heavy book's pictures decoding — its 4.4 KB *contiguous*
+/// box has no hole once the heap fragments, so the alternative is a book that
+/// shows *no* images (see `book::image::warm_jpeg_build`). This fixture is
+/// PNG-only, so it pays the box's standing cost without using it — the honest
+/// worst case. Calibrated just above the measured peak so any further growth
+/// fails this test before it reaches the glass.
+const MAX_DECODE_HEAP_DELTA: usize = 171 * 1000;
 
 #[test]
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {

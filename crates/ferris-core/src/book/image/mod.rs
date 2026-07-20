@@ -116,6 +116,25 @@ pub fn probe_dims(
     probed
 }
 
+/// Warm the pool's spare JPEG build box while the heap is whole (session
+/// start), so no JPEG job ever has to allocate its ~4.4 KB box against the
+/// fragmented decode heap. This is *not* optional polish: the box is 4.4 KB
+/// *contiguous*, and mid-decode the heap deterministically has no hole that
+/// large (the #53 trough). Without the warm, the first JPEG job — a
+/// cover-image book's section 0 — fails its box, and because the pool only
+/// fills from a *successful* job's give-back, every later JPEG fails too:
+/// the whole book loses its images. Warming carves the box before any
+/// fragmentation, so it always exists and every job reuses it.
+///
+/// Best-effort, like the rest of [`warm_pool`](crate::book::warm_pool): a
+/// failed warm (heap already too tight at open — rare) leaves each job to the
+/// fallible [`try_boxed`] path.
+pub(crate) fn warm_jpeg_build(pool: &mut crate::book::inflate::InflatePool) {
+    if let Ok(spare) = try_boxed(jpeg::JpegBuild::empty()) {
+        pool.give_jpeg_build(spare);
+    }
+}
+
 /// Fallibly box a decoder build stage. The JPEG build carries its Huffman
 /// tables inline — a ~4.4 KB `Box` on device — and boxing it infallibly was
 /// the allocation the on-device tracer pinned under every captured #53
@@ -902,6 +921,46 @@ mod tests {
             run_job(),
             first,
             "the second job reused the first job's box"
+        );
+    }
+
+    #[test]
+    fn warming_pre_seeds_the_box_so_the_first_job_allocates_none() {
+        // The lazy-fill regression: without warming, the *first* JPEG job must
+        // allocate its box, and if the heap refuses it (fragmented from the
+        // start — a cover-image book's deep restore), the pool never seeds and
+        // every later JPEG fails too, so the book shows no pictures. Warming
+        // carves the box at session open while the heap is whole, so the first
+        // job already finds a spare and allocates nothing for it.
+        let mut pool = crate::book::inflate::InflatePool::new();
+        assert!(pool.take_jpeg_build().is_none(), "fresh pool: no spare");
+
+        warm_jpeg_build(&mut pool);
+        let spare = pool.take_jpeg_build().expect("warm parks a spare box");
+        let warmed = core::ptr::addr_of!(*spare) as usize;
+        pool.give_jpeg_build(spare);
+
+        // The first job reuses the *warmed* box (same allocation), not a fresh
+        // one — so a heap that can't hand out a 4.4 KB box mid-decode never
+        // blocks the decode.
+        let bytes = jpeg_fixture("flat-white-64x48.jpg");
+        let mut storage = MemStorage::default();
+        storage.seed("/src.jpg", &bytes);
+        let source = Source::File {
+            path: "/src.jpg".to_string(),
+            offset: 0,
+            len: bytes.len() as u64,
+        };
+        let mut build =
+            ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool).expect("jpeg build");
+        while build.step(&mut storage).expect("step") {}
+        build.reclaim(&mut pool);
+
+        let parked = pool.take_jpeg_build().expect("box parked after the job");
+        assert_eq!(
+            core::ptr::addr_of!(*parked) as usize,
+            warmed,
+            "the first job reused the warmed box"
         );
     }
 
