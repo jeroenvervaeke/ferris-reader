@@ -235,17 +235,18 @@ impl MapBuilder {
         let mut starts = Vec::new();
         starts.try_reserve(PAGES_PER_STEP).ok()?;
         starts.push(pager.position()); // the first page
-        Some(Self::from_pager(pager, starts))
+        Self::from_pager(pager, starts)
     }
 
     /// Wrap an already-open pager (and the page starts collected so far) in a
     /// build machine — the tail of [`new`](MapBuilder::new), separate so tests
-    /// can drive a custom pager.
-    fn from_pager(pager: Pager, starts: Vec<Position>) -> MapBuilder {
-        MapBuilder {
-            machine: StepMachine::new(move |io| run_map(io, pager, starts)),
+    /// can drive a custom pager. `None` when the heap cannot hold the machine
+    /// (the map is an accelerator; no map just means a slower next open).
+    fn from_pager(pager: Pager, starts: Vec<Position>) -> Option<MapBuilder> {
+        Some(MapBuilder {
+            machine: StepMachine::new(move |io| run_map(io, pager, starts))?,
             outcome: None,
-        }
+        })
     }
 
     /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
@@ -557,7 +558,8 @@ mod tests {
         // The builder, driven over the same file, must record exactly those.
         let doc = Box::new(TextDocument::new("/b.txt".to_string()));
         let pager = Pager::open(doc, width, height, Font::Body, &mut storage);
-        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
+        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()])
+            .expect("test heap holds the machine");
         let mut pool = crate::book::inflate::InflatePool::new();
         while !builder.step(&mut storage, &mut pool) {}
         assert!(builder.is_complete(), "a small book maps fully");
@@ -640,7 +642,8 @@ mod tests {
             Font::Body,
             &mut storage,
         );
-        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()]);
+        let mut builder = MapBuilder::from_pager(pager, std::vec![Position::default()])
+            .expect("test heap holds the machine");
         let mut pool = crate::book::inflate::InflatePool::new();
         let mut guard = 0;
         while !builder.step(&mut storage, &mut pool) {

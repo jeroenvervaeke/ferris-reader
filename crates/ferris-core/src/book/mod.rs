@@ -452,8 +452,16 @@ impl Builder {
             job_id: 0,
             job_steps: 0,
         };
+        let machine =
+            coro::StepMachine::new(move |io| run_build(io, run_state)).ok_or_else(|| {
+                // The build machine's future is KBs of pipeline state; at the
+                // decode-retry trough it may not fit right now. Surfaced as
+                // OOM, the backoff retries when the heap breathes.
+                inflate::mark(37);
+                EpubError::OutOfMemory
+            })?;
         Ok(Self {
-            machine: coro::StepMachine::new(move |io| run_build(io, run_state)),
+            machine,
             marker,
             total,
             complete,

@@ -116,6 +116,25 @@ pub fn probe_dims(
     probed
 }
 
+/// Fallibly box a decoder build stage. The JPEG build carries its Huffman
+/// tables inline — a ~4.4 KB `Box` on device — and boxing it infallibly was
+/// the allocation the on-device tracer pinned under every captured #53
+/// panic: a JPEG job starting at the decode trough. Probe the exact size
+/// first (the freed probe leaves a hole `Box::new` immediately reuses — the
+/// `InflatePool::take` pattern), so an out-of-memory surfaces as a job
+/// error the build machinery retries, never a panic.
+fn try_boxed<T>(value: T) -> Result<Box<T>, ImageError> {
+    let mut probe: Vec<u8> = Vec::new();
+    probe
+        .try_reserve_exact(core::mem::size_of::<T>())
+        .map_err(|_| {
+            crate::book::inflate::mark_sized(36, core::mem::size_of::<T>());
+            ImageError::OutOfMemory
+        })?;
+    drop(probe);
+    Ok(Box::new(value))
+}
+
 /// The stored (scaled-down, never up) dimensions for a source image, with the
 /// output height capped (aspect kept). Shared by the probe and the writer so
 /// the record's dims always match the decoded `.fim`.
@@ -175,11 +194,11 @@ impl ImageBuild {
         let build = (|reader: &mut ByteReader| {
             Ok(match reader.peek2(storage)? {
                 [0xFF, 0xD8] => {
-                    Build::Jpeg(Box::new(jpeg::begin(reader, storage, max_width, path)?))
+                    Build::Jpeg(try_boxed(jpeg::begin(reader, storage, max_width, path)?)?)
                 }
-                [0x89, b'P'] => Build::Png(Box::new(png::begin(
+                [0x89, b'P'] => Build::Png(try_boxed(png::begin(
                     reader, storage, max_width, path, pool,
-                )?)),
+                )?)?),
                 _ => return Err(ImageError::Unsupported),
             })
         })(&mut reader);

@@ -71,12 +71,22 @@ pub(crate) struct StepMachine<Y, R> {
 
 impl<Y, R> StepMachine<Y, R> {
     /// Wrap the future built by `f` — an `async fn` taking the [`Io`] handle it
-    /// will lend storage and yield slices through.
-    pub fn new<F, Fut>(f: F) -> Self
+    /// will lend storage and yield slices through. `None` when the heap cannot
+    /// hold the machine: the future is the *whole* pipeline's state (KBs), it
+    /// is rebuilt at every decode-retry, and boxing it infallibly at the
+    /// decode trough was a #53 panic — the probes (freed immediately, their
+    /// holes reused by the allocations right after, the `InflatePool::take`
+    /// pattern) turn that into an error the caller degrades on.
+    pub fn new<F, Fut>(f: F) -> Option<Self>
     where
         F: FnOnce(Io<Y>) -> Fut,
         Fut: Future<Output = R> + Send + 'static,
     {
+        let probe = |len: usize| {
+            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            v.try_reserve_exact(len).ok()
+        };
+        probe(core::mem::size_of::<Slot<Y>>())?;
         let slot = Box::new(Slot {
             storage: Cell::new(None),
             pool: Cell::new(None),
@@ -85,10 +95,12 @@ impl<Y, R> StepMachine<Y, R> {
         let io = Io {
             slot: NonNull::from(slot.as_ref()),
         };
-        Self {
+        let future = f(io);
+        probe(core::mem::size_of_val(&future))?;
+        Some(Self {
             slot,
-            future: Some(Box::pin(f(io))),
-        }
+            future: Some(Box::pin(future)),
+        })
     }
 
     /// Advance one bounded slice: lend `storage` and the decode `pool` to the
@@ -244,6 +256,7 @@ mod tests {
             }
             slices
         })
+        .expect("test heap holds the machine")
     }
 
     #[test]
@@ -310,7 +323,8 @@ mod tests {
             loop {
                 io.pause(()).await;
             }
-        });
+        })
+        .expect("test heap holds the machine");
         let mut storage = MemStorage::default();
         let mut pool = InflatePool::new();
         assert!(matches!(
