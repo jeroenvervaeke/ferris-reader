@@ -95,6 +95,25 @@ and a render error is silently swallowed):
   **Settings → "Disable cache"**: it persists across sessions and flashes, and
   silently turns every open into a full re-decode with the page-map skipped.
 
+## Memory discipline — avoid allocations, reuse/pool
+
+The device heap is 256 KB and fragments badly after a decode; transient
+allocations at the wrong moment were the root cause of a whole class of
+on-device freezes (#53) and invisible images (#57). In `ferris-core` code
+that runs on device:
+
+- **Avoid allocating on hot paths** (render passes, decode slices, page
+  turns). Prefer a buffer that already exists.
+- **Reuse/pool where possible**: long-lived buffers are carved **once, while
+  the heap is whole** (session open / boot) and handed back for reuse — see
+  `book::InflatePool` (DEFLATE windows, the JPEG build box, `warm_pool`) and
+  the app-owned render band scratch (`render::warm_band_scratch`,
+  `App::band_scratch`). New scratch needs should join one of these, not
+  allocate ad hoc.
+- Any allocation that must happen is **fallible** (`try_reserve`) and
+  degrades gracefully (skip the frame, show a placeholder, retry later) —
+  never an infallible growth that can panic the executor.
+
 ## Firmware clippy
 
 Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`
