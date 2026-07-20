@@ -3,11 +3,13 @@
 //!
 //! The stack: `sdspi` speaks the SD-over-SPI protocol through an
 //! embassy-embedded-hal `SpiDeviceWithConfig` (the display shares the same
-//! bus behind an embassy mutex — see `board.rs`), `BufStream` gives it a
-//! 512-byte sector cache, `StreamSlice` windows the FAT partition out of the
-//! MBR, and `embedded-fatfs` (async rust-fatfs) is the filesystem. Every
-//! transfer is awaited: while the SD card streams a sector over DMA the
-//! executor runs other tasks instead of spinning the CPU on the FIFO.
+//! bus behind an embassy mutex — see `board.rs`), `BatchStream` gives it a
+//! 512-byte sector cache and batches contiguous full-sector spans into
+//! multi-block CMD18/CMD25 transfers (#60), `StreamSlice` windows the FAT
+//! partition out of the MBR, and `embedded-fatfs` (async rust-fatfs) is the
+//! filesystem. Every transfer is awaited: while the SD card streams a sector
+//! over DMA the executor runs other tasks instead of spinning the CPU on the
+//! FIFO.
 //!
 //! **Phase 1 shim**: `ferris_core` still calls the *sync* [`Storage`] trait,
 //! so each op is driven to completion here with `block_on` — same blocking
@@ -29,7 +31,8 @@
 //!   before writing it) is kept.
 
 use aligned::A1;
-use block_device_adapters::{BufStream, StreamSlice};
+use block_device_adapters::StreamSlice;
+use ferris_blockstream::BatchStream;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDeviceWithConfig;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -61,7 +64,7 @@ type SdDev = SpiDeviceWithConfig<
     Output<'static>,
 >;
 type Card = SdSpi<SdDev, Delay, A1>;
-type Disk = StreamSlice<BufStream<Card, 512>>;
+type Disk = StreamSlice<BatchStream<Card, 512>>;
 type Fs = FileSystem<Disk, NullTimeProvider, LossyOemCpConverter>;
 type FsFile = File<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
 type IoError = <Disk as embedded_io_async::ErrorType>::Error;
@@ -183,7 +186,7 @@ impl SdFs {
                 .with_mode(Mode::_0),
         );
 
-        let mut stream = BufStream::<_, 512>::new(card);
+        let mut stream = BatchStream::<_, 512>::new(card);
         let Some((start, end)) = partition_window(&mut stream).await else {
             return SdFs { ready: None };
         };
@@ -550,7 +553,7 @@ async fn fill(file: &mut FsFile, buf: &mut [u8]) -> Result<usize, StorageError> 
 /// The byte window of the FAT filesystem on the card: the first MBR
 /// partition when sector 0 is an MBR, or the whole device when the card is
 /// formatted partitionless (a FAT boot sector starts with a jump opcode).
-async fn partition_window(stream: &mut BufStream<Card, 512>) -> Option<(u64, u64)> {
+async fn partition_window(stream: &mut BatchStream<Card, 512>) -> Option<(u64, u64)> {
     let mut sector = [0u8; 512];
     stream.rewind().await.ok()?;
     stream.read_exact(&mut sector).await.ok()?;
