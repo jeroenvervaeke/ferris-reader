@@ -19,7 +19,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ferris_emulator::{DeviceProfile, Emulator};
@@ -196,7 +196,7 @@ impl Storage for FsStorage {
 
 /// The completion marker(s) under `<root>/ferris/cache`, parsed as
 /// `(complete, total)` from `"<format> <complete> <total> [..]"`.
-fn markers(root: &PathBuf) -> Vec<(u32, u32)> {
+fn markers(root: &Path) -> Vec<(u32, u32)> {
     let dir = root.join("ferris/cache");
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
