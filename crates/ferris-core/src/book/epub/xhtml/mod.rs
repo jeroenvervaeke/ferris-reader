@@ -75,6 +75,13 @@ pub struct BlockEmitter {
     style_buf: String,
     /// Input carried from a previous `push` that ended mid-token.
     carry: String,
+    /// Markup parked by an image-cap stop, split into segments of at most
+    /// [`SEAM_STEP`] bytes, consumed FIFO by [`resume`](Self::resume). Small
+    /// segments on purpose: parking the post-cap remainder as ONE
+    /// content-sized block (up to ~8 KB) was the decode's residual OOM on
+    /// figure-dense books (`fail_site=30:7168`) — at the heap trough plenty
+    /// of ~1 KB holes survive when no 7 KB one does.
+    parked: alloc::collections::VecDeque<String>,
     /// The block currently being accumulated.
     cur: CurBlock,
     /// Images seen in the markup, in document order: the byte offset in the
@@ -86,10 +93,16 @@ pub struct BlockEmitter {
     /// parks the rest in the carry ([`backlog`](Self::backlog)) so the
     /// builder's per-step image bookkeeping stays bounded.
     images: Vec<PendingImage>,
-    /// Set when a push stopped early at the image cap: the carry holds
-    /// *complete, consumable* markup (not an incomplete token), so the driver
-    /// must [`resume`](Self::resume) before feeding more input.
+    /// Set when a push stopped early at the image cap: the parked segments
+    /// hold *complete, consumable* markup (not an incomplete token), so the
+    /// driver must [`resume`](Self::resume) before feeding more input.
     capped: bool,
+    /// Set for the lifetime of [`finish`](Self::finish): the final flush
+    /// consumes everything, so the image cap must not fire while the parked
+    /// backlog drains (a capped stop before an unconsumed image tag would
+    /// re-park it and spin — images are only drained between build steps,
+    /// never inside the final flush).
+    finishing: bool,
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: Option<alloc::collections::TryReserveError>,
@@ -131,28 +144,52 @@ impl BlockEmitter {
             css,
             style_buf: String::new(),
             carry: String::new(),
+            parked: alloc::collections::VecDeque::new(),
             cur: CurBlock::new(BlockKind::Paragraph),
             images: Vec::new(),
             capped: false,
+            finishing: false,
             error: None,
         }
     }
 
     /// Whether the last push stopped at the per-push image cap with
-    /// unconsumed markup parked in the carry. The driver must call
+    /// unconsumed markup parked. The driver must call
     /// [`resume`](Self::resume) (after draining [`take_images`]) instead of
-    /// pushing new input, or the carry would grow past its bound.
+    /// pushing new input, or the backlog would grow past its bound.
     ///
     /// [`take_images`]: Self::take_images
     #[must_use]
     pub fn backlog(&self) -> bool {
-        self.capped
+        self.capped || !self.parked.is_empty()
     }
 
-    /// Continue consuming the parked carry (no new input), collecting up to
+    /// Continue consuming the parked backlog (no new input), collecting up to
     /// the image cap again.
     pub fn resume(&mut self, out: &mut Vec<u8>) {
-        self.push("", out);
+        loop {
+            let Some(seg) = self.parked.pop_front() else {
+                // No parked segments: the token-seam carry still gets its
+                // own chance to make progress (the pre-segmentation path).
+                self.push("", out);
+                return;
+            };
+            let before = self.parked.len();
+            self.push(&seg, out);
+            // A capped stop inside the segment parked its remainder at the
+            // back; rotate it to the front — it precedes the still-queued
+            // segments in document order.
+            let added = self.parked.len().saturating_sub(before);
+            if added > 0 {
+                self.parked.rotate_right(added);
+            }
+            if self.capped || self.error.is_some() {
+                return;
+            }
+            if self.parked.is_empty() && self.carry.is_empty() {
+                return;
+            }
+        }
     }
 
     /// Drain the images seen since the last call, in document order. Offsets
@@ -211,14 +248,21 @@ impl BlockEmitter {
             rest = rest.get(consumed..).unwrap_or("");
         }
         if !rest.is_empty() {
-            // Park what could not be consumed (an incomplete token's tail, or
-            // everything after an image-cap stop) for the next push/resume.
-            if let Err(e) = self.carry.try_reserve(rest.len()) {
-                crate::book::inflate::mark_sized(30, rest.len());
-                self.error = Some(e);
-                return;
+            if self.capped {
+                // Everything after an image-cap stop is real markup for
+                // `resume` — park it in small segments (see `parked`).
+                self.park(rest);
+            } else {
+                // An incomplete token's tail: it must end up contiguous for
+                // the lexer, so it goes to the carry whole. Bounded by
+                // MAX_CARRY (the stuck-token dump below), not content-sized.
+                if let Err(e) = self.carry.try_reserve(rest.len()) {
+                    crate::book::inflate::mark_sized(30, rest.len());
+                    self.error = Some(e);
+                    return;
+                }
+                self.carry.push_str(rest);
             }
-            self.carry.push_str(rest);
         }
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
         // the carry without bound: past the cap, emit it as literal text. A
@@ -236,6 +280,15 @@ impl BlockEmitter {
     /// still-incomplete token is treated as complete (best effort on a truncated
     /// document).
     pub fn finish(&mut self, out: &mut Vec<u8>) {
+        // Drain the post-cap backlog first, cap disabled (`finishing`): the
+        // final flush consumes everything, and nobody drains images mid-way.
+        self.finishing = true;
+        while let Some(seg) = self.parked.pop_front() {
+            if self.error.is_some() {
+                break;
+            }
+            self.push(&seg, out);
+        }
         let buf = core::mem::take(&mut self.carry);
         self.run(&buf, out, true);
         self.flush_block(out);
@@ -246,6 +299,34 @@ impl BlockEmitter {
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
         self.error.is_some() || self.css.out_of_memory()
+    }
+
+    /// Park post-cap markup for [`resume`](Self::resume), split into
+    /// char-boundary segments of at most [`SEAM_STEP`] bytes, each reserved
+    /// fallibly. A failure surfaces as the emitter's out-of-memory (already-
+    /// parked segments stay queued; the section build aborts and retries).
+    fn park(&mut self, mut rest: &str) {
+        while !rest.is_empty() {
+            if let Err(e) = self.parked.try_reserve(1) {
+                crate::book::inflate::mark_sized(30, core::mem::size_of::<String>());
+                self.error = Some(e);
+                return;
+            }
+            let mut step = rest.len().min(SEAM_STEP);
+            while !rest.is_char_boundary(step) {
+                step -= 1;
+            }
+            let piece = rest.get(..step).unwrap_or("");
+            let mut seg = String::new();
+            if let Err(e) = seg.try_reserve_exact(piece.len()) {
+                crate::book::inflate::mark_sized(30, piece.len());
+                self.error = Some(e);
+                return;
+            }
+            seg.push_str(piece);
+            self.parked.push_back(seg);
+            rest = rest.get(step..).unwrap_or("");
+        }
     }
 
     /// Process `s`, returning the number of bytes consumed. With `is_final`
@@ -279,6 +360,7 @@ impl BlockEmitter {
                         // consumes everything), leaving the rest of the markup
                         // parked in the carry for `resume`.
                         if !is_final
+                            && !self.finishing
                             && self.images.len() >= MAX_IMAGES_PER_PUSH
                             && is_image_tag(&tag)
                             && self.skip.is_empty()
@@ -1369,6 +1451,90 @@ mod tests {
         images.extend(emitter.take_images());
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
         (decode(&out), images)
+    }
+
+    /// A figure-dense chunk several KB past the image cap — the shape whose
+    /// post-cap remainder used to park as one content-sized block
+    /// (`fail_site=30:7168` on device).
+    fn figure_dense() -> String {
+        let mut input = String::new();
+        for i in 0..30 {
+            input.push_str(&std::format!(
+                "<p>lorem ipsum dolor sit amet {i} <img src=\"t{i}.png\"/> \
+                 consectetur <b>adipiscing</b> elit sed do eiusmod tempor \
+                 incididunt ut labore et dolore magna aliqua {i}</p>"
+            ));
+        }
+        input
+    }
+
+    #[test]
+    fn a_capped_push_parks_its_remainder_in_seam_sized_segments() {
+        let input = figure_dense();
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(&input, &mut out);
+        assert!(emitter.backlog(), "the second image must cap the push");
+        // The load-bearing property: no parked allocation is content-sized.
+        assert!(
+            emitter.parked.len() >= 2,
+            "a multi-KB remainder must split into several segments"
+        );
+        assert!(
+            emitter.parked.iter().all(|s| s.len() <= SEAM_STEP),
+            "every parked segment must fit a small heap hole"
+        );
+    }
+
+    #[test]
+    fn a_segmented_backlog_drains_to_the_same_blocks_as_char_sized_pushes() {
+        // Differential: the same markup fed as one capped push (segmented
+        // park + resume drain) and as one-char pushes (the seam machinery)
+        // must produce identical blocks and images — segment boundaries land
+        // at arbitrary offsets, so any token-reassembly bug shows here.
+        let input = figure_dense();
+        let (via_park, images_park) = blocks_and_images(&input);
+
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let mut images = Vec::new();
+        for i in (0..input.len()).filter(|i| input.is_char_boundary(*i)) {
+            let piece = input.get(i..).and_then(|r| r.char_indices().next());
+            let Some((_, ch)) = piece else { break };
+            let mut buf = [0u8; 4];
+            emitter.push(ch.encode_utf8(&mut buf), &mut out);
+            images.extend(emitter.take_images());
+            let mut guard = 0;
+            while emitter.backlog() {
+                emitter.resume(&mut out);
+                images.extend(emitter.take_images());
+                guard += 1;
+                assert!(guard < 1000, "resume loop did not terminate");
+            }
+        }
+        emitter.finish(&mut out);
+        images.extend(emitter.take_images());
+        assert!(!emitter.out_of_memory());
+        assert_eq!(via_park, decode(&out));
+        let hrefs = |v: &[PendingImage]| v.iter().map(|i| i.href.clone()).collect::<Vec<String>>();
+        assert_eq!(hrefs(&images_park), hrefs(&images));
+    }
+
+    #[test]
+    fn finish_drains_a_capped_backlog_completely() {
+        // A section ending while capped (text done, backlog parked): `finish`
+        // must consume every parked segment — blocks and images both — with
+        // the cap disabled, and must not spin on the undrained image list.
+        let input = figure_dense();
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(&input, &mut out);
+        assert!(emitter.backlog());
+        emitter.finish(&mut out);
+        assert!(!emitter.out_of_memory());
+        let images = emitter.take_images();
+        assert_eq!(images.len(), 30, "every figure survives the final drain");
+        assert_eq!(decode(&out).len(), 30, "every paragraph survives");
     }
 
     #[test]

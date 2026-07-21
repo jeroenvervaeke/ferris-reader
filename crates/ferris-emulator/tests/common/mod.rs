@@ -108,12 +108,31 @@ pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -
     epub_bytes_full(title, author, sections, &[])
 }
 
+/// Like [`epub_bytes`], but with DEFLATEd section entries — the real-book
+/// shape: the entry reader inflates in [`OUT_CHUNK`]-sized (8 KB) pieces
+/// instead of STORE's 4 KB input chunks, which matters to tests pinning
+/// allocation sizes downstream of the decompressed push size.
+#[allow(dead_code)]
+pub fn epub_bytes_deflated(sections: &[(&str, &str)]) -> Vec<u8> {
+    epub_bytes_variant("", "", sections, &[], true)
+}
+
 /// The shared builder behind every fixture variant.
 fn epub_bytes_full(
     title: &str,
     author: &str,
     sections: &[(&str, &str)],
     images: &[(&str, &[u8])],
+) -> Vec<u8> {
+    epub_bytes_variant(title, author, sections, images, false)
+}
+
+fn epub_bytes_variant(
+    title: &str,
+    author: &str,
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+    deflate_sections: bool,
 ) -> Vec<u8> {
     const LOCAL: u32 = 0x0403_4b50;
     const CDIR: u32 = 0x0201_4b50;
@@ -133,15 +152,21 @@ fn epub_bytes_full(
 
     let mut manifest = String::new();
     let mut spine = String::new();
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    entries.push((
-        "META-INF/container.xml".into(),
+    // (name, stored bytes, method, uncompressed size)
+    let mut entries: Vec<(String, Vec<u8>, u16, u32)> = Vec::new();
+    let store = |data: Vec<u8>| {
+        let len = data.len() as u32;
+        (data, 0u16, len)
+    };
+    let (data, method, len) = store(
         b"<?xml version=\"1.0\"?><container><rootfiles>\
           <rootfile full-path=\"OPS/content.opf\"/></rootfiles></container>"
             .to_vec(),
-    ));
+    );
+    entries.push(("META-INF/container.xml".into(), data, method, len));
     for (name, bytes) in images {
-        entries.push((format!("OPS/{name}"), bytes.to_vec()));
+        let (data, method, len) = store(bytes.to_vec());
+        entries.push((format!("OPS/{name}"), data, method, len));
     }
     for (i, (_title, body)) in sections.iter().enumerate() {
         let (id, href) = (format!("s{i}"), format!("s{i}.xhtml"));
@@ -149,29 +174,33 @@ fn epub_bytes_full(
             "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>"
         ));
         spine.push_str(&format!("<itemref idref=\"{id}\"/>"));
-        entries.push((
-            format!("OPS/{href}"),
-            format!("<html><body>{body}</body></html>").into_bytes(),
-        ));
+        let plain = format!("<html><body>{body}</body></html>").into_bytes();
+        let (data, method, len) = if deflate_sections {
+            let len = plain.len() as u32;
+            (miniz_oxide::deflate::compress_to_vec(&plain, 6), 8u16, len)
+        } else {
+            store(plain)
+        };
+        entries.push((format!("OPS/{href}"), data, method, len));
     }
-    entries.push((
-        "OPS/content.opf".into(),
+    let (data, method, len) = store(
         format!(
             "<package>{metadata}<manifest>{manifest}</manifest><spine>{spine}</spine></package>"
         )
         .into_bytes(),
-    ));
+    );
+    entries.push(("OPS/content.opf".into(), data, method, len));
 
     let mut out = Vec::new();
     let mut dir = Vec::new();
-    for (name, data) in &entries {
+    for (name, data, method, uncompressed) in &entries {
         let offset = out.len() as u32;
         out.extend_from_slice(&LOCAL.to_le_bytes());
         out.extend_from_slice(&[0; 4]); // version + flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&[0; 8]); // time/date + crc (unchecked)
         out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&uncompressed.to_le_bytes()); // uncompressed size
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name.as_bytes());
@@ -179,10 +208,10 @@ fn epub_bytes_full(
 
         dir.extend_from_slice(&CDIR.to_le_bytes());
         dir.extend_from_slice(&[0; 6]); // versions + flags
-        dir.extend_from_slice(&0u16.to_le_bytes()); // method
+        dir.extend_from_slice(&method.to_le_bytes());
         dir.extend_from_slice(&[0; 8]); // time/date + crc
         dir.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        dir.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        dir.extend_from_slice(&uncompressed.to_le_bytes());
         dir.extend_from_slice(&(name.len() as u16).to_le_bytes());
         dir.extend_from_slice(&[0; 6]); // extra/comment len + disk start
         dir.extend_from_slice(&[0; 2]); // internal attrs
