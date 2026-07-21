@@ -49,6 +49,11 @@ pub struct InflatePool {
     /// stylesheet-heavy book died at the same slice (`alloc_site=2`,
     /// 27 KB free, no contiguous 8 KB).
     bufs: Option<(Vec<u8>, Vec<u8>)>,
+    /// The entry reader's read-ahead input buffer (#62): a second
+    /// compressed-input chunk the SD/DMA transfer fills *while* the current
+    /// chunk inflates. Warmed alongside the pair above — carved mid-build it
+    /// would meet the same fragmented heap.
+    ahead: Option<Vec<u8>>,
     /// The build's record buffer, kept warm across build attempts: every
     /// retry re-created its `Builder`, whose fresh `RECORD_CAPACITY` reserve
     /// asked the shredded mid-book heap for one contiguous ~20 KB block and
@@ -72,6 +77,7 @@ impl InflatePool {
         Self {
             slots: [None],
             bufs: None,
+            ahead: None,
             records: None,
             image_build: None,
         }
@@ -105,6 +111,9 @@ impl InflatePool {
         }
         if let Some((in_buf, out_buf)) = self.take_bufs(in_len, out_len) {
             self.give_bufs(in_buf, out_buf);
+        }
+        if let Some(ahead) = self.take_ahead(in_len) {
+            self.give_ahead(ahead);
         }
         if let Some(records) = self.take_records(record_cap) {
             self.give_records(records);
@@ -157,6 +166,31 @@ impl InflatePool {
     pub fn give_bufs(&mut self, in_buf: Vec<u8>, out_buf: Vec<u8>) {
         if self.bufs.is_none() {
             self.bufs = Some((in_buf, out_buf));
+        }
+    }
+
+    /// A ready read-ahead input buffer of exactly `len` bytes, reused from the
+    /// pool or freshly (and fallibly) allocated. `None` degrades the reader to
+    /// serial read-then-inflate — never an error.
+    pub fn take_ahead(&mut self, len: usize) -> Option<Vec<u8>> {
+        if let Some(buf) = self.ahead.take() {
+            if buf.len() == len {
+                return Some(buf);
+            }
+        }
+        mark_sized(1, len);
+        let mut buf: Vec<u8> = Vec::new();
+        buf.try_reserve_exact(len).ok()?;
+        buf.resize(len, 0);
+        Some(buf)
+    }
+
+    /// Return the read-ahead buffer for the next reader. An empty buffer (a
+    /// reader that ran degraded) is dropped, never parked — a parked zero-length
+    /// buffer would silently disable read-ahead for every later reader.
+    pub fn give_ahead(&mut self, buf: Vec<u8>) {
+        if self.ahead.is_none() && !buf.is_empty() {
+            self.ahead = Some(buf);
         }
     }
 
