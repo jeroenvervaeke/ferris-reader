@@ -263,6 +263,10 @@ impl<S: Storage> Storage for SyncEnv<S> {
         self.inner.borrow_mut().0.create_dir(path)
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.remove_file(path)
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         self.inner.borrow_mut().0.exists(path)
     }

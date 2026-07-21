@@ -42,12 +42,13 @@ impl Storage for MemStorage {
         // Files directly in `path`, plus first components of deeper paths
         // (implied directories) and explicitly created child dirs.
         let mut seen_dirs = BTreeSet::new();
-        for name in self.files.keys() {
+        for (name, bytes) in &self.files {
             if let Some(rest) = name.strip_prefix(&prefix) {
                 match rest.split_once('/') {
                     None => visit(DirEntry {
                         name: rest,
                         is_dir: false,
+                        size: bytes.len() as u64,
                     }),
                     Some((dir, _)) => {
                         seen_dirs.insert(dir.to_string());
@@ -66,6 +67,7 @@ impl Storage for MemStorage {
             visit(DirEntry {
                 name: dir,
                 is_dir: true,
+                size: 0,
             });
         }
         Ok(())
@@ -125,6 +127,19 @@ impl Storage for MemStorage {
         }
         self.dirs.insert(path.to_string());
         Ok(())
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        if self.broken {
+            return Err(StorageError::NotAvailable);
+        }
+        if self.files.remove(path).is_some() {
+            Ok(())
+        } else if self.dirs.contains(path) {
+            Err(StorageError::Io)
+        } else {
+            Err(StorageError::NotFound)
+        }
     }
 
     fn exists(&mut self, path: &str) -> bool {
@@ -246,6 +261,12 @@ impl Storage for CountingStorage {
         let scanned = self.scan_cost(path);
         self.counts.count(1, scanned, 0);
         self.inner.create_dir(path)
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        let scanned = self.scan_cost(path);
+        self.counts.count(1, scanned, 0);
+        self.inner.remove_file(path)
     }
 
     fn exists(&mut self, path: &str) -> bool {

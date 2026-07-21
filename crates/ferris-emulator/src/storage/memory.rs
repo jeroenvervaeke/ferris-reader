@@ -68,12 +68,13 @@ impl Storage for MemoryStorage {
         // Files directly under `path`; deeper paths and explicitly created
         // children imply directories.
         let mut child_dirs = BTreeSet::new();
-        for name in tree.files.keys() {
+        for (name, bytes) in &tree.files {
             if let Some(rest) = name.strip_prefix(&prefix) {
                 match rest.split_once('/') {
                     None => visit(DirEntry {
                         name: rest,
                         is_dir: false,
+                        size: bytes.len() as u64,
                     }),
                     Some((dir, _)) => {
                         child_dirs.insert(dir.to_string());
@@ -92,6 +93,7 @@ impl Storage for MemoryStorage {
             visit(DirEntry {
                 name: dir,
                 is_dir: true,
+                size: 0,
             });
         }
         Ok(())
@@ -141,6 +143,18 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        let mut tree = self.inner.lock().unwrap();
+        if tree.files.remove(path).is_some() {
+            Ok(())
+        } else if tree.dirs.contains(path) {
+            // Refuse directories: `remove_file` drops files only.
+            Err(StorageError::Io)
+        } else {
+            Err(StorageError::NotFound)
+        }
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         let tree = self.inner.lock().unwrap();
         tree.files.contains_key(path)
@@ -158,4 +172,55 @@ impl Storage for MemoryStorage {
 struct MemoryTree {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_file_deletes_a_file() {
+        let mut store = MemoryStorage::new();
+        store.seed("/ferris/book.epub", b"data");
+        assert_eq!(store.remove_file("/ferris/book.epub"), Ok(()));
+        assert!(!store.exists("/ferris/book.epub"));
+    }
+
+    #[test]
+    fn remove_file_reports_not_found_for_a_missing_path() {
+        let mut store = MemoryStorage::new();
+        assert_eq!(
+            store.remove_file("/ferris/gone.epub"),
+            Err(StorageError::NotFound)
+        );
+    }
+
+    #[test]
+    fn remove_file_refuses_a_directory() {
+        let mut store = MemoryStorage::new();
+        store.seed_dir("/ferris/cache");
+        assert_eq!(store.remove_file("/ferris/cache"), Err(StorageError::Io));
+        assert!(store.exists("/ferris/cache"), "the directory survives");
+    }
+
+    #[test]
+    fn read_dir_reports_file_sizes_and_zero_for_dirs() {
+        let mut store = MemoryStorage::new();
+        store.seed("/ferris/book.epub", b"twelve bytes");
+        store.seed("/ferris/cache/0.fbk", b"section");
+        let mut entries: Vec<(String, bool, u64)> = Vec::new();
+        store
+            .read_dir("/ferris", &mut |e| {
+                entries.push((e.name.to_string(), e.is_dir, e.size))
+            })
+            .unwrap();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("book.epub".to_string(), false, 12),
+                ("cache".to_string(), true, 0),
+            ]
+        );
+    }
 }

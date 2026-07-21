@@ -47,6 +47,11 @@ What it does on real hardware:
   | `trace on\|off` | log `[TRACE]` lines: `dirty activity=<a>` when the app has a new frame the glass does not show yet, and `rendered mode=<m> activity=<a> fb=0x<hash>` when a frame is actually pushed |
   | `status` | one-line reader internals dump (decode progress, image cache, last error, heap) |
   | `put <path> <bytes>` / `putc <hex>` / `putd` | upload a file to the SD card: `put` truncates/creates and announces the expected size, each `putc` appends one hex chunk (≤96 bytes) and is acked, `putd` verifies the byte count. For pushing fixture books without touching the card — use the host CLI's `put` below, which paces chunks on the acks |
+  | `ls <path>` | list a directory: one `[LS]` line per entry (`d`/`f` flag, size, name), streamed from the scan (never buffered whole). Assert what is on the card without pulling it |
+  | `get <path>` | stream a file back to the host as base64 `[GET]` lines (a `bytes=` header, body, `end`) — the download counterpart to `put`, for cache/`.fim`/`.src` inspection. Use the host CLI's `get … --out <local>` below, which decodes and length-checks it |
+  | `rm <path>` | delete a file (refuses directories); clean up fixture books and `d<n>.src` spills |
+  | `mkdir <path>` | create a directory (succeeds if it exists) |
+  | `stat <path>` | probe a file's size (`[STAT] <path> size=<n>`) or report it `missing` — verify an upload without a full `get` |
 
   `espflash`'s monitor is receive-only, so use the `ferris-debug` host CLI (in
   `crates/ferris-debug`) to send commands and decode a `shot` into a portrait
@@ -58,6 +63,10 @@ What it does on real hardware:
   cargo run -p ferris-debug -- --port /dev/ttyACM1 scene
   cargo run -p ferris-debug -- --port /dev/ttyACM1 --out screen.png shot
   cargo run -p ferris-debug -- --port /dev/ttyACM1 put fixture.epub /test/fixture.epub
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 ls /ferris/cache
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 stat /test/fixture.epub
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 --out got.fbk get /ferris/cache/<hash>/0.fbk
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 rm /test/fixture.epub
   cargo run -p ferris-debug -- --port /dev/ttyACM1           # interactive REPL
   ```
 

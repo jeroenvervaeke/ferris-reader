@@ -45,9 +45,15 @@ impl Storage for DirStorage {
             let entry = entry.map_err(map_io)?;
             let name = entry.file_name();
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let size = if is_dir {
+                0
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            };
             visit(DirEntry {
                 name: &name.to_string_lossy(),
                 is_dir,
+                size,
             });
         }
         Ok(())
@@ -112,6 +118,13 @@ impl Storage for DirStorage {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(map_io(e)),
         }
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        let file = self.resolve(path)?;
+        // `std::fs::remove_file` errors on a directory (EISDIR/EPERM), which
+        // `map_io` collapses to `Io` — the trait's refuse-directories contract.
+        std::fs::remove_file(file).map_err(map_io)
     }
 
     fn exists(&mut self, path: &str) -> bool {

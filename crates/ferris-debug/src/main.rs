@@ -37,7 +37,9 @@ const DEFAULT_PORT: &str = "/dev/ttyACM1";
 
 /// Response line prefixes the firmware uses; everything else on the wire is a
 /// plain `esp-println` log line and is passed through untouched.
-const PREFIXES: [&str; 5] = ["[DBG]", "[SCENE]", "[TREE]", "[SHOT]", "[TRACE]"];
+const PREFIXES: [&str; 8] = [
+    "[DBG]", "[SCENE]", "[TREE]", "[SHOT]", "[TRACE]", "[LS]", "[GET]", "[STAT]",
+];
 
 fn main() {
     let mut port = DEFAULT_PORT.to_string();
@@ -52,7 +54,9 @@ fn main() {
                 eprintln!(
                     "usage: ferris-debug [--port DEV] [--out FILE] [command...]\n\
                      commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
-                     \x20         put <local-file> <device-path>   (upload a file to the SD card)"
+                     \x20         ls <device-path>, rm <device-path>, mkdir <device-path>, stat <device-path>,\n\
+                     \x20         put <local-file> <device-path>   (upload a file to the SD card),\n\
+                     \x20         get <device-path> --out <local-file>   (download a file from the SD card)"
                 );
                 return;
             }
@@ -75,6 +79,23 @@ fn main() {
             fail("put needs <local-file> <device-path>");
         };
         put_file(&mut serial, local, remote);
+        return;
+    }
+
+    // `get <device-path> --out <local>`: the framed download flow. Like `put`
+    // it needs its own reader (collect the base64 body, decode to a file)
+    // rather than the pass-through `run`.
+    if command_words.first().map(String::as_str) == Some("get") {
+        if command_words.len() < 2 {
+            fail("get needs <device-path> (and --out <local-file>)");
+        }
+        // Join the tail so an unquoted device path with spaces ("Author,
+        // Name/Book") still arrives as one path token.
+        let remote = command_words[1..].join(" ");
+        let Some(local) = out.as_deref() else {
+            fail("get needs --out <local-file>");
+        };
+        get_file(&mut serial, &remote, local);
         return;
     }
 
@@ -145,6 +166,78 @@ fn put_file(serial: &mut File, local: &str, remote: &str) {
     send(serial, "putd");
     let done = expect(serial, "put done");
     println!("{done}");
+}
+
+/// Download `remote` from the device to the local file `local` via the
+/// firmware's `get` framing: a `[GET] begin bytes=<n>` header, base64 `[GET]`
+/// body lines, then `[GET] end`. The base64 is concatenated across lines
+/// (padding-free except the final slice) and decoded with the same decoder the
+/// `shot` path uses; the decoded length is checked against the header.
+fn get_file(serial: &mut File, remote: &str, local: &str) {
+    if let Err(e) = writeln!(serial, "get {remote}").and_then(|()| serial.flush()) {
+        fail(&format!("write failed: {e}"));
+    }
+    // Data-driven, not a fixed budget: a multi-MB book streams for minutes, so
+    // wait as long as bytes keep flowing (reset on each read) and only give up
+    // after a stall. A hard cap bounds a truly hung device.
+    let idle_limit = Duration::from_secs(20);
+    let hard_cap = Instant::now() + Duration::from_secs(1200);
+    let mut last_data = Instant::now();
+    let mut pending = String::new();
+    let mut buf = [0u8; 4096];
+    let mut base64 = String::new();
+    let mut expected: Option<usize> = None;
+    loop {
+        if Instant::now() > hard_cap {
+            fail("get exceeded the 20-minute hard cap");
+        }
+        let n = match serial.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => fail(&format!("read failed: {e}")),
+        };
+        if n == 0 {
+            if last_data.elapsed() > idle_limit {
+                fail("get went quiet before [GET] end");
+            }
+            continue;
+        }
+        last_data = Instant::now();
+        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+        while let Some(nl) = pending.find('\n') {
+            let line: String = pending.drain(..=nl).collect();
+            let line = line.trim_end();
+            if let Some(rest) = line.strip_prefix("[GET] begin") {
+                expected = parse_bytes(rest);
+                base64.clear();
+            } else if line == "[GET] end" {
+                let bytes =
+                    base64_decode(&base64).unwrap_or_else(|| fail("get: base64 decode failed"));
+                if let Some(exp) = expected {
+                    if bytes.len() != exp {
+                        fail(&format!(
+                            "get: got {} bytes, header said {exp}",
+                            bytes.len()
+                        ));
+                    }
+                }
+                if let Err(e) = std::fs::write(local, &bytes) {
+                    fail(&format!("get: writing {local} failed: {e}"));
+                }
+                println!("wrote {local} ({} bytes)", bytes.len());
+                return;
+            } else if let Some(payload) = line.strip_prefix("[GET] ") {
+                base64.push_str(payload);
+            } else if line.contains("[DBG] error") {
+                fail(&format!("device said: {line}"));
+            }
+        }
+    }
+}
+
+/// Pull the `bytes=<n>` field out of a `[GET] begin` header's tail.
+fn parse_bytes(rest: &str) -> Option<usize> {
+    rest.split_whitespace()
+        .find_map(|t| t.strip_prefix("bytes=").and_then(|v| v.parse().ok()))
 }
 
 /// Read serial lines until one is a `[DBG]` response (the `accept` marker or
@@ -357,6 +450,13 @@ mod tests {
         assert_eq!(base64_decode("TQ==").unwrap(), b"M");
         // Concatenated across "lines" with whitespace, as the wire delivers it.
         assert_eq!(base64_decode("TW\nFu\n").unwrap(), b"Man");
+    }
+
+    #[test]
+    fn parse_bytes_reads_the_get_header_length() {
+        assert_eq!(parse_bytes(" bytes=1234").unwrap(), 1234);
+        assert_eq!(parse_bytes(" bytes=0").unwrap(), 0);
+        assert!(parse_bytes(" stride=99").is_none());
     }
 
     #[test]
