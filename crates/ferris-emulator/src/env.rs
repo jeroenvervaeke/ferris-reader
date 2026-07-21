@@ -105,6 +105,10 @@ impl Storage for HostEnv {
         lock(&self.inner).0.create_dir(path)
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        lock(&self.inner).0.remove_file(path)
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         lock(&self.inner).0.exists(path)
     }

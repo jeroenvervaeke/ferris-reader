@@ -24,6 +24,10 @@ pub struct DirEntry<'a> {
     /// Base name (no path, no trailing slash).
     pub name: &'a str,
     pub is_dir: bool,
+    /// File size in bytes; `0` for directories. Carried on the entry the
+    /// single scan already yields, so a listing reports sizes without a
+    /// second stat walk per file.
+    pub size: u64,
 }
 
 /// The user-visible file store: the SD card on device, a host directory in
@@ -84,6 +88,15 @@ pub trait Storage {
     /// Create the directory at `path`; succeeds if it already exists.
     /// (Parents must exist — nothing currently needs recursive creation.)
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError>;
+
+    /// Remove the regular file at `path`. Reports [`StorageError::NotFound`]
+    /// when nothing is there and **refuses directories** — a directory path is
+    /// a [`StorageError::Io`] error, not a silent success, so a stray `rm`
+    /// can't wipe a subtree (callers meaning to drop a directory need a
+    /// separate primitive). Like every mutating op, a backend that keeps a
+    /// sticky read handle on `path` must drop it first, or a later read reuses
+    /// a freed cluster chain.
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError>;
 
     /// True if a file or directory exists at `path`. Backends that cannot
     /// tell (no card) report false — callers treating "unknown" as "gone"
@@ -197,6 +210,10 @@ impl<T: Storage + ?Sized> Storage for alloc::boxed::Box<T> {
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         (**self).create_dir(path)
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        (**self).remove_file(path)
     }
 
     fn exists(&mut self, path: &str) -> bool {

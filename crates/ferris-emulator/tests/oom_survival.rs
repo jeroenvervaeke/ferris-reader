@@ -127,9 +127,16 @@ impl Storage for FsStorage {
             let entry = entry.map_err(io_err)?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let is_dir = entry.file_type().map_err(io_err)?.is_dir();
+            let size = if is_dir {
+                0
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            };
             visit(DirEntry {
                 name: &name,
-                is_dir: entry.file_type().map_err(io_err)?.is_dir(),
+                is_dir,
+                size,
             });
         }
         Ok(())
@@ -191,6 +198,10 @@ impl Storage for FsStorage {
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         fs::create_dir_all(self.resolve(path)).map_err(io_err)
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        fs::remove_file(self.resolve(path)).map_err(io_err)
     }
 
     fn exists(&mut self, path: &str) -> bool {

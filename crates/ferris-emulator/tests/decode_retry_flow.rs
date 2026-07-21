@@ -71,6 +71,11 @@ impl Storage for FlakyStorage {
         self.inner.create_dir(path)
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        self.ok()?;
+        self.inner.remove_file(path)
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         !self.failing.load(Ordering::Relaxed) && self.inner.exists(path)
     }

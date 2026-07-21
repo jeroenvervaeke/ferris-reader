@@ -201,6 +201,11 @@ impl Storage for CountingStorage {
         self.inner.create_dir(path)
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        self.count(1, 0, path);
+        self.inner.remove_file(path)
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         self.count(1, 0, path);
         self.inner.exists(path)

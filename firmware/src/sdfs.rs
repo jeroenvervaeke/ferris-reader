@@ -32,7 +32,6 @@
 
 use aligned::A1;
 use block_device_adapters::StreamSlice;
-use ferris_blockstream::BatchStream;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDeviceWithConfig;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -47,6 +46,7 @@ use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
 use esp_hal::Async;
 use esp_println::println;
+use ferris_blockstream::BatchStream;
 use ferris_hal::{DirEntry, Storage, StorageError};
 use sdspi::SdSpi;
 use static_cell::StaticCell;
@@ -91,6 +91,17 @@ const MAX_STICKY_READS: usize = 2;
 struct ReadHandle {
     path: heapless::String<MAX_STICKY_PATH>,
     file: FsFile,
+    /// File length, cached at open. Stable for the handle's life — every
+    /// writer (`write_file`/`append_file`/`remove_file`) drops the handle
+    /// first (`close_read_of`), so nothing changes the size underneath it.
+    /// Lets [`len`](Storage::len) answer without a seek and lets a read clamp
+    /// a past-EOF offset without one.
+    size: u64,
+    /// Where `file`'s cursor currently sits. A `read_at` whose `offset`
+    /// matches this reuses the cursor and reads straight on — no seek, so a
+    /// forward stream (a whole-file `get`) never re-walks the cluster chain
+    /// (O(n) instead of O(n²)).
+    pos: u64,
 }
 
 /// The async-backed storage the shell hands to `ferris_core`. `ready` is
@@ -263,19 +274,30 @@ impl Ready {
                 if self.reads.is_full() {
                     self.reads.pop();
                 }
-                let file = self
+                let mut file = self
                     .fs
                     .root_dir()
                     .open_file(rel(path))
                     .await
                     .map_err(map_err)?;
-                let _ = self.reads.insert(0, ReadHandle { path: key, file });
+                // One seek at open to learn (and cache) the size; the cursor
+                // is left at the end, so `pos` starts there.
+                let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                let _ = self.reads.insert(
+                    0,
+                    ReadHandle {
+                        path: key,
+                        file,
+                        size,
+                        pos: size,
+                    },
+                );
             }
         }
         let Some(handle) = self.reads.first_mut() else {
             return Err(StorageError::NotFound);
         };
-        read_span(&mut handle.file, offset, buf).await
+        read_span_seq(handle, offset, buf).await
     }
 
     async fn read_file_inner(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
@@ -304,13 +326,11 @@ impl Ready {
     }
 
     async fn len_inner(&mut self, path: &str) -> Result<u64, StorageError> {
-        // Serve from an open handle first (its length tracks live), then the
+        // Serve from an open handle's cached size first (no seek — that would
+        // move the cursor and defeat the sequential-read fast path), then the
         // probe memo, then a directory walk.
-        if let Some(index) = self.reads.iter().position(|h| h.path.as_str() == path) {
-            if let Some(handle) = self.reads.get_mut(index) {
-                let size = handle.file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
-                return Ok(size);
-            }
+        if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
+            return Ok(handle.size);
         }
         if let Some((known, length)) = &self.last_stat {
             if known.as_str() == path {
@@ -377,9 +397,11 @@ impl Ready {
             if name == "." || name == ".." {
                 continue;
             }
+            let is_dir = entry.is_dir();
             visit(DirEntry {
                 name: &name,
-                is_dir: entry.is_dir(),
+                is_dir,
+                size: if is_dir { 0 } else { entry.len() },
             });
         }
         Ok(())
@@ -394,6 +416,26 @@ impl Ready {
             .await
             .map(|_| ())
             .map_err(map_err)
+    }
+
+    async fn remove_file_inner(&mut self, path: &str) -> Result<(), StorageError> {
+        // A delete invalidates any warm handle/length memo for the path.
+        self.forget_stat(path);
+        self.close_read_of(path);
+        // `Dir::remove` would silently drop an empty directory; the trait
+        // refuses directories, so gate on the entry kind first (`open_meta`
+        // resolves either kind).
+        let meta = self
+            .fs
+            .root_dir()
+            .open_meta(rel(path))
+            .await
+            .map_err(map_err)?;
+        if meta.is_dir() {
+            println!("[SD] refusing remove_file on a directory: {path}");
+            return Err(StorageError::Io);
+        }
+        self.fs.root_dir().remove(rel(path)).await.map_err(map_err)
     }
 
     async fn exists_inner(&mut self, path: &str) -> bool {
@@ -510,6 +552,16 @@ impl Storage for SyncSdFs {
         result
     }
 
+    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.remove_file_inner(path));
+        account(&STATS.meta_us, start);
+        result
+    }
+
     fn exists(&mut self, path: &str) -> bool {
         let Some(ready) = self.0.ready.as_mut() else {
             return false;
@@ -529,12 +581,32 @@ fn rel(path: &str) -> &str {
 /// Seek to `offset` clamped to the file's end (a stale saved position past
 /// EOF must read 0 bytes, not error — the reader self-heals on it; and a
 /// garbled offset past 4GiB would otherwise be a seek error, not a clamp),
-/// then fill `buf`.
+/// then fill `buf`. The one-shot path (no sticky handle to remember position).
 async fn read_span(file: &mut FsFile, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
     let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
     let want = offset.min(size);
     file.seek(SeekFrom::Start(want)).await.map_err(map_err)?;
     fill(file, buf).await
+}
+
+/// [`read_span`] for a sticky handle: reuse the cursor when `offset` is where
+/// the last read left off (the sequential case) so a forward stream never
+/// re-seeks. Only a random-access `offset` pays a seek; the size comes from
+/// the handle's cache, so the clamp costs nothing either. `pos` is kept in
+/// step with the cursor across both paths.
+async fn read_span_seq(
+    handle: &mut ReadHandle,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, StorageError> {
+    let want = offset.min(handle.size);
+    if want != handle.pos {
+        handle.file.seek(SeekFrom::Start(want)).await.map_err(map_err)?;
+        handle.pos = want;
+    }
+    let n = fill(&mut handle.file, buf).await?;
+    handle.pos += n as u64;
+    Ok(n)
 }
 
 /// Read until `buf` is full or the file ends.

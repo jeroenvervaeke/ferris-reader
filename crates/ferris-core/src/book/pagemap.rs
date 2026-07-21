@@ -628,6 +628,9 @@ mod tests {
         fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
             self.inner.create_dir(path)
         }
+        fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
+            self.inner.remove_file(path)
+        }
         fn exists(&mut self, path: &str) -> bool {
             self.inner.exists(path)
         }

@@ -67,7 +67,7 @@ pub enum DebugCommand {
     /// [`PutChunk`](Self::PutChunk) lines. Lets a host push fixture books onto
     /// the card without touching it — the debug channel's whole point is
     /// driving the device hands-off.
-    PutBegin { path: PutPath, len: u32 },
+    PutBegin { path: SdPath, len: u32 },
     /// One hex-encoded chunk of the upload in progress (`putc <hex>`),
     /// appended to the file. The firmware acks each chunk, and the host waits
     /// for the ack before sending the next — the flow control the raw
@@ -76,16 +76,37 @@ pub enum DebugCommand {
     /// End the upload (`putd`): the firmware confirms the byte count matches
     /// the `put` header, or reports the mismatch.
     PutEnd,
+    /// List the directory at `path` (`ls <path>`): one framed `[LS]` line per
+    /// entry (dir/file flag, size, name), streamed so a big directory never
+    /// buffers whole. Lets a hardware test assert what is on the card (e.g.
+    /// "exactly one `.src` file exists") without pulling it.
+    Ls(SdPath),
+    /// Stream the file at `path` back to the host (`get <path>`) as base64
+    /// `[GET]` lines — the download counterpart to `put`, for cache
+    /// inspection, `.fim`/`.src` verification, and diffing a device build
+    /// against the emulator's.
+    Get(SdPath),
+    /// Delete the file at `path` (`rm <path>`). Refuses directories. Cleans up
+    /// fixture books and `d<n>.src` spills over the same hands-off channel.
+    Rm(SdPath),
+    /// Create the directory at `path` (`mkdir <path>`); succeeds if it exists.
+    Mkdir(SdPath),
+    /// Probe the file at `path` (`stat <path>`): its size, or that it is
+    /// missing — verifies an upload landed without a full `get`.
+    Stat(SdPath),
 }
 
-/// The bounded, `Copy` SD path of a [`DebugCommand::PutBegin`].
+/// A bounded, `Copy` absolute SD path — the shared argument of every file
+/// command ([`PutBegin`](DebugCommand::PutBegin), [`Ls`](DebugCommand::Ls),
+/// [`Get`](DebugCommand::Get), [`Rm`](DebugCommand::Rm),
+/// [`Mkdir`](DebugCommand::Mkdir), [`Stat`](DebugCommand::Stat)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PutPath {
-    bytes: [u8; PUT_PATH_MAX],
+pub struct SdPath {
+    bytes: [u8; SD_PATH_MAX],
     len: u8,
 }
 
-impl PutPath {
+impl SdPath {
     /// The path as text. The bytes came in as one `str` token, so this is
     /// always valid UTF-8; the fallback keeps it panic-free.
     #[must_use]
@@ -100,10 +121,10 @@ impl PutPath {
         if !text.starts_with('/') {
             return Err("path must be absolute");
         }
-        if text.len() > PUT_PATH_MAX {
+        if text.len() > SD_PATH_MAX {
             return Err("path too long");
         }
-        let mut bytes = [0u8; PUT_PATH_MAX];
+        let mut bytes = [0u8; SD_PATH_MAX];
         if let Some(slot) = bytes.get_mut(..text.len()) {
             slot.copy_from_slice(text.as_bytes());
         }
@@ -152,8 +173,11 @@ impl PutChunk {
     }
 }
 
-/// Longest SD path a `put` accepts.
-pub const PUT_PATH_MAX: usize = 48;
+/// Longest SD path any file command accepts. Generous enough for real book
+/// paths (`/Author, Name/Book Title/N.fbk`), which nest an author and a title
+/// directory; kept well under [`crate::debug`]'s command-line buffer so a
+/// full-length `get`/`ls`/`stat`/`rm` line never truncates.
+pub const SD_PATH_MAX: usize = 192;
 
 /// Most decoded bytes per `putc` line (192 hex chars on the wire — sized so a
 /// whole chunk line fits the firmware's command-line buffer).
@@ -186,9 +210,33 @@ impl DebugCommand {
             if parts.next().is_some() {
                 return Err("too many arguments");
             }
-            let path = PutPath::parse(path)?;
+            let path = SdPath::parse(path)?;
             let len = len.parse().map_err(|_| "byte count must be a number")?;
             return Ok(DebugCommand::PutBegin { path, len });
+        }
+        // The single-path file commands take the *rest of the line* as their
+        // path (not a whitespace token), so real book folders — "Orwell,
+        // George/Nineteen Eighty-Four" and the like — list and copy without
+        // the arity check below rejecting the embedded spaces. Handled before
+        // that check for the same reason `put` is.
+        // `trimmed` starts at `verb` (both skip the same leading whitespace),
+        // so `verb.len()` is a valid byte boundary; `get` keeps it panic-free.
+        let trimmed = line.trim_start();
+        let rest = || SdPath::parse(trimmed.get(verb.len()..).unwrap_or("").trim());
+        if verb.eq_ignore_ascii_case("ls") {
+            return Ok(DebugCommand::Ls(rest()?));
+        }
+        if verb.eq_ignore_ascii_case("get") {
+            return Ok(DebugCommand::Get(rest()?));
+        }
+        if verb.eq_ignore_ascii_case("rm") {
+            return Ok(DebugCommand::Rm(rest()?));
+        }
+        if verb.eq_ignore_ascii_case("mkdir") {
+            return Ok(DebugCommand::Mkdir(rest()?));
+        }
+        if verb.eq_ignore_ascii_case("stat") {
+            return Ok(DebugCommand::Stat(rest()?));
         }
         let arg = parts.next();
         if parts.next().is_some() {
@@ -471,7 +519,11 @@ fn button_name(button: Button) -> &'static str {
     }
 }
 
-fn write_base64<W: Write>(w: &mut W, bytes: &[u8]) -> fmt::Result {
+/// Write `bytes` as base64 with no trailing newline. Public so the firmware's
+/// `get` streamer can emit a `.fbk`/`.fim` file back to the host one bounded
+/// slice at a time (mid-stream slices are a multiple of 3 bytes, so only the
+/// final slice ever carries `=` padding and the host concatenates cleanly).
+pub fn write_base64<W: Write>(w: &mut W, bytes: &[u8]) -> fmt::Result {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     // `six & 0x3f` is always 0..64 and ALPHABET has 64 entries, so it never falls back.
     let symbol = |six: u32| ALPHABET.get((six & 0x3f) as usize).copied().unwrap_or(b'A') as char;
@@ -566,6 +618,61 @@ mod tests {
         let full = "ab".repeat(PUT_CHUNK_MAX);
         assert!(DebugCommand::parse(&alloc::format!("putc {full}")).is_ok());
         assert!(DebugCommand::parse(&alloc::format!("putc {full}cd")).is_err());
+    }
+
+    #[test]
+    fn parses_the_file_commands_with_an_absolute_path() {
+        // Each verb parses to its own variant carrying the path verbatim;
+        // `RM` also proves the match is case-insensitive.
+        assert_eq!(
+            DebugCommand::parse("ls /ferris/cache"),
+            Ok(DebugCommand::Ls(SdPath::parse("/ferris/cache").unwrap()))
+        );
+        assert_eq!(
+            DebugCommand::parse("get /ferris/progress.txt"),
+            Ok(DebugCommand::Get(
+                SdPath::parse("/ferris/progress.txt").unwrap()
+            ))
+        );
+        assert_eq!(
+            DebugCommand::parse("RM /test/fix.epub"),
+            Ok(DebugCommand::Rm(SdPath::parse("/test/fix.epub").unwrap()))
+        );
+        assert_eq!(
+            DebugCommand::parse("mkdir /test"),
+            Ok(DebugCommand::Mkdir(SdPath::parse("/test").unwrap()))
+        );
+        assert_eq!(
+            DebugCommand::parse("stat /test/fix.epub"),
+            Ok(DebugCommand::Stat(SdPath::parse("/test/fix.epub").unwrap()))
+        );
+    }
+
+    #[test]
+    fn file_commands_take_paths_with_spaces() {
+        // Real book folders nest an author and a title directory, both with
+        // spaces — the path is the whole rest of the line, not one token.
+        assert_eq!(
+            DebugCommand::parse("ls /Orwell, George/Nineteen Eighty-Four"),
+            Ok(DebugCommand::Ls(
+                SdPath::parse("/Orwell, George/Nineteen Eighty-Four").unwrap()
+            ))
+        );
+        // Leading/trailing whitespace around the path is trimmed.
+        assert_eq!(
+            DebugCommand::parse("get   /a b/c.fbk  "),
+            Ok(DebugCommand::Get(SdPath::parse("/a b/c.fbk").unwrap()))
+        );
+    }
+
+    #[test]
+    fn file_commands_reject_missing_and_relative_paths() {
+        assert!(DebugCommand::parse("ls").is_err(), "missing path");
+        assert!(
+            DebugCommand::parse("get relative.txt").is_err(),
+            "not absolute"
+        );
+        assert!(DebugCommand::parse("stat").is_err(), "missing path");
     }
 
     #[test]
