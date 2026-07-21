@@ -132,6 +132,11 @@ pub struct BlockEmitter {
     /// image) — the flavour of [`capped`](Self::capped) the caller must
     /// answer with a byte drain, not just a resume.
     data_capped: bool,
+    /// A data image completed at the last drain stop: its `(id, decoded
+    /// length)`. Taken by the builder to close the payload's file — the
+    /// pairing signal that must arrive *with* the bytes, not with the
+    /// (possibly later) pending-image record entry.
+    data_completed: Option<(u32, u64)>,
 }
 
 /// The streaming state of one `data:` image payload (issue #55): the base64
@@ -219,6 +224,7 @@ impl BlockEmitter {
             data_out: Vec::new(),
             data_abandoned: false,
             data_capped: false,
+            data_completed: None,
         }
     }
 
@@ -450,6 +456,13 @@ impl BlockEmitter {
     /// Cleared by the call.
     pub fn take_data_abandoned(&mut self) -> bool {
         core::mem::take(&mut self.data_abandoned)
+    }
+
+    /// The `(id, decoded length)` of a data image that completed at this
+    /// drain stop, if one did — the builder closes the payload's file against
+    /// it. Cleared by the call.
+    pub fn take_data_completed(&mut self) -> Option<(u32, u64)> {
+        self.data_completed.take()
     }
 
     /// Whether a record append (or a stylesheet parse) ran out of heap during
@@ -702,6 +715,16 @@ impl BlockEmitter {
             None => false,
         };
         if placed {
+            // Announce the completion *at this drain stop*, alongside the
+            // final payload bytes. The pending-image entry can arrive later —
+            // an inline image's record is written only when its paragraph
+            // flushes — so the byte↔image pairing must not ride on it: the
+            // builder closes the payload's file against this `(id, len)` now,
+            // and the pending finds the file by id when it lands. (Pairing on
+            // the pending tombstoned every inline data image whose paragraph
+            // was still open when the next payload started — found on
+            // device.)
+            self.data_completed = Some((id, st.len));
             self.capped = true;
             self.data_capped = true;
         } else {

@@ -414,6 +414,12 @@ impl SectionText {
         self.emitter.take_data_abandoned()
     }
 
+    /// The `(id, decoded length)` of a `data:` image that completed at this
+    /// drain stop (see [`BlockEmitter::take_data_completed`]).
+    pub fn take_data_completed(&mut self) -> Option<(u32, u64)> {
+        self.emitter.take_data_completed()
+    }
+
     /// Decode one step, appending completed block records to `out`. Returns
     /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
     /// `Err(OutOfMemory)` if a record could not be allocated.
