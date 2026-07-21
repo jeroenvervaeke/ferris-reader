@@ -57,12 +57,35 @@ cargo run -p ferris-debug -- --port /dev/ttyACM1 long back         # inject a lo
 
 The X3's USB-Serial-JTAG usually enumerates as `/dev/ttyACM1` (verify with
 `lsusb` for `303a:1001`); commands are `press|long <btn>`, `tilt fwd|back`,
-`gray`, `scene`, `tree`, `shot`, `trace on|off`. `scene` shows the lowered,
-positioned draw primitives; `tree` shows the widget tree before layout
-(structure, spacing, per-node measured height); `gray` opens the grayscale
-test card (`press back` leaves it) — note `shot` dumps the 1bpp *base*
-frame, where gray content reads black; the 4 tones exist only on the glass
-(emulator `gray_frame()`/PNGs compose them for assertions).
+`gray`, `scene`, `tree`, `shot`, `trace on|off`, and the file-management
+verbs `put`/`get`/`ls`/`rm`/`mkdir`/`stat` (see `firmware/README.md`).
+`scene` shows the lowered, positioned draw primitives; `tree` shows the
+widget tree before layout (structure, spacing, per-node measured height);
+`gray` opens the grayscale test card (`press back` leaves it) — note `shot`
+dumps the 1bpp *base* frame, where gray content reads black; the 4 tones
+exist only on the glass (emulator `gray_frame()`/PNGs compose them for
+assertions).
+
+### Real book fixtures
+
+The device's own library is the best decode/profiling corpus (real spine
+shapes, image counts, and the multi-MB sizes that expose SD costs). Pull it
+into the **gitignored** `ereader-books/` — books are user data, never
+committed — over the same serial channel:
+
+```bash
+P=/dev/ttyACM1
+cargo run -p ferris-debug -- --port $P ls /                 # author folders live at the SD root
+cargo run -p ferris-debug -- --port $P ls "/Author, Name"   # paths may contain spaces
+cargo run -p ferris-debug -- --port $P --out ereader-books/book.epub get "/Author, Name/Title.epub"
+```
+
+`ls`/`get` respect the sticky-handle contract and stream in bounded chunks;
+`get` is byte-exact (length-checked host-side). A whole-library copy takes a
+while — the channel runs ~50 KB/s, and a big textbook is minutes — but it is
+hands-off. To re-profile a **cold** decode, either leave Settings → "Disable
+cache" On (every open re-decodes; see below) or `rm` that book's
+`/ferris/cache/<hash>` files first.
 
 ### Verify pixels, not state
 
