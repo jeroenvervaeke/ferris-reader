@@ -45,6 +45,8 @@ What it does on real hardware:
   | `tree` | dump the active screen's `[TREE]` widget tree *before* layout (nesting, spacing, per-node measure) |
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
   | `trace on\|off` | log `[TRACE]` lines: `dirty activity=<a>` when the app has a new frame the glass does not show yet, and `rendered mode=<m> activity=<a> fb=0x<hash>` when a frame is actually pushed |
+  | `status` | one-line reader internals dump (decode progress, image cache, last error, heap) |
+  | `put <path> <bytes>` / `putc <hex>` / `putd` | upload a file to the SD card: `put` truncates/creates and announces the expected size, each `putc` appends one hex chunk (≤96 bytes) and is acked, `putd` verifies the byte count. For pushing fixture books without touching the card — use the host CLI's `put` below, which paces chunks on the acks |
 
   `espflash`'s monitor is receive-only, so use the `ferris-debug` host CLI (in
   `crates/ferris-debug`) to send commands and decode a `shot` into a portrait
@@ -55,6 +57,7 @@ What it does on real hardware:
   cargo run -p ferris-debug -- --port /dev/ttyACM1 press confirm
   cargo run -p ferris-debug -- --port /dev/ttyACM1 scene
   cargo run -p ferris-debug -- --port /dev/ttyACM1 --out screen.png shot
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 put fixture.epub /test/fixture.epub
   cargo run -p ferris-debug -- --port /dev/ttyACM1           # interactive REPL
   ```
 

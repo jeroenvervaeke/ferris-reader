@@ -62,6 +62,110 @@ pub enum DebugCommand {
     /// counters, and the last decode error. The introspection that three
     /// silent decode deaths had to be diagnosed without.
     Status,
+    /// Begin a file upload to the SD card (`put <path> <bytes>`): truncate/
+    /// create the file, then expect exactly `<bytes>` bytes via
+    /// [`PutChunk`](Self::PutChunk) lines. Lets a host push fixture books onto
+    /// the card without touching it — the debug channel's whole point is
+    /// driving the device hands-off.
+    PutBegin { path: PutPath, len: u32 },
+    /// One hex-encoded chunk of the upload in progress (`putc <hex>`),
+    /// appended to the file. The firmware acks each chunk, and the host waits
+    /// for the ack before sending the next — the flow control the raw
+    /// USB-Serial-JTAG RX FIFO doesn't have.
+    PutChunk(PutChunk),
+    /// End the upload (`putd`): the firmware confirms the byte count matches
+    /// the `put` header, or reports the mismatch.
+    PutEnd,
+}
+
+/// The bounded, `Copy` SD path of a [`DebugCommand::PutBegin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutPath {
+    bytes: [u8; PUT_PATH_MAX],
+    len: u8,
+}
+
+impl PutPath {
+    /// The path as text. The bytes came in as one `str` token, so this is
+    /// always valid UTF-8; the fallback keeps it panic-free.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.bytes
+            .get(..self.len as usize)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        if !text.starts_with('/') {
+            return Err("path must be absolute");
+        }
+        if text.len() > PUT_PATH_MAX {
+            return Err("path too long");
+        }
+        let mut bytes = [0u8; PUT_PATH_MAX];
+        if let Some(slot) = bytes.get_mut(..text.len()) {
+            slot.copy_from_slice(text.as_bytes());
+        }
+        Ok(Self {
+            bytes,
+            len: text.len() as u8,
+        })
+    }
+}
+
+/// The bounded, `Copy` decoded payload of a [`DebugCommand::PutChunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutChunk {
+    bytes: [u8; PUT_CHUNK_MAX],
+    len: u8,
+}
+
+impl PutChunk {
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len as usize).unwrap_or(&[])
+    }
+
+    fn parse(hex: &str) -> Result<Self, &'static str> {
+        let text = hex.as_bytes();
+        if !text.len().is_multiple_of(2) {
+            return Err("hex chunk must have even length");
+        }
+        if text.len() / 2 > PUT_CHUNK_MAX {
+            return Err("chunk too long");
+        }
+        let mut bytes = [0u8; PUT_CHUNK_MAX];
+        for (i, pair) in text.chunks_exact(2).enumerate() {
+            let (Some(&hi), Some(&lo)) = (pair.first(), pair.get(1)) else {
+                return Err("hex chunk must have even length");
+            };
+            let value = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+            if let Some(slot) = bytes.get_mut(i) {
+                *slot = value;
+            }
+        }
+        Ok(Self {
+            bytes,
+            len: (text.len() / 2) as u8,
+        })
+    }
+}
+
+/// Longest SD path a `put` accepts.
+pub const PUT_PATH_MAX: usize = 48;
+
+/// Most decoded bytes per `putc` line (192 hex chars on the wire — sized so a
+/// whole chunk line fits the firmware's command-line buffer).
+pub const PUT_CHUNK_MAX: usize = 96;
+
+fn hex_nibble(c: u8) -> Result<u8, &'static str> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err("invalid hex digit"),
+    }
 }
 
 impl DebugCommand {
@@ -73,9 +177,30 @@ impl DebugCommand {
         let Some(verb) = parts.next() else {
             return Err("empty command");
         };
+        // `put` is the one two-argument command; handled before the generic
+        // one-argument arity check below.
+        if verb.eq_ignore_ascii_case("put") {
+            let (Some(path), Some(len)) = (parts.next(), parts.next()) else {
+                return Err("put needs <path> <bytes>");
+            };
+            if parts.next().is_some() {
+                return Err("too many arguments");
+            }
+            let path = PutPath::parse(path)?;
+            let len = len.parse().map_err(|_| "byte count must be a number")?;
+            return Ok(DebugCommand::PutBegin { path, len });
+        }
         let arg = parts.next();
         if parts.next().is_some() {
             return Err("too many arguments");
+        }
+        if verb.eq_ignore_ascii_case("putc") {
+            return Ok(DebugCommand::PutChunk(PutChunk::parse(
+                arg.ok_or("putc needs a hex chunk")?,
+            )?));
+        }
+        if verb.eq_ignore_ascii_case("putd") {
+            return no_arg(arg, DebugCommand::PutEnd);
         }
 
         if verb.eq_ignore_ascii_case("scene") {
@@ -408,6 +533,39 @@ mod tests {
             DebugCommand::parse("long back"),
             Ok(DebugCommand::Inject(InputEvent::LongPress(Button::Back)))
         );
+    }
+
+    #[test]
+    fn parses_a_put_upload_sequence() {
+        let begin = DebugCommand::parse("put /test/fix.epub 1234").expect("put parses");
+        let DebugCommand::PutBegin { path, len } = begin else {
+            panic!("expected PutBegin, got {begin:?}");
+        };
+        assert_eq!(path.as_str(), "/test/fix.epub");
+        assert_eq!(len, 1234);
+
+        let chunk = DebugCommand::parse("putc 48656c6C6f").expect("putc parses");
+        let DebugCommand::PutChunk(chunk) = chunk else {
+            panic!("expected PutChunk, got {chunk:?}");
+        };
+        assert_eq!(chunk.bytes(), b"Hello");
+
+        assert_eq!(DebugCommand::parse("putd"), Ok(DebugCommand::PutEnd));
+    }
+
+    #[test]
+    fn put_rejects_malformed_paths_lengths_and_hex() {
+        assert!(DebugCommand::parse("put relative.epub 10").is_err());
+        assert!(DebugCommand::parse("put /a").is_err()); // missing length
+        assert!(DebugCommand::parse("put /a ten").is_err());
+        assert!(DebugCommand::parse("put /a 1 extra").is_err());
+        assert!(DebugCommand::parse("putc 123").is_err()); // odd length
+        assert!(DebugCommand::parse("putc 12zz").is_err()); // bad digit
+        assert!(DebugCommand::parse("putd now").is_err());
+        // Longest accepted chunk decodes; one byte past the cap errors.
+        let full = "ab".repeat(PUT_CHUNK_MAX);
+        assert!(DebugCommand::parse(&alloc::format!("putc {full}")).is_ok());
+        assert!(DebugCommand::parse(&alloc::format!("putc {full}cd")).is_err());
     }
 
     #[test]
