@@ -654,7 +654,7 @@ fn handle_command(
             // appends onto stale bytes.
             match storage.write_file(&owned, &[]) {
                 Ok(()) => {
-                    let _ = writeln!(tx, "[DBG] put ready {} {len}", &owned);
+                    let _ = writeln!(tx, "[DBG] put ready {owned} {len}");
                     *upload = Some(Upload {
                         path: owned,
                         expected: len,
@@ -683,7 +683,7 @@ fn handle_command(
         },
         DebugCommand::PutEnd => match upload.take() {
             Some(up) if up.written == up.expected => {
-                let _ = writeln!(tx, "[DBG] put done {} {}", &up.path, up.written);
+                let _ = writeln!(tx, "[DBG] put done {} {}", up.path, up.written);
             }
             Some(up) => {
                 let _ = writeln!(
