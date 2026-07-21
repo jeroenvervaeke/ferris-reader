@@ -334,6 +334,7 @@ dependencies = [
  "ferris-core",
  "ferris-hal",
  "insta",
+ "miniz_oxide 0.9.1",
  "png",
 ]
 
