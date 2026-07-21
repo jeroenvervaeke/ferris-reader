@@ -88,6 +88,32 @@ fn an_image_page_shows_all_four_tones_on_glass() {
 }
 
 #[test]
+fn a_base64_data_uri_figure_reaches_the_glass() {
+    // #55: an image embedded as a `data:` URI has no archive entry at all —
+    // its payload streams out of the markup into the cache and must reach
+    // the glass exactly like a path-referenced figure.
+    let uri = format!(
+        "data:image/png;base64,{}",
+        common::base64(&common::four_tone_png(200, 120))
+    );
+    let emu = open_book(&common::epub_bytes(&[(
+        "s",
+        &format!("<img src=\"{uri}\"/><p>Prose after the picture.</p>"),
+    )]));
+    let (x, y, w, h, has_data) = image_box(&emu);
+    assert!(has_data, "the reader preloaded the page's pixels");
+    assert_eq!((w, h), (200, 120), "narrower than the content width: 1:1");
+
+    // The four bands landed on the glass — real pixels, not a placeholder.
+    let probe_x = (x + w as i32 / 2) as u32;
+    let band_y = |band: u32| (y + (h as i32 * (band as i32 * 2 + 1)) / 8) as u32;
+    assert_eq!(emu.gray_pixel(probe_x, band_y(0)), 0, "black band");
+    assert_eq!(emu.gray_pixel(probe_x, band_y(1)), DARK_GRAY, "dark band");
+    assert_eq!(emu.gray_pixel(probe_x, band_y(2)), LIGHT_GRAY, "light band");
+    assert_eq!(emu.gray_pixel(probe_x, band_y(3)), 255, "white band");
+}
+
+#[test]
 fn text_pages_keep_the_bw_cadence_and_returning_pays_gray_again() {
     let long_tail: String = (0..40).map(|i| format!("<p>Paragraph {i}.</p>")).collect();
     let mut emu = open_book(&common::epub_bytes_with_images(

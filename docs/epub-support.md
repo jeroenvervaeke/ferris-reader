@@ -89,6 +89,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 |---|---|---|
 | Images — cover | ✅ | The cover page renders as a full-width 4-level grayscale image (see inline figures below for formats). |
 | Images — inline figures (`JPEG`, `PNG`) | ✅ | `<img src>` and SVG-wrapper `<image xlink:href>` decode at cache-build time — baseline/extended-sequential JPEG (luma only, sampling 1–2) and non-interlaced PNG (all color types, depths 1–16) — scaled to the content width, ordered-dithered to the panel's 4 gray levels, and stored as packed 2-bit pixel files (`.fim`) next to the block cache. Laid out scaled-to-width between paragraphs. Progressive JPEG, `GIF`, `WebP` and real `SVG` vector art are skipped (the prose flows on without the figure); `alt` text is not rendered. |
+| Images — `data:` URI (base64-embedded) | ✅ | `data:image/png;base64,` and `data:image/jpeg;base64,` payloads (the shape books embed equations and icons as) stream out of the markup at cache-build time — never held in memory as a whole — into a source file next to the block cache, then decode through the same pipeline and budgets as archive-entry images. Repeated identical payloads decode once. Other mediatypes/encodings (`gif`, `svg+xml`, non-base64) are consumed and skipped; payloads past 256 KB decoded are dropped. |
 | MathML | ❌ | Stripped to (mangled) text; equations are lost. |
 | Audio / video | ❌ | |
 | Media Overlays (SMIL read-along narration) | ❌ | |
