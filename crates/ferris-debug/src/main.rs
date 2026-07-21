@@ -51,7 +51,8 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage: ferris-debug [--port DEV] [--out FILE] [command...]\n\
-                     commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off"
+                     commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
+                     \x20         put <local-file> <device-path>   (upload a file to the SD card)"
                 );
                 return;
             }
@@ -66,6 +67,16 @@ fn main() {
         Ok(f) => f,
         Err(e) => fail(&format!("cannot open {port}: {e}")),
     };
+
+    // `put <local> <device-path>`: the chunked, acked upload flow — not a
+    // single fire-and-read command line like everything else.
+    if command_words.first().map(String::as_str) == Some("put") {
+        let [_, local, remote] = command_words.as_slice() else {
+            fail("put needs <local-file> <device-path>");
+        };
+        put_file(&mut serial, local, remote);
+        return;
+    }
 
     if command_words.is_empty() {
         eprintln!("interactive on {port}; type a command, Ctrl-D to quit");
@@ -91,6 +102,72 @@ fn configure_tty(port: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other("stty exited non-zero"));
     }
     Ok(())
+}
+
+/// Upload `local` to `remote` on the device's SD card via the firmware's
+/// `put`/`putc`/`putd` grammar. Each hex chunk waits for its `[DBG] putc` ack
+/// before the next is sent — the host-side flow control that keeps the
+/// device's small RX FIFO from overrunning while it waits on SD appends.
+fn put_file(serial: &mut File, local: &str, remote: &str) {
+    let bytes = match std::fs::read(local) {
+        Ok(bytes) => bytes,
+        Err(e) => fail(&format!("cannot read {local}: {e}")),
+    };
+    let expect = |serial: &mut File, accept: &str| -> String {
+        match await_dbg_line(serial, accept, Duration::from_secs(10)) {
+            Some(line) if line.contains(accept) => line,
+            Some(line) => fail(&format!("device said: {line}")),
+            None => fail(&format!("timed out waiting for \"{accept}\"")),
+        }
+    };
+    let send = |serial: &mut File, line: &str| {
+        if let Err(e) = writeln!(serial, "{line}").and_then(|()| serial.flush()) {
+            fail(&format!("write failed: {e}"));
+        }
+    };
+
+    send(serial, &format!("put {remote} {}", bytes.len()));
+    expect(serial, "put ready");
+    let chunks = bytes.chunks(ferris_core::debug::PUT_CHUNK_MAX);
+    let total = chunks.len();
+    for (i, chunk) in chunks.enumerate() {
+        let mut hex = String::with_capacity(chunk.len() * 2 + 5);
+        hex.push_str("putc ");
+        for byte in chunk {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        send(serial, &hex);
+        expect(serial, "putc ");
+        if (i + 1) % 25 == 0 {
+            eprintln!("put: {}/{total} chunks", i + 1);
+        }
+    }
+    send(serial, "putd");
+    let done = expect(serial, "put done");
+    println!("{done}");
+}
+
+/// Read serial lines until one is a `[DBG]` response (the `accept` marker or
+/// an error), passing non-matching tagged lines through. `None` on timeout.
+fn await_dbg_line(serial: &mut File, accept: &str, budget: Duration) -> Option<String> {
+    let deadline = Instant::now() + budget;
+    let mut pending = String::new();
+    let mut buf = [0u8; 1024];
+    while Instant::now() < deadline {
+        let n = match serial.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => fail(&format!("read failed: {e}")),
+        };
+        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+        while let Some(nl) = pending.find('\n') {
+            let line: String = pending.drain(..=nl).collect();
+            let line = line.trim_end();
+            if line.contains(accept) || line.contains("[DBG] error") {
+                return Some(line.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Send one command and print the tagged reply. `shot` is decoded to a PNG at

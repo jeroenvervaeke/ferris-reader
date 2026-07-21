@@ -32,7 +32,7 @@ use self::zip::{Archive, EntryReader, RawEntry};
 pub(crate) use self::zip::{IN_CHUNK as ZIP_IN_CHUNK, OUT_CHUNK as ZIP_OUT_CHUNK};
 use super::image;
 
-pub use self::xhtml::PendingImage;
+pub use self::xhtml::{PendingImage, DATA_HREF_PREFIX};
 
 /// Book identity from the OPF `<metadata>` block: the Dublin Core title and
 /// creator (author). A field is `None` when the book doesn't declare one — the
@@ -238,6 +238,7 @@ impl Epub {
             emitter: BlockEmitter::with_css(emphasis),
             utf8: Utf8Reassembler::new(),
             base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
+            text_drained: false,
             finished: false,
         })
     }
@@ -375,6 +376,10 @@ pub struct SectionText {
     /// The section document's directory in the archive — what its image hrefs
     /// resolve against.
     base: String,
+    /// The entry's compressed bytes are fully pumped; only the emitter's
+    /// (re-entrant) final flush remains — it can stop at `data:` image drain
+    /// points, so the section may take several more pumps to finish.
+    text_drained: bool,
     finished: bool,
 }
 
@@ -389,6 +394,30 @@ impl SectionText {
     /// the same `out` buffer the pumps have been filling).
     pub fn take_images(&mut self) -> alloc::vec::Vec<PendingImage> {
         self.emitter.take_images()
+    }
+
+    /// Decoded `data:` image payload bytes awaiting the cache builder's spill
+    /// (see [`BlockEmitter::data_bytes`]).
+    #[must_use]
+    pub fn data_bytes(&self) -> &[u8] {
+        self.emitter.data_bytes()
+    }
+
+    /// The builder consumed [`data_bytes`](Self::data_bytes).
+    pub fn clear_data(&mut self) {
+        self.emitter.clear_data()
+    }
+
+    /// Whether an in-flight `data:` image was dropped after handing bytes
+    /// over — the builder discards its spill (cleared by the call).
+    pub fn take_data_abandoned(&mut self) -> bool {
+        self.emitter.take_data_abandoned()
+    }
+
+    /// The `(id, decoded length)` of a `data:` image that completed at this
+    /// drain stop (see [`BlockEmitter::take_data_completed`]).
+    pub fn take_data_completed(&mut self) -> Option<(u32, u64)> {
+        self.emitter.take_data_completed()
     }
 
     /// Decode one step, appending completed block records to `out`. Returns
@@ -411,9 +440,12 @@ impl SectionText {
         if self.finished {
             return Ok(false);
         }
-        // A previous pump stopped at the emitter's per-push image cap: consume
-        // the parked markup instead of pulling new input (which would overflow
-        // the carry) — one bounded resume per pump, mirroring an inflate step.
+        // A previous pump stopped at the emitter's per-push image cap (or a
+        // `data:` image drain point): consume the parked markup instead of
+        // pulling new input (which would overflow the carry) — one bounded
+        // resume per pump, mirroring an inflate step. This runs in the final
+        // flush phase too: a drain point must reach the caller between any
+        // two data-image completions, or their payloads would concatenate.
         if self.emitter.backlog() {
             self.emitter.resume(out);
             if self.emitter.out_of_memory() {
@@ -421,46 +453,63 @@ impl SectionText {
             }
             return Ok(true);
         }
-        // Split the borrow so the sink can touch the other fields while
-        // `reader` is borrowed by `pump`.
-        let Self {
-            reader,
-            emitter,
-            utf8,
-            base: _,
-            finished,
-        } = self;
-        let Some(entry_reader) = reader.as_mut() else {
-            *finished = true;
-            return Ok(false);
-        };
-        let mut feed_oom = false;
-        let more = entry_reader
-            .pump(storage, &mut |bytes| {
-                if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
-                    feed_oom = true;
-                    return false;
-                }
-                true
-            })
-            .await?;
-        if feed_oom {
-            return Err(EpubError::OutOfMemory);
-        }
-        if !more {
-            utf8.finish();
-            emitter.finish(out);
-            *finished = true;
-            // Return the ~44 KB inflate window to the pool before the image
-            // decodes start — they borrow from the same pool.
-            if let Some(done) = reader.take() {
-                done.reclaim(pool);
+        if !self.text_drained {
+            // Split the borrow so the sink can touch the other fields while
+            // `reader` is borrowed by `pump`.
+            let Self {
+                reader,
+                emitter,
+                utf8,
+                ..
+            } = self;
+            let Some(entry_reader) = reader.as_mut() else {
+                self.finished = true;
+                return Ok(false);
+            };
+            let mut feed_oom = false;
+            let more = entry_reader
+                .pump(storage, &mut |bytes| {
+                    if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
+                        feed_oom = true;
+                        return false;
+                    }
+                    true
+                })
+                .await?;
+            if feed_oom || self.emitter.out_of_memory() {
+                return Err(EpubError::OutOfMemory);
+            }
+            if more {
+                return Ok(true);
+            }
+            self.utf8.finish();
+            self.text_drained = true;
+            // The last chunk may have ended at a `data:` drain point (an
+            // image completing right at the entry's end): hand it to the
+            // caller before the final flush consumes any further markup. An
+            // ordinary image-cap backlog stays: the final flush below
+            // consumes it in one go, exactly as before #55.
+            if self.emitter.data_backlog() {
+                return Ok(true);
             }
         }
-        if emitter.out_of_memory() {
+        // End of the entry's bytes: the emitter's final flush. Re-entrant — it
+        // stops at `data:` image drain points, so the section may take several
+        // more pumps (the builder drains the payload bytes between them).
+        let done = self.emitter.finish(out);
+        if self.emitter.out_of_memory() {
             return Err(EpubError::OutOfMemory);
         }
-        Ok(more)
+        if !done {
+            return Ok(true);
+        }
+        self.finished = true;
+        // Return the ~44 KB inflate window to the pool before the image
+        // decodes start — they borrow from the same pool.
+        if let Some(reader) = self.reader.take() {
+            reader.reclaim(pool);
+        }
+        Ok(false)
     }
 
     /// The section's decode progress as `(consumed, total)` compressed bytes,

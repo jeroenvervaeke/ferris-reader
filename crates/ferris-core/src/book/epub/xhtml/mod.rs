@@ -32,6 +32,7 @@
 //! (exactly what the paginator expects of a run). The tag/entity lexing lives
 //! in [`tokenize`].
 
+mod datauri;
 mod inline;
 mod structure;
 mod tokenize;
@@ -45,6 +46,7 @@ use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::{ImageRef, InlineImage, InlineStyle, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT};
+use datauri::{DataKind, Probe, B64};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
 use tokenize::{tag_span, RawTag};
@@ -106,6 +108,74 @@ pub struct BlockEmitter {
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: Option<alloc::collections::TryReserveError>,
+    /// The `data:` image payload currently streaming through the lexer, if
+    /// any (issue #55). While set, input is consumed by [`pump_data`] instead
+    /// of the token lexer — the multi-KB payload never enters the carry.
+    ///
+    /// [`pump_data`]: Self::pump_data
+    data: Option<DataImage>,
+    /// Decoded payload bytes awaiting the cache builder, bounded at
+    /// [`DATA_BUF`]: filling up forces a capped stop so the builder drains
+    /// ([`data_bytes`]/[`clear_data`]) to its spill file between slices —
+    /// the payload crosses to storage in bounded hops, never held whole.
+    ///
+    /// [`data_bytes`]: Self::data_bytes
+    /// [`clear_data`]: Self::clear_data
+    data_out: Vec<u8>,
+    /// A data image that already handed bytes over was dropped mid-stream
+    /// (overflow, malformed payload, allocation refusal): the builder must
+    /// discard its spill. Cleared by [`take_data_abandoned`].
+    ///
+    /// [`take_data_abandoned`]: Self::take_data_abandoned
+    data_abandoned: bool,
+    /// The last stop was a `data:` drain point (full buffer, or a completed
+    /// image) — the flavour of [`capped`](Self::capped) the caller must
+    /// answer with a byte drain, not just a resume.
+    data_capped: bool,
+    /// A data image completed at the last drain stop: its `(id, decoded
+    /// length)`. Taken by the builder to close the payload's file — the
+    /// pairing signal that must arrive *with* the bytes, not with the
+    /// (possibly later) pending-image record entry.
+    data_completed: Option<(u32, u64)>,
+}
+
+/// The streaming state of one `data:` image payload (issue #55): the base64
+/// carry, the running content hash that becomes the image id, and where in
+/// the tag the stream is. Deliberately tiny — the payload itself only ever
+/// exists as bounded slices in [`BlockEmitter::data_out`].
+struct DataImage {
+    /// The quote byte that ends the payload.
+    quote: u8,
+    /// Payload consumed; now eating the rest of the tag to its `>`.
+    tail: bool,
+    b64: B64,
+    /// FNV-1a over the first [`DATA_HASH_PREFIX`] decoded bytes; folded with
+    /// the total length at the end, this is the image id (a data URI has no
+    /// entry name to hash).
+    hash: u32,
+    hashed: u32,
+    /// Total decoded bytes.
+    len: u64,
+    /// The image is being consumed but discarded (unsupported mediatype,
+    /// over the size cap, malformed base64, or no buffer memory).
+    dropped: bool,
+}
+
+impl DataImage {
+    fn new(kind: DataKind, quote: u8) -> Self {
+        Self {
+            quote,
+            tail: false,
+            b64: B64::default(),
+            hash: datauri::FNV_BASIS,
+            hashed: 0,
+            len: 0,
+            // An undecodable payload (unsupported mediatype/encoding) is
+            // eaten without decoding — the format itself is sniffed later
+            // from the decoded bytes' magic, so `Png`/`Jpeg` need no field.
+            dropped: kind == DataKind::Skip,
+        }
+    }
 }
 
 /// One `<img>`/`<image>` the emitter passed over, for the cache builder to
@@ -150,6 +220,11 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: None,
+            data: None,
+            data_out: Vec::new(),
+            data_abandoned: false,
+            data_capped: false,
+            data_completed: None,
         }
     }
 
@@ -171,11 +246,11 @@ impl BlockEmitter {
             let Some(seg) = self.parked.pop_front() else {
                 // No parked segments: the token-seam carry still gets its
                 // own chance to make progress (the pre-segmentation path).
-                self.push("", out);
+                self.push_inner("", out);
                 return;
             };
             let before = self.parked.len();
-            self.push(&seg, out);
+            self.push_inner(&seg, out);
             // A capped stop inside the segment parked its remainder at the
             // back; rotate it to the front — it precedes the still-queued
             // segments in document order.
@@ -204,7 +279,24 @@ impl BlockEmitter {
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
+        // A capped emitter must not consume new input ahead of the parked
+        // backlog (older in document order) — park the chunk behind it. The
+        // driver drains between pumps, but one reader pump can split into two
+        // pushes at a UTF-8 chunk seam, so the second push can arrive while
+        // the first's cap still stands.
+        if self.capped || !self.parked.is_empty() {
+            self.park(chunk);
+            return;
+        }
+        self.push_inner(chunk, out);
+    }
+
+    /// [`push`](Self::push) without the backlog guard — the internal entry
+    /// [`resume`](Self::resume) and [`finish`](Self::finish) use to consume
+    /// parked segments themselves.
+    fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>) {
         self.capped = false;
+        self.data_capped = false;
         let mut rest = chunk;
         // A token parked from last time spans the chunk seam: give the carry
         // a chance to consume on its own (the `resume` path feeds no new
@@ -278,20 +370,99 @@ impl BlockEmitter {
 
     /// Flush any buffered input and the final open block at end of document; a
     /// still-incomplete token is treated as complete (best effort on a truncated
-    /// document).
-    pub fn finish(&mut self, out: &mut Vec<u8>) {
-        // Drain the post-cap backlog first, cap disabled (`finishing`): the
-        // final flush consumes everything, and nobody drains images mid-way.
+    /// document). Returns `false` when the flush stopped at a `data:` image
+    /// drain point (a completed payload, or a full [`data_out`] buffer): the
+    /// driver drains the bytes and calls `finish` again — re-entrant until it
+    /// returns `true`.
+    ///
+    /// [`data_out`]: Self::data_out
+    pub fn finish(&mut self, out: &mut Vec<u8>) -> bool {
+        // Drain the post-cap backlog first, image cap disabled (`finishing`):
+        // the final flush consumes everything, and nobody drains images
+        // mid-way. Data-image drain points still stop the flush — their bytes
+        // must cross to the builder in bounded hops even at end of document.
         self.finishing = true;
-        while let Some(seg) = self.parked.pop_front() {
+        loop {
             if self.error.is_some() {
                 break;
             }
-            self.push(&seg, out);
+            self.capped = false;
+            self.data_capped = false;
+            if let Some(seg) = self.parked.pop_front() {
+                let before = self.parked.len();
+                self.push_inner(&seg, out);
+                // A capped stop inside the segment parked its remainder at
+                // the back; rotate it to the front (as `resume` does).
+                let added = self.parked.len().saturating_sub(before);
+                if added > 0 {
+                    self.parked.rotate_right(added);
+                }
+                if self.capped {
+                    return false;
+                }
+                continue;
+            }
+            if !self.carry.is_empty() {
+                let mut buf = core::mem::take(&mut self.carry);
+                let consumed = self.run(&buf, out, true);
+                if self.capped {
+                    // The unconsumed tail is complete markup (a data payload
+                    // mid-stream) — park it for the next `finish` round.
+                    buf.drain(..consumed);
+                    self.park(&buf);
+                    return false;
+                }
+                continue;
+            }
+            break;
         }
-        let buf = core::mem::take(&mut self.carry);
-        self.run(&buf, out, true);
+        // A payload the document truncated mid-stream: drop the image,
+        // best-effort like any other truncated token.
+        if let Some(st) = self.data.take() {
+            if st.len > 0 {
+                self.data_abandoned = true;
+                self.data_out.clear();
+            }
+        }
         self.flush_block(out);
+        true
+    }
+
+    /// Decoded `data:` payload bytes awaiting the cache builder — everything
+    /// streamed since the last [`clear_data`](Self::clear_data), bounded at
+    /// [`DATA_BUF`]. The builder appends them to its spill file (or writes
+    /// the completed image's source file) between build steps.
+    #[must_use]
+    pub fn data_bytes(&self) -> &[u8] {
+        &self.data_out
+    }
+
+    /// The builder consumed [`data_bytes`](Self::data_bytes).
+    pub fn clear_data(&mut self) {
+        self.data_out.clear();
+    }
+
+    /// Whether the emitter stopped at a `data:` drain point, or holds decoded
+    /// payload bytes: the caller must drain the byte channel before feeding
+    /// (or final-flushing) any further markup — unlike an ordinary image-cap
+    /// backlog, which the end-of-document flush may consume in one go.
+    #[must_use]
+    pub fn data_backlog(&self) -> bool {
+        self.data_capped || !self.data_out.is_empty()
+    }
+
+    /// Whether a data image was dropped *after* handing bytes over (overflow,
+    /// malformed payload, allocation refusal): the builder discards its spill.
+    /// Cleared by the call.
+    pub fn take_data_abandoned(&mut self) -> bool {
+        core::mem::take(&mut self.data_abandoned)
+    }
+
+    /// The `(id, decoded length)` of a data image that completed at this
+    /// drain stop, if one did — the builder closes the payload's file against
+    /// it. Cleared by the call.
+    pub fn take_data_completed(&mut self) -> Option<(u32, u64)> {
+        self.data_completed.take()
     }
 
     /// Whether a record append (or a stylesheet parse) ran out of heap during
@@ -336,6 +507,18 @@ impl BlockEmitter {
         let mut rest = s;
         let mut consumed = 0;
         while !rest.is_empty() {
+            // A `data:` image payload in flight consumes ahead of the lexer.
+            if self.data.is_some() {
+                let step = self.pump_data(rest, out);
+                consumed += step;
+                rest = rest.get(step..).unwrap_or("");
+                if self.capped || self.error.is_some() || self.data.is_some() {
+                    // Stopped at a drain point, or the payload continues in
+                    // the next chunk — either way this chunk is done.
+                    break;
+                }
+                continue;
+            }
             let next = rest.find(['<', '&']).unwrap_or(rest.len());
             if next > 0 {
                 // `next` is a `find`/`len` byte offset — a char boundary — so the
@@ -353,6 +536,23 @@ impl BlockEmitter {
                 continue;
             }
             let span = if rest.as_bytes().first() == Some(&b'<') {
+                // A `data:` image tag switches to payload streaming *before*
+                // the tag lexer would try to buffer the whole multi-KB tag
+                // into the carry (and past MAX_CARRY, dump it as prose).
+                // Inside a skip region the normal lexer handles the tag —
+                // its content is dropped anyway.
+                if self.skip.is_empty() {
+                    match datauri::probe(rest, is_final) {
+                        Probe::No => {}
+                        Probe::Undecided => break, // wait for more input
+                        Probe::Data { skip, kind, quote } => {
+                            self.data = Some(DataImage::new(kind, quote));
+                            consumed += skip;
+                            rest = rest.get(skip..).unwrap_or("");
+                            continue;
+                        }
+                    }
+                }
                 match tag_span(rest, is_final) {
                     Some((len, tag)) => {
                         // Cap the images collected per push: a figure-dense
@@ -397,6 +597,155 @@ impl BlockEmitter {
             rest = rest.get(span..).unwrap_or("");
         }
         consumed
+    }
+
+    /// Consume characters of the in-flight `data:` image from `rest` — payload
+    /// (base64 → decoded bytes into [`data_out`](Self::data_out)) and then the
+    /// tag's tail up to its `>`. Returns the bytes consumed. Stops with
+    /// [`capped`](Self::capped) set at a drain point: a full byte buffer
+    /// mid-payload, or a completed image (its final bytes and pending-image
+    /// entry cross to the builder together).
+    fn pump_data(&mut self, rest: &str, out: &mut Vec<u8>) -> usize {
+        let Some(mut st) = self.data.take() else {
+            return 0;
+        };
+        // The buffer is carved before the first payload char, while the
+        // reserve is small against whatever the heap looks like; refusal
+        // drops just this image (the prose flows on).
+        if !st.tail && !st.dropped && !self.ensure_data_buf() {
+            self.drop_data(&mut st);
+        }
+        let mut consumed = 0;
+        for (i, ch) in rest.char_indices() {
+            if st.tail {
+                consumed = i + ch.len_utf8();
+                if ch == '>' {
+                    self.finish_data(st, out);
+                    return consumed;
+                }
+                continue;
+            }
+            if u32::from(st.quote) == u32::from(ch) {
+                consumed = i + ch.len_utf8();
+                st.tail = true;
+                if !st.dropped {
+                    // Flush an unpadded final base64 quad.
+                    let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
+                    match st.b64.finish(&mut chunk) {
+                        Ok(()) => self.store_data(&mut st, &chunk),
+                        Err(()) => self.drop_data(&mut st),
+                    }
+                }
+                continue;
+            }
+            if !st.dropped {
+                if self.data_out.len() + 3 > self.data_out.capacity() {
+                    // Stop *before* this char: the builder drains the buffer
+                    // to its spill file, then the stream resumes here.
+                    self.capped = true;
+                    self.data_capped = true;
+                    self.data = Some(st);
+                    return i;
+                }
+                let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
+                match st.b64.feed(ch, &mut chunk) {
+                    Ok(()) => self.store_data(&mut st, &chunk),
+                    Err(()) => self.drop_data(&mut st),
+                }
+            }
+            consumed = i + ch.len_utf8();
+        }
+        // Input exhausted mid-stream: the payload continues in the next chunk.
+        self.data = Some(st);
+        consumed
+    }
+
+    /// Append freshly decoded payload bytes to [`data_out`](Self::data_out),
+    /// feeding the id hash over the first [`DATA_HASH_PREFIX`] of them and
+    /// enforcing the total-size cap.
+    fn store_data(&mut self, st: &mut DataImage, bytes: &[u8]) {
+        if bytes.is_empty() || st.dropped {
+            return;
+        }
+        if st.len.saturating_add(bytes.len() as u64) > MAX_DATA_IMAGE_BYTES {
+            // A hostile multi-MB payload: stop storing, keep eating.
+            self.drop_data(st);
+            return;
+        }
+        let unhashed = (DATA_HASH_PREFIX.saturating_sub(st.hashed) as usize).min(bytes.len());
+        st.hash = datauri::fnv_update(st.hash, bytes.get(..unhashed).unwrap_or(bytes));
+        st.hashed += unhashed as u32;
+        st.len += bytes.len() as u64;
+        // Room was checked before the char that produced these bytes was
+        // consumed, so this never grows the buffer.
+        self.data_out.extend_from_slice(bytes);
+    }
+
+    /// Drop the in-flight data image (overflow, malformed payload, or no
+    /// buffer memory): the rest of its payload is eaten undecoded, and any
+    /// bytes already handed over are flagged for the builder to discard.
+    fn drop_data(&mut self, st: &mut DataImage) {
+        st.dropped = true;
+        if st.len > 0 {
+            self.data_abandoned = true;
+            self.data_out.clear();
+        }
+    }
+
+    /// The tag's `>`: turn the completed payload into a pending image — a
+    /// figure or an inline slot, exactly like a path-referenced image — under
+    /// a tiny synthetic `data:#<id>:<len>` href, and stop at a drain point so
+    /// the builder consumes the final bytes and the pending entry together.
+    fn finish_data(&mut self, st: DataImage, out: &mut Vec<u8>) {
+        if st.dropped || st.len == 0 {
+            return; // dropped payloads already flagged any handed-over bytes
+        }
+        // The id: FNV over the first decoded bytes, folded with the length —
+        // repeated identical payloads (a book's equation icons) share one id,
+        // so they decode once and reuse one `.fim`.
+        let id = datauri::fnv_update(st.hash, &st.len.to_le_bytes());
+        let placed = match data_href(id, st.len) {
+            Some(href) => {
+                if self.cur.started {
+                    self.note_inline_image(&href, out)
+                } else {
+                    self.note_figure_image(&href, out)
+                }
+            }
+            None => false,
+        };
+        if placed {
+            // Announce the completion *at this drain stop*, alongside the
+            // final payload bytes. The pending-image entry can arrive later —
+            // an inline image's record is written only when its paragraph
+            // flushes — so the byte↔image pairing must not ride on it: the
+            // builder closes the payload's file against this `(id, len)` now,
+            // and the pending finds the file by id when it lands. (Pairing on
+            // the pending tombstoned every inline data image whose paragraph
+            // was still open when the next payload started — found on
+            // device.)
+            self.data_completed = Some((id, st.len));
+            self.capped = true;
+            self.data_capped = true;
+        } else {
+            // No pending entry will claim the bytes: tell the builder to
+            // discard them (and any spill).
+            self.data_abandoned = true;
+            self.data_out.clear();
+        }
+    }
+
+    /// Carve the payload byte buffer, once, fallibly: full-size, or a smaller
+    /// buffer a fragmented heap can always serve (more drain stops, same
+    /// bytes), or not at all (this image is dropped; a later one retries).
+    fn ensure_data_buf(&mut self) -> bool {
+        if self.data_out.capacity() >= DATA_BUF_MIN {
+            return true;
+        }
+        if self.data_out.try_reserve_exact(DATA_BUF).is_ok() {
+            return true;
+        }
+        self.data_out.try_reserve_exact(DATA_BUF_MIN).is_ok()
     }
 
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
@@ -544,10 +893,10 @@ impl BlockEmitter {
 
     /// A block-level figure: end the current block and remember the image's
     /// place in the record stream for the builder to splice a `KIND_IMAGE`
-    /// record into.
-    fn note_figure_image(&mut self, href: &str, out: &mut Vec<u8>) {
+    /// record into. `false` = the entry could not be reserved (image dropped).
+    fn note_figure_image(&mut self, href: &str, out: &mut Vec<u8>) -> bool {
         if self.images.try_reserve(1).is_err() {
-            return; // dropping the image is the graceful failure
+            return false; // dropping the image is the graceful failure
         }
         let href: String = href.into();
         self.flush_block(out);
@@ -556,13 +905,15 @@ impl BlockEmitter {
             href,
             inline: false,
         });
+        true
     }
 
     /// An inline image: weave an invisible [`OBJECT_REPLACEMENT`] sentinel into
     /// the block text at the image's position and record its href, so the prose
     /// flows continuously and the builder can splice the resolved image into the
-    /// paragraph's inline table. The block is *not* ended.
-    fn note_inline_image(&mut self, href: &str, out: &mut Vec<u8>) {
+    /// paragraph's inline table. The block is *not* ended. `false` = the entry
+    /// could not be reserved (image dropped).
+    fn note_inline_image(&mut self, href: &str, out: &mut Vec<u8>) -> bool {
         // The sentinel stands in for a visible char, so flush any pending
         // space/break first (in its own emphasis) — word-spacing around the
         // image must survive, exactly as `push_char` does before a real glyph.
@@ -574,7 +925,7 @@ impl BlockEmitter {
             self.emit_continuation(out);
         }
         if self.cur.inline.try_reserve(1).is_err() {
-            return; // dropping the image is the graceful failure
+            return false; // dropping the image is the graceful failure
         }
         let at = self.cur.text.len() as u32;
         self.cur.inline.push((at, href.into()));
@@ -582,6 +933,7 @@ impl BlockEmitter {
         // entry just pushed is rebased alongside `marks` by `split`.
         self.append(OBJECT_REPLACEMENT, self.styles.current(), out);
         self.cur.started = true;
+        true
     }
 
     /// Emit the accumulated text as a `continues` record and continue the same
@@ -899,6 +1251,69 @@ const MAX_HREF: usize = 512;
 /// entity completes in one step.
 const SEAM_STEP: usize = 1024;
 
+/// The synthetic pending-image href of a completed `data:` image:
+/// `data:#<id, 8 hex><SEP><decoded len, decimal>`. Tiny and bounded — the
+/// payload itself never rides in an href (issue #55). The builder appends
+/// `<SEP><source file path>` once the bytes are on storage, and the probe
+/// path parses the triple back out. Built fallibly; `None` drops the image.
+fn data_href(id: u32, len: u64) -> Option<String> {
+    let mut s = String::new();
+    // "data:#" + 8 hex + ':' + at most 20 decimal digits.
+    s.try_reserve_exact(DATA_HREF_PREFIX.len() + 8 + 1 + 20)
+        .ok()?;
+    s.push_str(DATA_HREF_PREFIX);
+    for shift in (0..8).rev() {
+        let nibble = (id >> (shift * 4)) & 0xF;
+        // Masked to 0..16, so `from_digit` always succeeds.
+        s.push(char::from_digit(nibble, 16).unwrap_or('0'));
+    }
+    s.push(':');
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = len;
+    loop {
+        at -= 1;
+        if let Some(slot) = digits.get_mut(at) {
+            *slot = b'0' + (rest % 10) as u8;
+        }
+        rest /= 10;
+        if rest == 0 || at == 0 {
+            break;
+        }
+    }
+    for &d in digits.get(at..).unwrap_or(&[]) {
+        s.push(d as char);
+    }
+    Some(s)
+}
+
+/// Marker prefix of a synthetic `data:` image href (see [`data_href`]). A
+/// real document href can never collide: raw `data:` hrefs are consumed by
+/// the payload streamer (or dropped by `note_image`'s guard) and never reach
+/// a [`PendingImage`].
+pub const DATA_HREF_PREFIX: &str = "data:#";
+
+/// Preferred capacity of the decoded-payload hand-over buffer: two SD-append
+/// hops per typical embedded icon/equation. ponytail: a >256 KB data image
+/// crosses in 2 KB hops (~128 appends); raise if big embedded covers show up.
+const DATA_BUF: usize = 2048;
+
+/// Fallback buffer size when the full [`DATA_BUF`] reserve is refused — under
+/// the fragmented trough's observed ~896-byte contiguous-hole floor, so a
+/// mid-decode data image still gets a buffer (just more drain hops).
+const DATA_BUF_MIN: usize = 768;
+
+/// Cap on a data image's *decoded* payload. Beyond it the image is dropped
+/// and the rest of the payload eaten undecoded — a hostile multi-MB data URI
+/// costs bounded time and no heap.
+const MAX_DATA_IMAGE_BYTES: u64 = 256 * 1024;
+
+/// How many leading decoded bytes feed the id hash (with the total length
+/// folded in at the end). Enough to tell apart real payloads whose headers
+/// agree (JPEGs from one exporter share long EXIF prefixes); the length
+/// distinguishes the rest.
+const DATA_HASH_PREFIX: u32 = 4096;
+
 /// Most images collected per [`BlockEmitter::push`]. Each *new* pending image
 /// costs the cache builder real storage work (a cache-dir probe is ~150 ms on
 /// the device), so bounding the intake bounds the background step — the rest
@@ -1011,13 +1426,27 @@ mod tests {
         text: String,
     }
 
+    /// Drive `finish` to completion the way the cache builder does: drain the
+    /// decoded `data:` payload bytes at every stop. Returns the drained bytes.
+    fn finish_all(emitter: &mut BlockEmitter, out: &mut Vec<u8>) -> Vec<u8> {
+        let mut data = Vec::new();
+        loop {
+            let done = emitter.finish(out);
+            data.extend_from_slice(emitter.data_bytes());
+            emitter.clear_data();
+            if done {
+                return data;
+            }
+        }
+    }
+
     /// Run the emitter over `input` (as one chunk) and decode the records back
     /// into blocks — the round trip the reader actually performs.
     fn blocks(input: &str) -> Vec<Blk> {
         let mut emitter = BlockEmitter::new();
         let mut out = Vec::new();
         emitter.push(input, &mut out);
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
         decode(&out)
     }
@@ -1219,7 +1648,7 @@ mod tests {
             let mut buf = [0u8; 4];
             emitter.push(ch.encode_utf8(&mut buf), &mut out);
         }
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert_eq!(
             decode(&out),
             std::vec![
@@ -1238,7 +1667,7 @@ mod tests {
         emitter.push("<p>a &amp", &mut out); // entity split here
         emitter.push("; b</p", &mut out); // and the closing tag split here
         emitter.push(">", &mut out);
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert_eq!(decode(&out), std::vec![blk("p", "a & b")]);
     }
 
@@ -1248,7 +1677,7 @@ mod tests {
         let mut emitter = BlockEmitter::new();
         let mut out = Vec::new();
         emitter.push(input, &mut out);
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
 
         let mut storage = MemStorage::default();
@@ -1283,7 +1712,7 @@ mod tests {
         let mut emitter = BlockEmitter::with_css(emphasis);
         let mut out = Vec::new();
         emitter.push(input, &mut out);
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
 
         let mut storage = MemStorage::default();
@@ -1419,7 +1848,7 @@ mod tests {
             "<svg><image xlink:href=\"b.png\" width=\"5\"/></svg><p>after</p>",
             &mut out,
         );
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         let images = emitter.take_images();
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].href, "pics/a.jpg");
@@ -1447,7 +1876,7 @@ mod tests {
             guard += 1;
             assert!(guard < 1000, "resume loop did not terminate");
         }
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         images.extend(emitter.take_images());
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
         (decode(&out), images)
@@ -1512,7 +1941,7 @@ mod tests {
                 assert!(guard < 1000, "resume loop did not terminate");
             }
         }
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         images.extend(emitter.take_images());
         assert!(!emitter.out_of_memory());
         assert_eq!(via_park, decode(&out));
@@ -1530,7 +1959,7 @@ mod tests {
         let mut out = Vec::new();
         emitter.push(&input, &mut out);
         assert!(emitter.backlog());
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert!(!emitter.out_of_memory());
         let images = emitter.take_images();
         assert_eq!(images.len(), 30, "every figure survives the final drain");
@@ -1630,7 +2059,7 @@ mod tests {
             guard += 1;
             assert!(guard < 10, "resume must make progress");
         }
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         hrefs.extend(emitter.take_images().into_iter().map(|i| i.href));
         assert_eq!(
             hrefs,
@@ -1652,7 +2081,7 @@ mod tests {
             "<head><img src=\"chrome.png\"></head><p>x<img></p>",
             &mut out,
         );
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
         assert!(
             emitter.take_images().is_empty(),
             "no src, or inside a skipped element: not collected"
@@ -1781,7 +2210,7 @@ mod tests {
         let mut out = Vec::new();
         emitter.push("<p>a <stro", &mut out);
         emitter.push("ng>b</strong> c</p>", &mut out);
-        emitter.finish(&mut out);
+        finish_all(&mut emitter, &mut out);
 
         let mut storage = MemStorage::default();
         storage.seed("/c.fbk", &out);
@@ -1839,5 +2268,325 @@ mod tests {
                 .all(|(text, style)| (*style == InlineStyle::BOLD) == text.contains("BOLDNEEDLE")),
             "bold is confined to the needle: {all_runs:?}"
         );
+    }
+
+    /// Standard base64 (padded) — the encoder the fixtures embed payloads with.
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk.first().copied().unwrap_or(0),
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let idx = [
+                b[0] >> 2,
+                (b[0] << 4 | b[1] >> 4) & 0x3F,
+                (b[1] << 2 | b[2] >> 6) & 0x3F,
+                b[2] & 0x3F,
+            ];
+            for (i, &v) in idx.iter().enumerate() {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[v as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// Everything one full drive of the emitter produced, draining the data
+    /// channel at every stop the way the cache builder does. `step` is the
+    /// push-chunk size (chunk seams land everywhere when it is small).
+    struct Driven {
+        blocks: Vec<Blk>,
+        pending: Vec<PendingImage>,
+        /// Concatenated decoded payload bytes, in drain order.
+        data: Vec<u8>,
+        abandoned: bool,
+        /// How many drain stops handed bytes over (the bounded-hop count).
+        drains: usize,
+    }
+
+    fn drive(input: &str, step: usize) -> Driven {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let mut driven = Driven {
+            blocks: Vec::new(),
+            pending: Vec::new(),
+            data: Vec::new(),
+            abandoned: false,
+            drains: 0,
+        };
+        let drain = |emitter: &mut BlockEmitter, driven: &mut Driven| {
+            driven.abandoned |= emitter.take_data_abandoned();
+            if !emitter.data_bytes().is_empty() {
+                driven.drains += 1;
+                driven.data.extend_from_slice(emitter.data_bytes());
+                emitter.clear_data();
+            }
+            driven.pending.extend(emitter.take_images());
+        };
+        let mut fed = input;
+        while !fed.is_empty() {
+            let mut n = step.min(fed.len());
+            while !fed.is_char_boundary(n) {
+                n -= 1;
+            }
+            emitter.push(fed.get(..n).unwrap_or(""), &mut out);
+            fed = fed.get(n..).unwrap_or("");
+            // The builder's slice loop: drain, resume, until no backlog.
+            loop {
+                drain(&mut emitter, &mut driven);
+                if !emitter.backlog() {
+                    break;
+                }
+                emitter.resume(&mut out);
+            }
+        }
+        loop {
+            let done = emitter.finish(&mut out);
+            drain(&mut emitter, &mut driven);
+            if done {
+                break;
+            }
+        }
+        assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
+        driven.blocks = decode(&out);
+        driven
+    }
+
+    /// Parse the synthetic `data:#<id>:<len>` href of a completed data image.
+    fn data_pending(p: &PendingImage) -> (u32, u64) {
+        let rest = p.href.strip_prefix("data:#").expect("data href");
+        let (id, len) = rest.split_once(':').expect("id:len");
+        (
+            u32::from_str_radix(id, 16).expect("hex id"),
+            len.parse().expect("len"),
+        )
+    }
+
+    #[test]
+    fn a_small_data_uri_figure_streams_its_payload_and_pends_an_image() {
+        let payload: Vec<u8> = (0..600u32).map(|i| (i % 251) as u8).collect();
+        let html = std::format!(
+            "<p>before</p><img src=\"data:image/png;base64,{}\"/><p>after</p>",
+            base64(&payload)
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(
+            driven.blocks,
+            std::vec![blk("p", "before"), blk("p", "after")],
+            "prose around the figure is untouched"
+        );
+        assert_eq!(driven.data, payload, "decoded bytes cross exactly");
+        assert!(!driven.abandoned);
+        assert_eq!(driven.pending.len(), 1);
+        let pending = driven.pending.first().expect("one pending image");
+        assert!(!pending.inline, "between blocks: a figure");
+        let (_, len) = data_pending(pending);
+        assert_eq!(len, payload.len() as u64);
+    }
+
+    #[test]
+    fn a_mid_paragraph_data_uri_becomes_an_inline_image() {
+        let payload = [7u8; 90];
+        let html = std::format!(
+            "<p>x <img src=\"data:image/jpeg;base64,{}\"/> y</p>",
+            base64(&payload)
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.data, payload);
+        let pending = driven.pending.first().expect("one pending image");
+        assert!(pending.inline, "mid-paragraph: an inline slot");
+        // The sentinel keeps the prose flowing as one block.
+        assert_eq!(
+            driven.blocks,
+            std::vec![blk("p", std::format!("x {OBJECT_REPLACEMENT} y").as_str())]
+        );
+    }
+
+    #[test]
+    fn the_id_and_bytes_are_identical_across_chunk_seams() {
+        let payload: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(31) % 256) as u8)
+            .collect();
+        let html = std::format!(
+            "<p>a</p><img src=\"data:image/png;base64,{}\"/>",
+            base64(&payload)
+        );
+        let whole = drive(&html, usize::MAX);
+        let seamed = drive(&html, 7); // every token and quad split somewhere
+        assert_eq!(whole.data, payload);
+        assert_eq!(seamed.data, payload, "seam-fed payload decodes identically");
+        assert_eq!(
+            data_pending(whole.pending.first().expect("whole pending")),
+            data_pending(seamed.pending.first().expect("seamed pending")),
+            "content id is chunking-independent"
+        );
+    }
+
+    #[test]
+    fn a_payload_larger_than_the_buffer_crosses_in_bounded_hops() {
+        let payload: Vec<u8> = (0..3 * DATA_BUF).map(|i| (i % 253) as u8).collect();
+        let html = std::format!("<img src=\"data:image/png;base64,{}\"/>", base64(&payload));
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.data, payload, "hops reassemble the payload exactly");
+        assert!(
+            driven.drains > 2,
+            "a {} byte payload must cross in several hops, got {}",
+            payload.len(),
+            driven.drains
+        );
+        let (_, len) = data_pending(driven.pending.first().expect("pending"));
+        assert_eq!(len, payload.len() as u64);
+    }
+
+    #[test]
+    fn a_data_uri_longer_than_the_carry_cap_never_dumps_as_prose() {
+        // Before #55 a data tag longer than MAX_CARRY overflowed the stuck-
+        // token dump and its base64 spilled into the book as visible text.
+        let payload = [42u8; 3 * MAX_CARRY / 2];
+        let html = std::format!(
+            "<p>before</p><img src=\"data:image/png;base64,{}\"/><p>after</p>",
+            base64(&payload)
+        );
+        let driven = drive(&html, 1024);
+        assert_eq!(
+            driven.blocks,
+            std::vec![blk("p", "before"), blk("p", "after")],
+            "no payload text leaks into the prose"
+        );
+        assert_eq!(driven.data, payload);
+    }
+
+    #[test]
+    fn two_data_images_in_one_chunk_both_pend_with_separate_payloads() {
+        let first = [1u8; 60];
+        let second = [2u8; 90];
+        let html = std::format!(
+            "<img src=\"data:image/png;base64,{}\"/><img src=\"data:image/png;base64,{}\"/>",
+            base64(&first),
+            base64(&second)
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.pending.len(), 2);
+        // Payload bytes arrive in document order across the two drain stops.
+        let mut expected = std::vec::Vec::new();
+        expected.extend_from_slice(&first);
+        expected.extend_from_slice(&second);
+        assert_eq!(driven.data, expected);
+        let (id_a, len_a) = data_pending(driven.pending.first().expect("first"));
+        let (id_b, len_b) = data_pending(driven.pending.get(1).expect("second"));
+        assert_eq!((len_a, len_b), (60, 90));
+        assert_ne!(id_a, id_b, "distinct payloads get distinct ids");
+    }
+
+    #[test]
+    fn identical_payloads_share_one_id() {
+        let payload = [9u8; 120];
+        let one = base64(&payload);
+        let html = std::format!(
+            "<img src=\"data:image/png;base64,{one}\"/><img src=\"data:image/png;base64,{one}\"/>"
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.pending.len(), 2);
+        assert_eq!(
+            data_pending(driven.pending.first().expect("first")),
+            data_pending(driven.pending.get(1).expect("second")),
+            "same payload, same id — decodes once"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_data_mediatype_is_eaten_silently() {
+        let html = std::format!(
+            "<p>a</p><img src=\"data:image/gif;base64,{}\"/><p>b</p>",
+            base64(&[3u8; 4000])
+        );
+        let driven = drive(&html, 512);
+        assert_eq!(driven.blocks, std::vec![blk("p", "a"), blk("p", "b")]);
+        assert!(driven.pending.is_empty(), "no image pends");
+        assert!(driven.data.is_empty(), "nothing decodes");
+        assert!(!driven.abandoned, "nothing crossed, nothing to abandon");
+    }
+
+    #[test]
+    fn malformed_base64_drops_the_image_and_flags_handed_over_bytes() {
+        // Valid prefix (enough to cross one buffer hop), then garbage.
+        let good = base64(&[5u8; 3 * DATA_BUF]);
+        let html = std::format!("<p>a</p><img src=\"data:image/png;base64,{good}!!!!\"/><p>b</p>");
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(
+            driven.blocks,
+            std::vec![blk("p", "a"), blk("p", "b")],
+            "prose survives"
+        );
+        assert!(driven.pending.is_empty(), "the image is dropped");
+        assert!(
+            driven.abandoned,
+            "bytes crossed, so the spill is flagged dead"
+        );
+    }
+
+    #[test]
+    fn a_payload_past_the_size_cap_is_dropped_not_buffered() {
+        // A hostile oversized payload: build it cheaply by repeating a 3-byte
+        // group (4 base64 chars) past the cap.
+        let over = (MAX_DATA_IMAGE_BYTES as usize / 3) + 10;
+        let mut html = String::from("<p>a</p><img src=\"data:image/png;base64,");
+        for _ in 0..over {
+            html.push_str("QUJD"); // "ABC"
+        }
+        html.push_str("\"/><p>b</p>");
+        let driven = drive(&html, 4096);
+        assert_eq!(driven.blocks, std::vec![blk("p", "a"), blk("p", "b")]);
+        assert!(driven.pending.is_empty(), "the oversized image is dropped");
+        assert!(driven.abandoned);
+        assert!(
+            driven.data.len() as u64 <= MAX_DATA_IMAGE_BYTES,
+            "nothing past the cap crosses"
+        );
+    }
+
+    #[test]
+    fn a_data_image_at_the_document_end_completes_through_finish() {
+        let payload = [8u8; 200];
+        // No trailing markup: the tag's `>` is the last input byte, and the
+        // completion lands inside `finish`'s re-entrant flush.
+        let html = std::format!(
+            "<p>end</p><img src=\"data:image/png;base64,{}\"/>",
+            base64(&payload)
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.data, payload);
+        assert_eq!(driven.pending.len(), 1);
+        assert_eq!(driven.blocks, std::vec![blk("p", "end")]);
+    }
+
+    #[test]
+    fn a_truncated_data_payload_is_abandoned_at_finish() {
+        // The document ends mid-payload (no closing quote): drop it.
+        let good = base64(&[6u8; 3 * DATA_BUF]);
+        let html = std::format!("<p>a</p><img src=\"data:image/png;base64,{good}");
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.blocks, std::vec![blk("p", "a")]);
+        assert!(driven.pending.is_empty());
+        assert!(driven.abandoned, "handed-over bytes are flagged dead");
+    }
+
+    #[test]
+    fn a_data_image_inside_a_skip_region_is_dropped_with_the_region() {
+        let html = std::format!(
+            "<head><img src=\"data:image/png;base64,{}\"/></head><p>body</p>",
+            base64(&[4u8; 30])
+        );
+        let driven = drive(&html, usize::MAX);
+        assert_eq!(driven.blocks, std::vec![blk("p", "body")]);
+        assert!(driven.pending.is_empty(), "skipped regions embed nothing");
+        assert!(driven.data.is_empty());
     }
 }

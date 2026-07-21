@@ -148,9 +148,19 @@ pub async fn sensor_task(
 /// keeps the loop mostly parked on the input channel.
 const SERIAL_POLL: Duration = Duration::from_millis(20);
 
-/// Longest command line accepted. No command comes close; a longer line is
-/// truncated and simply fails to parse.
-const CMD_MAX: usize = 64;
+/// Longest command line accepted. Sized for a full `putc` upload chunk
+/// (`"putc " + 2 * PUT_CHUNK_MAX hex chars`); a longer line is truncated and
+/// simply fails to parse.
+const CMD_MAX: usize = 5 + 2 * ferris_core::debug::PUT_CHUNK_MAX + 8;
+
+/// A `put` upload in progress: where the bytes go and how many have landed.
+/// Lives across loop iterations (one `putc` per command line), cleared by
+/// `putd` or a failed append.
+struct Upload {
+    path: heapless::String<{ ferris_core::debug::PUT_PATH_MAX }>,
+    expected: u32,
+    written: u32,
+}
 
 /// How long input must go quiet before the loop presents the coalesced frame
 /// — the [`Presenter`]'s debounce interval, in embassy time. The reset-on-
@@ -212,6 +222,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut tx = DebugTx { tx, give_up: false };
     let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
     let mut trace = false;
+    let mut upload: Option<Upload> = None;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
@@ -328,7 +339,15 @@ pub async fn run_app<'d, P: EinkPanel>(
                 other => {
                     tx.begin();
                     handle_command(
-                        other, &mut app, fb, &mut tx, storage, pool, &factory, &mut trace,
+                        other,
+                        &mut app,
+                        fb,
+                        &mut tx,
+                        storage,
+                        pool,
+                        &factory,
+                        &mut trace,
+                        &mut upload,
                     );
                     tx.flush();
                 }
@@ -445,6 +464,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                 pool,
                 &factory,
                 &mut trace,
+                &mut upload,
             );
             tx.flush();
         }
@@ -545,6 +565,7 @@ fn handle_command(
     pool: &mut ferris_core::book::InflatePool,
     factory: &dyn ferris_core::book::EnvFactory,
     trace: &mut bool,
+    upload: &mut Option<Upload>,
 ) {
     let command = match command {
         Ok(command) => command,
@@ -617,5 +638,63 @@ fn handle_command(
                 esp_alloc::HEAP.free()
             );
         }
+        // File upload (`put`/`putc`/`putd`): push a fixture book onto the SD
+        // card over serial — the same hands-off channel everything else here
+        // serves. Chunks are acked so the host paces itself against SD write
+        // latency; the RX FIFO never has to absorb more than one line.
+        DebugCommand::PutBegin { path, len } => {
+            *upload = None;
+            let mut owned: heapless::String<{ ferris_core::debug::PUT_PATH_MAX }> =
+                heapless::String::new();
+            if owned.push_str(path.as_str()).is_err() {
+                let _ = writeln!(tx, "[DBG] error: put path too long");
+                return;
+            }
+            // Truncate/create now, so a re-run of a failed upload never
+            // appends onto stale bytes.
+            match storage.write_file(&owned, &[]) {
+                Ok(()) => {
+                    let _ = writeln!(tx, "[DBG] put ready {owned} {len}");
+                    *upload = Some(Upload {
+                        path: owned,
+                        expected: len,
+                        written: 0,
+                    });
+                }
+                Err(e) => {
+                    let _ = writeln!(tx, "[DBG] error: put create failed: {e:?}");
+                }
+            }
+        }
+        DebugCommand::PutChunk(chunk) => match upload {
+            Some(up) => match storage.append_file(&up.path, chunk.bytes()) {
+                Ok(()) => {
+                    up.written += chunk.bytes().len() as u32;
+                    let _ = writeln!(tx, "[DBG] putc {}", up.written);
+                }
+                Err(e) => {
+                    *upload = None;
+                    let _ = writeln!(tx, "[DBG] error: put append failed: {e:?}");
+                }
+            },
+            None => {
+                let _ = writeln!(tx, "[DBG] error: no upload in progress");
+            }
+        },
+        DebugCommand::PutEnd => match upload.take() {
+            Some(up) if up.written == up.expected => {
+                let _ = writeln!(tx, "[DBG] put done {} {}", up.path, up.written);
+            }
+            Some(up) => {
+                let _ = writeln!(
+                    tx,
+                    "[DBG] error: put size mismatch: got {} expected {}",
+                    up.written, up.expected
+                );
+            }
+            None => {
+                let _ = writeln!(tx, "[DBG] error: no upload in progress");
+            }
+        },
     }
 }

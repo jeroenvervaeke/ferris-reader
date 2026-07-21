@@ -37,6 +37,34 @@ pub fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
     epub_bytes_full("", "", sections, &[])
 }
 
+/// Standard padded base64, for embedding fixture payloads as `data:` URIs.
+#[allow(dead_code)] // each test binary compiles its own copy of this module
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let idx = [
+            b[0] >> 2,
+            (b[0] << 4 | b[1] >> 4) & 0x3F,
+            (b[1] << 2 | b[2] >> 6) & 0x3F,
+            b[2] & 0x3F,
+        ];
+        for (i, &v) in idx.iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[v as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Like [`epub_bytes`], with extra binary image entries stored under `OPS/`
 /// (referenced from section bodies as e.g. `<img src="tones.png"/>`).
 #[allow(dead_code)] // each test binary compiles its own copy of this module

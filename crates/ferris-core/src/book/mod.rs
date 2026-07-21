@@ -457,16 +457,52 @@ pub struct Step {
     pub finished: bool,
 }
 
-/// One queued image decode: the resolved archive entry, its `.fim` path, and
+/// One queued image decode: where its raw bytes live, its `.fim` path, and
 /// the section-local byte offset of the record referencing it (what the
 /// target-page priority rotation sorts by). Just names — the front job's live
 /// decoder state is a local of [`run_build`], built when the job reaches the
 /// front.
 struct ImageJob {
-    name: String,
+    source: JobSource,
     path: String,
     at: u64,
 }
+
+/// Where a queued image's raw bytes come from: a resolved archive entry, or —
+/// for a `data:` image (#55) — the payload's spill file in the cache
+/// directory, written while the emitter streamed it.
+enum JobSource {
+    Entry(String),
+    Data { path: String, len: u64 },
+}
+
+/// A `data:` image payload being spilled to the cache directory, ahead of
+/// knowing its content id (the id needs the full payload). One is in flight
+/// at most — the emitter streams payloads serially and stops at a drain
+/// point when each completes.
+struct DataSpill {
+    path: String,
+    written: u64,
+    /// A write failed: keep draining (the emitter's protocol needs the bytes
+    /// consumed) but drop the image at completion.
+    failed: bool,
+}
+
+/// A completed `data:` payload's source file, closed against the emitter's
+/// completion signal and waiting for its pending-image entry — which can
+/// arrive a few build steps later, when the paragraph holding an *inline*
+/// image finally flushes its record.
+struct DataFile {
+    id: u32,
+    len: u64,
+    path: String,
+}
+
+/// Most closed `data:` source files held while their pending entries are in
+/// flight. A record holds at most [`MAX_INLINE_IMAGES`](crate::doc) inline
+/// slots before it splits, so the genuine backlog is small; past the cap the
+/// oldest is dropped (its image tombstones — pathological markup only).
+const MAX_DATA_FILES: usize = 8;
 
 /// How much of the book around a restored place decodes ahead of the far
 /// tail: the reader's very next moves after landing are a page turn (or two
@@ -640,6 +676,16 @@ struct Run {
     /// already created this session, so queueing further images for it skips
     /// the `create_dir` (a directory scan on device).
     created_buckets: u16,
+    /// The `data:` image payload currently spilling to the cache directory
+    /// (#55), if any — its bytes arrive from the emitter in bounded hops.
+    data_spill: Option<DataSpill>,
+    /// Names the next spill file (`d<counter>.src` in the cache directory).
+    /// Restarts at zero each build; a resumed build overwrites the same names,
+    /// so stale spills never accumulate past one build's worth.
+    data_counter: u32,
+    /// Completed `data:` payload files awaiting their pending-image entries
+    /// (see [`DataFile`]); bounded at [`MAX_DATA_FILES`].
+    data_files: alloc::vec::Vec<DataFile>,
 }
 
 /// What steers a [`Builder`]'s schedule: the decoded set to resume from, and
@@ -692,6 +738,9 @@ impl Builder {
             created_buckets: 0,
             job_id: 0,
             job_steps: 0,
+            data_spill: None,
+            data_counter: 0,
+            data_files: alloc::vec::Vec::new(),
         };
         let machine =
             coro::StepMachine::new(move |io| run_build(io, env, run_state)).ok_or_else(|| {
@@ -1133,10 +1182,10 @@ async fn run_build_inner<E: DecodeEnv>(
                     io.pause(run.quiet()).await;
                     continue;
                 };
-                run.job_id = run
-                    .image_jobs
-                    .front()
-                    .map_or(0, |job| fnv32(job.name.as_bytes()));
+                run.job_id = run.image_jobs.front().map_or(0, |job| match &job.source {
+                    JobSource::Entry(name) => fnv32(name.as_bytes()),
+                    JobSource::Data { path, .. } => fnv32(path.as_bytes()),
+                });
                 run.job_steps = 0;
                 loop {
                     let more = {
@@ -1194,8 +1243,12 @@ async fn run_build_inner<E: DecodeEnv>(
             // Splice a placeholder record for any figures and queue every
             // image slot (figure and inline) for its paced dimension probe —
             // before any flush, while the recorded offsets still address
-            // this buffer.
-            run.embed_images();
+            // this buffer. Also lands any drained `data:` payload bytes in
+            // their spill file (#55).
+            {
+                let mut g = env.lock().await;
+                run.embed_images(&mut g).await;
+            }
             if run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES {
                 let mut g = env.lock().await;
                 let (storage, _pool) = g.parts();
@@ -1252,6 +1305,12 @@ async fn run_build_inner<E: DecodeEnv>(
                 section.reclaim(pool);
             }
             run.text_done = false;
+            // `data:` payload state never crosses sections: a spill truncated
+            // by the section's end must not prefix the next section's first
+            // payload, and unclaimed closed files are dead (their pendings
+            // flushed with this section or never will).
+            run.data_spill = None;
+            run.data_files.clear();
             let flushed = run.section_flushed;
             run.sched.advance_cursor(flushed, &run.dir, storage).await;
             run.commit_marker(storage).await?;
@@ -1343,9 +1402,16 @@ impl Run {
     /// flows without pixels, and the reader shows a placeholder.
     async fn init_front_image<G: DecodeGuard>(&mut self, g: &mut G) -> Option<image::ImageBuild> {
         let job = self.image_jobs.front()?;
-        let source = {
-            let (storage, _pool) = g.parts();
-            self.epub.image_source(&job.name, storage).await?
+        let source = match &job.source {
+            JobSource::Entry(name) => {
+                let (storage, _pool) = g.parts();
+                self.epub.image_source(name, storage).await?
+            }
+            JobSource::Data { path, len } => image::Source::File {
+                path: path.clone(),
+                offset: 0,
+                len: *len,
+            },
         };
         let (storage, pool) = g.sync_parts();
         image::ImageBuild::new(source, storage, self.image_width, &job.path, pool).ok()
@@ -1392,14 +1458,37 @@ impl Run {
     /// one slice. Wholly best-effort: an image that fails to resolve stays a
     /// zeroed tombstone the reader skips, and the prose flows on without it —
     /// an image never fails a book.
-    fn embed_images(&mut self) {
-        let Some(section) = &mut self.section else {
-            return;
-        };
-        let pending = section.take_images();
-        if pending.is_empty() {
+    async fn embed_images<G: DecodeGuard>(&mut self, g: &mut G) {
+        if self.section.is_none() {
             return;
         }
+        // A payload dropped after handing bytes over: its spill is dead.
+        // Reset before anything else so no fresh bytes land in it.
+        if self
+            .section
+            .as_mut()
+            .is_some_and(epub::SectionText::take_data_abandoned)
+        {
+            self.data_spill = None;
+        }
+        // A payload completed at this drain stop: land its final bytes and
+        // close its file NOW, keyed by `(id, len)`. The pending-image entry
+        // that will claim it can arrive several steps later (an inline
+        // image's paragraph record flushes on its own schedule), by which
+        // time the next payload's bytes are already streaming — the file
+        // must be sealed before they land.
+        if let Some((id, len)) = self
+            .section
+            .as_mut()
+            .and_then(epub::SectionText::take_data_completed)
+        {
+            self.close_data_file(id, len, g).await;
+        }
+        let pending = self
+            .section
+            .as_mut()
+            .map(epub::SectionText::take_images)
+            .unwrap_or_default();
         // Figures splice new records; inline slots are already written into
         // their paragraph records and only need a deferred dim patch. Each
         // stays in ascending `at` order (document order). Reserved up front,
@@ -1415,12 +1504,28 @@ impl Run {
             return;
         }
         for image in pending {
-            if image.inline {
-                inline.push((image.at, image.href));
+            // A completed `data:` image (#55): its drained payload bytes
+            // become a source file next to the cache (or nothing, for a
+            // repeat of an already-decoded payload), and its synthetic href
+            // gains the file's path for the probe. `None` drops it — the
+            // figure splices no record, an inline slot stays a tombstone.
+            let href = if image.href.starts_with(epub::DATA_HREF_PREFIX) {
+                match self.place_data_image(&image.href, g).await {
+                    Some(href) => href,
+                    None => continue,
+                }
             } else {
-                figures.push((image.at, image.href));
+                image.href
+            };
+            if image.inline {
+                inline.push((image.at, href));
+            } else {
+                figures.push((image.at, href));
             }
         }
+        // Payload bytes with no completion this slice (a big image mid-
+        // stream): spill them so the emitter's bounded buffer frees up.
+        self.spill_data(g).await;
         // Splice figures first; each insertion shifts the offsets of the inline
         // slots that follow it, so map every inline offset through the shifts.
         let shifts = self.splice_figures(figures);
@@ -1538,15 +1643,27 @@ impl Run {
         at: u64,
         g: &mut G,
     ) -> Option<crate::doc::ImageRef> {
-        // Resolve the href to its archive entry name *without* touching
+        // Resolve the href to its id and byte source *without* touching
         // storage, so the session cache below can skip both on-device costs of
         // a repeated reference: the cache-dir probe and the archive's
-        // central-directory scan.
-        let name = self.epub.image_name(base, href);
-        // ponytail: 32-bit FNV of the entry name, like the cache key — a
-        // collision between two images in one book would show the wrong
-        // picture; widen if that ever bites.
-        let id = fnv32(name.as_bytes());
+        // central-directory scan. A `data:` image (#55) carries its
+        // content-hash id and spill file in its synthetic href; a pathless one
+        // (a repeated payload) can only resolve from the caches below.
+        let (id, source) = if let Some((id, len, spill)) = parse_data_href(href) {
+            (
+                id,
+                spill.map(|path| JobSource::Data {
+                    path: String::from(path),
+                    len,
+                }),
+            )
+        } else {
+            let name = self.epub.image_name(base, href);
+            // ponytail: 32-bit FNV of the entry name, like the cache key — a
+            // collision between two images in one book would show the wrong
+            // picture; widen if that ever bites.
+            (fnv32(name.as_bytes()), Some(JobSource::Entry(name)))
+        };
         if let Some(&(_, width, height)) = self
             .resolved_images
             .iter()
@@ -1560,15 +1677,24 @@ impl Run {
             self.remember_image(id, width, height);
             return Some(crate::doc::ImageRef { id, width, height });
         }
-        // Probe the headers for the record's dimensions (no decoder state
-        // built); the pixel decode runs later as bounded background slices,
-        // one job's state alive at a time.
-        let source = {
-            let (storage, _pool) = g.parts();
-            self.epub.image_source(&name, storage).await?
+        let source = source?; // nothing stored and no bytes: a tombstone
+                              // Probe the headers for the record's dimensions (no decoder state
+                              // built); the pixel decode runs later as bounded background slices,
+                              // one job's state alive at a time.
+        let probe_source = match &source {
+            JobSource::Entry(name) => {
+                let (storage, _pool) = g.parts();
+                self.epub.image_source(name, storage).await?
+            }
+            JobSource::Data { path, len } => image::Source::File {
+                path: path.clone(),
+                offset: 0,
+                len: *len,
+            },
         };
         let (storage, pool) = g.sync_parts();
-        let (width, height) = image::probe_dims(source, storage, self.image_width, pool).ok()?;
+        let (width, height) =
+            image::probe_dims(probe_source, storage, self.image_width, pool).ok()?;
         if self.image_jobs.try_reserve(1).is_err() {
             return None; // skip the image, keep the book
         }
@@ -1585,9 +1711,138 @@ impl Run {
             }
             self.created_buckets |= bucket;
         }
-        self.image_jobs.push_back(ImageJob { name, path, at });
+        self.image_jobs.push_back(ImageJob { source, path, at });
         self.remember_image(id, width, height);
         Some(crate::doc::ImageRef { id, width, height })
+    }
+
+    /// Finish a completed `data:` image (#55): move its drained payload bytes
+    /// to a source file next to the cache — the final hop of an in-flight
+    /// spill, or the whole file for a payload that fit one buffer — and
+    /// return its probe-ready href (`data:#<id>:<len>:<file>`). A payload
+    /// identical to one already decoded goes pathless instead (no file, no
+    /// job — the probe resolves from the session cache or the stored `.fim`).
+    /// `None` drops the image: a placeholder tombstone, like any failed one.
+    async fn place_data_image<G: DecodeGuard>(&mut self, href: &str, g: &mut G) -> Option<String> {
+        let (id, len, _) = parse_data_href(href)?;
+        // The payload's file was closed when its completion drained (possibly
+        // several steps ago); claim it.
+        if let Some(at) = self
+            .data_files
+            .iter()
+            .position(|f| f.id == id && f.len == len)
+        {
+            let file = self.data_files.swap_remove(at);
+            // `<href>:<path>` — the probe parses the triple back out.
+            let mut placed = String::new();
+            placed
+                .try_reserve_exact(href.len() + 1 + file.path.len())
+                .ok()?;
+            placed.push_str(href);
+            placed.push(':');
+            placed.push_str(&file.path);
+            return Some(placed);
+        }
+        // No file: a repeated payload whose first copy already resolved (or
+        // decoded to a stored `.fim`). Pathless — the probe answers from the
+        // session cache or the stored file, and tombstones otherwise.
+        let known = self
+            .resolved_images
+            .iter()
+            .any(|&(known, _, _)| known == id)
+            || {
+                let (storage, _pool) = g.sync_parts();
+                image::stored_dims(&image::fim_path(&self.dir, id), storage).is_some()
+            };
+        if known {
+            let mut pathless = String::new();
+            pathless.try_reserve_exact(href.len()).ok()?;
+            pathless.push_str(href);
+            return Some(pathless);
+        }
+        None
+    }
+
+    /// Seal the in-flight spill as the completed payload `(id, len)`'s source
+    /// file: land the final buffered bytes, verify the byte count, and queue
+    /// the file for the pending entry that will claim it. A payload already
+    /// decoded (repeated icon) is discarded instead — for a small one that
+    /// never spilled, that skips the SD writes entirely.
+    async fn close_data_file<G: DecodeGuard>(&mut self, id: u32, len: u64, g: &mut G) {
+        let known = self
+            .resolved_images
+            .iter()
+            .any(|&(known, _, _)| known == id)
+            || {
+                let (storage, _pool) = g.sync_parts();
+                image::stored_dims(&image::fim_path(&self.dir, id), storage).is_some()
+            };
+        if known {
+            if let Some(section) = self.section.as_mut() {
+                section.clear_data();
+            }
+            self.data_spill = None;
+            return; // the pending resolves pathless from the caches
+        }
+        self.spill_data(g).await;
+        let Some(spill) = self.data_spill.take() else {
+            return; // nothing landed (empty payload): the pending tombstones
+        };
+        if spill.failed || spill.written != len {
+            return; // bad file: the pending finds nothing and tombstones
+        }
+        if self.data_files.len() >= MAX_DATA_FILES {
+            self.data_files.remove(0); // oldest tombstones (pathological)
+        }
+        if self.data_files.try_reserve(1).is_ok() {
+            self.data_files.push(DataFile {
+                id,
+                len,
+                path: spill.path,
+            });
+        }
+    }
+
+    /// Append the emitter's drained `data:` payload bytes to the in-flight
+    /// spill file (created on the first hop), so the emitter's bounded buffer
+    /// frees up for the next hop. A failed write poisons the spill — the
+    /// bytes keep draining (the stream must advance) but the image is dropped
+    /// at completion.
+    async fn spill_data<G: DecodeGuard>(&mut self, g: &mut G) {
+        let Some(section) = self.section.as_mut() else {
+            return;
+        };
+        let bytes = section.data_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        let spill = match &mut self.data_spill {
+            Some(spill) => spill,
+            None => {
+                let path = data_spill_path(&self.dir, self.data_counter);
+                self.data_counter = self.data_counter.wrapping_add(1);
+                self.data_spill.insert(DataSpill {
+                    path,
+                    written: 0,
+                    failed: false,
+                })
+            }
+        };
+        if !spill.failed {
+            let (storage, _pool) = g.parts();
+            let wrote = if spill.written == 0 {
+                // The first hop truncates: a stale spill from an interrupted
+                // build under the same counter must not prefix this payload.
+                storage.write_file(&spill.path, bytes).await
+            } else {
+                storage.append_file(&spill.path, bytes).await
+            };
+            match wrote {
+                Ok(()) => spill.written += bytes.len() as u64,
+                Err(_) => spill.failed = true,
+            }
+        }
+        section.clear_data();
     }
 
     /// Record a resolved image's dims for the rest of the session (fallible
@@ -1703,7 +1958,7 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 7;
+pub(crate) const CACHE_FORMAT: u8 = 8;
 
 /// Upper bound on the marker's size — it holds
 /// `"<format> <complete> <total> [<extra_start> <extra_len>]"`, five small
@@ -1911,6 +2166,39 @@ fn cache_key(path: &str, len: u64) -> String {
         key.push(char::from_digit(nibble, 16).unwrap_or('0'));
     }
     key
+}
+
+/// Parse a `data:` image's synthetic href (see `epub::xhtml::data_href`):
+/// `data:#<id, 8 hex>:<decoded len>[:<source file path>]`. The path is absent
+/// until the builder lands the payload bytes (and stays absent for a repeated
+/// payload that resolves from the caches).
+fn parse_data_href(href: &str) -> Option<(u32, u64, Option<&str>)> {
+    let rest = href.strip_prefix(epub::DATA_HREF_PREFIX)?;
+    let (id_hex, rest) = rest.split_at_checked(8)?;
+    let id = u32::from_str_radix(id_hex, 16).ok()?;
+    let rest = rest.strip_prefix(':')?;
+    let (len_text, path) = match rest.find(':') {
+        Some(colon) => (rest.get(..colon)?, rest.get(colon + 1..)),
+        None => (rest, None),
+    };
+    let len = len_text.parse::<u64>().ok()?;
+    Some((id, len, path.filter(|path| !path.is_empty())))
+}
+
+/// The spill/source file of the `counter`-th `data:` image payload of a build:
+/// `d<7 hex>.src` in the cache directory — 8.3-clean for the SD card's FAT,
+/// like the `.fim` names. Counters restart per build, so a rebuild overwrites
+/// the same names instead of accumulating files.
+fn data_spill_path(dir: &str, counter: u32) -> String {
+    let mut s = String::from(dir);
+    s.push_str("/d");
+    for shift in (0..7).rev() {
+        let nibble = (counter >> (shift * 4)) & 0xF;
+        // Masked to 0..16, so `from_digit` always succeeds.
+        s.push(char::from_digit(nibble, 16).unwrap_or('0'));
+    }
+    s.push_str(".src");
+    s
 }
 
 /// FNV-1a over `bytes` — the cache key's hash, shared with the per-image
@@ -2495,6 +2783,177 @@ mod tests {
         assert_eq!((image.width(), image.height()), (4, 2));
         assert_eq!(image.level(0, 0), 0, "top row black");
         assert_eq!(image.level(0, 1), 3, "bottom row white");
+    }
+
+    /// Standard padded base64, for embedding fixture payloads as `data:` URIs.
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk.first().copied().unwrap_or(0),
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let idx = [
+                b[0] >> 2,
+                (b[0] << 4 | b[1] >> 4) & 0x3F,
+                (b[1] << 2 | b[2] >> 6) & 0x3F,
+                b[2] & 0x3F,
+            ];
+            for (i, &v) in idx.iter().enumerate() {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[v as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_data_uri_image_decodes_to_a_record_a_source_file_and_a_fim() {
+        // #55: a base64-embedded PNG (figure position) must reach the glass
+        // like a path-referenced one — payload spilled to a `.src` next to
+        // the cache, probed, and pixel-decoded to a `.fim`. A second,
+        // identical payload shares the id and decodes nothing new.
+        let mut storage = SyncEnv::new(MemStorage::default());
+        let png = tiny_png();
+        let uri = std::format!("data:image/png;base64,{}", base64(&png));
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[(
+                "s",
+                &std::format!(
+                    "<p>before</p><img src=\"{uri}\"/><p>mid</p><img src=\"{uri}\"/><p>after</p>"
+                ),
+            )]),
+        );
+        let env = storage.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks(&mut storage, &prepared);
+        let images: std::vec::Vec<&(String, String)> =
+            blocks.iter().filter(|(k, _)| k == "image").collect();
+        assert_eq!(images.len(), 2, "{blocks:?}");
+        assert!(
+            images.iter().all(|(_, text)| text.starts_with("4x2 ")),
+            "decoded at source size: {images:?}"
+        );
+        assert_eq!(
+            images.first().map(|(_, t)| t),
+            images.get(1).map(|(_, t)| t),
+            "identical payloads share one id"
+        );
+        let prose: std::vec::Vec<&str> = blocks
+            .iter()
+            .filter(|(k, _)| k == "p")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(prose, ["before", "mid", "after"], "prose is untouched");
+
+        // The pixels are real: the `.fim` loads with the PNG's tones.
+        let id = u32::from_str_radix(
+            images
+                .first()
+                .and_then(|(_, t)| t.rsplit_once("id="))
+                .expect("id")
+                .1,
+            16,
+        )
+        .expect("hex id");
+        let image =
+            image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
+        assert_eq!((image.width(), image.height()), (4, 2));
+        assert_eq!(image.level(0, 0), 0, "top row black");
+        assert_eq!(image.level(0, 1), 3, "bottom row white");
+
+        // Exactly one payload source file was written (the duplicate resolved
+        // from the session cache), holding exactly the decoded PNG bytes.
+        let files_snapshot = storage.files();
+        let sources: std::vec::Vec<&String> = files_snapshot
+            .keys()
+            .filter(|k| k.ends_with(".src"))
+            .collect();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        let spilled = files_snapshot
+            .get(sources.first().copied().expect("one .src"))
+            .expect("spill bytes");
+        assert_eq!(
+            spilled, &png,
+            "the spill is the decoded payload, byte-exact"
+        );
+        // And only one `.fim` (one decode) exists.
+        let fims = files_snapshot
+            .keys()
+            .filter(|k| k.ends_with(".fim"))
+            .count();
+        assert_eq!(fims, 1);
+    }
+
+    #[test]
+    fn an_inline_data_uri_between_two_data_figures_resolves_its_dims() {
+        // Regression (#55, found on device): an inline data image's pending
+        // entry surfaces only when its paragraph record is written. Without
+        // the forced continues-split at completion, that pending reached the
+        // builder one drain stop late — paired with the *next* payload's
+        // bytes — so the spill mixed two images, the length check failed, and
+        // the inline slot stayed a zeroed tombstone (the exact on-glass gap).
+        let mut storage = SyncEnv::new(MemStorage::default());
+        // Three *distinct* payloads (different bytes → different ids), so no
+        // slot can accidentally resolve via the dedup path if pairing breaks.
+        let first = std::format!("data:image/png;base64,{}", base64(&tiny_png()));
+        let inline = std::format!("data:image/png;base64,{}", base64(&noise_png(8, 4)));
+        let last = std::format!("data:image/png;base64,{}", base64(&noise_png(12, 6)));
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub(&[(
+                "s",
+                &std::format!(
+                    "<img src=\"{first}\"/><p>in <img src=\"{inline}\"/> line</p><img src=\"{last}\"/>"
+                ),
+            )]),
+        );
+        let env = storage.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let blocks = decoded_blocks_inline(&mut storage, &prepared);
+        let inline: std::vec::Vec<_> = blocks
+            .iter()
+            .flat_map(|(_, _, inline)| inline.iter().copied())
+            .collect();
+        assert_eq!(inline.len(), 1, "one inline slot: {blocks:?}");
+        let (_, id, width, height) = inline.first().copied().expect("inline slot");
+        assert!(
+            id != 0 && width == 8 && height == 4,
+            "inline data image resolved, not a tombstone: {blocks:?}"
+        );
+        let figures = blocks.iter().filter(|(k, _, _)| k == "image").count();
+        assert_eq!(figures, 2, "both figures resolve too: {blocks:?}");
     }
 
     #[test]
