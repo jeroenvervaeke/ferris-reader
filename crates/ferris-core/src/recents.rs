@@ -8,7 +8,7 @@
 //! one path per line — because paths are the whole payload and a torn
 //! write at worst loses list entries, never real data.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use ferris_hal::{Storage, StorageError};
@@ -32,7 +32,7 @@ pub struct RecentBooks {
 impl RecentBooks {
     /// Load from storage and drop entries whose file no longer exists
     /// (card swapped, book deleted on a computer). Missing/unreadable file
-    /// = empty list.
+    /// = empty list. Allocation failure keeps the entries parsed so far.
     #[must_use]
     pub fn load(storage: &mut dyn Storage) -> Self {
         // On the heap, not the stack: this runs synchronously on the
@@ -50,14 +50,24 @@ impl RecentBooks {
         // `n` is the byte count read into `buf`, so `n <= buf.len()` and the
         // `&[]` fallback is unreachable.
         let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("");
-        let mut paths: Vec<String> = text
+        let mut paths = Vec::new();
+        if paths.try_reserve_exact(MAX_RECENT_BOOKS).is_err() {
+            return Self { paths: Vec::new() };
+        }
+        for path in text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .take(MAX_RECENT_BOOKS)
-            .map(ToString::to_string)
-            .collect();
-        paths.retain(|path| storage.exists(path));
+            .filter(|path| storage.exists(path))
+        {
+            let mut owned_path = String::new();
+            if owned_path.try_reserve_exact(path.len()).is_err() {
+                break;
+            }
+            owned_path.push_str(path);
+            paths.push(owned_path);
+        }
         Self { paths }
     }
 
@@ -67,11 +77,30 @@ impl RecentBooks {
         &self.paths
     }
 
-    /// Record a book as just opened: move-to-front, trim to the bound.
+    /// Record a book as just opened: move-to-front, trim to the bound. A
+    /// refused allocation leaves the list unchanged.
     pub fn record(&mut self, path: &str) {
-        self.paths.retain(|p| p != path);
-        self.paths.insert(0, path.to_string());
-        self.paths.truncate(MAX_RECENT_BOOKS);
+        let mut owned_path = String::new();
+        if owned_path.try_reserve_exact(path.len()).is_err() {
+            return;
+        }
+        owned_path.push_str(path);
+
+        let existing = self.paths.iter().position(|p| p == path);
+        if existing.is_none()
+            && self.paths.len() < MAX_RECENT_BOOKS
+            && self.paths.len() == self.paths.capacity()
+            && self.paths.try_reserve(1).is_err()
+        {
+            return;
+        }
+
+        if let Some(index) = existing {
+            self.paths.remove(index);
+        } else if self.paths.len() == MAX_RECENT_BOOKS {
+            self.paths.pop();
+        }
+        self.paths.insert(0, owned_path);
     }
 
     /// Remove one entry (the Recent Books screen's long-press action).
@@ -85,7 +114,10 @@ impl RecentBooks {
     /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
     /// failures; the in-memory list stays usable either way.
     pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
+        let needed = self.paths.iter().map(|path| path.len() + 1).sum();
         let mut text = String::new();
+        text.try_reserve_exact(needed)
+            .map_err(|_| StorageError::Io)?;
         for path in &self.paths {
             text.push_str(path);
             text.push('\n');
