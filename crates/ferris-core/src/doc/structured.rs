@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 use ferris_hal::Storage;
 
 use super::{
-    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, Run, Text,
+    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, RecordWindow, Run, Text,
     MAX_INLINE_IMAGES, MAX_RUNS,
 };
 
@@ -184,6 +184,30 @@ impl Document for StructuredDocument {
             return Ok(None);
         };
         let Some((block, len, continues)) = decode_block(record) else {
+            return Ok(None);
+        };
+        Ok(Some(Read {
+            block,
+            next: at + len as u64,
+            ends_paragraph: !continues,
+        }))
+    }
+
+    fn block_at_windowed<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+        window: &mut RecordWindow,
+    ) -> Result<Option<Read<'b>>, DocError> {
+        let cached = window.bytes_from(at, buf).and_then(decode_block).is_some();
+        if !cached {
+            window.clear();
+            let n = storage.read_at(&self.path, at, buf)?;
+            window.replace(at, n);
+        }
+        let Some((block, len, continues)) = window.bytes_from(at, buf).and_then(decode_block)
+        else {
             return Ok(None);
         };
         Ok(Some(Read {
@@ -341,6 +365,50 @@ impl Document for SectionedDocument {
         }))
     }
 
+    fn block_at_windowed<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+        window: &mut RecordWindow,
+    ) -> Result<Option<Read<'b>>, DocError> {
+        let Some((mut section, mut local)) = split_section_position(at) else {
+            return Ok(None);
+        };
+        let window_at = raw_section_position(section, local);
+        let cached = window
+            .bytes_from(window_at, buf)
+            .and_then(decode_block)
+            .is_some();
+        if !cached {
+            window.clear();
+            let located = match self.locate(section, local, storage, buf)? {
+                Some(hit) => Some(hit),
+                None => {
+                    self.state = crate::book::read_cache_state(&self.marker, storage);
+                    self.locate(section, local, storage, buf)?
+                }
+            };
+            let Some((found_section, found_local, n)) = located else {
+                return Ok(None);
+            };
+            section = found_section;
+            local = found_local;
+            window.replace(raw_section_position(section, local), n);
+        }
+        let Some((block, len, continues)) = window
+            .bytes_from(raw_section_position(section, local), buf)
+            .and_then(decode_block)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Read {
+            block,
+            next: section_position(section, local + len as u64),
+            ends_paragraph: !continues,
+        }))
+    }
+
     fn walk_origin(&mut self, at: u64, storage: &mut dyn Storage) -> u64 {
         let Some((mut section, _)) = split_section_position(at) else {
             return 0; // a legacy flat offset: only the full walk is meaningful
@@ -372,6 +440,12 @@ impl Document for SectionedDocument {
             section_position(section, 0)
         }
     }
+}
+
+/// Window-only spelling that keeps section zero tagged too, so offsets within
+/// its first scratch fill remain arithmetically consecutive.
+fn raw_section_position(section: usize, local: u64) -> u64 {
+    SECTION_POS_TAG | ((section as u64) << 32) | (local & LOCAL_MASK)
 }
 
 /// How many bytes of earlier sections a page-history rebuild may re-lay —

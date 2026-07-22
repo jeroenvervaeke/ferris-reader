@@ -56,8 +56,8 @@ scripts/compare-ttfr-profiles.py benchmarks/ttfr/profiles/base.json \
 
 The current X3 records are:
 
-- `results/2026-07-22T110500Z-xteink-x3-pg30155-images-cache-disabled.json`
-- `results/2026-07-22T110420Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `results/2026-07-22T143100Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-22T143300Z-xteink-x3-pg30155-images-cache-enabled.json`
 
 The accompanying fixed-memory diagnostic series are:
 

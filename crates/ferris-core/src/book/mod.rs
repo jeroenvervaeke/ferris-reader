@@ -4501,12 +4501,12 @@ mod tests {
 
         assert!(pager.prev_page(&mut storage), "Prev turns the page");
         let prev = storage.take();
-        // Every block read costs a full 8 KB scratch fill, so the replay's read
-        // volume ≈ block-reads × 8 KB: the bounded walk (~4 sections, ~36
-        // blocks) reads ~0.3 MB, an unbounded whole-book replay ~1.9 MB. The
-        // ceilings sit ~2× above the bounded cost — an unbounded regression
-        // blows through them several times over. (`full_decode` pins the
-        // fixture at real size so the gap can't silently shrink.)
+        // This fixture has page-sized paragraphs, so even windowed reads cost
+        // roughly one 8 KB fill per page: the bounded walk reads ~0.3 MB, while
+        // an unbounded whole-book replay reads ~1.9 MB. The ceilings sit ~2×
+        // above the bounded cost — an unbounded regression blows through them
+        // several times over. (`full_decode` pins the fixture at real size so
+        // the gap can't silently shrink.)
         assert!(
             full_decode.bytes > 300_000,
             "fixture too small to distinguish bounded from unbounded: {} bytes",

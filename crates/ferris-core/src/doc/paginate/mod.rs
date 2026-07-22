@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{
-    Block, Document, ImageRef, InlineStyle, Position, MAX_INLINE_IMAGES, MAX_RUNS,
+    Block, Document, ImageRef, InlineStyle, Position, RecordWindow, MAX_INLINE_IMAGES, MAX_RUNS,
     OBJECT_REPLACEMENT,
 };
 use crate::typography::Font;
@@ -115,8 +115,10 @@ pub struct Pager {
     /// reused every page; how [`line_fragments`](Self::line_fragments) interleaves
     /// images with a line's text.
     image_anchors: Vec<ImageAnchor>,
-    /// One-block read scratch, reused.
+    /// Structured-record read window, reused.
     scratch: Vec<u8>,
+    /// Logical range currently held in `scratch` for consecutive record reads.
+    window: RecordWindow,
     /// The current page's laid-out components, reused every page.
     items: Items,
 
@@ -150,7 +152,7 @@ enum Placement {
     Full(Position),
 }
 
-/// Read granularity for one block, and the page-buffer ceiling.
+/// Structured-record read granularity, and the page-buffer ceiling.
 const SCRATCH_BYTES: usize = 8192;
 
 /// Open-time reserve for the page text buffer, and the ceiling it may never
@@ -208,6 +210,7 @@ impl Pager {
             marks,
             image_anchors,
             scratch,
+            window: RecordWindow::default(),
             items: heapless::Vec::new(),
             position: Position::default(),
             next: None,
@@ -612,6 +615,7 @@ impl Pager {
         self.items.clear();
         self.error = None;
         self.next = None;
+        self.window.clear();
 
         let mut pack = Packer::new(self.page_height);
         let metrics = Metrics {
@@ -643,14 +647,18 @@ impl Pager {
                 return;
             }
 
-            let read = match self.doc.block_at(at, storage, &mut self.scratch) {
-                Ok(read) => read,
-                Err(super::DocError::Storage(e)) => {
-                    self.error = Some(e);
-                    self.next = None;
-                    return;
-                }
-            };
+            let read =
+                match self
+                    .doc
+                    .block_at_windowed(at, storage, &mut self.scratch, &mut self.window)
+                {
+                    Ok(read) => read,
+                    Err(super::DocError::Storage(e)) => {
+                        self.error = Some(e);
+                        self.next = None;
+                        return;
+                    }
+                };
             let Some(read) = read else {
                 self.next = None; // end of document
                 return;
@@ -733,7 +741,7 @@ mod tests {
 
     use super::*;
     use crate::doc::text::TextDocument;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage};
     use crate::typography::{text_width, Weight};
 
     /// A page height that holds `rows` body lines exactly — so the tests read as
@@ -756,6 +764,50 @@ mod tests {
             .map(|i| p.line(i).unwrap())
             .collect::<std::vec::Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn sectioned_pages_read_one_structured_window() {
+        use crate::doc::structured::{write_paragraph, SectionedDocument};
+
+        let mut records = std::vec::Vec::new();
+        for _ in 0..200 {
+            write_paragraph(
+                &mut records,
+                "A compact cache record stays on one line.",
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        let mut storage = CountingStorage::default();
+        storage.inner.seed(
+            "/cache.don",
+            std::format!("{} 1 1", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage
+            .inner
+            .seed(&crate::book::section_file("/cache", 0), &records);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        storage.take(); // exclude opening the marker from page-layout I/O
+
+        let mut pager = Pager::open(doc, 480, budget(30), Font::Body, &mut storage);
+        let first = storage.take();
+        assert!(!pager.at_end(), "fixture must span pages");
+        assert_eq!((first.ops, first.bytes), (1, SCRATCH_BYTES as u64));
+
+        assert!(pager.next_page(&mut storage));
+        let next = storage.take();
+        assert_eq!((next.ops, next.bytes), (1, SCRATCH_BYTES as u64));
+
+        assert!(pager.prev_page(&mut storage));
+        let prev = storage.take();
+        assert_eq!((prev.ops, prev.bytes), (1, SCRATCH_BYTES as u64));
     }
 
     #[test]
