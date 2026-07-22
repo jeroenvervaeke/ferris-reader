@@ -591,7 +591,6 @@ impl Emulator {
     /// panel. The deterministic harness presents synchronously, so this has
     /// the same after-panel-completion boundary as the firmware measurement.
     pub fn reader_page_state(&self) -> Option<ReaderPageState> {
-        let (width, height) = self.fb.size();
-        self.app.reader_page_state(Dimensions { width, height })
+        self.app.reader_page_state()
     }
 }

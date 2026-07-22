@@ -16,8 +16,9 @@ use ferris_hal::{
     BatteryReading, Button, Clock, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
 };
 
-use crate::activities::ActivityState;
+use crate::activities::{ActivityState, ReaderActivity};
 use crate::activity::{ActivityKind, Ctx, Event, Outcome, RenderRequest};
+use crate::doc::Position;
 use crate::framebuffer::{FrameBuffer, Rotation};
 use crate::layout::{ElementSink, Rect};
 use crate::refresh::RefreshPolicy;
@@ -118,6 +119,12 @@ pub struct App {
     /// where transient allocations kept failing (#53). Best-effort: an empty
     /// vec just means the draw fills it lazily on first use.
     band_scratch: Vec<u8>,
+    /// Reader state from the exact scene whose panel present completed.
+    presented_reader_page: Option<ReaderPageState>,
+    /// User rotation parked while direct benchmark mode fixes presentation.
+    benchmark_rotation_original: Option<Rotation>,
+    /// User refresh state parked so pending/gray residue cannot taint a run.
+    benchmark_refresh_original: Option<RefreshPolicy>,
 }
 
 impl App {
@@ -159,6 +166,9 @@ impl App {
             sleeping: false,
             rotation: Rotation::default(),
             band_scratch: crate::render::warm_band_scratch(),
+            presented_reader_page: None,
+            benchmark_rotation_original: None,
+            benchmark_refresh_original: None,
         }
     }
 
@@ -286,13 +296,11 @@ impl App {
     }
 
     /// Open `path` directly for the serial TTFR harness, independent of the
-    /// currently visible activity or Library selection. The cache override is
-    /// session-only: it deliberately does not mark settings dirty, so a
-    /// benchmark cannot rewrite the user's persisted preference. The caller
-    /// restores the previous in-memory value after the series.
+    /// visible activity, saved progress, and user settings.
     pub fn open_book_for_benchmark(
         &mut self,
         path: &str,
+        position: Position,
         disable_cache: bool,
         storage: &mut dyn Storage,
         pool: &mut crate::book::InflatePool,
@@ -302,19 +310,27 @@ impl App {
         if self.sleeping {
             return false;
         }
-        self.settings.disable_cache = disable_cache;
-        self.overlay.clear();
-        let pushed = self.overlay.push(ActivityState::create(
-            ActivityKind::Reader {
-                path: String::from(path),
-            },
-            self.model,
-            &self.settings,
-            self.clock,
-            storage,
-            pool,
-            env,
-        ));
+        let settings = Settings::default();
+        self.benchmark_rotation_original
+            .get_or_insert(self.rotation);
+        self.rotation = Rotation::default();
+        self.benchmark_refresh_original = Some(core::mem::take(&mut self.refresh));
+        self.presented_reader_page = None;
+        let pushed = self
+            .overlay
+            .push(ActivityState::Reader(alloc::boxed::Box::new(
+                ReaderActivity::open(
+                    String::from(path),
+                    self.model,
+                    disable_cache,
+                    settings.font_size,
+                    settings.image_tones,
+                    Some(position),
+                    storage,
+                    pool,
+                    env,
+                ),
+            )));
         debug_assert!(pushed.is_ok(), "benchmark reader push failed");
         if pushed.is_ok() {
             self.navigated = true;
@@ -324,13 +340,28 @@ impl App {
             self.refresh.request_quiet();
             true
         } else {
+            if let Some(rotation) = self.benchmark_rotation_original.take() {
+                self.rotation = rotation;
+            }
+            if let Some(refresh) = self.benchmark_refresh_original.take() {
+                self.refresh = refresh;
+            }
             false
         }
     }
 
-    /// Restore the session-only cache preference saved by the TTFR harness.
-    pub fn restore_benchmark_cache_mode(&mut self, disable_cache: bool) {
-        self.settings.disable_cache = disable_cache;
+    /// Leave a direct benchmark without invoking reader exit/persistence.
+    pub fn close_benchmark(&mut self) {
+        let _ = self.overlay.pop();
+        self.presented_reader_page = None;
+        if let Some(rotation) = self.benchmark_rotation_original.take() {
+            self.rotation = rotation;
+        }
+        if let Some(refresh) = self.benchmark_refresh_original.take() {
+            self.refresh = refresh;
+        }
+        self.navigated = true;
+        self.refresh.request_quiet();
     }
 
     /// True only when the open reader had every persistent artifact that can
@@ -714,7 +745,9 @@ impl App {
         // Clock (top-left) and battery (top-right) indicators are app chrome in
         // the top margin, like the sheet at the bottom — both gated on the same
         // "has chrome" condition so the chrome-less boot splash stays clean.
-        if self.top().button_labels() != crate::activity::ButtonLabels::NONE {
+        if self.benchmark_rotation_original.is_none()
+            && self.top().button_labels() != crate::activity::ButtonLabels::NONE
+        {
             if let Some(clock) = self.clock {
                 crate::ui::widgets::clock_indicator(&mut sink, clock, dimensions);
             }
@@ -732,35 +765,8 @@ impl App {
     /// non-reader screens. Call this after a successful present when the result
     /// needs to describe glass rather than merely the next scene.
     #[must_use]
-    pub fn reader_page_state(&self, dimensions: Dimensions) -> Option<ReaderPageState> {
-        let restored = match self.top() {
-            ActivityState::Reader(reader) => !reader.restore_pending(),
-            _ => return None,
-        };
-        let mut state = ReaderPageState {
-            restored,
-            text_present: false,
-            images: 0,
-            missing_images: 0,
-        };
-        for element in self.scene(dimensions) {
-            match element {
-                Element::Text {
-                    font: Font::Reading(_) | Font::ReadingHeading(_),
-                    ..
-                } => {
-                    state.text_present = true;
-                }
-                Element::Image { data, .. } => {
-                    state.images = state.images.saturating_add(1);
-                    if data.is_missing() {
-                        state.missing_images = state.missing_images.saturating_add(1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Some(state)
+    pub fn reader_page_state(&self) -> Option<ReaderPageState> {
+        self.presented_reader_page
     }
 
     /// The active screen's widget tree, *before* layout — what
@@ -812,6 +818,10 @@ impl App {
         // The element list borrows `self` for the whole present, so the band
         // scratch is taken out first (a plain move — no allocation) and put
         // back after the last pass.
+        let restored = match self.top() {
+            ActivityState::Reader(reader) => Some(!reader.restore_pending()),
+            _ => None,
+        };
         let mut scratch = core::mem::take(&mut self.band_scratch);
         let elements = self.scene(dimensions);
         if elements.is_empty() {
@@ -823,7 +833,7 @@ impl App {
             self.refresh.request(Some(mode));
             return Ok(None);
         }
-        execute(&elements, fb, storage, &mut scratch);
+        let mut images_drawn = execute(&elements, fb, storage, &mut scratch);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;
         }
@@ -839,22 +849,50 @@ impl App {
         if render_gray {
             use crate::render::{execute_pass, RenderPass};
             use ferris_hal::GrayPlane;
-            execute_pass(&elements, fb, RenderPass::GrayLsb, storage, &mut scratch);
+            images_drawn &= execute_pass(&elements, fb, RenderPass::GrayLsb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
             }
-            execute_pass(&elements, fb, RenderPass::GrayMsb, storage, &mut scratch);
+            images_drawn &= execute_pass(&elements, fb, RenderPass::GrayMsb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Msb, frame).await?;
             }
             panel.refresh_gray().await?;
-            execute(&elements, fb, storage, &mut scratch);
+            let _ = execute(&elements, fb, storage, &mut scratch);
             if let Some(frame) = fb.packed() {
                 panel.rebase_gray(frame).await?;
             }
         }
+        let presented_reader_page = restored.map(|restored| {
+            let mut state = ReaderPageState {
+                restored,
+                text_present: false,
+                images: 0,
+                missing_images: 0,
+            };
+            for element in &elements {
+                match element {
+                    Element::Text {
+                        font: Font::Reading(_) | Font::ReadingHeading(_),
+                        ..
+                    } => state.text_present = true,
+                    Element::Image { data, .. } => {
+                        state.images = state.images.saturating_add(1);
+                        if data.is_missing() {
+                            state.missing_images = state.missing_images.saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !images_drawn && state.missing_images == 0 {
+                state.missing_images = 1;
+            }
+            state
+        });
         drop(elements);
         self.band_scratch = scratch;
+        self.presented_reader_page = presented_reader_page;
         if render_gray {
             self.refresh.note_gray_presented();
         }
@@ -886,6 +924,8 @@ impl App {
             let Some(label) = label else { continue };
             let position = if physical_mode {
                 role
+            } else if self.benchmark_rotation_original.is_some() {
+                crate::settings::FrontButtonMap::default().position_of(role)
             } else {
                 self.settings.front_buttons.position_of(role)
             };
@@ -975,5 +1015,47 @@ mod tests {
             &mut storage,
         );
         assert!(!app.take_navigated(), "a root pop changes no route");
+    }
+
+    #[test]
+    fn direct_benchmark_does_not_change_user_settings() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let mut settings = Settings::default();
+        settings.font_size = crate::typography::ReadSize::Small;
+        settings.image_tones = crate::settings::ImageTones::BwAll;
+        let mut app = App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage: &mut storage,
+                pool: &mut pool,
+                env: &env,
+            },
+            settings,
+        );
+        app.set_rotation(Rotation::LandscapeCw);
+        let activity = app.current_activity();
+
+        assert!(app.open_book_for_benchmark(
+            "/missing.epub",
+            Position {
+                block: 42,
+                within: 7,
+            },
+            true,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+        assert_eq!(app.settings(), settings);
+        assert_eq!(app.rotation, Rotation::Portrait);
+        assert_eq!(app.refresh.take(15), Some(RefreshMode::Fast));
+        app.close_benchmark();
+        assert_eq!(app.settings(), settings);
+        assert_eq!(app.rotation, Rotation::LandscapeCw);
+        assert_eq!(app.current_activity(), activity);
+        assert_eq!(app.refresh.take(15), Some(RefreshMode::Full));
+        assert!(!app.settings_dirty);
     }
 }

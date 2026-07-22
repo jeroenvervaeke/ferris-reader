@@ -49,6 +49,9 @@ pub const EVENT_QUEUE_DEPTH: usize = 16;
 /// ponytail: a fixed 20s poll can lag the true minute boundary by up to 20s;
 /// align to the boundary (sleep `60 - seconds`) if that ever matters.
 const SENSOR_POLL: Duration = Duration::from_secs(20);
+const GIT_COMMIT: &str = env!("FERRIS_GIT_COMMIT");
+const GIT_DIRTY: &str = env!("FERRIS_GIT_DIRTY");
+const TREE_FINGERPRINT: &str = env!("FERRIS_TREE_FINGERPRINT");
 
 #[derive(Default)]
 struct TtfrSd {
@@ -80,11 +83,12 @@ struct TtfrRun {
     refresh_half: u32,
     refresh_full: u32,
     cache_ready_at_start: bool,
+    direct: bool,
     sd: TtfrSd,
 }
 
 impl TtfrRun {
-    fn new() -> Self {
+    fn new(direct: bool) -> Self {
         crate::profile::start();
         Self {
             started: Instant::now(),
@@ -95,8 +99,13 @@ impl TtfrRun {
             refresh_half: 0,
             refresh_full: 0,
             cache_ready_at_start: false,
+            direct,
             sd: TtfrSd::default(),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis()
     }
 
     fn add_sd(&mut self, stats: (u32, u32, u32, u32, u32)) {
@@ -116,12 +125,10 @@ impl TtfrRun {
     }
 
     /// Report newly crossed milestones. Returns true after TTFR-complete.
-    fn sample(&mut self, app: &App, fb: &FrameBuffer, tx: &mut DebugTx<'_>) -> bool {
-        let (width, height) = fb.size();
-        let Some(page) = app.reader_page_state(Dimensions { width, height }) else {
+    fn sample(&mut self, app: &App, elapsed_ms: u64, tx: &mut DebugTx<'_>) -> bool {
+        let Some(page) = app.reader_page_state() else {
             return false;
         };
-        let elapsed_ms = self.started.elapsed().as_millis();
         self.first_present_ms.get_or_insert(elapsed_ms);
         if self.readable_ms.is_none() && page.readable() {
             self.readable_ms = Some(elapsed_ms);
@@ -312,6 +319,7 @@ const RENDER_DEBOUNCE: Duration = Duration::from_millis(RENDER_DEBOUNCE_MS);
 /// What one iteration of the main loop resolved to: an input event, a serial
 /// command, an idle-time background decode slice, or the render-debounce
 /// deadline firing (present the coalesced frame now).
+#[allow(clippy::large_enum_variant)] // one bounded command; boxing would add hot-path heap use
 enum LoopAction {
     Event(Event),
     Command(Result<DebugCommand, &'static str>),
@@ -364,7 +372,6 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut trace = false;
     let mut upload: Option<Upload> = None;
     let mut ttfr: Option<TtfrRun> = None;
-    let mut benchmark_cache_original: Option<bool> = None;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
@@ -377,7 +384,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ttfr, benchmark <cache> <path>, ls|get|rm|mkdir|stat <path>"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ttfr, benchmark <cache> <position> <path>, ls|get|rm|mkdir|stat <path>"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -486,23 +493,29 @@ pub async fn run_app<'d, P: EinkPanel>(
                 }
                 Ok(DebugCommand::Benchmark {
                     disable_cache,
+                    position,
                     path,
                 }) => {
                     tx.begin();
                     if ttfr.is_some() {
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
                     } else {
-                        benchmark_cache_original.get_or_insert(app.settings().disable_cache);
                         let _ = writeln!(
                             tx,
-                            "[TTFR] start cache={} refresh=fast-only book={}",
+                            "[TTFR] start cache={} refresh=fast-only book={} position={}.{} commit={} dirty={} fingerprint={}",
                             if disable_cache { "disabled" } else { "enabled" },
-                            path.as_str()
+                            path.as_str(),
+                            position.block,
+                            position.within,
+                            GIT_COMMIT,
+                            GIT_DIRTY,
+                            TREE_FINGERPRINT,
                         );
                         tx.flush();
-                        ttfr = Some(TtfrRun::new());
+                        ttfr = Some(TtfrRun::new(true));
                         if !app.open_book_for_benchmark(
                             path.as_str(),
+                            position,
                             disable_cache,
                             storage,
                             pool,
@@ -517,20 +530,6 @@ pub async fn run_app<'d, P: EinkPanel>(
                     }
                     tx.flush();
                 }
-                Ok(DebugCommand::BenchmarkRestore) => {
-                    tx.begin();
-                    if let Some(disable_cache) = benchmark_cache_original.take() {
-                        app.restore_benchmark_cache_mode(disable_cache);
-                        let _ = writeln!(
-                            tx,
-                            "[DBG] benchmark restored cache={}",
-                            if disable_cache { "disabled" } else { "enabled" }
-                        );
-                    } else {
-                        let _ = writeln!(tx, "[DBG] benchmark mode inactive");
-                    }
-                    tx.flush();
-                }
                 Ok(DebugCommand::Ttfr) => {
                     tx.begin();
                     if app.current_activity() != "library" {
@@ -540,15 +539,18 @@ pub async fn run_app<'d, P: EinkPanel>(
                         // TX backpressure to the measured interval.
                         let _ = writeln!(
                             tx,
-                            "[TTFR] start cache={}",
+                            "[TTFR] start cache={} commit={} dirty={} fingerprint={}",
                             if app.settings().disable_cache {
                                 "disabled"
                             } else {
                                 "enabled"
-                            }
+                            },
+                            GIT_COMMIT,
+                            GIT_DIRTY,
+                            TREE_FINGERPRINT,
                         );
                         tx.flush();
-                        ttfr = Some(TtfrRun::new());
+                        ttfr = Some(TtfrRun::new(false));
                         app.handle_event(
                             Event::Input(InputEvent::Press(Button::Confirm)),
                             storage,
@@ -637,6 +639,10 @@ pub async fn run_app<'d, P: EinkPanel>(
                 if let Some(panel) = slot.awake_mut() {
                     let present_t0 = Instant::now();
                     let rendered = app.render_if_needed(fb, panel, storage).await?;
+                    // Capture the metric boundary immediately after panel BUSY
+                    // completes, before serial output or scene inspection.
+                    let present_elapsed = present_t0.elapsed();
+                    let elapsed_ms = ttfr.as_ref().map(TtfrRun::elapsed_ms);
                     if trace {
                         if let Some(mode) = rendered {
                             // `fb=` fingerprints the exact frame pushed to the
@@ -659,12 +665,21 @@ pub async fn run_app<'d, P: EinkPanel>(
                     let render_sd = crate::sdstats::take_stats();
                     if let Some(run) = &mut ttfr {
                         run.add_sd(render_sd);
-                        run.add_present(present_t0.elapsed());
+                        run.add_present(present_elapsed);
                         if let Some(mode) = rendered {
                             run.add_refresh(mode);
                             tx.begin();
-                            if run.sample(&app, fb, &mut tx) {
+                            let complete = run.sample(
+                                &app,
+                                elapsed_ms.unwrap_or_else(|| run.elapsed_ms()),
+                                &mut tx,
+                            );
+                            let direct = run.direct;
+                            if complete {
                                 ttfr = None;
+                                if direct {
+                                    app.close_benchmark();
+                                }
                             }
                             tx.flush();
                         }
@@ -892,7 +907,7 @@ fn handle_command(
                 esp_alloc::HEAP.free()
             );
         }
-        DebugCommand::Ttfr | DebugCommand::Benchmark { .. } | DebugCommand::BenchmarkRestore => {
+        DebugCommand::Ttfr | DebugCommand::Benchmark { .. } => {
             // Intercepted in `run_app`, where the timer and cross-iteration SD
             // totals live. Keeping the arm here makes the exhaustive match
             // robust if a future caller bypasses that dispatch.

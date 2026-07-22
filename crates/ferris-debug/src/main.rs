@@ -31,10 +31,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ferris_core::{FrameBuffer, Rotation};
 use ferris_emulator::GrayFrame;
 use ferris_hal::PanelGeometry;
+use serde_json::{json, Value};
 
 /// Default port for the Xteink X3's USB-Serial-JTAG (VID 303a:1001). The other
 /// enumerated ACM device on a dev box is usually something else entirely.
 const DEFAULT_PORT: &str = "/dev/ttyACM1";
+const STANDARD_BOOK: &str = "/pg30155-images.epub";
+const REPO_BOOK: &str = "testdata/books/pg30155-images.epub";
+const STANDARD_POSITION: &str = "9223372127049092105.0";
 
 /// Response line prefixes the firmware uses; everything else on the wire is a
 /// plain `esp-println` log line and is passed through untouched.
@@ -49,6 +53,7 @@ fn main() {
     let mut raw = false;
     let mut expected_cache: Option<String> = None;
     let mut book: Option<String> = None;
+    let mut position: Option<String> = None;
     let mut record: Option<String> = None;
     let mut profile_record: Option<String> = None;
     let mut command_words: Vec<String> = Vec::new();
@@ -70,6 +75,12 @@ fn main() {
             "--book" => {
                 book = Some(args.next().unwrap_or_else(|| fail("--book needs a path")));
             }
+            "--position" => {
+                position = Some(
+                    args.next()
+                        .unwrap_or_else(|| fail("--position needs block.within")),
+                );
+            }
             "--record" => {
                 record = Some(args.next().unwrap_or_else(|| fail("--record needs a path")));
             }
@@ -81,7 +92,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: ferris-debug [--port DEV] [--out FILE] [--raw] [--expect-cache MODE] [--book PATH] [--record FILE] [--profile-record FILE] [command...]\n\
+                    "usage: ferris-debug [--port DEV] [--out FILE] [--raw] [--expect-cache MODE] [--book PATH --position BLOCK.WITHIN] [--record FILE] [--profile-record FILE] [command...]\n\
                      commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
                      \x20         ttfr [runs]   (five or more TTFR runs; --book PATH makes them self-contained),\n\
                      \x20         ls <device-path>, rm <device-path>, mkdir <device-path>, stat <device-path>,\n\
@@ -146,6 +157,9 @@ fn main() {
         if book.is_some() && expected_cache.is_none() {
             fail("--book TTFR runs also need --expect-cache disabled or enabled");
         }
+        if book.is_some() != position.is_some() {
+            fail("--book and --position must be used together");
+        }
         if record.is_some() && profile_record.is_some() {
             fail("use either --record or --profile-record, not both");
         }
@@ -154,7 +168,7 @@ fn main() {
             runs,
             raw,
             expected_cache.as_deref(),
-            book.as_deref(),
+            book.as_deref().zip(position.as_deref()),
             record.as_deref(),
             profile_record.as_deref(),
         );
@@ -165,6 +179,9 @@ fn main() {
     }
     if book.is_some() {
         fail("--book is only valid with ttfr");
+    }
+    if position.is_some() {
+        fail("--position is only valid with ttfr --book");
     }
     if record.is_some() {
         fail("--record is only valid with ttfr");
@@ -190,6 +207,8 @@ fn main() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TtfrMetric {
     elapsed_ms: u64,
+    images: u64,
+    missing_images: u64,
     read_ms: u64,
     read_bytes: u64,
     write_ms: u64,
@@ -202,6 +221,20 @@ struct TtfrResult {
     readable: TtfrMetric,
     complete: TtfrMetric,
     phases: TtfrPhases,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TtfrSource {
+    git_commit: String,
+    working_tree_dirty: bool,
+    tree_fingerprint: String,
+}
+
+struct TtfrFixture<'a> {
+    device_path: &'a str,
+    position: &'a str,
+    size_bytes: u64,
+    standard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,20 +287,57 @@ fn run_ttfr(
     runs: usize,
     raw: bool,
     expected_cache: Option<&str>,
-    book: Option<&str>,
+    direct: Option<(&str, &str)>,
     record_path: Option<&str>,
     profile_record_path: Option<&str>,
 ) {
+    let fixture = match direct {
+        Some((book, position)) => {
+            parse_position(position).unwrap_or_else(|| fail("--position must be block.within"));
+            let size_bytes = device_file_size(serial, book);
+            let standard = if book == STANDARD_BOOK && position == STANDARD_POSITION {
+                let repository_size = std::fs::metadata(REPO_BOOK)
+                    .unwrap_or_else(|e| fail(&format!("cannot inspect {REPO_BOOK}: {e}")))
+                    .len();
+                if size_bytes != repository_size {
+                    fail(&format!(
+                        "device fixture is {size_bytes} B, repository fixture is {repository_size} B"
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            Some(TtfrFixture {
+                device_path: book,
+                position,
+                size_bytes,
+                standard,
+            })
+        }
+        None => None,
+    };
     let mut results = Vec::with_capacity(runs);
     let mut profiles = Vec::with_capacity(runs);
     let mut cache_mode: Option<&'static str> = None;
+    let mut source: Option<TtfrSource> = None;
     for run_index in 0..runs {
-        if let (Some(book), Some(cache)) = (book, expected_cache) {
-            send_line(serial, &format!("benchmark {cache} {book}"));
+        if let (Some(fixture), Some(cache)) = (&fixture, expected_cache) {
+            send_line(
+                serial,
+                &format!(
+                    "benchmark {cache} {} {}",
+                    fixture.position, fixture.device_path
+                ),
+            );
         } else {
             send_line(serial, "ttfr");
         }
-        let (result, mode, profile) = await_ttfr(serial, Duration::from_secs(600), raw);
+        let (result, mode, run_source, profile) = await_ttfr(serial, Duration::from_secs(600), raw);
+        if source.as_ref().is_some_and(|source| source != &run_source) {
+            fail("firmware source changed during TTFR series");
+        }
+        source.get_or_insert(run_source);
         if let Some(previous) = cache_mode {
             if previous != mode {
                 fail("device cache mode changed during TTFR run");
@@ -291,13 +361,13 @@ fn run_ttfr(
         results.push(result);
         profiles.push(profile);
 
-        // Leave the reader after the completion present. For a direct serial
-        // benchmark this returns to Home; for legacy `ttfr` it returns to the
-        // same selected Library entry. Either repaint consumes grayscale
-        // residue outside the next measured interval.
-        send_line(serial, "press back");
-        if await_dbg_line(serial, "injected", Duration::from_secs(15)).is_none() {
-            fail("timed out returning to the Library after TTFR run");
+        // Direct benchmarks close in firmware without persisting progress.
+        // Legacy Library runs still leave through the normal Back path.
+        if fixture.is_none() {
+            send_line(serial, "press back");
+            if await_dbg_line(serial, "injected", Duration::from_secs(15)).is_none() {
+                fail("timed out returning to the Library after TTFR run");
+            }
         }
         if expected_cache.is_some_and(|expected| expected != mode) {
             fail(&format!(
@@ -313,15 +383,18 @@ fn run_ttfr(
                 result.phases.refresh_full,
             ));
         }
-        if book.is_some() && mode == "enabled" && !result.phases.cache_ready_at_start {
+        if fixture.is_some() && mode == "enabled" && !result.phases.cache_ready_at_start {
             fail("cache-enabled TTFR run started from an incomplete cache; warm until status reports build=no");
         }
-    }
-
-    if book.is_some() {
-        send_line(serial, "benchmark restore");
-        if await_dbg_line(serial, "benchmark", Duration::from_secs(15)).is_none() {
-            fail("timed out restoring device settings after TTFR benchmark");
+        if result.complete.missing_images != 0 {
+            fail("TTFR-complete reported missing image pixels");
+        }
+        if fixture.as_ref().is_some_and(|fixture| fixture.standard)
+            && (result.readable.images == 0
+                || result.complete.images != result.readable.images
+                || (mode == "disabled" && result.readable.missing_images == 0))
+        {
+            fail("standard fixture did not exercise the expected image-completion boundary");
         }
     }
 
@@ -346,7 +419,16 @@ fn run_ttfr(
         if profile_runs.is_some() {
             fail("instrumented firmware cannot write a standard TTFR record; use --profile-record");
         }
-        write_ttfr_record(path, &results, cache_mode, book.unwrap_or("unknown"));
+        let fixture = fixture
+            .as_ref()
+            .unwrap_or_else(|| fail("benchmark records require --book and --position"));
+        write_ttfr_record(
+            path,
+            &results,
+            cache_mode,
+            source.as_ref().expect("TTFR source"),
+            fixture,
+        );
         eprintln!("benchmark record: {path}");
     }
     if let Some(path) = profile_record_path {
@@ -358,7 +440,10 @@ fn run_ttfr(
             &results,
             profile_runs,
             cache_mode,
-            book.unwrap_or("unknown"),
+            source.as_ref().expect("TTFR source"),
+            fixture
+                .as_ref()
+                .unwrap_or_else(|| fail("profile records require --book and --position")),
         );
         eprintln!("profile benchmark record: {path}");
     }
@@ -374,13 +459,14 @@ fn await_ttfr(
     serial: &mut File,
     hard_limit: Duration,
     raw: bool,
-) -> (TtfrResult, &'static str, Option<ProfileRun>) {
+) -> (TtfrResult, &'static str, TtfrSource, Option<ProfileRun>) {
     let deadline = Instant::now() + hard_limit;
     let mut pending = String::new();
     let mut buf = [0u8; 1024];
     let mut readable = None;
     let mut phases = None;
     let mut cache_mode = None;
+    let mut source = None;
     let mut profile_header = None;
     let mut profile_stages = Vec::new();
     let mut profile = None;
@@ -405,6 +491,7 @@ fn await_ttfr(
                     Some("enabled") => Some("enabled"),
                     _ => None,
                 };
+                source = parse_ttfr_source(line);
             } else if line.starts_with("[PROF] begin ") {
                 profile_header = Some(
                     parse_profile_header(line)
@@ -442,6 +529,8 @@ fn await_ttfr(
                     readable.unwrap_or_else(|| fail("TTFR-complete arrived before TTFR-readable"));
                 let phases = phases.unwrap_or_else(|| fail("TTFR response omitted phase totals"));
                 let mode = cache_mode.unwrap_or_else(|| fail("TTFR response omitted cache mode"));
+                let source =
+                    source.unwrap_or_else(|| fail("TTFR response omitted firmware source"));
                 return (
                     TtfrResult {
                         readable,
@@ -449,6 +538,7 @@ fn await_ttfr(
                         phases,
                     },
                     mode,
+                    source,
                     profile,
                 );
             } else if line.starts_with("[TTFR] error:") {
@@ -544,6 +634,8 @@ fn parse_ttfr_metric(line: &str) -> Option<TtfrMetric> {
     let (write_ms, write_bytes) = transfer("sd_w=")?;
     Some(TtfrMetric {
         elapsed_ms: value("ms=")?,
+        images: value("images=")?,
+        missing_images: value("missing=")?,
         read_ms,
         read_bytes,
         write_ms,
@@ -554,6 +646,46 @@ fn parse_ttfr_metric(line: &str) -> Option<TtfrMetric> {
             .strip_suffix("ms")?
             .parse()
             .ok()?,
+    })
+}
+
+fn parse_ttfr_source(line: &str) -> Option<TtfrSource> {
+    let git_commit = value_text(line, "commit=")?;
+    let tree_fingerprint = value_text(line, "fingerprint=")?;
+    if !lower_hex(git_commit, 40) || !lower_hex(tree_fingerprint, 16) {
+        return None;
+    }
+    Some(TtfrSource {
+        git_commit: git_commit.to_string(),
+        working_tree_dirty: match value_text(line, "dirty=")? {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        },
+        tree_fingerprint: tree_fingerprint.to_string(),
+    })
+}
+
+fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn parse_position(position: &str) -> Option<(u64, u32)> {
+    let (block, within) = position.split_once('.')?;
+    Some((block.parse().ok()?, within.parse().ok()?))
+}
+
+fn device_file_size(serial: &mut File, book: &str) -> u64 {
+    send_line(serial, &format!("stat {book}"));
+    let line = await_dbg_line(serial, "[STAT]", Duration::from_secs(15))
+        .unwrap_or_else(|| fail("timed out verifying benchmark fixture"));
+    value_count(&line, "size=").unwrap_or_else(|| {
+        fail(&format!(
+            "benchmark fixture is missing or unreadable: {line}"
+        ))
     })
 }
 
@@ -810,21 +942,39 @@ fn duration_us_range(min: u64, max: u64) -> String {
     format!("{}–{}", duration_us(min), duration_us(max))
 }
 
-fn write_ttfr_record(path: &str, results: &[TtfrResult], cache_mode: &str, book: &str) {
-    let recorded_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis());
-    let git_commit = command_stdout("git", &["rev-parse", "HEAD"]);
-    let working_tree_dirty =
-        command_stdout("git", &["status", "--porcelain"]).is_some_and(|status| !status.is_empty());
-    let record = format_ttfr_record(
-        results,
-        cache_mode,
-        book,
-        recorded_unix_ms,
-        git_commit.as_deref(),
-        working_tree_dirty,
+fn write_ttfr_record(
+    path: &str,
+    results: &[TtfrResult],
+    cache_mode: &str,
+    source: &TtfrSource,
+    fixture: &TtfrFixture<'_>,
+) {
+    write_record(
+        path,
+        &format_ttfr_record(results, cache_mode, source, fixture, recorded_unix_ms()),
     );
+}
+
+fn write_profile_record(
+    path: &str,
+    results: &[TtfrResult],
+    profiles: &[&ProfileRun],
+    cache_mode: &str,
+    source: &TtfrSource,
+    fixture: &TtfrFixture<'_>,
+) {
+    let record = format_profile_record(
+        results,
+        profiles,
+        cache_mode,
+        source,
+        fixture,
+        recorded_unix_ms(),
+    );
+    write_record(path, &record);
+}
+
+fn write_record(path: &str, record: &str) {
     let record_path = Path::new(path);
     if let Some(parent) = record_path
         .parent()
@@ -842,507 +992,234 @@ fn write_ttfr_record(path: &str, results: &[TtfrResult], cache_mode: &str, book:
         .unwrap_or_else(|e| fail(&format!("cannot write benchmark record {path}: {e}")));
 }
 
-fn write_profile_record(
-    path: &str,
-    results: &[TtfrResult],
-    profiles: &[&ProfileRun],
-    cache_mode: &str,
-    book: &str,
-) {
-    let recorded_unix_ms = SystemTime::now()
+fn recorded_unix_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis());
-    let git_commit = command_stdout("git", &["rev-parse", "HEAD"]);
-    let working_tree_dirty =
-        command_stdout("git", &["status", "--porcelain"]).is_some_and(|status| !status.is_empty());
-    let record = format_profile_record(
-        results,
-        profiles,
-        cache_mode,
-        book,
-        recorded_unix_ms,
-        git_commit.as_deref(),
-        working_tree_dirty,
-    );
-    let record_path = Path::new(path);
-    if let Some(parent) = record_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .unwrap_or_else(|e| fail(&format!("cannot create {}: {e}", parent.display())));
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(record_path)
-        .unwrap_or_else(|e| fail(&format!("cannot create profile record {path}: {e}")));
-    file.write_all(record.as_bytes())
-        .unwrap_or_else(|e| fail(&format!("cannot write profile record {path}: {e}")));
-}
-
-fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 fn format_ttfr_record(
     results: &[TtfrResult],
     cache_mode: &str,
-    book: &str,
-    recorded_unix_ms: u128,
-    git_commit: Option<&str>,
-    working_tree_dirty: bool,
+    source: &TtfrSource,
+    fixture: &TtfrFixture<'_>,
+    recorded_unix_ms: u64,
 ) -> String {
-    const STANDARD_BOOK: &str = "/pg30155-images.epub";
-    const REPO_BOOK: &str = "testdata/books/pg30155-images.epub";
-    let standard_fixture = book == STANDARD_BOOK;
-    let size = standard_fixture
-        .then(|| std::fs::metadata(REPO_BOOK).ok().map(|meta| meta.len()))
-        .flatten();
-    let cache_ready = results.iter().all(|run| run.phases.cache_ready_at_start);
-    let mut out = String::new();
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"schema\": \"ferris-reader.ttfr.v1\",");
-    let _ = writeln!(out, "  \"recorded_unix_ms\": {recorded_unix_ms},");
-    let _ = writeln!(out, "  \"source\": {{");
-    let _ = writeln!(
-        out,
-        "    \"git_commit\": {},",
-        git_commit.map_or_else(|| "null".to_string(), json_string)
-    );
-    let _ = writeln!(out, "    \"working_tree_dirty\": {working_tree_dirty}");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"device\": {{");
-    let _ = writeln!(out, "    \"model\": \"xteink-x3\",");
-    let _ = writeln!(out, "    \"panel\": \"uc8253\"");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"fixture\": {{");
-    let _ = writeln!(out, "    \"device_path\": {},", json_string(book));
-    let repository_path = if standard_fixture {
-        json_string(REPO_BOOK)
-    } else {
-        "null".to_string()
-    };
-    let _ = writeln!(out, "    \"repository_path\": {},", repository_path);
-    let _ = writeln!(
-        out,
-        "    \"size_bytes\": {},",
-        size.map_or_else(|| "null".to_string(), |size| size.to_string())
-    );
-    if standard_fixture {
-        let _ = writeln!(out, "    \"resume\": {{");
-        let _ = writeln!(
-            out,
-            "      \"encoded_position\": \"9223372127049092105.0\","
-        );
-        let _ = writeln!(out, "      \"page\": 180,");
-        let _ = writeln!(out, "      \"page_count\": 397,");
-        let _ = writeln!(out, "      \"spine_section\": 21,");
-        let _ = writeln!(out, "      \"local_offset\": 3081");
-        let _ = writeln!(out, "    }}");
-    } else {
-        let _ = writeln!(out, "    \"resume\": null");
-    }
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"configuration\": {{");
-    let _ = writeln!(out, "    \"cache\": {},", json_string(cache_mode));
-    let _ = writeln!(out, "    \"cache_ready_at_start\": {cache_ready},");
-    let _ = writeln!(out, "    \"base_refresh_policy\": \"fast-only\",");
-    let _ = writeln!(out, "    \"slow_refreshes_allowed\": false");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"runs\": [");
-    for (index, result) in results.iter().enumerate() {
-        let comma = if index + 1 == results.len() { "" } else { "," };
-        let _ = writeln!(out, "    {{");
-        let _ = writeln!(out, "      \"run\": {},", index + 1);
-        push_metric_json(&mut out, "readable", result.readable, true);
-        push_metric_json(&mut out, "complete", result.complete, true);
-        let _ = writeln!(out, "      \"phases_ms\": {{");
-        let _ = writeln!(out, "        \"open\": {},", result.phases.open_ms);
-        let _ = writeln!(out, "        \"target\": {},", result.phases.target_ms);
-        let _ = writeln!(out, "        \"images\": {},", result.phases.images_ms);
-        let _ = writeln!(out, "        \"present\": {}", result.phases.present_ms);
-        let _ = writeln!(out, "      }},");
-        let _ = writeln!(out, "      \"base_refreshes\": {{");
-        let _ = writeln!(out, "        \"fast\": {},", result.phases.refresh_fast);
-        let _ = writeln!(out, "        \"half\": {},", result.phases.refresh_half);
-        let _ = writeln!(out, "        \"full\": {}", result.phases.refresh_full);
-        let _ = writeln!(out, "      }},");
-        let _ = writeln!(
-            out,
-            "      \"cache_ready_at_start\": {}",
-            result.phases.cache_ready_at_start
-        );
-        let _ = writeln!(out, "    }}{comma}");
-    }
-    let _ = writeln!(out, "  ],");
-    let _ = writeln!(out, "  \"summary\": {{");
-    push_metric_summary_json(
-        &mut out,
-        "readable",
-        results.iter().map(|r| r.readable),
-        true,
-    );
-    push_metric_summary_json(
-        &mut out,
-        "complete",
-        results.iter().map(|r| r.complete),
-        true,
-    );
-    let _ = writeln!(out, "    \"phases_ms\": {{");
-    push_range_json(
-        &mut out,
-        "open",
-        results.iter().map(|r| r.phases.open_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        &mut out,
-        "target",
-        results.iter().map(|r| r.phases.target_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        &mut out,
-        "images",
-        results.iter().map(|r| r.phases.images_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        &mut out,
-        "present",
-        results.iter().map(|r| r.phases.present_ms),
-        6,
-        false,
-    );
-    let _ = writeln!(out, "    }},");
-    let _ = writeln!(out, "    \"base_refreshes\": {{");
-    push_range_json(
-        &mut out,
-        "fast",
-        results.iter().map(|r| r.phases.refresh_fast),
-        6,
-        true,
-    );
-    push_range_json(
-        &mut out,
-        "half",
-        results.iter().map(|r| r.phases.refresh_half),
-        6,
-        true,
-    );
-    push_range_json(
-        &mut out,
-        "full",
-        results.iter().map(|r| r.phases.refresh_full),
-        6,
-        false,
-    );
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "  }}");
-    let _ = writeln!(out, "}}");
-    out
+    pretty(json!({
+        "schema": "ferris-reader.ttfr.v1",
+        "recorded_unix_ms": recorded_unix_ms,
+        "source": source_value(source),
+        "device": { "model": "xteink-x3", "panel": "uc8253" },
+        "fixture": fixture_value(fixture),
+        "configuration": configuration_value(results, cache_mode),
+        "runs": results
+            .iter()
+            .enumerate()
+            .map(|(index, result)| run_value(index, result))
+            .collect::<Vec<_>>(),
+        "summary": ttfr_summary_value(results),
+    }))
 }
 
 fn format_profile_record(
     results: &[TtfrResult],
     profiles: &[&ProfileRun],
     cache_mode: &str,
-    book: &str,
-    recorded_unix_ms: u128,
-    git_commit: Option<&str>,
-    working_tree_dirty: bool,
+    source: &TtfrSource,
+    fixture: &TtfrFixture<'_>,
+    recorded_unix_ms: u64,
 ) -> String {
-    const STANDARD_BOOK: &str = "/pg30155-images.epub";
-    const REPO_BOOK: &str = "testdata/books/pg30155-images.epub";
-    let Some(first_profile) = profiles.first() else {
-        return "{}\n".to_string();
-    };
-    let standard_fixture = book == STANDARD_BOOK;
-    let size = standard_fixture
-        .then(|| std::fs::metadata(REPO_BOOK).ok().map(|meta| meta.len()))
-        .flatten();
-    let cache_ready = results.iter().all(|run| run.phases.cache_ready_at_start);
-    let header = first_profile.header;
-    let mut out = String::new();
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"schema\": \"ferris-reader.ttfr-profile.v1\",");
-    let _ = writeln!(out, "  \"recorded_unix_ms\": {recorded_unix_ms},");
-    let _ = writeln!(out, "  \"source\": {{");
-    let _ = writeln!(
-        out,
-        "    \"git_commit\": {},",
-        git_commit.map_or_else(|| "null".to_string(), json_string)
-    );
-    let _ = writeln!(out, "    \"working_tree_dirty\": {working_tree_dirty}");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"device\": {{");
-    let _ = writeln!(out, "    \"model\": \"xteink-x3\",");
-    let _ = writeln!(out, "    \"panel\": \"uc8253\"");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"fixture\": {{");
-    let _ = writeln!(out, "    \"device_path\": {},", json_string(book));
-    let repository_path = if standard_fixture {
-        json_string(REPO_BOOK)
-    } else {
-        "null".to_string()
-    };
-    let _ = writeln!(out, "    \"repository_path\": {repository_path},");
-    let _ = writeln!(
-        out,
-        "    \"size_bytes\": {},",
-        size.map_or_else(|| "null".to_string(), |size| size.to_string())
-    );
-    if standard_fixture {
-        let _ = writeln!(out, "    \"resume\": {{");
-        let _ = writeln!(
-            out,
-            "      \"encoded_position\": \"9223372127049092105.0\","
-        );
-        let _ = writeln!(out, "      \"page\": 180,");
-        let _ = writeln!(out, "      \"page_count\": 397,");
-        let _ = writeln!(out, "      \"spine_section\": 21,");
-        let _ = writeln!(out, "      \"local_offset\": 3081");
-        let _ = writeln!(out, "    }}");
-    } else {
-        let _ = writeln!(out, "    \"resume\": null");
-    }
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"configuration\": {{");
-    let _ = writeln!(out, "    \"cache\": {},", json_string(cache_mode));
-    let _ = writeln!(out, "    \"cache_ready_at_start\": {cache_ready},");
-    let _ = writeln!(out, "    \"base_refresh_policy\": \"fast-only\",");
-    let _ = writeln!(out, "    \"slow_refreshes_allowed\": false");
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"profiler\": {{");
-    let _ = writeln!(out, "    \"protocol_version\": {},", header.version);
-    let _ = writeln!(out, "    \"collector\": \"fixed-aggregate-raii-spans\",");
-    let _ = writeln!(out, "    \"clock\": \"embassy-monotonic-us\",");
-    let _ = writeln!(out, "    \"aggregate_ram_bytes\": {},", header.ram_bytes);
-    let _ = writeln!(out, "    \"event_buffer_bytes\": 0,");
-    let _ = writeln!(out, "    \"stage_capacity\": {},", header.capacity);
-    let _ = writeln!(out, "    \"max_depth\": {}", header.depth);
-    let _ = writeln!(out, "  }},");
-    let _ = writeln!(out, "  \"runs\": [");
-    for (index, (result, profile)) in results.iter().zip(profiles.iter()).enumerate() {
-        let comma = if index + 1 == results.len() { "" } else { "," };
-        let _ = writeln!(out, "    {{");
-        let _ = writeln!(out, "      \"run\": {},", index + 1);
-        push_metric_json(&mut out, "readable", result.readable, true);
-        push_metric_json(&mut out, "complete", result.complete, true);
-        let _ = writeln!(out, "      \"phases_ms\": {{");
-        let _ = writeln!(out, "        \"open\": {},", result.phases.open_ms);
-        let _ = writeln!(out, "        \"target\": {},", result.phases.target_ms);
-        let _ = writeln!(out, "        \"images\": {},", result.phases.images_ms);
-        let _ = writeln!(out, "        \"present\": {}", result.phases.present_ms);
-        let _ = writeln!(out, "      }},");
-        let _ = writeln!(out, "      \"base_refreshes\": {{");
-        let _ = writeln!(out, "        \"fast\": {},", result.phases.refresh_fast);
-        let _ = writeln!(out, "        \"half\": {},", result.phases.refresh_half);
-        let _ = writeln!(out, "        \"full\": {}", result.phases.refresh_full);
-        let _ = writeln!(out, "      }},");
-        let _ = writeln!(
-            out,
-            "      \"cache_ready_at_start\": {},",
-            result.phases.cache_ready_at_start
-        );
-        let _ = writeln!(out, "      \"profile\": {{");
-        let _ = writeln!(out, "        \"stages\": [");
-        for (stage_index, stage) in profile.stages.iter().enumerate() {
-            let stage_comma = if stage_index + 1 == profile.stages.len() {
-                ""
-            } else {
-                ","
-            };
-            let _ = writeln!(
-                out,
-                "          {{ \"name\": {}, \"calls\": {}, \"inclusive_us\": {}, \"self_us\": {}, \"min_us\": {}, \"max_us\": {} }}{stage_comma}",
-                json_string(&stage.name),
-                stage.calls,
-                stage.inclusive_us,
-                stage.self_us,
-                stage.min_us,
-                stage.max_us,
+    let header = profiles
+        .first()
+        .unwrap_or_else(|| fail("profile benchmark has no runs"))
+        .header;
+    let runs = results
+        .iter()
+        .zip(profiles)
+        .enumerate()
+        .map(|(index, (result, profile))| {
+            let mut run = run_value(index, result);
+            run.as_object_mut().expect("run object").insert(
+                "profile".to_string(),
+                json!({
+                    "stages": profile.stages.iter().map(stage_value).collect::<Vec<_>>(),
+                    "overflow": {
+                        "callsite": profile.end.callsite_overflow,
+                        "depth": profile.end.depth_overflow,
+                        "mismatched_exits": profile.end.mismatched_exits,
+                    },
+                }),
             );
-        }
-        let _ = writeln!(out, "        ],");
-        let _ = writeln!(out, "        \"overflow\": {{");
-        let _ = writeln!(
-            out,
-            "          \"callsite\": {},",
-            profile.end.callsite_overflow
-        );
-        let _ = writeln!(out, "          \"depth\": {},", profile.end.depth_overflow);
-        let _ = writeln!(
-            out,
-            "          \"mismatched_exits\": {}",
-            profile.end.mismatched_exits
-        );
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "      }}");
-        let _ = writeln!(out, "    }}{comma}");
-    }
-    let _ = writeln!(out, "  ],");
-    let _ = writeln!(out, "  \"summary\": {{");
-    let _ = writeln!(out, "    \"stages\": [");
-    let names = profile_stage_names(profiles);
-    for (index, name) in names.iter().enumerate() {
-        let comma = if index + 1 == names.len() { "" } else { "," };
-        let calls = summary(
-            profiles
-                .iter()
-                .map(|profile| profile_value(profile, name, |stage| stage.calls)),
-        );
-        let inclusive = summary(
-            profiles
-                .iter()
-                .map(|profile| profile_value(profile, name, |stage| stage.inclusive_us)),
-        );
-        let self_time = summary(
-            profiles
-                .iter()
-                .map(|profile| profile_value(profile, name, |stage| stage.self_us)),
-        );
-        let minimum = summary(
-            profiles
-                .iter()
-                .map(|profile| profile_value(profile, name, |stage| stage.min_us)),
-        );
-        let maximum = summary(
-            profiles
-                .iter()
-                .map(|profile| profile_value(profile, name, |stage| stage.max_us)),
-        );
-        let _ = writeln!(out, "      {{");
-        let _ = writeln!(out, "        \"name\": {},", json_string(name));
-        push_profile_range_json(&mut out, "calls", calls, true);
-        push_profile_range_json(&mut out, "inclusive_us", inclusive, true);
-        push_profile_range_json(&mut out, "self_us", self_time, true);
-        push_profile_range_json(&mut out, "min_us", minimum, true);
-        push_profile_range_json(&mut out, "max_us", maximum, false);
-        let _ = writeln!(out, "      }}{comma}");
-    }
-    let _ = writeln!(out, "    ]");
-    let _ = writeln!(out, "  }}");
-    let _ = writeln!(out, "}}");
-    out
+            run
+        })
+        .collect::<Vec<_>>();
+    pretty(json!({
+        "schema": "ferris-reader.ttfr-profile.v1",
+        "recorded_unix_ms": recorded_unix_ms,
+        "source": source_value(source),
+        "device": { "model": "xteink-x3", "panel": "uc8253" },
+        "fixture": fixture_value(fixture),
+        "configuration": configuration_value(results, cache_mode),
+        "profiler": {
+            "protocol_version": header.version,
+            "collector": "fixed-aggregate-raii-spans",
+            "clock": "embassy-monotonic-us",
+            "aggregate_ram_bytes": header.ram_bytes,
+            "event_buffer_bytes": 0,
+            "stage_capacity": header.capacity,
+            "max_depth": header.depth,
+        },
+        "runs": runs,
+        "summary": { "stages": profile_summary_value(profiles) },
+    }))
 }
 
-fn push_profile_range_json(out: &mut String, name: &str, range: (u64, u64, u64), comma: bool) {
-    let suffix = if comma { "," } else { "" };
-    let _ = writeln!(
-        out,
-        "        \"{name}\": {{ \"median\": {}, \"min\": {}, \"max\": {} }}{suffix}",
-        range.0, range.1, range.2
-    );
+fn pretty(value: Value) -> String {
+    serde_json::to_string_pretty(&value).expect("record is serializable") + "\n"
 }
 
-fn push_metric_json(out: &mut String, name: &str, metric: TtfrMetric, comma: bool) {
-    let suffix = if comma { "," } else { "" };
-    let _ = writeln!(out, "      \"{name}\": {{");
-    let _ = writeln!(out, "        \"elapsed_ms\": {},", metric.elapsed_ms);
-    let _ = writeln!(out, "        \"sd_read_ms\": {},", metric.read_ms);
-    let _ = writeln!(out, "        \"sd_read_bytes\": {},", metric.read_bytes);
-    let _ = writeln!(out, "        \"sd_write_ms\": {},", metric.write_ms);
-    let _ = writeln!(out, "        \"sd_write_bytes\": {},", metric.write_bytes);
-    let _ = writeln!(out, "        \"sd_metadata_ms\": {}", metric.metadata_ms);
-    let _ = writeln!(out, "      }}{suffix}");
+fn source_value(source: &TtfrSource) -> Value {
+    json!({
+        "git_commit": source.git_commit,
+        "working_tree_dirty": source.working_tree_dirty,
+        "tree_fingerprint": source.tree_fingerprint,
+    })
 }
 
-fn push_metric_summary_json(
-    out: &mut String,
-    name: &str,
-    metrics: impl Iterator<Item = TtfrMetric>,
-    comma: bool,
-) {
-    let metrics: Vec<_> = metrics.collect();
-    let suffix = if comma { "," } else { "" };
-    let _ = writeln!(out, "    \"{name}\": {{");
-    push_range_json(
-        out,
-        "elapsed_ms",
-        metrics.iter().map(|m| m.elapsed_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        out,
-        "sd_read_ms",
-        metrics.iter().map(|m| m.read_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        out,
-        "sd_read_bytes",
-        metrics.iter().map(|m| m.read_bytes),
-        6,
-        true,
-    );
-    push_range_json(
-        out,
-        "sd_write_ms",
-        metrics.iter().map(|m| m.write_ms),
-        6,
-        true,
-    );
-    push_range_json(
-        out,
-        "sd_write_bytes",
-        metrics.iter().map(|m| m.write_bytes),
-        6,
-        true,
-    );
-    push_range_json(
-        out,
-        "sd_metadata_ms",
-        metrics.iter().map(|m| m.metadata_ms),
-        6,
-        false,
-    );
-    let _ = writeln!(out, "    }}{suffix}");
+fn fixture_value(fixture: &TtfrFixture<'_>) -> Value {
+    let (page, page_count, spine_section, local_offset) = if fixture.standard {
+        (Some(180), Some(397), Some(21), Some(3081))
+    } else {
+        (None, None, None, None)
+    };
+    json!({
+        "device_path": fixture.device_path,
+        "repository_path": fixture.standard.then_some(REPO_BOOK),
+        "size_bytes": fixture.size_bytes,
+        "resume": {
+            "encoded_position": fixture.position,
+            "page": page,
+            "page_count": page_count,
+            "spine_section": spine_section,
+            "local_offset": local_offset,
+        },
+    })
 }
 
-fn push_range_json(
-    out: &mut String,
-    name: &str,
-    values: impl Iterator<Item = u64>,
-    indent: usize,
-    comma: bool,
-) {
+fn configuration_value(results: &[TtfrResult], cache_mode: &str) -> Value {
+    json!({
+        "cache": cache_mode,
+        "cache_ready_at_start": results.iter().all(|run| run.phases.cache_ready_at_start),
+        "font_size": "large",
+        "image_tones": "gray",
+        "rotation": "portrait",
+        "base_refresh_policy": "fast-only",
+        "slow_refreshes_allowed": false,
+    })
+}
+
+fn run_value(index: usize, result: &TtfrResult) -> Value {
+    json!({
+        "run": index + 1,
+        "readable": metric_value(result.readable),
+        "complete": metric_value(result.complete),
+        "phases_ms": {
+            "open": result.phases.open_ms,
+            "target": result.phases.target_ms,
+            "images": result.phases.images_ms,
+            "present": result.phases.present_ms,
+        },
+        "base_refreshes": {
+            "fast": result.phases.refresh_fast,
+            "half": result.phases.refresh_half,
+            "full": result.phases.refresh_full,
+        },
+        "cache_ready_at_start": result.phases.cache_ready_at_start,
+    })
+}
+
+fn metric_value(metric: TtfrMetric) -> Value {
+    json!({
+        "elapsed_ms": metric.elapsed_ms,
+        "images": metric.images,
+        "missing_images": metric.missing_images,
+        "sd_read_ms": metric.read_ms,
+        "sd_read_bytes": metric.read_bytes,
+        "sd_write_ms": metric.write_ms,
+        "sd_write_bytes": metric.write_bytes,
+        "sd_metadata_ms": metric.metadata_ms,
+    })
+}
+
+fn ttfr_summary_value(results: &[TtfrResult]) -> Value {
+    json!({
+        "readable": metric_summary_value(results.iter().map(|result| result.readable)),
+        "complete": metric_summary_value(results.iter().map(|result| result.complete)),
+        "phases_ms": {
+            "open": range_value(results.iter().map(|result| result.phases.open_ms)),
+            "target": range_value(results.iter().map(|result| result.phases.target_ms)),
+            "images": range_value(results.iter().map(|result| result.phases.images_ms)),
+            "present": range_value(results.iter().map(|result| result.phases.present_ms)),
+        },
+        "base_refreshes": {
+            "fast": range_value(results.iter().map(|result| result.phases.refresh_fast)),
+            "half": range_value(results.iter().map(|result| result.phases.refresh_half)),
+            "full": range_value(results.iter().map(|result| result.phases.refresh_full)),
+        },
+    })
+}
+
+fn metric_summary_value(metrics: impl Iterator<Item = TtfrMetric>) -> Value {
+    let metrics = metrics.collect::<Vec<_>>();
+    json!({
+        "elapsed_ms": range_value(metrics.iter().map(|metric| metric.elapsed_ms)),
+        "images": range_value(metrics.iter().map(|metric| metric.images)),
+        "missing_images": range_value(metrics.iter().map(|metric| metric.missing_images)),
+        "sd_read_ms": range_value(metrics.iter().map(|metric| metric.read_ms)),
+        "sd_read_bytes": range_value(metrics.iter().map(|metric| metric.read_bytes)),
+        "sd_write_ms": range_value(metrics.iter().map(|metric| metric.write_ms)),
+        "sd_write_bytes": range_value(metrics.iter().map(|metric| metric.write_bytes)),
+        "sd_metadata_ms": range_value(metrics.iter().map(|metric| metric.metadata_ms)),
+    })
+}
+
+fn range_value(values: impl Iterator<Item = u64>) -> Value {
     let (median, min, max) = summary(values);
-    let suffix = if comma { "," } else { "" };
-    let padding = " ".repeat(indent);
-    let _ = writeln!(
-        out,
-        "{padding}\"{name}\": {{ \"median\": {median}, \"min\": {min}, \"max\": {max} }}{suffix}"
-    );
+    json!({ "median": median, "min": min, "max": max })
 }
 
-fn json_string(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => {
-                let _ = write!(out, "\\u{:04x}", ch as u32);
-            }
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
+fn stage_value(stage: &ProfileStage) -> Value {
+    json!({
+        "name": stage.name,
+        "calls": stage.calls,
+        "inclusive_us": stage.inclusive_us,
+        "self_us": stage.self_us,
+        "min_us": stage.min_us,
+        "max_us": stage.max_us,
+    })
+}
+
+fn profile_summary_value(profiles: &[&ProfileRun]) -> Vec<Value> {
+    profile_stage_names(profiles)
+        .iter()
+        .map(|name| {
+            let values = |select: fn(&ProfileStage) -> u64| {
+                range_value(
+                    profiles
+                        .iter()
+                        .map(|profile| profile_value(profile, name, select)),
+                )
+            };
+            json!({
+                "name": name,
+                "calls": values(|stage| stage.calls),
+                "inclusive_us": values(|stage| stage.inclusive_us),
+                "self_us": values(|stage| stage.self_us),
+                "min_us": values(|stage| stage.min_us),
+                "max_us": values(|stage| stage.max_us),
+            })
+        })
+        .collect()
 }
 
 fn push_metric_report_row(
@@ -1410,11 +1287,18 @@ fn grouped(value: u64) -> String {
 fn summary(values: impl Iterator<Item = u64>) -> (u64, u64, u64) {
     let mut values: Vec<_> = values.collect();
     values.sort_unstable();
-    (
-        values[values.len() / 2],
-        *values.first().unwrap_or(&0),
-        *values.last().unwrap_or(&0),
-    )
+    let Some(&min) = values.first() else {
+        return (0, 0, 0);
+    };
+    let max = *values.last().unwrap_or(&min);
+    let middle = values.len() / 2;
+    let median = if values.len().is_multiple_of(2) {
+        let low = values[middle - 1];
+        low + (values[middle] - low) / 2
+    } else {
+        values[middle]
+    };
+    (median, min, max)
 }
 
 /// Put the CDC-ACM tty in raw mode with a 0.3s inter-read timeout (VMIN=0,
@@ -1779,6 +1663,8 @@ mod tests {
             ),
             Some(TtfrMetric {
                 elapsed_ms: 4_321,
+                images: 1,
+                missing_images: 0,
                 read_ms: 123,
                 read_bytes: 4_567,
                 write_ms: 89,
@@ -1804,6 +1690,20 @@ mod tests {
                 refresh_half: 0,
                 refresh_full: 0,
                 cache_ready_at_start: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_firmware_source_from_ttfr_start() {
+        assert_eq!(
+            parse_ttfr_source(
+                "[TTFR] start cache=disabled commit=0123456789abcdef0123456789abcdef01234567 dirty=true fingerprint=0123456789abcdef"
+            ),
+            Some(TtfrSource {
+                git_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                working_tree_dirty: true,
+                tree_fingerprint: "0123456789abcdef".to_string(),
             })
         );
     }
@@ -1849,6 +1749,8 @@ mod tests {
     fn formatted_ttfr_report_is_copyable_markdown() {
         let readable = TtfrMetric {
             elapsed_ms: 2_172,
+            images: 1,
+            missing_images: 1,
             read_ms: 393,
             read_bytes: 18_965,
             write_ms: 208,
@@ -1857,6 +1759,8 @@ mod tests {
         };
         let complete = TtfrMetric {
             elapsed_ms: 4_159,
+            images: 1,
+            missing_images: 0,
             read_ms: 787,
             read_bytes: 24_371,
             write_ms: 208,
@@ -1884,18 +1788,22 @@ mod tests {
         assert!(report.contains("| Present (cumulative) | 1.587 s |"));
         assert!(report.contains("| 1 | 2 | 0 | 0 |"));
 
-        let record = format_ttfr_record(
-            &[result],
-            "disabled",
-            "/pg30155-images.epub",
-            1_721_600_000_000,
-            Some("0123456789abcdef"),
-            true,
-        );
+        let source = TtfrSource {
+            git_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            working_tree_dirty: true,
+            tree_fingerprint: "0123456789abcdef".to_string(),
+        };
+        let fixture = TtfrFixture {
+            device_path: STANDARD_BOOK,
+            position: STANDARD_POSITION,
+            size_bytes: 123,
+            standard: true,
+        };
+        let record =
+            format_ttfr_record(&[result], "disabled", &source, &fixture, 1_721_600_000_000);
         assert!(record.contains("\"schema\": \"ferris-reader.ttfr.v1\""));
         assert!(record.contains("\"device_path\": \"/pg30155-images.epub\""));
         assert!(record.contains("\"elapsed_ms\": 2172"));
-        assert!(record.contains("\"median\": 4159, \"min\": 4159, \"max\": 4159"));
         assert!(record.contains("\"cache_ready_at_start\": false"));
         let parsed: serde_json::Value = serde_json::from_str(&record).unwrap();
         assert_eq!(parsed["summary"]["readable"]["elapsed_ms"]["median"], 2_172);
@@ -1926,10 +1834,9 @@ mod tests {
             &[result],
             &[&profile],
             "disabled",
-            "/pg30155-images.epub",
+            &source,
+            &fixture,
             1_721_600_000_000,
-            Some("0123456789abcdef"),
-            true,
         );
         let parsed: serde_json::Value = serde_json::from_str(&profile_record).unwrap();
         assert_eq!(parsed["schema"], "ferris-reader.ttfr-profile.v1");
@@ -1943,6 +1850,8 @@ mod tests {
     #[test]
     fn summary_reports_median_and_range() {
         assert_eq!(summary([9, 1, 5, 7, 3].into_iter()), (5, 1, 9));
+        assert_eq!(summary([1, 3, 5, 9].into_iter()), (4, 1, 9));
+        assert_eq!(summary([].into_iter()), (0, 0, 0));
     }
 
     #[test]

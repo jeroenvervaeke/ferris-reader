@@ -216,6 +216,7 @@ impl ReaderActivity {
         disable_cache: bool,
         font_size: ReadSize,
         image_tones: ImageTones,
+        resume_override: Option<Position>,
         storage: &mut dyn Storage,
         pool: &mut InflatePool,
         env: &dyn crate::book::EnvFactory,
@@ -229,7 +230,8 @@ impl ReaderActivity {
         // The saved place is loaded *before* the EPUB is opened: its section
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
-        let mut saved_pos = Progress::load(storage).position_for(&path);
+        let progress = Progress::load(storage);
+        let mut saved_pos = resume_override.or_else(|| progress.position_for(&path));
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.

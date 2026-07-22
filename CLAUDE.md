@@ -98,15 +98,13 @@ mid-book bookmark (page 180/397, section 21, local offset 3,081):
 ```
 
 Do not navigate the UI to benchmark it. The host sends
-`benchmark disabled|enabled <book-path>` directly over serial; firmware opens
-the book from any screen, uses a session-only cache override, forces Fast-only
-base refresh accounting, and `benchmark restore` restores the in-memory
-setting. The host rejects every series containing a Half or Full base refresh.
-
-Before replacing `/ferris/progress.txt`, download it with `ferris-debug get`.
-After the series, upload that exact backup and download it again to verify it
-with `cmp`; benchmark bookmarks must never leak into the developer's real
-progress. Run at least five samples per mode:
+`benchmark disabled|enabled <block.within> <book-path>` directly over serial.
+Firmware opens from any screen with explicit position, default font/image
+settings, portrait rotation, and the requested cache mode. It never changes or
+persists the user's settings or progress. The host verifies the device fixture
+size, requires the image boundary on the standard fixture, and rejects every
+series containing a Half or Full base refresh. Run at least five samples per
+mode:
 
 ```bash
 scripts/benchmark-ttfr.sh --cache disabled
@@ -119,6 +117,8 @@ reports `build=no`; the host also requires `cache_ready_at_start=true` in every
 enabled run. Normal records use `ferris-reader.ttfr.v1`, live under
 `benchmarks/ttfr/results/`, and must contain readable and complete milestones,
 phase totals, entire-run SD totals, cache state, and every base refresh. The
+record's source fields come from the flashed firmware, including a fingerprint
+of the exact firmware inputs; they do not describe the host checkout. The
 schema and formatted comparison tooling are in `benchmarks/ttfr/schema-v1.json`
 and `scripts/compare-ttfr.py`.
 

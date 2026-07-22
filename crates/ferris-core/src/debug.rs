@@ -18,6 +18,7 @@ use core::fmt::{self, Write};
 
 use ferris_hal::{Button, Clock, InputEvent};
 
+use crate::doc::Position;
 use crate::framebuffer::Rotation;
 use crate::layout::Widget;
 use crate::render::Element;
@@ -67,13 +68,14 @@ pub enum DebugCommand {
     /// and TTFR-complete only after their respective panel presents return.
     Ttfr,
     /// Start a self-contained TTFR run from any activity (`benchmark
-    /// disabled|enabled <book-path>`). The firmware opens the path directly,
-    /// applies a session-only cache override, and validates Fast-only measured
-    /// refreshes, so no UI navigation is part of benchmark setup.
-    Benchmark { disable_cache: bool, path: SdPath },
-    /// End serial benchmark mode and restore the user's in-memory cache
-    /// preference (`benchmark restore`).
-    BenchmarkRestore,
+    /// disabled|enabled <block.within> <book-path>`). The firmware opens the
+    /// path directly with fixed display settings and validates Fast-only
+    /// measured refreshes, so no UI navigation is part of benchmark setup.
+    Benchmark {
+        disable_cache: bool,
+        position: Position,
+        path: SdPath,
+    },
     /// Begin a file upload to the SD card (`put <path> <bytes>`): truncate/
     /// create the file, then expect exactly `<bytes>` bytes via
     /// [`PutChunk`](Self::PutChunk) lines. Lets a host push fixture books onto
@@ -252,14 +254,17 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("benchmark") {
             let tail = trimmed.get(verb.len()..).unwrap_or("").trim();
-            if tail.eq_ignore_ascii_case("restore") {
-                return Ok(DebugCommand::BenchmarkRestore);
-            }
-            let mode = tail
-                .split_whitespace()
+            let mut benchmark = tail.splitn(3, char::is_whitespace);
+            let mode = benchmark
                 .next()
-                .ok_or("benchmark needs disabled|enabled <book-path>")?;
-            let path = tail.get(mode.len()..).unwrap_or("").trim();
+                .ok_or("benchmark needs disabled|enabled <block.within> <book-path>")?;
+            let position = benchmark
+                .next()
+                .ok_or("benchmark needs disabled|enabled <block.within> <book-path>")?;
+            let path = benchmark
+                .next()
+                .ok_or("benchmark needs disabled|enabled <block.within> <book-path>")?
+                .trim();
             let disable_cache = if mode.eq_ignore_ascii_case("disabled") {
                 true
             } else if mode.eq_ignore_ascii_case("enabled") {
@@ -267,8 +272,20 @@ impl DebugCommand {
             } else {
                 return Err("benchmark cache mode must be disabled or enabled");
             };
+            let (block, within) = position
+                .split_once('.')
+                .ok_or("benchmark position must be block.within")?;
+            let position = Position {
+                block: block
+                    .parse()
+                    .map_err(|_| "benchmark block must be a number")?,
+                within: within
+                    .parse()
+                    .map_err(|_| "benchmark within must be a number")?,
+            };
             return Ok(DebugCommand::Benchmark {
                 disable_cache,
+                position,
                 path: SdPath::parse(path)?,
             });
         }
@@ -786,25 +803,29 @@ mod tests {
     fn parses_self_contained_benchmark_commands() {
         let path = SdPath::parse("/Books/Albert Einstein.epub").unwrap();
         assert_eq!(
-            DebugCommand::parse("benchmark disabled /Books/Albert Einstein.epub"),
+            DebugCommand::parse("benchmark disabled 42.7 /Books/Albert Einstein.epub"),
             Ok(DebugCommand::Benchmark {
                 disable_cache: true,
+                position: Position {
+                    block: 42,
+                    within: 7
+                },
                 path,
             })
         );
         assert_eq!(
-            DebugCommand::parse("benchmark enabled /book.epub"),
+            DebugCommand::parse("benchmark enabled 9.0 /book.epub"),
             Ok(DebugCommand::Benchmark {
                 disable_cache: false,
+                position: Position {
+                    block: 9,
+                    within: 0
+                },
                 path: SdPath::parse("/book.epub").unwrap(),
             })
         );
-        assert_eq!(
-            DebugCommand::parse("benchmark restore"),
-            Ok(DebugCommand::BenchmarkRestore)
-        );
         assert!(DebugCommand::parse("benchmark warm /book.epub").is_err());
-        assert!(DebugCommand::parse("benchmark disabled relative.epub").is_err());
+        assert!(DebugCommand::parse("benchmark disabled 0.0 relative.epub").is_err());
     }
 
     #[test]
