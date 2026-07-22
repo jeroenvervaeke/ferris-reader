@@ -8,6 +8,7 @@ license = "MIT"
 # Own workspace: this crate builds for riscv32imc-unknown-none-elf with its
 # own .cargo/config.toml, separate from the host workspace at the repo root.
 [workspace]
+exclude = ["vendor/embedded-fatfs"]
 
 [features]
 default = []
@@ -48,7 +49,9 @@ nb = "1.1"
 # SD side takes an embassy-embedded-hal SpiDevice over it, the panel locks
 # it raw per burst (its DC framing needs mid-transaction GPIO writes).
 sdspi = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
-embedded-fatfs = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112", default-features = false, features = ["alloc", "lfn", "unicode"] }
+# Same reviewed revision, vendored for the two context-resume APIs used by
+# `SdFs`; the rest stays byte-for-byte upstream.
+embedded-fatfs = { path = "vendor/embedded-fatfs", default-features = false, features = ["alloc", "lfn", "unicode"] }
 block-device-adapters = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
 # 0.6 = the exact version esp-hal 1.1.1 implements SetConfig against (a
 # second copy would carry incompatible trait definitions).

@@ -1903,11 +1903,11 @@ impl Run {
 }
 
 /// How many record bytes to accumulate before flushing to a section file.
-/// Each flush is one FAT path-open (~250-330 ms on the device regardless of
-/// size), so the batch size *is* the text half of the decode's wall clock —
-/// 12 KB cuts the op count of the old 8 KB by a third. The cap is the device
-/// heap: the record buffer stands next to the ~44 KB DEFLATE window and the
-/// image-phase buffers, and the emulator's memory-budget test holds the
+/// The first flush opens the FAT path; later appends resume a closed write
+/// context without another path or cluster walk. The 12 KB cap is now set by
+/// the device heap and useful SD batching: the record buffer stands next to
+/// the ~44 KB DEFLATE window and the image-phase buffers, and the emulator's
+/// memory-budget test holds the
 /// whole decode under the measured device ceiling — 14 KB text + 12 KB
 /// pixels passed that budget yet OOM'd the real, fragmented heap, so the
 /// budget is calibrated to what the device survives, not the other way round.
@@ -2649,6 +2649,40 @@ mod tests {
         assert!(
             text.contains("Frontier sentence"),
             "the in-flight section's decoded prefix must page: {text:.60?}"
+        );
+    }
+
+    #[test]
+    fn repeated_section_appends_reuse_the_first_path_walk() {
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        let big = std::format!("<p>{}</p>", "Batch-sized sentence. ".repeat(4000));
+        storage.with_sync(|s, _| {
+            s.inner
+                .seed("/book.epub", &epub::tests::build_epub(&[("body", &big)]));
+        });
+        let env = storage.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open");
+        storage.take();
+        drain_counting(&mut prepared, &mut storage);
+
+        let writes = storage.take();
+        assert!(
+            writes.append_calls >= 2,
+            "fixture must require several flushes"
+        );
+        assert_eq!(
+            writes.append_opens, 0,
+            "only the section's first write may walk its FAT path"
         );
     }
 
