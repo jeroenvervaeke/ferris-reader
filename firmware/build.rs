@@ -14,6 +14,7 @@ const INPUTS: &[&str] = &[
     "firmware/Cargo.toml",
     "firmware/build.rs",
     "firmware/src",
+    "firmware/vendor/embedded-fatfs",
     "rust-toolchain.toml",
 ];
 

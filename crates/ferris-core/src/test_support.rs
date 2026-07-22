@@ -156,9 +156,13 @@ impl Storage for MemStorage {
 pub struct StorageOps {
     /// Total operations (any kind).
     pub ops: u64,
-    /// Operations that open a file by path (`read_file`, `len`, `write_file`,
-    /// `append_file`) — the expensive kind on FAT (a directory scan each).
+    /// Operations that open a file by path — the expensive kind on FAT. The
+    /// firmware's closed append context makes repeated same-file appends zero.
     pub opens: u64,
+    /// Calls to `append_file`, warm or cold.
+    pub append_calls: u64,
+    /// Appends that missed the firmware-style closed context and walked a path.
+    pub append_opens: u64,
     /// Bytes moved in either direction.
     pub bytes: u64,
     /// Directory entries walked resolving paths — the FAT scan-cost model:
@@ -184,6 +188,7 @@ impl StorageOps {
 pub struct CountingStorage {
     pub inner: MemStorage,
     pub counts: StorageOps,
+    append_path: Option<String>,
 }
 
 impl CountingStorage {
@@ -248,13 +253,20 @@ impl Storage for CountingStorage {
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         let scanned = self.scan_cost(path);
         self.counts.count(1, scanned, bytes.len());
-        self.inner.write_file(path, bytes)
+        let result = self.inner.write_file(path, bytes);
+        self.append_path = result.is_ok().then(|| path.to_string());
+        result
     }
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let scanned = self.scan_cost(path);
-        self.counts.count(1, scanned, bytes.len());
-        self.inner.append_file(path, bytes)
+        let opens = u64::from(self.append_path.as_deref() != Some(path));
+        let scanned = if opens == 0 { 0 } else { self.scan_cost(path) };
+        let result = self.inner.append_file(path, bytes);
+        self.counts.count(opens, scanned, bytes.len());
+        self.counts.append_calls += 1;
+        self.counts.append_opens += opens;
+        self.append_path = result.is_ok().then(|| path.to_string());
+        result
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
@@ -266,6 +278,9 @@ impl Storage for CountingStorage {
     fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
         let scanned = self.scan_cost(path);
         self.counts.count(1, scanned, 0);
+        if self.append_path.as_deref() == Some(path) {
+            self.append_path = None;
+        }
         self.inner.remove_file(path)
     }
 

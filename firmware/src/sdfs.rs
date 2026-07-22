@@ -37,7 +37,8 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::Delay;
 use embedded_fatfs::{
-    Error as FatError, File, FileSystem, FsOptions, LossyOemCpConverter, NullTimeProvider,
+    Error as FatError, File, FileContext, FileResume, FileSystem, FsOptions, LossyOemCpConverter,
+    NullTimeProvider,
 };
 use embedded_io_async::{Read as _, Seek as _, SeekFrom, Write as _};
 use esp_hal::gpio::Output;
@@ -67,6 +68,7 @@ type Card = SdSpi<SdDev, Delay, A1>;
 type Disk = StreamSlice<BatchStream<Card, 512>>;
 type Fs = FileSystem<Disk, NullTimeProvider, LossyOemCpConverter>;
 type FsFile = File<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
+type FsEntry = FileResume<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
 type IoError = <Disk as embedded_io_async::ErrorType>::Error;
 
 /// SD cards must be acquired below 400kHz (SD physical spec); after init the
@@ -79,6 +81,10 @@ const SD_MHZ: u32 = 25;
 /// Longest path we keep a sticky read handle or stat memo for (same bound as
 /// the old driver; a longer path just skips the optimisation).
 const MAX_STICKY_PATH: usize = 256;
+
+/// Cache paths are short (`/ferris/cache/<key>/...`); longer generic storage
+/// paths use the old open-and-seek append without growing decode futures.
+const MAX_APPEND_PATH: usize = 64;
 
 /// How many read handles stay sticky at once: the decode's two hot streams —
 /// the multi-megabyte book archive and the frontier cache file. A miss
@@ -104,6 +110,15 @@ struct ReadHandle {
     pos: u64,
 }
 
+/// A closed file ready for the next append. Unlike [`ReadHandle`], this keeps
+/// no [`File`] open: the context is inert between calls, so archive reads and
+/// sibling file creation still obey embedded-fatfs's single-writer rule.
+struct AppendContext {
+    path: heapless::String<MAX_APPEND_PATH>,
+    entry: FsEntry,
+    context: FileContext,
+}
+
 /// The async-backed storage the shell hands to `ferris_core`. `ready` is
 /// `None` when no card was present at boot: every operation then reports
 /// `NotAvailable` (same UI outcome as the old driver).
@@ -120,6 +135,8 @@ pub struct Ready {
     /// path; this memo spares the second directory walk (measured ~2s of a
     /// cold image-heavy open on the old stack).
     last_stat: Option<(heapless::String<MAX_STICKY_PATH>, u64)>,
+    /// The most recently written file, closed at all times between calls.
+    append: Option<AppendContext>,
 }
 
 /// The one [`Fs`] this firmware ever mounts, made `'static` so sticky
@@ -214,6 +231,7 @@ impl SdFs {
                     fs: FS.init(fs),
                     reads: heapless::Vec::new(),
                     last_stat: None,
+                    append: None,
                 }),
             },
             Err(e) => {
@@ -242,6 +260,17 @@ impl Ready {
             .is_some_and(|(known, _)| known.as_str() == path)
         {
             self.last_stat = None;
+        }
+    }
+
+    /// A truncate or removal makes a saved append position for `path` stale.
+    fn forget_append_of(&mut self, path: &str) {
+        if self
+            .append
+            .as_ref()
+            .is_some_and(|known| known.path.as_str() == path)
+        {
+            self.append = None;
         }
     }
 
@@ -349,32 +378,106 @@ impl Ready {
     async fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.forget_stat(path);
         self.close_read_of(path);
-        // create_file opens an existing file or creates a missing one.
-        let mut file = self
+        self.forget_append_of(path);
+        if path.len() > MAX_APPEND_PATH {
+            let mut file = self
+                .fs
+                .root_dir()
+                .create_file(rel(path))
+                .await
+                .map_err(map_err)?;
+            file.truncate().await.map_err(map_err)?;
+            file.write_all(bytes).await.map_err(map_err)?;
+            return file.close().await.map(|_| ()).map_err(map_err);
+        }
+        // Keep an allocation-free entry token from the one path walk so future
+        // appends can resume this closed file directly. FAT sibling creation
+        // only fills a free directory slot; it does not relocate this one.
+        let entry = self
             .fs
             .root_dir()
-            .create_file(rel(path))
+            .create_file_entry(rel(path))
             .await
             .map_err(map_err)?;
+        let (mut file, mut entry) = entry.into_file_with_resume();
         file.truncate().await.map_err(map_err)?;
         file.write_all(bytes).await.map_err(map_err)?;
-        // Explicit flush so a failed directory-entry update is an error, not
-        // a silently dropped write (File's Drop swallows errors).
-        file.flush().await.map_err(map_err)
+        let context = file.close().await.map_err(map_err)?;
+        if entry.try_update_from_context(&context).is_ok() {
+            let key = heapless::String::try_from(path).map_err(|_| StorageError::Io)?;
+            self.append = Some(AppendContext {
+                path: key,
+                entry,
+                context,
+            });
+        }
+        Ok(())
     }
 
     async fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.forget_stat(path);
         self.close_read_of(path);
-        let mut file = self
-            .fs
-            .root_dir()
-            .create_file(rel(path))
-            .await
-            .map_err(map_err)?;
-        file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+        if path.len() > MAX_APPEND_PATH {
+            let mut file = self
+                .fs
+                .root_dir()
+                .create_file(rel(path))
+                .await
+                .map_err(map_err)?;
+            file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+            file.write_all(bytes).await.map_err(map_err)?;
+            return file.close().await.map(|_| ()).map_err(map_err);
+        }
+        let cached = if self
+            .append
+            .as_ref()
+            .is_some_and(|cached| cached.path.as_str() == path)
+        {
+            self.append.take()
+        } else {
+            None
+        };
+        let (mut file, mut entry) = match cached {
+            Some(cached) => {
+                let entry = cached.entry;
+                match entry.try_to_file_with_context(cached.context) {
+                    Ok(file) => (file, entry),
+                    Err(_) => {
+                        let entry = self
+                            .fs
+                            .root_dir()
+                            .create_file_entry(rel(path))
+                            .await
+                            .map_err(map_err)?;
+                        let (mut file, entry) = entry.into_file_with_resume();
+                        file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                        (file, entry)
+                    }
+                }
+            }
+            None => {
+                let entry = self
+                    .fs
+                    .root_dir()
+                    .create_file_entry(rel(path))
+                    .await
+                    .map_err(map_err)?;
+                let (mut file, entry) = entry.into_file_with_resume();
+                file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                (file, entry)
+            }
+        };
         file.write_all(bytes).await.map_err(map_err)?;
-        file.flush().await.map_err(map_err)
+        let context = file.close().await.map_err(map_err)?;
+        if entry.try_update_from_context(&context).is_ok() {
+            let key = heapless::String::try_from(path).map_err(|_| StorageError::Io)?;
+            self.append = Some(AppendContext {
+                path: key,
+                entry,
+                context,
+            });
+        }
+        Ok(())
     }
 
     async fn read_dir_inner(
@@ -422,6 +525,7 @@ impl Ready {
         // A delete invalidates any warm handle/length memo for the path.
         self.forget_stat(path);
         self.close_read_of(path);
+        self.forget_append_of(path);
         // `Dir::remove` would silently drop an empty directory; the trait
         // refuses directories, so gate on the entry kind first (`open_meta`
         // resolves either kind).
