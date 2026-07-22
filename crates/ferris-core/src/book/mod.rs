@@ -1467,7 +1467,10 @@ impl Run {
         let Some((section, local)) = self.sched.target else {
             return false;
         };
-        if target_page_complete || section != self.sched.cursor {
+        // Before the first normal flush there is no batch boundary to recover
+        // from. Let that flush carry the target too, avoiding a split write and
+        // a second pagination pass for short sections.
+        if target_page_complete || !self.section_written || section != self.sched.cursor {
             return false;
         }
         let safe = self.flush_len();
