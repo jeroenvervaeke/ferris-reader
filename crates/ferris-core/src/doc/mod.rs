@@ -30,6 +30,31 @@ pub const MAX_RUNS: usize = 32;
 /// in the next record; unlike a run overflow, an inline image is never dropped.
 pub const MAX_INLINE_IMAGES: usize = 16;
 
+/// Metadata for consecutive block reads buffered in a caller-owned scratch
+/// slice. The bytes stay in the paginator's existing allocation; documents
+/// only record which logical offset they start at and how many are valid.
+#[derive(Default)]
+pub struct RecordWindow {
+    start: u64,
+    len: usize,
+}
+
+impl RecordWindow {
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub(crate) fn replace(&mut self, start: u64, len: usize) {
+        self.start = start;
+        self.len = len;
+    }
+
+    pub(crate) fn bytes_from<'a>(&self, at: u64, buf: &'a [u8]) -> Option<&'a [u8]> {
+        let offset = usize::try_from(at.checked_sub(self.start)?).ok()?;
+        buf.get(offset..self.len)
+    }
+}
+
 /// A stream of positioned blocks. Formats implement this; everything above it
 /// (paginator, reader) is format-agnostic.
 pub trait Document {
@@ -42,6 +67,20 @@ pub trait Document {
         storage: &mut dyn Storage,
         buf: &'b mut [u8],
     ) -> Result<Option<Read<'b>>, DocError>;
+
+    /// Read a block while retaining consecutive records already present in
+    /// `buf`. Stateless formats keep the default; structured caches override
+    /// it so a page pays for storage windows rather than blocks.
+    fn block_at_windowed<'b>(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        buf: &'b mut [u8],
+        window: &mut RecordWindow,
+    ) -> Result<Option<Read<'b>>, DocError> {
+        window.clear();
+        self.block_at(at, storage, buf)
+    }
 
     /// A position from which a forward walk through readable content is
     /// guaranteed to reach `at` — where the paginator starts when it rebuilds

@@ -208,6 +208,32 @@ three per cold run, with zero Half/Full refreshes. Cold rebuilds now pay for
 one page-map removal before mutating cache files, adding roughly 100 ms of SD
 metadata time; the other cold-path deltas include run-to-run SD variance.
 
+### Structured-record window
+
+The paginator now decodes consecutive cache records from its existing 8 KiB
+scratch fill instead of issuing one overlapping read per block (#83). The
+five-run production records are
+[disabled-cache](../benchmarks/ttfr/results/2026-07-22T143100Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[enabled-cache](../benchmarks/ttfr/results/2026-07-22T143300Z-xteink-x3-pg30155-images-cache-enabled.json):
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Warm TTFR readable/complete | 1,918 ms | 1,898 ms | −20 ms (−1.0%) |
+| Warm SD read | 462 ms / 20,788 B | 445 ms / 16,578 B | −17 ms / −4,210 B |
+| Cold TTFR readable | 2,072 ms | 2,009 ms | −63 ms (−3.0%) |
+| Cold target phase | 912 ms | 879 ms | −33 ms (−3.6%) |
+| Cold readable SD bytes | 25,221 B | 21,011 B | −4,210 B (−16.7%) |
+| Cold TTFR complete | 4,595 ms | 4,670 ms | +75 ms (+1.6%) |
+
+The cold-complete increase came from the later image phase (+143 ms median),
+while cumulative panel time was unchanged (+2 ms). Every run remained
+Fast-only: one refresh per warm run and three per cold run, with zero Half/Full.
+The deterministic host shape removed four `read_at` calls and 4,207 bytes at
+both restored-page milestones; the X3 model's complete-cache restore fell from
+599.75 ms to 514 ms (−14.3%), and the late-single-section stress case fell
+18.1%.
+
 ## Deterministic host benchmark
 
 Run:
