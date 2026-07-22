@@ -103,22 +103,37 @@ impl Progress {
 
     /// Record `path`'s place, moving it to the front and trimming to the
     /// bound. Replacing any earlier place for the same book. A refused
-    /// list growth (the trough again) keeps the old entries — this save
-    /// cycle is skipped, the next one retries.
+    /// allocation (the trough again) keeps the old entries — this save cycle
+    /// is skipped, the next one retries.
     pub fn set(&mut self, path: &str, pos: Position) {
-        self.entries.retain(|e| e.path != path);
-        if self.entries.len() == self.entries.capacity() && self.entries.try_reserve(1).is_err() {
+        let mut owned_path = String::new();
+        if owned_path.try_reserve_exact(path.len()).is_err() {
             return;
+        }
+        owned_path.push_str(path);
+
+        let existing = self.entries.iter().position(|e| e.path == path);
+        if existing.is_none()
+            && self.entries.len() < MAX_ENTRIES
+            && self.entries.len() == self.entries.capacity()
+            && self.entries.try_reserve(1).is_err()
+        {
+            return;
+        }
+
+        if let Some(index) = existing {
+            self.entries.remove(index);
+        } else if self.entries.len() == MAX_ENTRIES {
+            self.entries.pop();
         }
         self.entries.insert(
             0,
             Entry {
-                path: path.to_string(),
+                path: owned_path,
                 pos,
                 cache_format: Some(crate::book::CACHE_FORMAT),
             },
         );
-        self.entries.truncate(MAX_ENTRIES);
     }
 
     /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
