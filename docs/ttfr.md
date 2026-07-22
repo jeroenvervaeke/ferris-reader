@@ -182,29 +182,31 @@ replacement decode is pending.
 ### Page-map metadata optimization
 
 Page-map v5 replaces the warm-open validation that statted every decoded
-section with one content token shared by the map header and completed-cache
-marker. A rebuild writes generation zero immediately; map completion writes a
-nonzero token only after the map file, so interrupted, missing, and stale maps
-remain rejected without the per-section metadata walk.
+section with explicit invalidation before cache rebuilds and a self-checksum in
+the map file. Replacement removes the old map before writing the new one, so
+interrupted, corrupt, missing, and stale maps remain rejected without the
+per-section metadata walk.
 
 The final five-run production records are
-[disabled-cache](../benchmarks/ttfr/results/2026-07-22T122024Z-xteink-x3-pg30155-images-cache-disabled.json)
+[disabled-cache](../benchmarks/ttfr/results/2026-07-22T131239Z-xteink-x3-pg30155-images-cache-disabled.json)
 and
-[enabled-cache](../benchmarks/ttfr/results/2026-07-22T122251Z-xteink-x3-pg30155-images-cache-enabled.json),
+[enabled-cache](../benchmarks/ttfr/results/2026-07-22T131747Z-xteink-x3-pg30155-images-cache-enabled.json),
 with the matching final
-[enabled profile](../benchmarks/ttfr/profiles/2026-07-22T122339Z-xteink-x3-pg30155-images-cache-enabled.json):
+[enabled profile](../benchmarks/ttfr/profiles/2026-07-22T131840Z-xteink-x3-pg30155-images-cache-enabled.json):
 
 | Metric | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| Warm TTFR readable/complete | 4,184 ms | 1,929 ms | −2,255 ms (−53.9%) |
-| Warm SD metadata | 2,395 ms | 142 ms | −2,253 ms (−94.1%) |
-| Profile `pagemap.load` inclusive | 2,599.607 ms | 224.529 ms | −2,375.078 ms (−91.4%) |
-| Profile `sd.metadata` | 2,506.099 ms | 145.325 ms | −2,360.774 ms (−94.2%) |
-| Cold TTFR readable | 1,895 ms | 1,907 ms | +12 ms (+0.6%) |
-| Cold TTFR complete | 4,521 ms | 4,609 ms | +88 ms (+1.9%) |
+| Warm TTFR readable/complete | 4,184 ms | 1,918 ms | −2,266 ms (−54.2%) |
+| Warm SD metadata | 2,395 ms | 149 ms | −2,246 ms (−93.8%) |
+| Profile `pagemap.load` inclusive | 2,599.607 ms | 192.444 ms | −2,407.163 ms (−92.6%) |
+| Profile `sd.metadata` | 2,506.099 ms | 144.618 ms | −2,361.481 ms (−94.2%) |
+| Cold TTFR readable | 1,895 ms | 2,072 ms | +177 ms (+9.3%) |
+| Cold TTFR complete | 4,521 ms | 4,595 ms | +74 ms (+1.6%) |
 
 All final production runs remained Fast-only: one refresh per warm run and
-three per cold run, with zero Half/Full refreshes.
+three per cold run, with zero Half/Full refreshes. Cold rebuilds now pay for
+one page-map removal before mutating cache files, adding roughly 100 ms of SD
+metadata time; the other cold-path deltas include run-to-run SD variance.
 
 ## Deterministic host benchmark
 

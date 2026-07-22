@@ -317,7 +317,7 @@ impl ReaderActivity {
             let map = map_ctx
                 .as_ref()
                 .filter(|_| build.is_none())
-                .and_then(|ctx| PageMap::load(&ctx.cache_dir, &ctx.marker, ctx.key(), storage));
+                .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
             have_map = map.is_some();
             if let Some(saved) = saved_pos {
                 match &map {
@@ -786,14 +786,9 @@ impl Activity for ReaderActivity {
                     if builder.is_complete() {
                         // Best-effort: a storage failure just leaves no map, so the
                         // next open falls back to the (correct, slower) plain resume.
-                        let _ = pagemap::save(
-                            &ctx.cache_dir,
-                            &ctx.marker,
-                            ctx.key(),
-                            builder.starts(),
-                            storage,
-                        );
-                        self.have_map = true;
+                        self.have_map =
+                            pagemap::save(&ctx.cache_dir, ctx.key(), builder.starts(), storage)
+                                .is_ok();
                     }
                 }
                 self.map_build = None;
