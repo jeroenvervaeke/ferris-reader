@@ -220,6 +220,7 @@ impl ReaderActivity {
         pool: &mut InflatePool,
         env: &dyn crate::book::EnvFactory,
     ) -> Self {
+        crate::profile_scope!("reader.open");
         let mut title = display_name(&path).to_string();
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
@@ -488,6 +489,26 @@ impl ReaderActivity {
             self.backfill_diag.1,
         );
         out
+    }
+
+    /// Whether the saved position still has to land. Debug performance
+    /// instrumentation uses this to avoid calling the temporary section-start
+    /// page "restored" merely because it already contains readable text.
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.pending_resume.is_some()
+    }
+
+    /// Whether all persistent artifacts needed by a warm-cache TTFR open were
+    /// present at construction. Neighbour prefetch deliberately does not count:
+    /// it runs after the visible restored page is already complete and therefore
+    /// cannot affect either TTFR milestone.
+    pub(crate) fn benchmark_cache_ready(&self) -> bool {
+        self.build.is_none()
+            && self.map_build.is_none()
+            && self.have_map
+            && self.pending_resume.is_none()
+            && self.decode_retry.is_none()
+            && !self.wants_image_backfill()
     }
 
     /// Start the background page-map build when it is both possible and needed:

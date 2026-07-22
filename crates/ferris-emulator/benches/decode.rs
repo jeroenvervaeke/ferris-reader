@@ -1,116 +1,354 @@
-//! EPUB decode & deep-restore benchmarks, driven through the real application
-//! core (boot → library → reader), exactly the way the firmware runs it.
+//! Time-to-first-restored-page benchmarks through the real application core
+//! (boot → library → reader → background decode → panel present).
 //!
-//! The headline number is `open_restore_deep` vs `decode_full_book`: restoring
-//! a saved place deep in a book used to cost a full sequential decode of every
-//! section before it (the whole book, for a place near the end); the targeted
-//! decoder brings the saved place's *section* in first, so the restore costs
-//! one section no matter how deep the place is. `open_fresh` is the reference
-//! cost of opening a never-read book (decode of the first readable flush).
+//! The corpus is Project Gutenberg #30155 with its 61 JPEGs. The bookmark is
+//! page 180/397 under the X3 layout: section 21, 3,081 cache bytes into the
+//! section, on a page containing both prose and an image. This is deliberately
+//! neither a section boundary nor a text-only synthetic happy path.
+//!
+//! Each scenario has two views:
+//! - `host`: actual CPU time on this machine;
+//! - `x3_sd_model`: deterministic storage latency plus emulated panel-busy
+//!   time. No sleeps are involved, so call/byte changes remain reproducible.
 //!
 //! Run: `cargo bench -p ferris-emulator --bench decode`
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use std::time::Duration;
+
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 
 use ferris_core::doc::structured::section_position;
-use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
+use ferris_emulator::{
+    CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
+};
 use ferris_hal::Button;
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-/// Spine sections in the benchmark book. The restore target sits at the 26th,
-/// so the sequential-vs-targeted gap is ~25 sections' worth of decode.
-const SECTIONS: usize = 30;
+const BOOK: &str = "/pg30155-images.epub";
+const EPUB: &[u8] = include_bytes!("../../../testdata/books/pg30155-images.epub");
+const LARGE_BOOK: &str = "/large-single-section.epub";
+const MANY_IMAGES_BOOK: &str = "/many-images.epub";
 
-/// The saved place: start of section 25, deep in the book.
-const DEEP_SECTION: usize = 25;
-
-const BOOK: &str = "/bench.epub";
-
-/// A book of realistic prose: `SECTIONS` chapters, each a few KB of paragraphs
-/// with the smart punctuation real books carry.
-fn bench_epub() -> Vec<u8> {
-    let para = "The morning’s light fell across the harbour — grey, uncertain — while the \
-        crowd murmured about the “new order” and its many promises… a hundred small doubts, \
-        each of them unspoken, drifting between the shuttered stalls like coal smoke. ";
-    let bodies: Vec<String> = (0..SECTIONS)
-        .map(|n| {
-            (0..12)
-                .map(|i| format!("<p>Chapter {n}, paragraph {i}. {para}</p>"))
-                .collect()
-        })
-        .collect();
-    let sections: Vec<(&str, &str)> = bodies.iter().map(|b| ("s", b.as_str())).collect();
-    common::epub_bytes(&sections)
+/// Page 180/397 in the checked-in fixture under the X3/default-font layout.
+fn mid_book_position() -> u64 {
+    section_position(21, 3_081)
 }
 
-/// A fresh storage holding the book — and, optionally, a saved reading place at
-/// the start of `DEEP_SECTION` (the section-encoded position the reader
-/// persists). No cache: every open decodes from scratch, the worst case the
-/// user meets after a fresh install or a `CACHE_FORMAT` bump.
-fn storage(epub: &[u8], deep_place: bool) -> MemoryStorage {
+#[derive(Clone, Copy)]
+enum Milestone {
+    Content,
+    Readable,
+    Complete,
+}
+
+struct Run {
+    storage: StorageMetrics,
+    panel_us: u64,
+}
+
+impl Run {
+    fn modelled_us(&self) -> u64 {
+        self.storage.total_us().saturating_add(self.panel_us)
+    }
+}
+
+fn fixture(resume: bool) -> MemoryStorage {
     let store = MemoryStorage::new();
-    store.seed(BOOK, epub);
-    if deep_place {
-        let line = format!("{}.0 {}\n", section_position(DEEP_SECTION, 0), BOOK);
+    store.seed(BOOK, EPUB);
+    if resume {
+        let line = format!("{}.0 {BOOK}\n", mid_book_position());
         store.seed(PROGRESS_PATH, line.as_bytes());
     }
     store
 }
 
-/// Boot the device and open the single book from the library.
-fn open_book(store: MemoryStorage) -> Emulator {
-    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
-    emu.finish_boot();
-    emu.press(Button::Confirm); // Library
-    emu.press(Button::Confirm); // the one book -> reader
-    emu
+/// A >500 KiB single XHTML section with repeated visible images throughout.
+/// The restore target is 400 KiB into the emitted cache, forcing a late
+/// in-section cold restore instead of merely seeking to a section boundary.
+fn large_section_fixture() -> MemoryStorage {
+    let para = "The measured restore must cross enough compressed prose to expose fixed SD \
+        latency, archive reads, inflate work, cache batching, and page layout before this \
+        deliberately late bookmark can become readable. ";
+    let mut body = String::with_capacity(700 * 1024);
+    for _ in 0..3_200 {
+        body.push_str("<p>");
+        body.push_str("<img src=\"target.png\"/>");
+        body.push_str(para);
+        body.push_str(para);
+        body.push_str("</p>");
+    }
+    assert!(body.len() > 500 * 1024);
+    let image = common::four_tone_png(32, 32);
+    let epub =
+        common::epub_bytes_deflated_with_images(&[("large", &body)], &[("target.png", &image)]);
+    let store = MemoryStorage::new();
+    store.seed(LARGE_BOOK, &epub);
+    let line = format!("{}.0 {LARGE_BOOK}\n", section_position(0, 400_000));
+    store.seed(PROGRESS_PATH, line.as_bytes());
+    store
 }
 
-/// Whether the reader is still parked waiting for the saved place ("Restoring
-/// your place — N%" on the glass).
-fn restoring(emu: &Emulator) -> bool {
-    emu.scene()
+/// Central-directory and image lookup stress: the visible image is the last
+/// of 2,050 archive image entries, beyond the old 2,048-entry assumption.
+fn many_image_archive_fixture() -> MemoryStorage {
+    const IMAGE_COUNT: usize = 2_050;
+    let image = common::four_tone_png(8, 8);
+    let names: Vec<_> = (0..IMAGE_COUNT)
+        .map(|n| format!("image-{n:04}.png"))
+        .collect();
+    let images: Vec<_> = names
         .iter()
-        .any(|e| matches!(e, Element::Text { text, .. } if text.contains("Restoring")))
+        .map(|name| (name.as_str(), image.as_slice()))
+        .collect();
+    let body = format!(
+        "<p>Archive lookup beyond two thousand images. <img src=\"{}\"/></p>",
+        names.last().expect("at least one image")
+    );
+    let epub = common::epub_bytes_with_images(&[("many", &body)], &images);
+    let store = MemoryStorage::new();
+    store.seed(MANY_IMAGES_BOOK, &epub);
+    let line = format!("{}.0 {MANY_IMAGES_BOOK}\n", section_position(0, 1));
+    store.seed(PROGRESS_PATH, line.as_bytes());
+    store
+}
+
+/// A tagged bookmark whose section exists but whose local cache offset is far
+/// beyond it. The restore must finish the target section, snap to a valid
+/// record, and still reach readable pixels.
+fn stale_bookmark_fixture() -> MemoryStorage {
+    let store = fixture(false);
+    let line = format!("{}.0 {BOOK}\n", section_position(21, u32::MAX as u64 - 127));
+    store.seed(PROGRESS_PATH, line.as_bytes());
+    store
+}
+
+/// Build the valid-complete-cache scenario once; Criterion forks this snapshot
+/// outside each timed iteration.
+fn complete_cache_fixture() -> MemoryStorage {
+    let store = fixture(true);
+    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store.clone()));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    emu.run_background_to_idle();
+    let state = emu.reader_page_state().expect("reader page");
+    assert!(
+        state.complete(),
+        "complete cache setup must settle the page"
+    );
+    assert_eq!(state.images, 1, "the bookmark must stay image-bearing");
+    emu.press(Button::Back);
+    store
+}
+
+/// Start timing immediately before Confirm is accepted, then stop only when
+/// the requested state has been presented by the emulated panel.
+fn run(store: MemoryStorage, milestone: Milestone, expect_image: bool) -> Run {
+    let counted = CountingStorage::new(store, LatencyModel::X3_SD);
+    let probe = counted.probe();
+    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(counted));
+    emu.finish_boot();
+    emu.press(Button::Confirm); // Library
+
+    probe.reset();
+    let panel_before = emu.display_busy_ms();
+    emu.press(Button::Confirm); // selected book -> Reader
+    loop {
+        if let Some(state) = emu.reader_page_state() {
+            let reached = match milestone {
+                Milestone::Content => {
+                    state.restored && (state.text_present || state.images > state.missing_images)
+                }
+                Milestone::Readable => state.readable(),
+                Milestone::Complete => state.complete(),
+            };
+            if reached {
+                if expect_image {
+                    assert!(state.images > 0, "restore target must contain an image");
+                }
+                break;
+            }
+        }
+        assert!(emu.step_background(), "TTFR milestone must be reachable");
+    }
+
+    Run {
+        storage: probe.snapshot(),
+        panel_us: u64::from(emu.display_busy_ms() - panel_before) * 1_000,
+    }
+}
+
+fn wall_benchmark(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    baseline: &MemoryStorage,
+    milestone: Milestone,
+    expect_image: bool,
+) {
+    group.bench_with_input(BenchmarkId::new(name, "host"), baseline, |b, baseline| {
+        b.iter_batched(
+            || baseline.fork(),
+            |store| black_box(run(store, milestone, expect_image)),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+fn model_benchmark(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    baseline: &MemoryStorage,
+    milestone: Milestone,
+    expect_image: bool,
+) {
+    group.bench_with_input(
+        BenchmarkId::new(name, "x3_sd_model"),
+        baseline,
+        |b, baseline| {
+            b.iter_custom(|iterations| {
+                let total_us = (0..iterations)
+                    .map(|_| run(baseline.fork(), milestone, expect_image).modelled_us())
+                    .fold(0u64, u64::saturating_add);
+                Duration::from_micros(total_us)
+            });
+        },
+    );
 }
 
 fn benches(c: &mut Criterion) {
-    let epub = bench_epub();
+    let fresh = fixture(false);
+    let cold_restore = fixture(true);
+    let complete_cache = complete_cache_fixture();
+    let large_section = large_section_fixture();
+    let many_images = many_image_archive_fixture();
+    let stale_bookmark = stale_bookmark_fixture();
+    let mut group = c.benchmark_group("ttfr_pg30155_mid_book");
+    group.sample_size(10);
 
-    // Opening a never-read book: decode of the first readable flush only.
-    c.bench_function("open_fresh", |b| {
-        b.iter(|| black_box(open_book(storage(&epub, false))));
-    });
+    wall_benchmark(
+        &mut group,
+        "fresh_cold_content",
+        &fresh,
+        Milestone::Content,
+        false,
+    );
+    model_benchmark(
+        &mut group,
+        "fresh_cold_content",
+        &fresh,
+        Milestone::Content,
+        false,
+    );
+    wall_benchmark(
+        &mut group,
+        "restore_cold_readable",
+        &cold_restore,
+        Milestone::Readable,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "restore_cold_readable",
+        &cold_restore,
+        Milestone::Readable,
+        true,
+    );
+    wall_benchmark(
+        &mut group,
+        "restore_cold_complete",
+        &cold_restore,
+        Milestone::Complete,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "restore_cold_complete",
+        &cold_restore,
+        Milestone::Complete,
+        true,
+    );
+    wall_benchmark(
+        &mut group,
+        "restore_cached_complete",
+        &complete_cache,
+        Milestone::Complete,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "restore_cached_complete",
+        &complete_cache,
+        Milestone::Complete,
+        true,
+    );
+    group.finish();
 
-    // Restoring a place 25 sections deep on a cold cache: the saved section
-    // decodes first, so this stays in the same league as `open_fresh` and far
-    // under `decode_full_book` — the sequential decoder's cost for the same
-    // restore (it had to decode every earlier section before the place).
-    c.bench_function("open_restore_deep", |b| {
-        b.iter(|| {
-            let mut emu = open_book(storage(&epub, true));
-            let mut guard = 0u32;
-            while restoring(&emu) && emu.step_background() {
-                guard += 1;
-                assert!(guard < 1_000_000, "restore must land");
-            }
-            black_box(emu);
-        });
-    });
+    let mut group = c.benchmark_group("ttfr_large_single_section_late");
+    group.sample_size(10);
+    wall_benchmark(
+        &mut group,
+        "restore_cold_readable",
+        &large_section,
+        Milestone::Readable,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "restore_cold_readable",
+        &large_section,
+        Milestone::Readable,
+        true,
+    );
+    wall_benchmark(
+        &mut group,
+        "restore_cold_complete",
+        &large_section,
+        Milestone::Complete,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "restore_cold_complete",
+        &large_section,
+        Milestone::Complete,
+        true,
+    );
+    group.finish();
 
-    // Decoding the whole book (open + background to idle, including the
-    // page-map build): the upper bound a deep restore used to approach.
-    c.bench_function("decode_full_book", |b| {
-        b.iter(|| {
-            let mut emu = open_book(storage(&epub, false));
-            emu.run_background_to_idle();
-            black_box(emu);
-        });
-    });
+    let mut group = c.benchmark_group("ttfr_restore_fallbacks");
+    group.sample_size(10);
+    wall_benchmark(
+        &mut group,
+        "stale_local_offset_readable",
+        &stale_bookmark,
+        Milestone::Readable,
+        false,
+    );
+    model_benchmark(
+        &mut group,
+        "stale_local_offset_readable",
+        &stale_bookmark,
+        Milestone::Readable,
+        false,
+    );
+    wall_benchmark(
+        &mut group,
+        "archive_2050_images_complete",
+        &many_images,
+        Milestone::Complete,
+        true,
+    );
+    model_benchmark(
+        &mut group,
+        "archive_2050_images_complete",
+        &many_images,
+        Milestone::Complete,
+        true,
+    );
+    group.finish();
 }
 
 criterion_group!(decode, benches);

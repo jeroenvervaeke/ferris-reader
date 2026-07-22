@@ -207,6 +207,7 @@ impl ImageBuild {
         path: &str,
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, ImageError> {
+        crate::profile_scope!("image.init");
         let mut reader = ByteReader::new(source, pool)?;
         // Every failure gives the source window back before surfacing — an
         // abandoned job must not bleed the pool.
@@ -272,6 +273,7 @@ impl ImageBuild {
 
     /// Advance one bounded slice. `Ok(false)` once the `.fim` is complete.
     pub fn step(&mut self, storage: &mut dyn Storage) -> Result<bool, ImageError> {
+        crate::profile_scope!("image.step");
         let Self { reader, build } = self;
         match build {
             Build::Png(build) => build.step(reader, storage),
@@ -476,6 +478,7 @@ fn scan_has_gray(path: &str, width: u16, height: u16, storage: &mut dyn Storage)
 /// malformed, or its pixel payload exceeds `budget` bytes (the caller's
 /// remaining page-image allowance).
 pub fn load(dir: &str, id: u32, budget: usize, storage: &mut dyn Storage) -> Option<GrayImage> {
+    crate::profile_scope!("image.load");
     let path = fim_path(dir, id);
     let len = storage.len(&path).ok()?;
     let payload = (len as usize).checked_sub(FIM_HEADER)?;

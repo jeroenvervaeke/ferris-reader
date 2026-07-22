@@ -87,7 +87,10 @@ modeled in `DeviceProfile` (facts from the freeink-sdk `BoardConfig.h`):
 | Panel quirks | baseline | dual-plane DTM bookkeeping, ~770ms full syncs |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, the
-feature roadmap, and the emulator fidelity roadmap.
+feature roadmap, and the emulator fidelity roadmap. The reproducible
+time-to-first-restored-page benchmark and X3 workflow are in
+[docs/ttfr.md](docs/ttfr.md); versioned hardware records and their schema live
+under [benchmarks/ttfr](benchmarks/ttfr/README.md).
 
 ## Features
 

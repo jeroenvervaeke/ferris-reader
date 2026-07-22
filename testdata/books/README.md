@@ -17,7 +17,9 @@ here.
 - **pg30155-images** — technical English prose with Greek letters as *text*
   (Δ, α, β, λ, μ, π, ρ, σ, φ, ω — exercises the Greek supplement reading
   faces inside ordinary English body text), a table, heavy General
-  Punctuation use, and 63 `<img>` figures/equations (~0.9 MB of the file).
+  Punctuation use, and 63 `<img>` figures/equations (~0.9 MB of the file). It
+  is also the standard mid-book, image-bearing TTFR corpus; see
+  [`docs/ttfr.md`](../../docs/ttfr.md).
 - **pg2009** — the typography-rich English classic: the heaviest General
   Punctuation use of the candidates surveyed (em dashes, curly quotes,
   ellipses) plus three tables (table flattening path).

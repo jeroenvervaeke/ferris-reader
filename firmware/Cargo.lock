@@ -916,6 +916,7 @@ dependencies = [
 name = "ferris-core"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
  "embedded-graphics",
  "ferris-hal",
  "heapless 0.9.3",
@@ -929,6 +930,7 @@ version = "0.1.0"
 dependencies = [
  "aligned",
  "block-device-adapters",
+ "critical-section",
  "embassy-embedded-hal",
  "embassy-executor",
  "embassy-futures",

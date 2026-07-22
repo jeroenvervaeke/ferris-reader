@@ -322,6 +322,7 @@ pub fn open_epub<E: DecodeEnv>(
     pool: &mut inflate::InflatePool,
     env: E,
 ) -> Result<Prepared, EpubError> {
+    crate::profile_scope!("book.open_epub");
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
     let dir = cache_dir(&key);
@@ -408,6 +409,7 @@ pub fn open_epub<E: DecodeEnv>(
             target,
             window,
         },
+        !force,
         image_width,
         storage,
         records,
@@ -650,6 +652,10 @@ struct Run {
     records: alloc::vec::Vec<u8>,
     /// Widest stored image (the reader's content width) — see [`open_epub`].
     image_width: u32,
+    /// Whether an existing decoded pixel file may satisfy this build. Forced
+    /// rebuilds deliberately re-decode images too, so repeated cold benchmark
+    /// runs cannot become image-warm after their first sample.
+    reuse_images: bool,
     /// Image decodes queued for the in-flight section, oldest first. Their
     /// records are already spliced (dimensions probed from the headers), but a
     /// queued job is just the entry/file names — its decoder state (inflate
@@ -707,6 +713,7 @@ impl Builder {
         files: CacheFiles,
         total: usize,
         plan: BuildPlan,
+        reuse_images: bool,
         image_width: u32,
         storage: &mut dyn Storage,
         records: alloc::vec::Vec<u8>,
@@ -736,6 +743,7 @@ impl Builder {
             jobs_rotated: false,
             records,
             image_width,
+            reuse_images,
             image_jobs: alloc::collections::VecDeque::new(),
             resolved_images: alloc::vec::Vec::new(),
             pending_probes: alloc::collections::VecDeque::new(),
@@ -775,6 +783,7 @@ impl Builder {
         &mut self,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Result<Step, EpubError>> {
+        crate::profile_scope!("build.poll");
         let polled = match self.machine.poll_slice(cx) {
             core::task::Poll::Ready(polled) => polled,
             core::task::Poll::Pending => return core::task::Poll::Pending,
@@ -1677,9 +1686,11 @@ impl Run {
         }
         let path = image::fim_path(&self.dir, id);
         let (storage, _pool) = g.sync_parts();
-        if let Some((width, height)) = image::stored_dims(&path, storage) {
-            self.remember_image(id, width, height);
-            return Some(crate::doc::ImageRef { id, width, height });
+        if self.reuse_images {
+            if let Some((width, height)) = image::stored_dims(&path, storage) {
+                self.remember_image(id, width, height);
+                return Some(crate::doc::ImageRef { id, width, height });
+            }
         }
         let source = source?; // nothing stored and no bytes: a tombstone
                               // Probe the headers for the record's dimensions (no decoder state
@@ -1714,6 +1725,13 @@ impl Run {
                 return None; // skip the image, keep the book
             }
             self.created_buckets |= bucket;
+        }
+        // A forced rebuild may reveal this image record before its queued
+        // decode runs. Invalidate the old pixels now, otherwise the reader can
+        // briefly load yesterday's valid `.fim` and report an image-warm first
+        // page even though this build is re-decoding it.
+        if !self.reuse_images && storage.write_file(&path, b"").is_err() {
+            return None;
         }
         self.image_jobs.push_back(ImageJob { source, path, at });
         self.remember_image(id, width, height);
@@ -2787,6 +2805,68 @@ mod tests {
         assert_eq!((image.width(), image.height()), (4, 2));
         assert_eq!(image.level(0, 0), 0, "top row black");
         assert_eq!(image.level(0, 1), 3, "bottom row white");
+    }
+
+    #[test]
+    fn a_force_open_redecodes_an_existing_image() {
+        let mut storage = SyncEnv::new(MemStorage::default());
+        let png = tiny_png();
+        storage.seed(
+            "/book.epub",
+            &epub::tests::build_epub_with_images(
+                &[("s", "<p>before</p><img src=\"pic.png\"/>")],
+                &[("pic.png", &png)],
+            ),
+        );
+        let env = storage.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open");
+        drain(&mut prepared, &mut storage);
+
+        let snapshot = storage.files();
+        let fim = snapshot
+            .keys()
+            .find(|path| path.ends_with(".fim"))
+            .expect("decoded image")
+            .clone();
+        let original = snapshot.get(&fim).expect("pixels").clone();
+        let mut stale = original.clone();
+        *stale.last_mut().expect("pixel payload") ^= 0xff;
+        storage.seed(&fim, &stale);
+
+        let env = storage.clone();
+        let mut forced = open_epub(
+            "/book.epub",
+            &mut storage,
+            true,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("forced open");
+        reveal_first_page(&mut forced, &mut storage);
+        assert!(
+            image::stored_dims(&fim, &mut storage).is_none(),
+            "the old pixels must be invalid before the forced page is revealed"
+        );
+        drain(&mut forced, &mut storage);
+
+        assert_eq!(
+            storage.files().get(&fim),
+            Some(&original),
+            "a forced build must replace, not reuse, the old pixel file"
+        );
     }
 
     /// Standard padded base64, for embedding fixture payloads as `data:` URIs.

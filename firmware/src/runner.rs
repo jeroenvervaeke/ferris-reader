@@ -32,7 +32,9 @@ use ferris_core::debug::{self, DebugCommand};
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer};
-use ferris_hal::{Clock, EinkPanel, PanelSlot, Storage, StorageError};
+use ferris_hal::{
+    Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage, StorageError,
+};
 
 use crate::sdfs::{EnvMutex, FwEnv};
 
@@ -47,6 +49,130 @@ pub const EVENT_QUEUE_DEPTH: usize = 16;
 /// ponytail: a fixed 20s poll can lag the true minute boundary by up to 20s;
 /// align to the boundary (sleep `60 - seconds`) if that ever matters.
 const SENSOR_POLL: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct TtfrSd {
+    read_us: u64,
+    read_bytes: u64,
+    write_us: u64,
+    write_bytes: u64,
+    metadata_us: u64,
+}
+
+impl TtfrSd {
+    fn add(&mut self, stats: (u32, u32, u32, u32, u32)) {
+        self.read_us = self.read_us.saturating_add(u64::from(stats.0));
+        self.read_bytes = self.read_bytes.saturating_add(u64::from(stats.1));
+        self.write_us = self.write_us.saturating_add(u64::from(stats.2));
+        self.write_bytes = self.write_bytes.saturating_add(u64::from(stats.3));
+        self.metadata_us = self.metadata_us.saturating_add(u64::from(stats.4));
+    }
+}
+
+/// One debug TTFR run. The timer begins immediately before Confirm enters the
+/// app and is sampled only after the panel present future returns.
+struct TtfrRun {
+    started: Instant,
+    first_present_ms: Option<u64>,
+    readable_ms: Option<u64>,
+    present_us: u64,
+    refresh_fast: u32,
+    refresh_half: u32,
+    refresh_full: u32,
+    cache_ready_at_start: bool,
+    sd: TtfrSd,
+}
+
+impl TtfrRun {
+    fn new() -> Self {
+        crate::profile::start();
+        Self {
+            started: Instant::now(),
+            first_present_ms: None,
+            readable_ms: None,
+            present_us: 0,
+            refresh_fast: 0,
+            refresh_half: 0,
+            refresh_full: 0,
+            cache_ready_at_start: false,
+            sd: TtfrSd::default(),
+        }
+    }
+
+    fn add_sd(&mut self, stats: (u32, u32, u32, u32, u32)) {
+        self.sd.add(stats);
+    }
+
+    fn add_present(&mut self, elapsed: Duration) {
+        self.present_us = self.present_us.saturating_add(elapsed.as_micros());
+    }
+
+    fn add_refresh(&mut self, mode: RefreshMode) {
+        match mode {
+            RefreshMode::Fast => self.refresh_fast = self.refresh_fast.saturating_add(1),
+            RefreshMode::Half => self.refresh_half = self.refresh_half.saturating_add(1),
+            RefreshMode::Full => self.refresh_full = self.refresh_full.saturating_add(1),
+        }
+    }
+
+    /// Report newly crossed milestones. Returns true after TTFR-complete.
+    fn sample(&mut self, app: &App, fb: &FrameBuffer, tx: &mut DebugTx<'_>) -> bool {
+        let (width, height) = fb.size();
+        let Some(page) = app.reader_page_state(Dimensions { width, height }) else {
+            return false;
+        };
+        let elapsed_ms = self.started.elapsed().as_millis();
+        self.first_present_ms.get_or_insert(elapsed_ms);
+        if self.readable_ms.is_none() && page.readable() {
+            self.readable_ms = Some(elapsed_ms);
+            self.write_metric(tx, "readable", elapsed_ms, page.images, page.missing_images);
+        }
+        if page.complete() {
+            crate::profile::stop();
+            let first = self.first_present_ms.unwrap_or(elapsed_ms);
+            let readable = self.readable_ms.unwrap_or(elapsed_ms);
+            // The aggregate profile is framed before `complete`, because the
+            // host returns as soon as it sees that final TTFR metric.
+            crate::profile::write_report(tx);
+            let _ = writeln!(
+                tx,
+                "[TTFR] phases open={}ms target={}ms images={}ms present={}ms refresh_fast={} refresh_half={} refresh_full={} cache_ready={}",
+                first,
+                readable.saturating_sub(first),
+                elapsed_ms.saturating_sub(readable),
+                self.present_us / 1_000,
+                self.refresh_fast,
+                self.refresh_half,
+                self.refresh_full,
+                self.cache_ready_at_start,
+            );
+            // Complete is the final framed record; the host may return as soon
+            // as it sees this line, so every auxiliary phase record precedes it.
+            self.write_metric(tx, "complete", elapsed_ms, page.images, page.missing_images);
+            return true;
+        }
+        false
+    }
+
+    fn write_metric(
+        &self,
+        tx: &mut DebugTx<'_>,
+        milestone: &str,
+        elapsed_ms: u64,
+        images: u16,
+        missing_images: u16,
+    ) {
+        let _ = writeln!(
+            tx,
+            "[TTFR] {milestone} ms={elapsed_ms} images={images} missing={missing_images} sd_r={}ms/{}B sd_w={}ms/{}B sd_m={}ms",
+            self.sd.read_us / 1_000,
+            self.sd.read_bytes,
+            self.sd.write_us / 1_000,
+            self.sd.write_bytes,
+            self.sd.metadata_us / 1_000,
+        );
+    }
+}
 
 /// The input event channel type shared between the input driver (producer)
 /// and [`run_app`] (consumer).
@@ -155,7 +281,11 @@ const SERIAL_POLL: Duration = Duration::from_millis(20);
 const CMD_MAX: usize = {
     let putc = 5 + 2 * ferris_core::debug::PUT_CHUNK_MAX;
     let path_cmd = 4 + ferris_core::debug::SD_PATH_MAX + 1 + 10;
-    if putc > path_cmd { putc } else { path_cmd }
+    if putc > path_cmd {
+        putc
+    } else {
+        path_cmd
+    }
 };
 
 /// Bytes read from the card per `get` iteration before base64-encoding. A
@@ -233,6 +363,8 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
     let mut trace = false;
     let mut upload: Option<Upload> = None;
+    let mut ttfr: Option<TtfrRun> = None;
+    let mut benchmark_cache_original: Option<bool> = None;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
@@ -245,7 +377,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ls|get|rm|mkdir|stat <path>"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ttfr, benchmark <cache> <path>, ls|get|rm|mkdir|stat <path>"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -326,8 +458,14 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Background => "bg",
             LoopAction::Render => "render",
         };
-        // Reset the SD accounting so the take below covers this action only.
-        let _ = crate::sdstats::take_stats();
+        // Fold in work the decode task completed between main-loop actions
+        // before resetting the per-action counters. In particular, SD work
+        // continues while the panel BUSY future is awaited; discarding this
+        // snapshot made TTFR's cumulative totals miss that I/O.
+        let pending_sd = crate::sdstats::take_stats();
+        if let Some(run) = &mut ttfr {
+            run.add_sd(pending_sd);
+        }
         let perf_t0 = Instant::now();
         match action {
             LoopAction::Event(event) => {
@@ -345,6 +483,83 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Command(command) => match command {
                 Ok(query @ (DebugCommand::Scene | DebugCommand::Tree | DebugCommand::Shot)) => {
                     deferred_query = Some(query);
+                }
+                Ok(DebugCommand::Benchmark {
+                    disable_cache,
+                    path,
+                }) => {
+                    tx.begin();
+                    if ttfr.is_some() {
+                        let _ = writeln!(tx, "[TTFR] error: benchmark already running");
+                    } else {
+                        benchmark_cache_original.get_or_insert(app.settings().disable_cache);
+                        let _ = writeln!(
+                            tx,
+                            "[TTFR] start cache={} refresh=fast-only book={}",
+                            if disable_cache { "disabled" } else { "enabled" },
+                            path.as_str()
+                        );
+                        tx.flush();
+                        ttfr = Some(TtfrRun::new());
+                        if !app.open_book_for_benchmark(
+                            path.as_str(),
+                            disable_cache,
+                            storage,
+                            pool,
+                            &factory,
+                        ) {
+                            crate::profile::stop();
+                            ttfr = None;
+                            let _ = writeln!(tx, "[TTFR] error: benchmark open failed");
+                        } else if let Some(run) = &mut ttfr {
+                            run.cache_ready_at_start = app.benchmark_cache_ready();
+                        }
+                    }
+                    tx.flush();
+                }
+                Ok(DebugCommand::BenchmarkRestore) => {
+                    tx.begin();
+                    if let Some(disable_cache) = benchmark_cache_original.take() {
+                        app.restore_benchmark_cache_mode(disable_cache);
+                        let _ = writeln!(
+                            tx,
+                            "[DBG] benchmark restored cache={}",
+                            if disable_cache { "disabled" } else { "enabled" }
+                        );
+                    } else {
+                        let _ = writeln!(tx, "[DBG] benchmark mode inactive");
+                    }
+                    tx.flush();
+                }
+                Ok(DebugCommand::Ttfr) => {
+                    tx.begin();
+                    if app.current_activity() != "library" {
+                        let _ = writeln!(tx, "[TTFR] error: open the Library first");
+                    } else {
+                        // Ack before starting: a slow or absent host cannot add
+                        // TX backpressure to the measured interval.
+                        let _ = writeln!(
+                            tx,
+                            "[TTFR] start cache={}",
+                            if app.settings().disable_cache {
+                                "disabled"
+                            } else {
+                                "enabled"
+                            }
+                        );
+                        tx.flush();
+                        ttfr = Some(TtfrRun::new());
+                        app.handle_event(
+                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            storage,
+                            pool,
+                            &factory,
+                        );
+                        if let Some(run) = &mut ttfr {
+                            run.cache_ready_at_start = app.benchmark_cache_ready();
+                        }
+                    }
+                    tx.flush();
                 }
                 other => {
                     tx.begin();
@@ -366,13 +581,17 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Render => {}
         }
         let perf_ms = perf_t0.elapsed().as_millis();
+        let action_sd = crate::sdstats::take_stats();
+        if let Some(run) = &mut ttfr {
+            run.add_sd(action_sd);
+        }
         if perf_ms > 40 {
             // The SD split attributes the action's wall time to blocking I/O
             // vs CPU: `sd_r`/`sd_w` are data read/write time and volume,
             // `sd_m` is metadata (path walks, len, existence). What's left of
             // `perf_ms` is decode/layout CPU — the ceiling any I/O overlap
             // (#41) could recover.
-            let (r_us, r_bytes, w_us, w_bytes, m_us) = crate::sdstats::take_stats();
+            let (r_us, r_bytes, w_us, w_bytes, m_us) = action_sd;
             println!(
                 "[DBG] perf {perf_label} {perf_ms}ms sd_r={}ms/{}B sd_w={}ms/{}B sd_m={}ms bg={} heap_free={}",
                 r_us / 1000,
@@ -416,6 +635,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                     slot = slot.sync(false).await?;
                 }
                 if let Some(panel) = slot.awake_mut() {
+                    let present_t0 = Instant::now();
                     let rendered = app.render_if_needed(fb, panel, storage).await?;
                     if trace {
                         if let Some(mode) = rendered {
@@ -429,6 +649,23 @@ pub async fn run_app<'d, P: EinkPanel>(
                                 app.current_activity(),
                                 fb.content_hash()
                             );
+                            tx.flush();
+                        }
+                    }
+                    // Rendering can stream banded image pixels from SD. Fold
+                    // those reads in before sampling: `render_if_needed` has
+                    // returned, so the relevant pixels and panel BUSY wait are
+                    // both complete at this exact boundary.
+                    let render_sd = crate::sdstats::take_stats();
+                    if let Some(run) = &mut ttfr {
+                        run.add_sd(render_sd);
+                        run.add_present(present_t0.elapsed());
+                        if let Some(mode) = rendered {
+                            run.add_refresh(mode);
+                            tx.begin();
+                            if run.sample(&app, fb, &mut tx) {
+                                ttfr = None;
+                            }
                             tx.flush();
                         }
                     }
@@ -654,6 +891,12 @@ fn handle_command(
                 app.debug_status(),
                 esp_alloc::HEAP.free()
             );
+        }
+        DebugCommand::Ttfr | DebugCommand::Benchmark { .. } | DebugCommand::BenchmarkRestore => {
+            // Intercepted in `run_app`, where the timer and cross-iteration SD
+            // totals live. Keeping the arm here makes the exhaustive match
+            // robust if a future caller bypasses that dispatch.
+            let _ = writeln!(tx, "[TTFR] error: measurement unavailable");
         }
         // File upload (`put`/`putc`/`putd`): push a fixture book onto the SD
         // card over serial — the same hands-off channel everything else here

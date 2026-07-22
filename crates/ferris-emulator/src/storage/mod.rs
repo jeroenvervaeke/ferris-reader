@@ -7,8 +7,10 @@
 //! - [`DirStorage`] — a real host directory mounted as the card, for the
 //!   interactive front-end.
 
+mod counting;
 mod dir;
 mod memory;
 
+pub use counting::{CountingStorage, LatencyModel, StorageMetrics, StorageProbe};
 pub use dir::DirStorage;
 pub use memory::MemoryStorage;

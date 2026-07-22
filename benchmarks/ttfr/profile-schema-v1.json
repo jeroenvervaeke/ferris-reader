@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jeroenvervaeke/ferris-reader/benchmarks/ttfr/profile-schema-v1.json",
+  "title": "ferris-reader fixed-memory X3 TTFR profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "recorded_unix_ms",
+    "source",
+    "device",
+    "fixture",
+    "configuration",
+    "profiler",
+    "runs",
+    "summary"
+  ],
+  "properties": {
+    "schema": { "const": "ferris-reader.ttfr-profile.v1" },
+    "recorded_unix_ms": { "type": "integer", "minimum": 0 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["git_commit", "working_tree_dirty"],
+      "properties": {
+        "git_commit": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+        "working_tree_dirty": { "type": "boolean" }
+      }
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "panel"],
+      "properties": {
+        "model": { "const": "xteink-x3" },
+        "panel": { "const": "uc8253" }
+      }
+    },
+    "fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device_path", "repository_path", "size_bytes", "resume"],
+      "properties": {
+        "device_path": { "type": "string" },
+        "repository_path": { "type": ["string", "null"] },
+        "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "resume": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["encoded_position", "page", "page_count", "spine_section", "local_offset"],
+              "properties": {
+                "encoded_position": { "type": "string" },
+                "page": { "type": "integer", "minimum": 0 },
+                "page_count": { "type": "integer", "minimum": 1 },
+                "spine_section": { "type": "integer", "minimum": 0 },
+                "local_offset": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "configuration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cache", "cache_ready_at_start", "base_refresh_policy", "slow_refreshes_allowed"],
+      "properties": {
+        "cache": { "enum": ["disabled", "enabled"] },
+        "cache_ready_at_start": { "type": "boolean" },
+        "base_refresh_policy": { "const": "fast-only" },
+        "slow_refreshes_allowed": { "const": false }
+      }
+    },
+    "profiler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "collector",
+        "clock",
+        "aggregate_ram_bytes",
+        "event_buffer_bytes",
+        "stage_capacity",
+        "max_depth"
+      ],
+      "properties": {
+        "protocol_version": { "const": 1 },
+        "collector": { "const": "fixed-aggregate-raii-spans" },
+        "clock": { "const": "embassy-monotonic-us" },
+        "aggregate_ram_bytes": { "type": "integer", "minimum": 1 },
+        "event_buffer_bytes": { "const": 0 },
+        "stage_capacity": { "type": "integer", "minimum": 1 },
+        "max_depth": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "runs": {
+      "type": "array",
+      "minItems": 5,
+      "items": { "$ref": "#/$defs/run" }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stages"],
+      "properties": {
+        "stages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stageSummary" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["elapsed_ms", "sd_read_ms", "sd_read_bytes", "sd_write_ms", "sd_write_bytes", "sd_metadata_ms"],
+      "properties": {
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "sd_read_ms": { "type": "integer", "minimum": 0 },
+        "sd_read_bytes": { "type": "integer", "minimum": 0 },
+        "sd_write_ms": { "type": "integer", "minimum": 0 },
+        "sd_write_bytes": { "type": "integer", "minimum": 0 },
+        "sd_metadata_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "phase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["open", "target", "images", "present"],
+      "properties": {
+        "open": { "type": "integer", "minimum": 0 },
+        "target": { "type": "integer", "minimum": 0 },
+        "images": { "type": "integer", "minimum": 0 },
+        "present": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "refreshes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fast", "half", "full"],
+      "properties": {
+        "fast": { "type": "integer", "minimum": 0 },
+        "half": { "const": 0 },
+        "full": { "const": 0 }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "calls", "inclusive_us", "self_us", "min_us", "max_us"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9_.]+$" },
+        "calls": { "type": "integer", "minimum": 1 },
+        "inclusive_us": { "type": "integer", "minimum": 0 },
+        "self_us": { "type": "integer", "minimum": 0 },
+        "min_us": { "type": "integer", "minimum": 0 },
+        "max_us": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stages", "overflow"],
+      "properties": {
+        "stages": { "type": "array", "items": { "$ref": "#/$defs/stage" } },
+        "overflow": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["callsite", "depth", "mismatched_exits"],
+          "properties": {
+            "callsite": { "const": 0 },
+            "depth": { "const": 0 },
+            "mismatched_exits": { "const": 0 }
+          }
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "readable", "complete", "phases_ms", "base_refreshes", "cache_ready_at_start", "profile"],
+      "properties": {
+        "run": { "type": "integer", "minimum": 1 },
+        "readable": { "$ref": "#/$defs/metric" },
+        "complete": { "$ref": "#/$defs/metric" },
+        "phases_ms": { "$ref": "#/$defs/phase" },
+        "base_refreshes": { "$ref": "#/$defs/refreshes" },
+        "cache_ready_at_start": { "type": "boolean" },
+        "profile": { "$ref": "#/$defs/profile" }
+      }
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["median", "min", "max"],
+      "properties": {
+        "median": { "type": "integer", "minimum": 0 },
+        "min": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "stageSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "calls", "inclusive_us", "self_us", "min_us", "max_us"],
+      "properties": {
+        "name": { "type": "string" },
+        "calls": { "$ref": "#/$defs/range" },
+        "inclusive_us": { "$ref": "#/$defs/range" },
+        "self_us": { "$ref": "#/$defs/range" },
+        "min_us": { "$ref": "#/$defs/range" },
+        "max_us": { "$ref": "#/$defs/range" }
+      }
+    }
+  }
+}

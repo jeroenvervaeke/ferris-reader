@@ -10,7 +10,7 @@
 //! navigation never touches the heap (see the `activities` module docs for
 //! why that matters on this hardware).
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use ferris_hal::{
     BatteryReading, Button, Clock, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
@@ -23,6 +23,7 @@ use crate::layout::{ElementSink, Rect};
 use crate::refresh::RefreshPolicy;
 use crate::render::{execute, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
+use crate::typography::Font;
 use crate::ui::METRICS;
 
 /// Deepest legal activity nesting (root + overlays). The deepest real flow
@@ -31,6 +32,35 @@ use crate::ui::METRICS;
 /// instead of memory growth.
 pub const MAX_STACK_DEPTH: usize = 8;
 const OVERLAY_DEPTH: usize = MAX_STACK_DEPTH - 1;
+
+/// What is ready on the restored reader page represented by the current app
+/// scene. The shell samples this only after `render_if_needed` returns, making
+/// it a description of pixels already on glass rather than pending app state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderPageState {
+    /// The saved position has landed (the restore banner alone is not enough).
+    pub restored: bool,
+    /// At least one reading-face text element is on the page.
+    pub text_present: bool,
+    /// Visible image elements on this page.
+    pub images: u16,
+    /// Visible images still rendered as placeholders.
+    pub missing_images: u16,
+}
+
+impl ReaderPageState {
+    /// TTFR-readable boundary: restored page text has reached the display.
+    #[must_use]
+    pub const fn readable(self) -> bool {
+        self.restored && self.text_present
+    }
+
+    /// TTFR-complete boundary: readable plus every visible image has pixels.
+    #[must_use]
+    pub const fn complete(self) -> bool {
+        self.readable() && self.missing_images == 0
+    }
+}
 
 pub struct App {
     /// The device model. `Ctx` (which also carries a borrowed `Storage`) is
@@ -253,6 +283,62 @@ impl App {
             self.navigated = true;
             self.refresh.request(Some(RefreshMode::Fast));
         }
+    }
+
+    /// Open `path` directly for the serial TTFR harness, independent of the
+    /// currently visible activity or Library selection. The cache override is
+    /// session-only: it deliberately does not mark settings dirty, so a
+    /// benchmark cannot rewrite the user's persisted preference. The caller
+    /// restores the previous in-memory value after the series.
+    pub fn open_book_for_benchmark(
+        &mut self,
+        path: &str,
+        disable_cache: bool,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
+    ) -> bool {
+        crate::profile_scope!("app.open_book");
+        if self.sleeping {
+            return false;
+        }
+        self.settings.disable_cache = disable_cache;
+        self.overlay.clear();
+        let pushed = self.overlay.push(ActivityState::create(
+            ActivityKind::Reader {
+                path: String::from(path),
+            },
+            self.model,
+            &self.settings,
+            self.clock,
+            storage,
+            pool,
+            env,
+        ));
+        debug_assert!(pushed.is_ok(), "benchmark reader push failed");
+        if pushed.is_ok() {
+            self.navigated = true;
+            // Benchmark opens are always a Fast differential. Quiet means the
+            // periodic ghost-clearing counter cannot promote this request to
+            // Full; the device harness also records and rejects Half/Full.
+            self.refresh.request_quiet();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restore the session-only cache preference saved by the TTFR harness.
+    pub fn restore_benchmark_cache_mode(&mut self, disable_cache: bool) {
+        self.settings.disable_cache = disable_cache;
+    }
+
+    /// True only when the open reader had every persistent artifact that can
+    /// affect warm-cache TTFR. Post-open neighbour prefetch is intentionally
+    /// excluded because the restored visible page is already complete.
+    #[must_use]
+    pub fn benchmark_cache_ready(&self) -> bool {
+        self.top().benchmark_cache_ready()
     }
 
     /// If settings changed since the last call, hand them over for
@@ -579,6 +665,7 @@ impl App {
     /// carries no clear element; `execute` clears to white before drawing.
     #[must_use]
     pub fn scene(&self, dimensions: Dimensions) -> Vec<Element<'_>> {
+        crate::profile_scope!("app.scene");
         /// Elements the busiest realistic frame produces (a dense reading
         /// page plus chrome measures ~50); one up-front reserve at this
         /// count keeps every push below allocation.
@@ -639,6 +726,41 @@ impl App {
         // `Widget::Skip` because its own assembly ran out of memory) is not a
         // whole frame: empty scene, skip the repaint.
         sink.into_elements().unwrap_or_default()
+    }
+
+    /// State of the active reader page for TTFR instrumentation. `None` on
+    /// non-reader screens. Call this after a successful present when the result
+    /// needs to describe glass rather than merely the next scene.
+    #[must_use]
+    pub fn reader_page_state(&self, dimensions: Dimensions) -> Option<ReaderPageState> {
+        let restored = match self.top() {
+            ActivityState::Reader(reader) => !reader.restore_pending(),
+            _ => return None,
+        };
+        let mut state = ReaderPageState {
+            restored,
+            text_present: false,
+            images: 0,
+            missing_images: 0,
+        };
+        for element in self.scene(dimensions) {
+            match element {
+                Element::Text {
+                    font: Font::Reading(_) | Font::ReadingHeading(_),
+                    ..
+                } => {
+                    state.text_present = true;
+                }
+                Element::Image { data, .. } => {
+                    state.images = state.images.saturating_add(1);
+                    if data.is_missing() {
+                        state.missing_images = state.missing_images.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(state)
     }
 
     /// The active screen's widget tree, *before* layout — what

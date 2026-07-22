@@ -12,3 +12,6 @@ ferris-core = { workspace = true }
 # Reuse the emulator's screenshot encoder so a captured device frame renders
 # identically to an emulated one (and the PNG path lives in one place).
 ferris-emulator = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"

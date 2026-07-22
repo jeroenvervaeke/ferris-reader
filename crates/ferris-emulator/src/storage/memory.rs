@@ -22,6 +22,17 @@ impl MemoryStorage {
         Self::default()
     }
 
+    /// Make an independent deep copy. Regular [`Clone`] intentionally shares
+    /// state for reboot tests; benchmarks use `fork` to reset each iteration to
+    /// an identical cache/progress snapshot without timing fixture setup.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        let tree = self.inner.lock().unwrap().clone();
+        Self {
+            inner: Arc::new(Mutex::new(tree)),
+        }
+    }
+
     /// Seed a file (creating implied parent directories), for tests that
     /// need content in place before boot.
     pub fn seed(&self, path: &str, bytes: &[u8]) {
@@ -168,7 +179,7 @@ impl Storage for MemoryStorage {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct MemoryTree {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
@@ -222,5 +233,17 @@ mod tests {
                 ("cache".to_string(), true, 0),
             ]
         );
+    }
+
+    #[test]
+    fn fork_is_independent_while_clone_still_models_a_reboot() {
+        let store = MemoryStorage::new();
+        store.seed("/book", b"original");
+        let shared = store.clone();
+        let fork = store.fork();
+
+        store.seed("/book", b"changed");
+        assert_eq!(shared.file("/book").as_deref(), Some(b"changed".as_slice()));
+        assert_eq!(fork.file("/book").as_deref(), Some(b"original".as_slice()));
     }
 }

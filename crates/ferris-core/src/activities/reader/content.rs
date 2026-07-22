@@ -35,6 +35,7 @@ pub(super) fn resolve_content(
     pool: &mut InflatePool,
     env: &dyn crate::book::EnvFactory,
 ) -> (Option<Content>, Option<&'static str>) {
+    crate::profile_scope!("content.resolve");
     match format_of(path) {
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
