@@ -197,7 +197,10 @@ impl Storage for FsStorage {
     }
 
     fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
-        fs::remove_file(self.resolve(path)).map_err(io_err)
+        fs::remove_file(self.resolve(path)).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => StorageError::NotFound,
+            _ => StorageError::Io,
+        })
     }
 
     fn exists(&mut self, path: &str) -> bool {

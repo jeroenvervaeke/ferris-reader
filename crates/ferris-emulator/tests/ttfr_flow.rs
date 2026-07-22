@@ -60,9 +60,10 @@ fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
             write_file_calls: 5,
             write_file_bytes: 4_505,
             create_dir_calls: 5,
+            remove_file_calls: 1,
             read_us: 53_500,
             write_us: 22_000,
-            metadata_us: 16_000,
+            metadata_us: 18_000,
             ..StorageMetrics::default()
         },
         "TTFR-readable I/O shape changed"
@@ -78,9 +79,10 @@ fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
             write_file_calls: 6,
             write_file_bytes: 9_911,
             create_dir_calls: 5,
+            remove_file_calls: 1,
             read_us: 78_750,
             write_us: 35_000,
-            metadata_us: 34_000,
+            metadata_us: 36_000,
             ..StorageMetrics::default()
         },
         "TTFR-complete I/O shape changed"

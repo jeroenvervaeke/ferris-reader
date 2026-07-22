@@ -372,6 +372,9 @@ pub fn open_epub<E: DecodeEnv>(
     storage.create_dir(FERRIS_DIR)?;
     storage.create_dir(CACHE_DIR)?;
     storage.create_dir(&dir)?;
+    // No page map may survive a cache rebuild: its positions index the cache
+    // bytes this builder is about to replace.
+    pagemap::invalidate(&dir, storage)?;
     // Persist the sidecar with the cache it belongs to. Best-effort (a failed
     // write only costs list labels); `force` — the decoder-iteration debug
     // toggle — rewrites it so metadata-parse changes show up too.
@@ -2109,13 +2112,14 @@ fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
     }
     let complete: usize = parts.next()?.parse().ok()?;
     let total: usize = parts.next()?.parse().ok()?;
-    let extra = match (parts.next(), parts.next()) {
-        (Some(start), Some(len)) => {
+    let extra = match (parts.next(), parts.next(), parts.next()) {
+        (Some(start), Some(len), None) => {
             let start: usize = start.parse().ok()?;
             let len: usize = len.parse().ok()?;
             (start > complete && start.checked_add(len)? <= total).then_some((start, len))
         }
-        _ => None,
+        (None, None, None) => None,
+        _ => return None,
     };
     Some(CacheState {
         complete,
@@ -2133,16 +2137,12 @@ async fn write_marker(
     extra: Option<(usize, usize)>,
     storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), StorageError> {
-    let mut body = CACHE_FORMAT.to_string();
-    body.push(' ');
-    body.push_str(&complete.to_string());
-    body.push(' ');
-    body.push_str(&total.to_string());
+    use core::fmt::Write as _;
+
+    let mut body = heapless::String::<MARKER_CAP>::new();
+    write!(&mut body, "{CACHE_FORMAT} {complete} {total}").map_err(|_| StorageError::Io)?;
     if let Some((start, len)) = extra {
-        body.push(' ');
-        body.push_str(&start.to_string());
-        body.push(' ');
-        body.push_str(&len.to_string());
+        write!(&mut body, " {start} {len}").map_err(|_| StorageError::Io)?;
     }
     storage.write_file(marker, body.as_bytes()).await
 }
@@ -2517,8 +2517,24 @@ mod tests {
         .expect("open");
         drain(&mut first, &mut storage);
         let marker = first.marker.clone();
+        let key = pagemap::MapKey {
+            content_width: 480,
+            page_height: 700,
+            font_size: 2,
+        };
+        pagemap::save(
+            &first.cache_dir,
+            key,
+            &[crate::doc::Position::default()],
+            &mut storage,
+        )
+        .expect("page map");
         let done = read_cache_state(&marker, &mut storage);
         assert!(done.complete >= done.total, "fully cached");
+        assert!(
+            pagemap::PageMap::load(&first.cache_dir, key, &mut storage).is_some(),
+            "page map exists before rebuild"
+        );
 
         let env = storage.clone();
 
@@ -2539,6 +2555,10 @@ mod tests {
             state.complete < state.total,
             "the stale complete marker must be invalidated at open, \
              not first at the rebuild's first section commit: {state:?}"
+        );
+        assert!(
+            pagemap::PageMap::load(&first.cache_dir, key, &mut storage).is_none(),
+            "a rebuild removes the stale page map"
         );
     }
 
@@ -3821,6 +3841,22 @@ mod tests {
                     total: 10,
                     extra: None,
                 }),
+                "for marker {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn marker_rejects_partial_or_trailing_fields() {
+        let mut storage = SyncEnv::new(MemStorage::default());
+        for bad in [
+            std::format!("{CACHE_FORMAT} 3 10 6"),
+            std::format!("{CACHE_FORMAT} 3 10 6 2 trailing"),
+        ] {
+            storage.seed("/m.don", bad.as_bytes());
+            assert_eq!(
+                read_marker("/m.don", &mut storage),
+                None,
                 "for marker {bad:?}"
             );
         }

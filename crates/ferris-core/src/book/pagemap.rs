@@ -12,14 +12,11 @@
 //! without any re-layout.
 //!
 //! **Validity.** The map lives in the book's cache directory (keyed by the EPUB's
-//! path and length), and its header stamps the [`CACHE_FORMAT`], the reading font
-//! size, the page geometry, and the decoded byte length of the block cache it was
-//! built from. A load that disagrees on any of these — a re-decode under a new
-//! format, a font-size change, a card moved between devices, or a cache rewritten
-//! by a different decoder revision under the *same* format (the disable-cache
-//! iteration workflow) — is rejected, and the reader rebuilds a fresh map for how
-//! it is now reading. So a stale map can never mis-resume; at worst it is ignored
-//! and regenerated.
+//! path and length), and its header stamps the [`CACHE_FORMAT`], reading font
+//! size, page geometry, and a checksum. Cache rebuilds remove the map before
+//! changing section bytes. A load that disagrees on the header or checksum is
+//! rejected and regenerated, so interrupted and corrupt maps never seed a
+//! resume.
 //!
 //! [`CACHE_FORMAT`]: super::CACHE_FORMAT
 //! [`Pager::resume`]: crate::doc::paginate::Pager::resume
@@ -50,13 +47,14 @@ use crate::typography::Font;
 /// measured 0 at wrap time, so any book carrying them paginated differently.
 /// v3 maps store flat global byte offsets; v4 positions are section-encoded
 /// (see [`crate::doc::structured::SECTION_POS_TAG`]), so a v3 map's starts
-/// address nothing under the current documents and it must rebuild.)
-const PAGEMAP_FORMAT: u8 = 4;
+/// address nothing under the current documents and it must rebuild. v4 maps
+/// validated the cache by statting every section file; v5 invalidates the map
+/// before cache rebuilds and validates the map itself with a checksum.
+const PAGEMAP_FORMAT: u8 = 5;
 
 /// Fixed header size: two format bytes, the font-size index, a reserved byte, the
-/// two `u16` geometry fields, the `u32` entry count, and the `u64` decoded length
-/// of the block cache the map was built from.
-const HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 2 + 2 + 4 + 8;
+/// two `u16` geometry fields, the `u32` entry count, and a `u32` checksum.
+const HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 2 + 2 + 4 + 4;
 
 /// Bytes per page-start entry: a `u64` block offset and a `u32` within-block
 /// offset, little-endian.
@@ -91,21 +89,12 @@ pub struct PageMap {
 }
 
 impl PageMap {
-    /// Load and validate the map for `cache_dir`/`marker` under `key`. `None` if
-    /// the file is missing, unreadable, malformed, or stamped for a different
-    /// format, font size, geometry, or **cache length** — the page starts are
-    /// byte offsets into the decoded block cache, so a map built from a cache
-    /// whose bytes have since been rewritten differently (a decoder change under
-    /// the same [`CACHE_FORMAT`], e.g. the disable-cache iteration workflow)
-    /// would resume onto shifted, wrong pages and then persist that wrong place
-    /// as the bookmark. In every reject case the caller rebuilds.
+    /// Load and validate the map for `cache_dir` under `key`. `None` if the file
+    /// is missing, unreadable, malformed, or stamped for a different format,
+    /// font size, geometry, length, or checksum. In every reject case the caller
+    /// rebuilds.
     #[must_use]
-    pub fn load(
-        cache_dir: &str,
-        marker: &str,
-        key: MapKey,
-        storage: &mut dyn Storage,
-    ) -> Option<PageMap> {
+    pub fn load(cache_dir: &str, key: MapKey, storage: &mut dyn Storage) -> Option<PageMap> {
         crate::profile_scope!("pagemap.load");
         let path = map_path(cache_dir);
         let len = storage.len(&path).ok()?;
@@ -137,10 +126,16 @@ impl PageMap {
             // on the 32-bit device.
             return None;
         }
-        if u64_at(bytes, 12)? != cache_len(cache_dir, marker, storage) {
-            return None; // the cache was rewritten since the map was built
+        let expected = HEADER_BYTES + count * ENTRY_BYTES;
+        if bytes.len() != expected {
+            return None;
         }
-        let entries = bytes.get(HEADER_BYTES..HEADER_BYTES + count * ENTRY_BYTES)?;
+        let stored_checksum = u32_at(bytes, 12)?;
+        buf.get_mut(12..16)?.fill(0);
+        if super::fnv32(buf.get(..n)?) != stored_checksum {
+            return None;
+        }
+        let entries = buf.get(HEADER_BYTES..expected)?;
 
         let mut starts = Vec::new();
         starts.try_reserve(count).ok()?;
@@ -160,22 +155,22 @@ impl PageMap {
     }
 }
 
-/// Serialise `starts` under `key` and write the map for `cache_dir`/`marker`,
-/// replacing any existing one. Called once, when a background [`MapBuilder`]
-/// completes — the block cache is fully decoded at that point, so the stamped
-/// cache length is the finished cache's.
+/// Serialise `starts` under `key` and write the map for `cache_dir`, replacing
+/// any existing one. Called once, when a background [`MapBuilder`]
+/// completes — the block cache is fully decoded at that point.
 pub fn save(
     cache_dir: &str,
-    marker: &str,
     key: MapKey,
     starts: &[Position],
     storage: &mut dyn Storage,
 ) -> Result<(), StorageError> {
-    let count = starts.len().min(u32::MAX as usize);
+    if starts.len() > MAX_MAP_PAGES {
+        return Err(StorageError::Io);
+    }
+    let count = starts.len();
     let mut out = Vec::new();
-    // Best-effort reservation; a failure just falls through to the writes, which
-    // report their own storage error.
-    let _ = out.try_reserve(HEADER_BYTES + count * ENTRY_BYTES);
+    out.try_reserve(HEADER_BYTES + count * ENTRY_BYTES)
+        .map_err(|_| StorageError::Io)?;
     out.push(PAGEMAP_FORMAT);
     out.push(CACHE_FORMAT);
     out.push(key.font_size);
@@ -183,11 +178,16 @@ pub fn save(
     out.extend_from_slice(&key.content_width.to_le_bytes());
     out.extend_from_slice(&key.page_height.to_le_bytes());
     out.extend_from_slice(&(count as u32).to_le_bytes());
-    out.extend_from_slice(&cache_len(cache_dir, marker, storage).to_le_bytes());
-    for start in starts.iter().take(count) {
+    out.extend_from_slice(&0u32.to_le_bytes()); // checksum filled after entries
+    for start in starts {
         out.extend_from_slice(&start.block.to_le_bytes());
         out.extend_from_slice(&start.within.to_le_bytes());
     }
+    let checksum = super::fnv32(&out);
+    out.get_mut(12..16)
+        .ok_or(StorageError::Io)?
+        .copy_from_slice(&checksum.to_le_bytes());
+    invalidate(cache_dir, storage)?;
     storage.write_file(&map_path(cache_dir), &out)
 }
 
@@ -356,19 +356,12 @@ fn map_path(cache_dir: &str) -> String {
     s
 }
 
-/// Total decoded byte length of the block cache at `cache_dir`/`marker`: the sum
-/// of the completed sections' file lengths. This is what the map's page-start
-/// offsets index into, so it doubles as a cheap content fingerprint — a cache
-/// rewritten by a different decoder revision almost surely changes it. A few
-/// `len` calls per open, negligible next to the page layout itself.
-fn cache_len(cache_dir: &str, marker: &str, storage: &mut dyn Storage) -> u64 {
-    let complete = super::read_cache_state(marker, storage).complete;
-    (0..complete)
-        .map(|section| {
-            let path = super::section_file(cache_dir, section);
-            storage.len(&path).unwrap_or(0)
-        })
-        .sum()
+/// Remove a map before replacing either it or the cache bytes it indexes.
+pub(super) fn invalidate(cache_dir: &str, storage: &mut dyn Storage) -> Result<(), StorageError> {
+    match storage.remove_file(&map_path(cache_dir)) {
+        Ok(()) | Err(StorageError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
@@ -419,30 +412,23 @@ mod tests {
     fn save_then_load_roundtrips_the_page_starts() {
         let mut storage = MemStorage::default();
         let starts = positions(&[0, 100, 250, 4000]);
-        save("/cache/x", "/cache/x.don", KEY, &starts, &mut storage).expect("save");
+        save("/cache/x", KEY, &starts, &mut storage).expect("save");
 
-        let map = PageMap::load("/cache/x", "/cache/x.don", KEY, &mut storage).expect("load");
+        let map = PageMap::load("/cache/x", KEY, &mut storage).expect("load");
         assert_eq!(map.starts(), starts.as_slice());
     }
 
     #[test]
     fn load_rejects_a_different_font_size() {
         let mut storage = MemStorage::default();
-        save(
-            "/cache/x",
-            "/cache/x.don",
-            KEY,
-            &positions(&[0, 100]),
-            &mut storage,
-        )
-        .expect("save");
+        save("/cache/x", KEY, &positions(&[0, 100]), &mut storage).expect("save");
 
         let other = MapKey {
             font_size: 3,
             ..KEY
         };
         assert!(
-            PageMap::load("/cache/x", "/cache/x.don", other, &mut storage).is_none(),
+            PageMap::load("/cache/x", other, &mut storage).is_none(),
             "a map for another size must not be reused"
         );
     }
@@ -450,85 +436,57 @@ mod tests {
     #[test]
     fn load_rejects_different_geometry() {
         let mut storage = MemStorage::default();
-        save(
-            "/cache/x",
-            "/cache/x.don",
-            KEY,
-            &positions(&[0, 100]),
-            &mut storage,
-        )
-        .expect("save");
+        save("/cache/x", KEY, &positions(&[0, 100]), &mut storage).expect("save");
 
         let taller = MapKey {
             page_height: 900,
             ..KEY
         };
-        assert!(PageMap::load("/cache/x", "/cache/x.don", taller, &mut storage).is_none());
+        assert!(PageMap::load("/cache/x", taller, &mut storage).is_none());
         let wider = MapKey {
             content_width: 600,
             ..KEY
         };
-        assert!(PageMap::load("/cache/x", "/cache/x.don", wider, &mut storage).is_none());
+        assert!(PageMap::load("/cache/x", wider, &mut storage).is_none());
     }
 
     #[test]
     fn load_rejects_a_stale_pagemap_format() {
         let mut storage = MemStorage::default();
-        save(
-            "/cache/x",
-            "/cache/x.don",
-            KEY,
-            &positions(&[0, 100]),
-            &mut storage,
-        )
-        .expect("save");
+        save("/cache/x", KEY, &positions(&[0, 100]), &mut storage).expect("save");
         // Corrupt the leading format byte to an older version.
         if let Some(bytes) = storage.files.get_mut(&map_path("/cache/x")) {
             if let Some(first) = bytes.first_mut() {
                 *first = PAGEMAP_FORMAT.wrapping_sub(1);
             }
         }
-        assert!(PageMap::load("/cache/x", "/cache/x.don", KEY, &mut storage).is_none());
+        assert!(PageMap::load("/cache/x", KEY, &mut storage).is_none());
     }
 
     #[test]
     fn load_is_none_when_missing() {
         let mut storage = MemStorage::default();
-        assert!(PageMap::load("/cache/none", "/cache/none.don", KEY, &mut storage).is_none());
+        assert!(PageMap::load("/cache/none", KEY, &mut storage).is_none());
     }
 
     #[test]
-    fn load_rejects_a_map_built_from_a_rewritten_cache() {
-        // Regression (seen on device): a map built against one decode of the
-        // block cache, then the cache re-decoded by *different* code under the
-        // same CACHE_FORMAT (the disable-cache iteration workflow) — the map's
-        // byte-offset page starts now point at shifted content, and resuming
-        // through it landed on wrong pages and re-saved the wrong bookmark. The
-        // stamped cache length must catch the rewrite and reject the map.
+    fn load_rejects_corrupt_entries() {
         let mut storage = MemStorage::default();
-        let marker = std::format!("{CACHE_FORMAT} 2 2");
-        storage.seed("/cache/x.don", marker.as_bytes());
-        storage.seed("/cache/x/0.fbk", &[0u8; 100]);
-        storage.seed("/cache/x/1.fbk", &[0u8; 60]);
-        save(
-            "/cache/x",
-            "/cache/x.don",
-            KEY,
-            &positions(&[0, 90]),
-            &mut storage,
-        )
-        .expect("save");
-        assert!(
-            PageMap::load("/cache/x", "/cache/x.don", KEY, &mut storage).is_some(),
-            "an untouched cache still loads"
-        );
+        save("/cache/x", KEY, &positions(&[0, 90]), &mut storage).expect("save");
+        storage.files.get_mut(&map_path("/cache/x")).expect("map")[HEADER_BYTES] ^= 1;
+        assert!(PageMap::load("/cache/x", KEY, &mut storage).is_none());
+    }
 
-        // The "decoder iteration": section 0 re-decodes to a different length.
-        storage.seed("/cache/x/0.fbk", &[0u8; 90]);
-        assert!(
-            PageMap::load("/cache/x", "/cache/x.don", KEY, &mut storage).is_none(),
-            "a rewritten cache must invalidate the persisted map"
-        );
+    #[test]
+    fn load_rejects_trailing_bytes() {
+        let mut storage = MemStorage::default();
+        save("/cache/x", KEY, &positions(&[0, 90]), &mut storage).expect("save");
+        storage
+            .files
+            .get_mut(&map_path("/cache/x"))
+            .expect("map")
+            .push(0);
+        assert!(PageMap::load("/cache/x", KEY, &mut storage).is_none());
     }
 
     #[test]
@@ -544,8 +502,8 @@ mod tests {
                 within: 37,
             },
         ];
-        save("/cache/x", "/cache/x.don", KEY, &starts, &mut storage).expect("save");
-        let map = PageMap::load("/cache/x", "/cache/x.don", KEY, &mut storage).expect("load");
+        save("/cache/x", KEY, &starts, &mut storage).expect("save");
+        let map = PageMap::load("/cache/x", KEY, &mut storage).expect("load");
         assert_eq!(map.starts(), starts.as_slice());
     }
 
@@ -593,6 +551,7 @@ mod tests {
     struct FlakyStorage {
         inner: MemStorage,
         reads_left: usize,
+        section_len_calls: usize,
     }
 
     impl ferris_hal::Storage for FlakyStorage {
@@ -619,6 +578,9 @@ mod tests {
             self.inner.read_at(path, offset, buf)
         }
         fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+            if path.ends_with(".fbk") {
+                self.section_len_calls += 1;
+            }
             self.inner.len(path)
         }
         fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
@@ -636,6 +598,20 @@ mod tests {
         fn exists(&mut self, path: &str) -> bool {
             self.inner.exists(path)
         }
+    }
+
+    #[test]
+    fn load_does_not_stat_section_files() {
+        let mut inner = MemStorage::default();
+        save("/cache/x", KEY, &positions(&[0, 100]), &mut inner).expect("save");
+        let mut storage = FlakyStorage {
+            inner,
+            reads_left: usize::MAX,
+            section_len_calls: 0,
+        };
+
+        assert!(PageMap::load("/cache/x", KEY, &mut storage).is_some());
+        assert_eq!(storage.section_len_calls, 0);
     }
 
     #[test]
@@ -657,6 +633,7 @@ mod tests {
         let mut storage = crate::book::SyncEnv::new(FlakyStorage {
             inner,
             reads_left: 20,
+            section_len_calls: 0,
         });
         let env = storage.clone();
 
