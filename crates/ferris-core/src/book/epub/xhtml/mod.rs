@@ -188,6 +188,9 @@ pub struct PendingImage {
     /// Byte offset into the caller's record buffer: a record boundary (figure)
     /// or an inline slot's id-field (inline).
     pub at: usize,
+    /// Start of the record containing `at`. Bytes before this boundary can be
+    /// flushed without exposing an unresolved image slot.
+    pub record_at: usize,
     /// The tag's `src` / `xlink:href`, exactly as written (resolved later
     /// against the section's directory).
     pub href: String,
@@ -903,6 +906,7 @@ impl BlockEmitter {
         self.flush_block(out);
         self.images.push(PendingImage {
             at: out.len(),
+            record_at: out.len(),
             href,
             inline: false,
         });
@@ -1167,6 +1171,7 @@ impl BlockEmitter {
     }
 
     fn emit_current(&mut self, continues: bool, out: &mut Vec<u8>) {
+        let record_at = out.len();
         // Placeholder inline entries — dimensions resolved later by the cache
         // builder, which patches each slot in place once its image decodes.
         // `cur.inline` is bounded at `MAX_INLINE_IMAGES`, the Vec's capacity.
@@ -1214,6 +1219,7 @@ impl BlockEmitter {
             let at = structured::inline_id_field_offset(out.len(), count, index);
             self.images.push(PendingImage {
                 at,
+                record_at,
                 href: href.clone(),
                 inline: true,
             });
