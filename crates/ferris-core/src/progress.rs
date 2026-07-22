@@ -6,8 +6,10 @@
 //! different lifetimes (a book can drop out of recents while its saved place
 //! is still worth keeping if it comes back). Same shape as recents though —
 //! a bounded most-recent-first list persisted as plain text, one entry per
-//! line as `<block>.<within> <path>` (the position first so a path may contain
-//! spaces). A torn write at worst forgets a place, never corrupts a book.
+//! line as `<block>.<within>@<cache-format> <path>` (the position first so a
+//! path may contain spaces). Old unstamped entries still load, but only the
+//! stamp lets an EPUB rebuild trust its section-local offset for a fast restore.
+//! A torn write at worst forgets a place, never corrupts a book.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -37,6 +39,7 @@ pub struct Progress {
 struct Entry {
     path: String,
     pos: Position,
+    cache_format: Option<u8>,
 }
 
 impl Progress {
@@ -88,6 +91,16 @@ impl Progress {
         self.entries.iter().find(|e| e.path == path).map(|e| e.pos)
     }
 
+    /// Whether `path`'s saved EPUB offset was written by this cache format.
+    /// Unstamped/older bookmarks remain resumable through the safe full-section
+    /// rebuild, but must not steer the target-fragment fast path.
+    pub(crate) fn current_cache_position_for(&self, path: &str) -> Option<Position> {
+        self.entries
+            .iter()
+            .find(|e| e.path == path && e.cache_format == Some(crate::book::CACHE_FORMAT))
+            .map(|e| e.pos)
+    }
+
     /// Record `path`'s place, moving it to the front and trimming to the
     /// bound. Replacing any earlier place for the same book. A refused
     /// list growth (the trough again) keeps the old entries — this save
@@ -102,6 +115,7 @@ impl Progress {
             Entry {
                 path: path.to_string(),
                 pos,
+                cache_format: Some(crate::book::CACHE_FORMAT),
             },
         );
         self.entries.truncate(MAX_ENTRIES);
@@ -119,27 +133,35 @@ impl Progress {
         let needed: usize = self
             .entries
             .iter()
-            .map(|entry| 20 + 1 + 20 + 1 + entry.path.len() + 1)
+            .map(|entry| 20 + 1 + 20 + 1 + 3 + 1 + entry.path.len() + 1)
             .sum();
         let mut text = String::new();
         text.try_reserve_exact(needed)
             .map_err(|_| StorageError::Io)?;
         for entry in &self.entries {
-            // `<block>.<within> <path>`; the position is digits and a dot, so
-            // the first space always ends it, leaving the (possibly
-            // space-bearing) path whole.
-            let _ = writeln!(
-                text,
-                "{}.{} {}",
-                entry.pos.block, entry.pos.within, entry.path
-            );
+            match entry.cache_format {
+                Some(format) => {
+                    let _ = writeln!(
+                        text,
+                        "{}.{}@{} {}",
+                        entry.pos.block, entry.pos.within, format, entry.path
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        text,
+                        "{}.{} {}",
+                        entry.pos.block, entry.pos.within, entry.path
+                    );
+                }
+            }
         }
         storage.create_dir(FERRIS_DIR)?;
         storage.write_file(PROGRESS_PATH, text.as_bytes())
     }
 }
 
-/// Parse one `<block>.<within> <path>` line; `None` for a blank or malformed
+/// Parse one `<block>.<within>[@<format>] <path>` line; `None` for a malformed
 /// line (unparseable position, no path) so foreign content is skipped, not
 /// guessed. A bare `<offset>` (no dot) from an older file reads as block
 /// `offset`, within 0 — which still resumes on the right page.
@@ -148,6 +170,10 @@ fn parse_line(line: &str) -> Option<Entry> {
     if path.is_empty() {
         return None;
     }
+    let (pos, cache_format) = match pos.rsplit_once('@') {
+        Some((pos, format)) => (pos, Some(format.parse().ok()?)),
+        None => (pos, None),
+    };
     let pos = match pos.split_once('.') {
         Some((block, within)) => Position {
             block: block.parse().ok()?,
@@ -161,6 +187,7 @@ fn parse_line(line: &str) -> Option<Entry> {
     Some(Entry {
         path: path.to_string(),
         pos,
+        cache_format,
     })
 }
 
@@ -201,6 +228,10 @@ mod tests {
         );
         assert_eq!(loaded.position_for("/a.txt"), Some(at(100)));
         assert_eq!(loaded.position_for("/missing.txt"), None);
+        assert_eq!(
+            loaded.current_cache_position_for("/b.txt"),
+            loaded.position_for("/b.txt")
+        );
     }
 
     #[test]
@@ -262,7 +293,47 @@ mod tests {
             })
         );
         assert_eq!(progress.position_for("/old.txt"), Some(at(7))); // bare offset -> within 0
+        assert_eq!(progress.current_cache_position_for("/ok.txt"), None);
         assert_eq!(progress.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_cross_format_stamp_loads_but_is_not_fast_path_eligible() {
+        let mut storage = MemStorage::default();
+        let old = crate::book::CACHE_FORMAT.saturating_sub(1);
+        storage.seed(
+            PROGRESS_PATH,
+            std::format!("42.5@{old} /book.epub\n").as_bytes(),
+        );
+        let progress = Progress::load(&mut storage);
+        assert_eq!(
+            progress.position_for("/book.epub"),
+            Some(Position {
+                block: 42,
+                within: 5
+            })
+        );
+        assert_eq!(progress.current_cache_position_for("/book.epub"), None);
+    }
+
+    #[test]
+    fn saving_does_not_trust_an_unstamped_position() {
+        let mut storage = MemStorage::default();
+        storage.seed(PROGRESS_PATH, b"42.5 /old.epub\n");
+        let mut progress = Progress::load(&mut storage);
+        progress.set("/new.epub", at(7));
+        progress.save(&mut storage).expect("save");
+
+        let loaded = Progress::load(&mut storage);
+        assert_eq!(
+            loaded.position_for("/old.epub"),
+            Some(Position {
+                block: 42,
+                within: 5
+            })
+        );
+        assert_eq!(loaded.current_cache_position_for("/old.epub"), None);
+        assert_eq!(loaded.current_cache_position_for("/new.epub"), Some(at(7)));
     }
 
     #[test]

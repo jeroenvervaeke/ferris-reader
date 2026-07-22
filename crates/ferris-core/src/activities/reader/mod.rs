@@ -126,6 +126,9 @@ pub struct ReaderActivity {
     ///
     /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
+    /// The pending EPUB offset carries this cache format's stamp (or is an
+    /// explicit benchmark override), so retries may rebuild its target fragment.
+    fast_target: bool,
     /// How images render this session (see [`ImageTones`]): the B&W modes
     /// collapse grays as each image loads, so affected pages present in a
     /// single refresh instead of paying the second (grayscale) pass.
@@ -231,6 +234,8 @@ impl ReaderActivity {
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
         let progress = Progress::load(storage);
+        let fast_target =
+            resume_override.is_some() || progress.current_cache_position_for(&path).is_some();
         let mut saved_pos = resume_override.or_else(|| progress.position_for(&path));
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
@@ -240,6 +245,7 @@ impl ReaderActivity {
             disable_cache,
             content_width,
             target,
+            fast_target,
             storage,
             pool,
             env,
@@ -256,6 +262,7 @@ impl ReaderActivity {
                     let Prepared {
                         cache_dir,
                         marker,
+                        fragment,
                         build: remaining,
                         meta,
                     } = *prepared;
@@ -297,7 +304,9 @@ impl ReaderActivity {
                             font_size,
                         });
                     }
-                    Box::new(SectionedDocument::new(cache_dir, marker, storage))
+                    Box::new(SectionedDocument::with_fragment(
+                        cache_dir, marker, fragment, storage,
+                    ))
                 }
             };
             let mut pager = Pager::open(doc, content_width, page_height, body_font, storage);
@@ -395,6 +404,7 @@ impl ReaderActivity {
             page_images: Vec::new(),
             prefetched_at: None,
             pending_resume,
+            fast_target,
             image_tones,
             unsaved_turns: 0,
             save_due: false,

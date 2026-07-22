@@ -1135,6 +1135,14 @@ fn big_section_epub() -> Vec<u8> {
     epub_bytes(&[("s0", "<p>Cover text.</p>"), ("s1", &body)])
 }
 
+fn unstamp_progress(store: &MemoryStorage) {
+    let progress = store.file(PROGRESS_PATH).expect("progress file");
+    let text = std::str::from_utf8(&progress).expect("utf-8 progress");
+    let (position, path) = text.trim_end().split_once(' ').expect("progress entry");
+    let position = position.split_once('@').map_or(position, |(pos, _)| pos);
+    store.seed(PROGRESS_PATH, format!("{position} {path}\n").as_bytes());
+}
+
 #[test]
 fn leaving_during_a_restore_keeps_the_saved_place() {
     use ferris_core::state_paths::SETTINGS_PATH;
@@ -1159,23 +1167,31 @@ fn leaving_during_a_restore_keeps_the_saved_place() {
     };
     store.seed(SETTINGS_PATH, &settings.encode());
 
-    // Open mid-re-decode and leave at once, before the place (deep inside the
-    // big section, past the open's eager first flush) is restored.
+    // The fast lane lands immediately, while the canonical section rebuild
+    // continues in the background. Leaving during that rebuild must not
+    // replace the saved place with the partial canonical cache.
     {
         let mut emu = open_book(store.clone());
-        assert_ne!(
-            frame(&emu),
-            deep_page,
-            "parked at the section's first page, not the place"
-        );
         assert!(
-            emu.scene()
-                .iter()
-                .any(|e| matches!(e, Element::Text { text, .. } if text.contains("Restoring"))),
-            "the parked page wears the restore banner"
+            store.paths().iter().any(|path| path.ends_with(".frg")),
+            "the fast restore uses a session-only target fragment"
         );
-        snapshot(&emu, "x4-reader-restore-banner");
-        emu.press(Button::Back); // exit while the restore is still pending
+        let mut landed = false;
+        for _ in 0..10_000 {
+            if frame(&emu) == deep_page {
+                landed = true;
+                break;
+            }
+            if !emu.step_background() {
+                break;
+            }
+        }
+        assert!(landed, "fast restore lands on the place");
+        assert!(
+            emu.has_background_work(),
+            "canonical rebuild is still active"
+        );
+        emu.press(Button::Back);
     }
 
     // The place survived the early exit: reopening (still re-decoding) restores it.
@@ -1492,6 +1508,7 @@ fn the_restore_banner_draws_in_a_pill_and_resolves_onto_the_place() {
         emu.press(Button::Back);
         page
     };
+    unstamp_progress(&store);
     let settings = Settings {
         disable_cache: true,
         ..Settings::default()
@@ -1550,6 +1567,7 @@ fn the_restore_banner_percent_moves_within_the_awaited_section() {
         }
         emu.press(Button::Back);
     }
+    unstamp_progress(&store);
     let settings = Settings {
         disable_cache: true,
         ..Settings::default()

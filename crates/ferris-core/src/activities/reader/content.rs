@@ -26,11 +26,13 @@ pub(super) enum Content {
 /// here (or every section re-decoded when `disable_cache` is set); a decode
 /// failure degrades to a notice rather than an error screen, and saves no
 /// reading position.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_content(
     path: &str,
     disable_cache: bool,
     image_width: u32,
     target: Option<(usize, u64)>,
+    fast_target: bool,
     storage: &mut dyn Storage,
     pool: &mut InflatePool,
     env: &dyn crate::book::EnvFactory,
@@ -46,6 +48,7 @@ pub(super) fn resolve_content(
                 disable_cache,
                 image_width,
                 target,
+                fast_target,
                 crate::book::RestoreWindow::default(),
                 pool,
             ) {
@@ -118,6 +121,7 @@ mod tests {
             false,
             480,
             None,
+            false,
             &mut storage,
             &mut pool,
             &env,
@@ -136,6 +140,7 @@ mod tests {
             false,
             480,
             None,
+            false,
             &mut storage,
             &mut pool,
             &env,
@@ -155,6 +160,7 @@ mod tests {
             false,
             480,
             None,
+            false,
             &mut storage,
             &mut pool,
             &env,

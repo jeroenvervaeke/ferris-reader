@@ -101,6 +101,7 @@ pub trait EnvFactory {
         force: bool,
         image_width: u32,
         target: Option<(usize, u64)>,
+        fast_target: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError>;
@@ -130,15 +131,17 @@ impl<E: DecodeEnv> EnvFactory for E {
         force: bool,
         image_width: u32,
         target: Option<(usize, u64)>,
+        fast_target: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError> {
-        open_epub(
+        open_epub_with_fast_target(
             epub_path,
             storage,
             force,
             image_width,
             target,
+            fast_target,
             window,
             pool,
             self.clone(),
@@ -285,11 +288,23 @@ pub struct Prepared {
     /// The completion marker (`<CACHE_DIR>/<key>.don`), recording how many
     /// sections are decoded.
     pub marker: String,
+    /// Same-format target fragment exposed while its canonical section rebuilds.
+    pub(crate) fragment: Option<TargetFragment>,
     /// Resumable decoder for the not-yet-cached sections, or `None` if complete.
     pub build: Option<Builder>,
     /// Title/author from the OPF metadata — also persisted as the `.met`
     /// sidecar so list screens can label the book without opening it.
     pub meta: BookMeta,
+}
+
+/// Temporary record stream beginning at a saved section-local offset. It is
+/// never recorded in the completion marker; only the constructing reader may
+/// page it while the canonical section rebuilds in the background.
+#[derive(Clone)]
+pub(crate) struct TargetFragment {
+    pub section: usize,
+    pub start: u64,
+    pub path: String,
 }
 
 /// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
@@ -322,6 +337,31 @@ pub fn open_epub<E: DecodeEnv>(
     pool: &mut inflate::InflatePool,
     env: E,
 ) -> Result<Prepared, EpubError> {
+    open_epub_with_fast_target(
+        epub_path,
+        storage,
+        force,
+        image_width,
+        target,
+        false,
+        window,
+        pool,
+        env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the erased EnvFactory signature
+fn open_epub_with_fast_target<E: DecodeEnv>(
+    epub_path: &str,
+    storage: &mut dyn Storage,
+    force: bool,
+    image_width: u32,
+    target: Option<(usize, u64)>,
+    fast_target: bool,
+    window: RestoreWindow,
+    pool: &mut inflate::InflatePool,
+    env: E,
+) -> Result<Prepared, EpubError> {
     crate::profile_scope!("book.open_epub");
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -329,11 +369,18 @@ pub fn open_epub<E: DecodeEnv>(
     let marker = cache_file(&key, "don");
     let met = cache_file(&key, "met");
 
-    let marker_state = if force {
-        None
+    let (read_state, fragment_allowed) = if force {
+        (None, fast_target)
+    } else if fast_target {
+        read_marker_for_target(&marker, storage)
     } else {
-        read_marker(&marker, storage)
+        (read_marker(&marker, storage), false)
     };
+    let marker_state = (!force).then_some(read_state).flatten();
+    // A current progress stamp is sufficient when the cache was deleted, but
+    // an on-card marker explicitly stamped by another format wins: its local
+    // offsets must take the safe full-section rebuild/snap path.
+    let fast_target = fast_target && fragment_allowed;
     // Fully-cached fast path: reuse without decoding anything. The metadata
     // sidecar normally already exists (written when the cache was built); a
     // cache from firmware that predates it is backfilled here with a
@@ -355,6 +402,7 @@ pub fn open_epub<E: DecodeEnv>(
             return Ok(Prepared {
                 cache_dir: dir,
                 marker,
+                fragment: None,
                 build: None,
                 meta,
             });
@@ -389,6 +437,7 @@ pub fn open_epub<E: DecodeEnv>(
         return Ok(Prepared {
             cache_dir: dir,
             marker,
+            fragment: None,
             build: None,
             meta,
         });
@@ -410,6 +459,7 @@ pub fn open_epub<E: DecodeEnv>(
         BuildPlan {
             resume,
             target,
+            fast_target,
             window,
         },
         !force,
@@ -437,10 +487,12 @@ pub fn open_epub<E: DecodeEnv>(
     if force || builder.cursor_is_fresh_start() {
         builder.commit_marker(storage)?;
     }
+    let fragment = builder.fragment();
     let build = (!builder.is_finished()).then_some(builder);
     Ok(Prepared {
         cache_dir: dir,
         marker,
+        fragment,
         build,
         meta,
     })
@@ -585,6 +637,11 @@ pub struct Builder {
     /// Whether the cursor section had nothing cached at construction — the
     /// eager-open signal, fixed before the first poll.
     fresh_start: bool,
+    /// Reader-side view of the temporary target stream, fixed at construction.
+    fragment: Option<TargetFragment>,
+    /// The fast scan reached the source section's real tail, so a short saved
+    /// last page is complete even though the canonical second pass is pending.
+    fragment_complete: bool,
 }
 
 /// What each bounded slice of [`run_build`] yields: the slice outcome the
@@ -603,6 +660,7 @@ struct BuildYield {
     /// streaming — what moves the "Restoring your place" percentage, which
     /// section-count progress leaves at 0 for the whole single-section wait.
     section_bytes: (u64, u64),
+    fragment_complete: bool,
 }
 
 /// The build schedule: which sections are durable and which one decodes next.
@@ -648,6 +706,10 @@ struct Run {
     /// offset where the next flush lands, so a queued image job can record
     /// where in the section its record lives.
     section_flushed: u64,
+    /// Same-format target scan/fragment, removed when the canonical second pass
+    /// begins. Its `target` is also the canonical logical offset accumulated
+    /// in `section_flushed` while prefix records are discarded.
+    fast: Option<FastRestore>,
     /// The current section's text has fully pumped (image drain may remain).
     text_done: bool,
     /// The current section's image queue has been target-rotated (at most once).
@@ -699,6 +761,7 @@ struct Run {
     /// Completed `data:` payload files awaiting their pending-image entries
     /// (see [`DataFile`]); bounded at [`MAX_DATA_FILES`].
     data_files: alloc::vec::Vec<DataFile>,
+    fragment_complete: bool,
 }
 
 /// What steers a [`Builder`]'s schedule: the decoded set to resume from, and
@@ -706,7 +769,19 @@ struct Run {
 struct BuildPlan {
     resume: CacheState,
     target: Option<(usize, u64)>,
+    fast_target: bool,
     window: RestoreWindow,
+}
+
+struct FastRestore {
+    target: u64,
+    path: String,
+}
+
+enum FastScan {
+    Seeking,
+    Ready,
+    Invalid,
 }
 
 impl Builder {
@@ -723,15 +798,35 @@ impl Builder {
         env: E,
     ) -> Result<Self, EpubError> {
         let CacheFiles { dir, marker } = files;
+        let fast_target = plan.fast_target;
         let sched = Schedule::new(total, plan, &dir, storage);
         let (complete, run) = (sched.complete, sched.run);
         let fresh_start = sched.cursor_is_fresh_start();
+        let fragment = fast_target
+            .then_some(sched.target)
+            .flatten()
+            // Inside the first ordinary flush, a second file can only add FAT
+            // work; the canonical stream reaches the bookmark just as soon.
+            .filter(|&(section, local)| {
+                fresh_start && section == sched.cursor && local >= FLUSH_BYTES as u64
+            })
+            .map(|(section, start)| TargetFragment {
+                section,
+                start,
+                path: target_fragment_file(&dir, section),
+            });
+        // Never expose bytes left by an interrupted fast pass. The fragment is
+        // session-only and the completion marker deliberately says nothing
+        // about it.
+        if let Some(fragment) = &fragment {
+            storage.write_file(&fragment.path, b"")?;
+        }
         // A fresh start's cursor file may hold stale bytes from an older build
         // (a force re-decode, a format-bump rebuild, a replaced run). The
         // in-flight frontier is readable as it grows, and the open decodes
         // nothing (#48) — so without this truncate the reader could page a
         // dead cache's leftovers before the build's first flush replaces them.
-        if fresh_start {
+        if fresh_start && fragment.is_none() {
             storage.write_file(&section_file(&dir, sched.cursor), b"")?;
         }
         let run_state = Run {
@@ -742,6 +837,10 @@ impl Builder {
             section: None,
             section_written: false,
             section_flushed: 0,
+            fast: fragment.as_ref().map(|fragment| FastRestore {
+                target: fragment.start,
+                path: fragment.path.clone(),
+            }),
             text_done: false,
             jobs_rotated: false,
             records,
@@ -756,6 +855,7 @@ impl Builder {
             data_spill: None,
             data_counter: 0,
             data_files: alloc::vec::Vec::new(),
+            fragment_complete: false,
         };
         let machine =
             coro::StepMachine::new(move |io| run_build(io, env, run_state)).ok_or_else(|| {
@@ -774,6 +874,8 @@ impl Builder {
             image: (0, 0),
             section_bytes: (0, 1),
             fresh_start,
+            fragment,
+            fragment_complete: false,
         })
     }
 
@@ -821,6 +923,7 @@ impl Builder {
         self.run = yielded.run;
         self.image = yielded.image;
         self.section_bytes = yielded.section_bytes;
+        self.fragment_complete = yielded.fragment_complete;
         Ok(yielded.step)
     }
 
@@ -851,6 +954,15 @@ impl Builder {
     /// laid out one complete restored page.
     pub fn target_page_complete(&self) {
         self.machine.notify();
+    }
+
+    #[must_use]
+    pub fn target_fragment_complete(&self) -> bool {
+        self.fragment_complete
+    }
+
+    fn fragment(&self) -> Option<TargetFragment> {
+        self.fragment.clone()
     }
 
     /// The streaming section's decode progress as `(consumed, total)`
@@ -918,6 +1030,7 @@ impl Schedule {
         let BuildPlan {
             resume,
             target,
+            fast_target: _,
             window,
         } = plan;
         let complete = resume.complete.min(total);
@@ -1245,6 +1358,19 @@ async fn run_build_inner<E: DecodeEnv>(
                     build.reclaim(pool);
                 }
             }
+            // The target fragment has enough canonical records for the saved
+            // page plus its forward window. Restart this section from byte zero
+            // now; the marker remains unadvanced until that second pass is
+            // wholly durable.
+            if run.fast_window_complete(io.notified()) {
+                {
+                    let mut g = env.lock().await;
+                    let (_storage, pool) = g.parts();
+                    run.restart_canonical(pool);
+                }
+                io.pause(run.quiet()).await;
+                continue;
+            }
             // A text slice. `pending_probes` is empty here, so `records` holds
             // only resolved slots: flush the backlog *before* pumping more, so
             // it stays bounded even when every pump chunk queues fresh inline
@@ -1277,6 +1403,35 @@ async fn run_build_inner<E: DecodeEnv>(
             {
                 let mut g = env.lock().await;
                 run.embed_images(&mut g).await;
+            }
+            run.prune_fast_prefix_images();
+            match run.discard_fast_prefix() {
+                FastScan::Seeking => {
+                    // No canonical prefix bytes or image work escape this slice.
+                    if more {
+                        io.pause(run.slice(false, false)).await;
+                        continue;
+                    }
+                    {
+                        let mut g = env.lock().await;
+                        let (_storage, pool) = g.parts();
+                        run.restart_canonical(pool);
+                    }
+                    io.pause(run.quiet()).await;
+                    continue;
+                }
+                FastScan::Invalid => {
+                    // The stamped offset is corrupt or no longer a record
+                    // boundary. Fall back to the safe full-section pass.
+                    {
+                        let mut g = env.lock().await;
+                        let (_storage, pool) = g.parts();
+                        run.restart_canonical(pool);
+                    }
+                    io.pause(run.quiet()).await;
+                    continue;
+                }
+                FastScan::Ready => {}
             }
             if run.target_flush_ready(io.notified())
                 || (run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES)
@@ -1321,6 +1476,19 @@ async fn run_build_inner<E: DecodeEnv>(
                 // images — instead of trusting half-written `.fim`s or
                 // unresolved records. (The pixel-decode loop above rotates the
                 // queue to the saved page once every probe has resolved.)
+                io.pause(run.slice(revealed, false)).await;
+                continue;
+            }
+            if run.fast.is_some() {
+                // The target sits near the section tail and the fast pass
+                // reached EOF before filling its nominal window. The fragment
+                // is still useful; yield it, then rebuild canonically.
+                run.fragment_complete = true;
+                {
+                    let mut g = env.lock().await;
+                    let (_storage, pool) = g.parts();
+                    run.restart_canonical(pool);
+                }
                 io.pause(run.slice(revealed, false)).await;
                 continue;
             }
@@ -1377,6 +1545,7 @@ impl Run {
                 .as_ref()
                 .and_then(|section| section.progress())
                 .unwrap_or((1, 1)),
+            fragment_complete: self.fragment_complete,
         }
     }
 
@@ -1460,6 +1629,83 @@ impl Run {
                 .is_some_and(|(section, _)| section == self.sched.cursor)
     }
 
+    /// Drop every image operation whose containing record precedes the saved
+    /// boundary. Figure placeholders are already spliced, so their fixed record
+    /// lengths still contribute to the canonical offset.
+    fn prune_fast_prefix_images(&mut self) {
+        let Some(target) = self.fast.as_ref().map(|fast| fast.target) else {
+            return;
+        };
+        if self.section_flushed >= target {
+            return;
+        }
+        let base = self.section_flushed;
+        self.pending_probes
+            .retain(|&(_, record_at, _)| base + record_at as u64 >= target);
+    }
+
+    /// Count then discard complete canonical records before the target. The
+    /// exact-boundary check is the last guard behind the persisted format stamp.
+    fn discard_fast_prefix(&mut self) -> FastScan {
+        let Some(target) = self.fast.as_ref().map(|fast| fast.target) else {
+            return FastScan::Ready;
+        };
+        if self.section_flushed >= target {
+            return FastScan::Ready;
+        }
+        let end = self.section_flushed + self.records.len() as u64;
+        if end <= target {
+            self.section_flushed = end;
+            self.records.clear();
+            return if end == target {
+                FastScan::Ready
+            } else {
+                FastScan::Seeking
+            };
+        }
+        let cut = (target - self.section_flushed) as usize;
+        if !crate::doc::structured::record_boundary(&self.records, cut) {
+            return FastScan::Invalid;
+        }
+        self.records.drain(..cut);
+        for (off, record_at, _) in &mut self.pending_probes {
+            *off -= cut;
+            *record_at -= cut;
+        }
+        self.section_flushed = target;
+        FastScan::Ready
+    }
+
+    fn fast_window_complete(&self, target_page_complete: bool) -> bool {
+        let Some(fast) = &self.fast else {
+            return false;
+        };
+        let after = u64::from(self.sched.window.pages_after) + 1;
+        target_page_complete
+            && self.section_flushed >= fast.target + after.saturating_mul(APPROX_PAGE_BYTES as u64)
+            && self.records.is_empty()
+            && self.pending_probes.is_empty()
+            && self.image_jobs.is_empty()
+    }
+
+    fn restart_canonical(&mut self, pool: &mut inflate::InflatePool) {
+        if let Some(section) = self.section.take() {
+            section.reclaim(pool);
+        }
+        self.fast = None;
+        self.section_written = false;
+        self.section_flushed = 0;
+        self.text_done = false;
+        self.jobs_rotated = false;
+        self.records.clear();
+        self.pending_probes.clear();
+        self.image_jobs.clear();
+        self.job_id = 0;
+        self.job_steps = 0;
+        self.data_spill = None;
+        self.data_files.clear();
+    }
+
     /// Complete record bytes that may be exposed while the target page is
     /// still being established. A record with an unresolved image slot and
     /// everything after it stay buffered until the probe runs.
@@ -1467,13 +1713,24 @@ impl Run {
         let Some((section, local)) = self.sched.target else {
             return false;
         };
+        let safe = self.flush_len();
+        if let Some(fast) = &self.fast {
+            let after = u64::from(self.sched.window.pages_after) + 1;
+            let end = fast.target + after.saturating_mul(APPROX_PAGE_BYTES as u64);
+            return safe > 0
+                && self.section_flushed >= fast.target
+                && if target_page_complete {
+                    self.section_flushed + safe as u64 >= end
+                } else {
+                    self.section_flushed + safe as u64 >= fast.target + APPROX_PAGE_BYTES as u64
+                };
+        }
         // Before the first normal flush there is no batch boundary to recover
         // from. Let that flush carry the target too, avoiding a split write and
         // a second pagination pass for short sections.
         if target_page_complete || !self.section_written || section != self.sched.cursor {
             return false;
         }
-        let safe = self.flush_len();
         safe > 0 && self.section_flushed + safe as u64 > local
     }
 
@@ -1934,15 +2191,21 @@ impl Run {
         if self.flush_len() == 0 {
             return Ok(false);
         }
-        let path = section_file(&self.dir, self.sched.cursor);
+        let canonical;
+        let path = if let Some(fast) = &self.fast {
+            fast.path.as_str()
+        } else {
+            canonical = section_file(&self.dir, self.sched.cursor);
+            &canonical
+        };
         let bytes = self
             .records
             .get(..self.flush_len())
             .unwrap_or(&self.records);
         if self.section_written {
-            storage.append_file(&path, bytes).await?;
+            storage.append_file(path, bytes).await?;
         } else {
-            storage.write_file(&path, bytes).await?;
+            storage.write_file(path, bytes).await?;
             self.section_written = true;
         }
         let len = self.flush_len();
@@ -2112,6 +2375,14 @@ pub(crate) fn section_file(dir: &str, index: usize) -> String {
     s
 }
 
+fn target_fragment_file(dir: &str, index: usize) -> String {
+    let mut s = String::from(dir);
+    s.push('/');
+    s.push_str(&index.to_string());
+    s.push_str(".frg");
+    s
+}
+
 /// Byte cap for the metadata sidecar read: two lines, each bounded by the OPF
 /// parser's capture limit (256 bytes) — anything longer is foreign garbage.
 const META_FILE_CAP: usize = 600;
@@ -2162,7 +2433,11 @@ fn write_meta_file(
 fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
     let mut buf = [0u8; MARKER_CAP];
     let n = storage.read_file(marker, &mut buf).ok()?;
-    let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).ok()?;
+    parse_marker(buf.get(..n).unwrap_or(&[]))
+}
+
+fn parse_marker(bytes: &[u8]) -> Option<CacheState> {
+    let text = core::str::from_utf8(bytes).ok()?;
     let mut parts = text.split_whitespace();
     let format: u8 = parts.next()?.parse().ok()?;
     if format != CACHE_FORMAT {
@@ -2184,6 +2459,18 @@ fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
         total,
         extra,
     })
+}
+
+fn read_marker_for_target(marker: &str, storage: &mut dyn Storage) -> (Option<CacheState>, bool) {
+    let mut buf = [0u8; MARKER_CAP];
+    match storage.read_file(marker, &mut buf) {
+        Err(StorageError::NotFound) => (None, true),
+        Err(_) => (None, false),
+        Ok(n) => {
+            let state = parse_marker(buf.get(..n).unwrap_or(&[]));
+            (state, state.is_some())
+        }
+    }
 }
 
 /// Stamp the marker with the current format, the section counts, and any
@@ -4665,6 +4952,151 @@ mod tests {
             next_reveal - revealed_at >= FLUSH_BYTES as u64,
             "normal batching resumes after the page lands"
         );
+    }
+
+    #[test]
+    fn target_fragment_skips_a_large_image_prefix_and_keeps_canonical_untrusted() {
+        use crate::doc::paginate::Pager;
+        use crate::doc::structured::section_position;
+        use crate::doc::{ImageRef, Position};
+        use crate::typography::{Font, ReadSize};
+        use std::boxed::Box;
+
+        const PREFIX_IMAGES: usize = 320;
+        let prose =
+            "A prefix paragraph whose encoded bytes count toward the saved canonical offset.";
+        let mut body = String::new();
+        let mut canonical_prefix = std::vec::Vec::new();
+        let placeholder = ImageRef {
+            id: 0,
+            width: 0,
+            height: 0,
+        };
+        let names: std::vec::Vec<String> = (0..PREFIX_IMAGES)
+            .map(|i| std::format!("pre-{i}.png"))
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            body.push_str(&std::format!(
+                "<img src=\"{name}\"/><p>Prefix {i}. {prose}</p>"
+            ));
+            crate::doc::structured::write_image(&mut canonical_prefix, placeholder).unwrap();
+            crate::doc::structured::write_paragraph(
+                &mut canonical_prefix,
+                &std::format!("Prefix {i}. {prose}"),
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        let target = canonical_prefix.len() as u64;
+        let target_prose = "Saved-page prose repeats enough times to fill the display before the canonical second pass reaches this offset. ".repeat(30);
+        body.push_str(&std::format!(
+            "<p>Target page. <img src=\"target.png\"/>{target_prose}</p>"
+        ));
+        body.push_str(&std::format!("<p>{target_prose}</p>"));
+        let png = tiny_png();
+        let mut images: std::vec::Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), png.as_slice()))
+            .collect();
+        images.push(("target.png", png.as_slice()));
+        let epub = epub::tests::build_epub_with_images(&[("large", body.as_str())], &images);
+
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| s.inner.seed("/book.epub", &epub));
+        let env = storage.clone();
+        let mut prepared = open_epub_with_fast_target(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            Some((0, target)),
+            true,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open fast restore");
+        let fragment = prepared.fragment.clone().expect("target fragment");
+        let section = section_file(&prepared.cache_dir, 0);
+        storage.take();
+
+        let mut pager = Pager::open(
+            Box::new(SectionedDocument::with_fragment(
+                prepared.cache_dir.clone(),
+                prepared.marker.clone(),
+                prepared.fragment.clone(),
+                &mut storage,
+            )),
+            480,
+            650,
+            Font::Reading(ReadSize::Large),
+            &mut storage,
+        );
+        let saved = Position {
+            block: section_position(0, target),
+            within: 0,
+        };
+        let builder = prepared.build.as_mut().expect("build");
+        loop {
+            let step = builder.step().expect("fast slice");
+            if step.revealed {
+                pager.seek(&mut storage, saved);
+                if pager.item_count() > 0 && !pager.at_end() {
+                    builder.target_page_complete();
+                    break;
+                }
+            }
+        }
+
+        let ops = storage.take();
+        let (canonical_len, fragment_len, fim_files) = storage.with_sync(|s, _| {
+            (
+                s.inner.files.get(&section).map_or(0, std::vec::Vec::len),
+                s.inner
+                    .files
+                    .get(&fragment.path)
+                    .map_or(0, std::vec::Vec::len),
+                s.inner
+                    .files
+                    .keys()
+                    .filter(|path| path.ends_with(".fim"))
+                    .count(),
+            )
+        });
+        assert_eq!(
+            canonical_len, 0,
+            "partial canonical section stays untrusted"
+        );
+        assert!(fragment_len > 0 && fragment_len < target as usize / 4);
+        assert_eq!(fim_files, 0, "no pre-target pixel job was allocated");
+        assert!(
+            ops.ops < PREFIX_IMAGES as u64,
+            "{PREFIX_IMAGES} pre-target images caused {} storage operations",
+            ops.ops
+        );
+        assert!(
+            ops.bytes < epub.len() as u64 / 2,
+            "fast landing moved {} bytes for a {}-byte archive",
+            ops.bytes,
+            epub.len()
+        );
+
+        let mut slices = 0;
+        while !builder.is_decoded(0) {
+            builder.step().expect("canonical slice");
+            slices += 1;
+            assert!(slices < 20_000, "canonical rebuild did not finish");
+        }
+        let canonical_len =
+            storage.with_sync(|s, _| s.inner.files.get(&section).map_or(0, std::vec::Vec::len));
+        assert!(
+            canonical_len > target as usize,
+            "canonical section replaces the fragment"
+        );
+        pager.seek(&mut storage, saved);
+        assert!(pager.item_count() > 0, "same saved offset stays readable");
     }
 
     #[test]

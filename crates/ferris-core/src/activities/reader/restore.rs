@@ -90,7 +90,7 @@ impl ReaderActivity {
             || self
                 .build
                 .as_ref()
-                .is_none_or(crate::book::Builder::is_finished);
+                .is_none_or(|build| build.is_finished() || build.target_fragment_complete());
         if pager.item_count() > 0 && complete {
             self.pending_resume = None; // reached the saved place
             if let Some(build) = &self.build {

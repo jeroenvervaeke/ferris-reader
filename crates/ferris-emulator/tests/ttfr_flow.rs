@@ -1,7 +1,7 @@
 //! Deterministic TTFR I/O-shape regression for the real image-bearing corpus.
 
 use ferris_core::doc::structured::section_position;
-use ferris_core::state_paths::PROGRESS_PATH;
+use ferris_core::progress::Progress;
 use ferris_emulator::{
     CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
 };
@@ -14,10 +14,17 @@ const EPUB: &[u8] = include_bytes!("../../../testdata/books/pg30155-images.epub"
 fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
     let store = MemoryStorage::new();
     store.seed(BOOK, EPUB);
-    store.seed(
-        PROGRESS_PATH,
-        format!("{}.0 {BOOK}\n", section_position(21, 3_081)).as_bytes(),
+    let mut progress = Progress::default();
+    progress.set(
+        BOOK,
+        ferris_core::doc::Position {
+            block: section_position(21, 3_081),
+            within: 0,
+        },
     );
+    progress
+        .save(&mut store.clone())
+        .expect("seed current-format bookmark");
     let counted = CountingStorage::new(store, LatencyModel::X3_SD);
     let probe = counted.probe();
     let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(counted));
@@ -53,7 +60,7 @@ fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
         readable,
         StorageMetrics {
             read_file_calls: 11,
-            read_file_bytes: 98,
+            read_file_bytes: 100,
             read_at_calls: 22,
             read_at_bytes: 20_738,
             len_calls: 3,
@@ -72,7 +79,7 @@ fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
         complete,
         StorageMetrics {
             read_file_calls: 20,
-            read_file_bytes: 5_504,
+            read_file_bytes: 5_506,
             read_at_calls: 28,
             read_at_bytes: 34_965,
             len_calls: 12,
