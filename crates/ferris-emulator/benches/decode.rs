@@ -18,6 +18,7 @@ use std::time::Duration;
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 
 use ferris_core::doc::structured::section_position;
+use ferris_core::progress::Progress;
 use ferris_core::state_paths::PROGRESS_PATH;
 use ferris_emulator::{
     CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
@@ -59,8 +60,7 @@ fn fixture(resume: bool) -> MemoryStorage {
     let store = MemoryStorage::new();
     store.seed(BOOK, EPUB);
     if resume {
-        let line = format!("{}.0 {BOOK}\n", mid_book_position());
-        store.seed(PROGRESS_PATH, line.as_bytes());
+        seed_current_position(&store, BOOK, mid_book_position());
     }
     store
 }
@@ -73,21 +73,43 @@ fn large_section_fixture() -> MemoryStorage {
         latency, archive reads, inflate work, cache batching, and page layout before this \
         deliberately late bookmark can become readable. ";
     let mut body = String::with_capacity(700 * 1024);
-    for _ in 0..3_200 {
+    let mut prefix = Vec::new();
+    let mut target = 0;
+    for i in 0..3_200 {
+        if i == 2_400 {
+            target = prefix.len() as u64;
+        }
         body.push_str("<p>");
         body.push_str("<img src=\"target.png\"/>");
         body.push_str(para);
         body.push_str(para);
         body.push_str("</p>");
+        ferris_core::doc::structured::write_image(
+            &mut prefix,
+            ferris_core::doc::ImageRef {
+                id: 0,
+                width: 0,
+                height: 0,
+            },
+        )
+        .expect("image record");
+        ferris_core::doc::structured::write_paragraph(
+            &mut prefix,
+            &format!("{para}{para}"),
+            &[],
+            &[],
+            false,
+        )
+        .expect("paragraph record");
     }
     assert!(body.len() > 500 * 1024);
+    assert!(target > 400 * 1024, "late target must exceed 400 KiB");
     let image = common::four_tone_png(32, 32);
     let epub =
         common::epub_bytes_deflated_with_images(&[("large", &body)], &[("target.png", &image)]);
     let store = MemoryStorage::new();
     store.seed(LARGE_BOOK, &epub);
-    let line = format!("{}.0 {LARGE_BOOK}\n", section_position(0, 400_000));
-    store.seed(PROGRESS_PATH, line.as_bytes());
+    seed_current_position(&store, LARGE_BOOK, section_position(0, target));
     store
 }
 
@@ -110,9 +132,15 @@ fn many_image_archive_fixture() -> MemoryStorage {
     let epub = common::epub_bytes_with_images(&[("many", &body)], &images);
     let store = MemoryStorage::new();
     store.seed(MANY_IMAGES_BOOK, &epub);
-    let line = format!("{}.0 {MANY_IMAGES_BOOK}\n", section_position(0, 1));
-    store.seed(PROGRESS_PATH, line.as_bytes());
+    seed_current_position(&store, MANY_IMAGES_BOOK, section_position(0, 1));
     store
+}
+
+fn seed_current_position(store: &MemoryStorage, book: &str, block: u64) {
+    let mut progress = Progress::default();
+    progress.set(book, ferris_core::doc::Position { block, within: 0 });
+    let mut storage = store.clone();
+    progress.save(&mut storage).expect("seed progress");
 }
 
 /// A tagged bookmark whose section exists but whose local cache offset is far

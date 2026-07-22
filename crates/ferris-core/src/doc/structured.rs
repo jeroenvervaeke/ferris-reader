@@ -165,6 +165,20 @@ pub(crate) fn patch_inline_dims(buf: &mut [u8], id_field: usize, image: ImageRef
     slot.copy_from_slice(&[id[0], id[1], id[2], id[3], w[0], w[1], h[0], h[1]]);
 }
 
+/// Whether `at` is exactly between complete records in `buf`. Used by the
+/// same-format restore fast path before it drops the canonical prefix; a bad
+/// or stale offset falls back to the ordinary full-section pass.
+pub(crate) fn record_boundary(buf: &[u8], at: usize) -> bool {
+    let mut cursor = 0;
+    while cursor < at {
+        let Some((_, len, _)) = buf.get(cursor..).and_then(decode_block) else {
+            return false;
+        };
+        cursor += len;
+    }
+    cursor == at
+}
+
 impl Document for StructuredDocument {
     fn block_at<'b>(
         &mut self,
@@ -275,13 +289,33 @@ pub struct SectionedDocument {
     marker: String,
     /// Decoded-set snapshot from the marker, refreshed on a read miss.
     state: crate::book::CacheState,
+    /// Session-only saved-page stream used until its canonical section is
+    /// marked complete. Never inferred from disk, so an interrupted fragment
+    /// cannot become trusted on the next open.
+    fragment: Option<crate::book::TargetFragment>,
 }
 
 impl SectionedDocument {
     #[must_use]
     pub fn new(dir: String, marker: String, storage: &mut dyn Storage) -> Self {
         let state = crate::book::read_cache_state(&marker, storage);
-        Self { dir, marker, state }
+        Self {
+            dir,
+            marker,
+            state,
+            fragment: None,
+        }
+    }
+
+    pub(crate) fn with_fragment(
+        dir: String,
+        marker: String,
+        fragment: Option<crate::book::TargetFragment>,
+        storage: &mut dyn Storage,
+    ) -> Self {
+        let mut doc = Self::new(dir, marker, storage);
+        doc.fragment = fragment;
+        doc
     }
 
     /// One attempt to locate the record at `(section, local)` without touching
@@ -304,8 +338,16 @@ impl SectionedDocument {
             if !self.state.readable(section) {
                 return Ok(None);
             }
-            let path = crate::book::section_file(&self.dir, section);
-            let n = match storage.read_at(&path, local, buf) {
+            let fragment = self.fragment.as_ref().filter(|fragment| {
+                fragment.section == section
+                    && !self.state.decoded(section)
+                    && local >= fragment.start
+            });
+            let (path, offset) = fragment.map_or_else(
+                || (crate::book::section_file(&self.dir, section), local),
+                |fragment| (fragment.path.clone(), local - fragment.start),
+            );
+            let n = match storage.read_at(&path, offset, buf) {
                 Ok(n) => n,
                 // The frontier section's file may not exist yet (nothing flushed);
                 // a decoded section's missing file reads as end-of-content, the

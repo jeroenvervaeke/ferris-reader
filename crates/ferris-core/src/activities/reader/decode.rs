@@ -223,6 +223,7 @@ impl ReaderActivity {
             false,
             self.content_width,
             target,
+            self.fast_target,
             crate::book::RestoreWindow::default(),
             pool,
         ) {
