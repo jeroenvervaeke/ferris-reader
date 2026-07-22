@@ -364,6 +364,7 @@ pub fn open_epub<E: DecodeEnv>(
         complete: 0,
         total: 0,
         extra: None,
+        generation: 0,
     });
 
     let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
@@ -382,7 +383,7 @@ pub fn open_epub<E: DecodeEnv>(
     if resume.complete.min(total) >= total {
         // Nothing to decode (an empty book): record completion so later opens
         // take the fast path.
-        drive(write_marker(&marker, total, total, None, storage))?;
+        drive(write_marker(&marker, total, total, None, 0, storage))?;
         return Ok(Prepared {
             cache_dir: dir,
             marker,
@@ -881,6 +882,7 @@ impl Builder {
             self.complete,
             self.total,
             self.run,
+            0,
             storage,
         ))
     }
@@ -1374,6 +1376,7 @@ impl Run {
             self.sched.complete,
             self.sched.total,
             self.sched.run,
+            0,
             storage,
         )
         .await
@@ -1978,14 +1981,13 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// bucketed lookups never touch and must rebuild.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
-/// out-of-order decode run) is **not** a format break: a marker without it
-/// reads as "no run", so v6 caches stay valid and no bump is needed.
+/// out-of-order decode run) and `g<generation>` token are **not** format
+/// breaks: older markers parse with no run and generation zero.
 pub(crate) const CACHE_FORMAT: u8 = 8;
 
 /// Upper bound on the marker's size — it holds
-/// `"<format> <complete> <total> [<extra_start> <extra_len>]"`, five small
-/// integers at most.
-const MARKER_CAP: usize = 48;
+/// `"<format> <complete> <total> [<extra_start> <extra_len>] g<generation>"`.
+const MARKER_CAP: usize = 64;
 
 /// The decoded-set a marker records, plus which section is currently in
 /// flight — everything [`SectionedDocument`] needs to know what is readable.
@@ -2001,6 +2003,9 @@ pub(crate) struct CacheState {
     /// prefix — a targeted decode's saved-place section and what it decoded
     /// forward from there.
     pub extra: Option<(usize, usize)>,
+    /// Zero while cache bytes can change; otherwise the current page map's
+    /// content token, so validating it never needs to stat every section file.
+    pub generation: u32,
 }
 
 impl CacheState {
@@ -2038,6 +2043,7 @@ pub(crate) fn read_cache_state(marker: &str, storage: &mut dyn Storage) -> Cache
         complete: 0,
         total: 0,
         extra: None,
+        generation: 0,
     })
 }
 
@@ -2092,10 +2098,10 @@ fn write_meta_file(
 }
 
 /// Parse the marker (`"<format> <complete> <total> [<extra_start>
-/// <extra_len>]"` — the optional pair records an out-of-order run, see
-/// [`CacheState::extra`]). `None` if missing, unreadable, malformed, or written
-/// by a different [`CACHE_FORMAT`] — the caller then rebuilds. A nonsensical
-/// extra run (overlapping the prefix, or past the total) is dropped rather than
+/// <extra_len>] [g<generation>]"`). Older markers have generation zero. `None`
+/// if missing, unreadable, malformed, or written by a different
+/// [`CACHE_FORMAT`] — the caller then rebuilds. A nonsensical extra run
+/// (overlapping the prefix, or past the total) is dropped rather than
 /// invalidating the whole marker: the prefix is still trustworthy, and the
 /// run's sections simply re-decode.
 fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
@@ -2109,19 +2115,32 @@ fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
     }
     let complete: usize = parts.next()?.parse().ok()?;
     let total: usize = parts.next()?.parse().ok()?;
-    let extra = match (parts.next(), parts.next()) {
-        (Some(start), Some(len)) => {
+    let tail = parts.next();
+    let (extra, generation) = match tail {
+        Some(token) if token.starts_with('g') => (None, parse_generation(token)?),
+        Some(start) => {
             let start: usize = start.parse().ok()?;
-            let len: usize = len.parse().ok()?;
-            (start > complete && start.checked_add(len)? <= total).then_some((start, len))
+            let len: usize = parts.next()?.parse().ok()?;
+            let extra =
+                (start > complete && start.checked_add(len)? <= total).then_some((start, len));
+            let generation = parts.next().map_or(Some(0), parse_generation)?;
+            (extra, generation)
         }
-        _ => None,
+        None => (None, 0),
     };
+    if parts.next().is_some() {
+        return None;
+    }
     Some(CacheState {
         complete,
         total,
         extra,
+        generation,
     })
+}
+
+fn parse_generation(token: &str) -> Option<u32> {
+    token.strip_prefix('g')?.parse().ok()
 }
 
 /// Stamp the marker with the current format, the section counts, and any
@@ -2131,6 +2150,7 @@ async fn write_marker(
     complete: usize,
     total: usize,
     extra: Option<(usize, usize)>,
+    generation: u32,
     storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), StorageError> {
     let mut body = CACHE_FORMAT.to_string();
@@ -2144,7 +2164,33 @@ async fn write_marker(
         body.push(' ');
         body.push_str(&len.to_string());
     }
+    body.push_str(" g");
+    body.push_str(&generation.to_string());
     storage.write_file(marker, body.as_bytes()).await
+}
+
+/// Stamp a completed cache marker with the page map that describes it. The map
+/// file is written first, so a failed marker update leaves an untrusted map
+/// (generation zero/mismatch) rather than trusting a partial write.
+fn stamp_page_map_generation(
+    marker: &str,
+    generation: u32,
+    storage: &mut dyn Storage,
+) -> Result<(), StorageError> {
+    let Some(state) = read_marker(marker, storage) else {
+        return Err(StorageError::Io);
+    };
+    if state.complete < state.total || generation == 0 {
+        return Err(StorageError::Io);
+    }
+    drive(write_marker(
+        marker,
+        state.complete,
+        state.total,
+        state.extra,
+        generation,
+        storage,
+    ))
 }
 
 /// The per-book cache directory (`<CACHE_DIR>/<key>`).
@@ -2517,8 +2563,21 @@ mod tests {
         .expect("open");
         drain(&mut first, &mut storage);
         let marker = first.marker.clone();
+        pagemap::save(
+            &first.cache_dir,
+            &marker,
+            pagemap::MapKey {
+                content_width: 480,
+                page_height: 700,
+                font_size: 2,
+            },
+            &[crate::doc::Position::default()],
+            &mut storage,
+        )
+        .expect("page map");
         let done = read_cache_state(&marker, &mut storage);
         assert!(done.complete >= done.total, "fully cached");
+        assert_ne!(done.generation, 0, "page map stamps the marker");
 
         let env = storage.clone();
 
@@ -2540,6 +2599,7 @@ mod tests {
             "the stale complete marker must be invalidated at open, \
              not first at the rebuild's first section commit: {state:?}"
         );
+        assert_eq!(state.generation, 0, "a rebuild invalidates the page map");
     }
 
     #[test]
@@ -3775,22 +3835,24 @@ mod tests {
     #[test]
     fn marker_round_trips_with_and_without_an_extra_run() {
         let mut storage = SyncEnv::new(MemStorage::default());
-        drive(write_marker("/m.don", 3, 10, Some((6, 2)), &mut storage)).unwrap();
+        drive(write_marker("/m.don", 3, 10, Some((6, 2)), 7, &mut storage)).unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
                 complete: 3,
                 total: 10,
                 extra: Some((6, 2)),
+                generation: 7,
             })
         );
-        drive(write_marker("/m.don", 10, 10, None, &mut storage)).unwrap();
+        drive(write_marker("/m.don", 10, 10, None, 8, &mut storage)).unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
                 complete: 10,
                 total: 10,
                 extra: None,
+                generation: 8,
             })
         );
         // The pre-run three-field marker still parses (no format break).
@@ -3801,6 +3863,7 @@ mod tests {
                 complete: 2,
                 total: 5,
                 extra: None,
+                generation: 0,
             })
         );
     }
@@ -3820,6 +3883,7 @@ mod tests {
                     complete: 3,
                     total: 10,
                     extra: None,
+                    generation: 0,
                 }),
                 "for marker {bad:?}"
             );
@@ -3832,6 +3896,7 @@ mod tests {
             complete: 2,
             total: 8,
             extra: Some((4, 2)),
+            generation: 0,
         };
         // Decoded: the prefix and the run, nothing else.
         for (section, decoded) in [
@@ -3857,6 +3922,7 @@ mod tests {
             complete: 2,
             total: 8,
             extra: Some((4, 4)),
+            generation: 0,
         };
         assert_eq!(backfilling.in_flight(), 2);
     }
@@ -3907,7 +3973,7 @@ mod tests {
             .expect("marker");
         assert_eq!(
             marker.as_slice(),
-            std::format!("{CACHE_FORMAT} 0 4 2 0").as_bytes()
+            std::format!("{CACHE_FORMAT} 0 4 2 0 g0").as_bytes()
         );
         assert_eq!(cached_sections(&storage, &prepared.cache_dir), std::vec![2]);
         assert_eq!(
@@ -3927,7 +3993,7 @@ mod tests {
             .expect("marker");
         assert_eq!(
             marker.as_slice(),
-            std::format!("{CACHE_FORMAT} 0 4 2 1").as_bytes()
+            std::format!("{CACHE_FORMAT} 0 4 2 1 g0").as_bytes()
         );
 
         // The build then continues forward (section 3) before backfilling 0–1.
@@ -3954,7 +4020,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            std::format!("{CACHE_FORMAT} 4 4").as_bytes(),
+            std::format!("{CACHE_FORMAT} 4 4 g0").as_bytes(),
             "the finished backfill absorbs the run"
         );
         let full = decoded(&mut storage, &prepared);
@@ -4031,7 +4097,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
+            std::format!("{CACHE_FORMAT} 6 6 g0").as_bytes()
         );
     }
 
@@ -4066,7 +4132,7 @@ mod tests {
                 .get(&prepared.marker)
                 .expect("marker")
                 .as_slice(),
-            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
+            std::format!("{CACHE_FORMAT} 6 6 g0").as_bytes()
         );
     }
 
@@ -4145,7 +4211,7 @@ mod tests {
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
-            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
+            std::format!("{CACHE_FORMAT} 6 6 g0").as_bytes()
         );
     }
 
@@ -4216,7 +4282,7 @@ mod tests {
                 .get(&reopened.marker)
                 .expect("marker")
                 .as_slice(),
-            std::format!("{CACHE_FORMAT} 6 6").as_bytes()
+            std::format!("{CACHE_FORMAT} 6 6 g0").as_bytes()
         );
         let full = decoded(&mut storage, &reopened);
         assert!(full.contains("S0."), "{full:.60?}");
@@ -4330,7 +4396,7 @@ mod tests {
             .expect("marker");
         assert_eq!(
             marker.as_slice(),
-            std::format!("{CACHE_FORMAT} 4 4").as_bytes(),
+            std::format!("{CACHE_FORMAT} 4 4 g0").as_bytes(),
             "no run was ever recorded"
         );
     }

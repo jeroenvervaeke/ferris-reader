@@ -134,20 +134,20 @@ synchronous stages. Awaited SD entries are wall time, while CPU entries measure
 only synchronous execution.
 
 The first five-run X3 profiles are the tracked
-[disabled-cache](../benchmarks/ttfr/profiles/2026-07-22T090543Z-xteink-x3-pg30155-images-cache-disabled.json)
+[disabled-cache](../benchmarks/ttfr/profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json)
 and
-[enabled-cache](../benchmarks/ttfr/profiles/2026-07-22T090708Z-xteink-x3-pg30155-images-cache-enabled.json)
+[enabled-cache](../benchmarks/ttfr/profiles/2026-07-22T110349Z-xteink-x3-pg30155-images-cache-enabled.json)
 records. The fixed table is 596 bytes on this build. Median self-time totals
 identify these bottlenecks:
 
 | Mode | Stage | Median self time | What it says |
 | --- | --- | ---: | --- |
-| Disabled | `sd.write_file` | 640 ms | Cache/image writes are the largest single wall-time bucket. |
-| Disabled | `sd.read_file` + `sd.read_at` | 769 ms | Input I/O is collectively larger still. |
-| Disabled | `build.poll` | 388 ms | XHTML/inflate/build CPU outside its nested stages. |
-| Disabled | `image.step` | 388 ms | Visible image decode CPU. |
-| Disabled | `render.execute` | 222 ms | Framebuffer drawing, excluding panel BUSY time. |
-| Enabled | `sd.metadata` | 2,244 ms | The 2,329 ms inclusive `pagemap.load` is overwhelmingly FAT metadata walking. |
+| Disabled | `sd.write_file` | 723 ms | Cache/image writes are the largest single wall-time bucket. |
+| Disabled | `sd.read_file` + `sd.read_at` | 847 ms | Input I/O is collectively larger still. |
+| Disabled | `build.poll` | 506 ms | XHTML/inflate/build CPU outside its nested stages. |
+| Disabled | `image.step` | 377 ms | Visible image decode CPU. |
+| Disabled | `render.execute` | 335 ms | Framebuffer drawing, excluding panel BUSY time. |
+| Enabled | `sd.metadata` | 2,506 ms | The 2,600 ms inclusive `pagemap.load` is overwhelmingly FAT metadata walking. |
 
 These aggregates also exposed that the older action-boundary SD counter reset
 discarded decode-task I/O completed while the panel was busy. The counter now
@@ -158,26 +158,53 @@ the entire-run SD totals rather than the earlier partial totals.
 
 Five direct serial runs per mode on an Xteink X3 (2026-07-22) produced. The
 complete raw series are the tracked
-[disabled-cache](../benchmarks/ttfr/results/2026-07-22T090909Z-xteink-x3-pg30155-images-cache-disabled.json)
+[disabled-cache](../benchmarks/ttfr/results/2026-07-22T110500Z-xteink-x3-pg30155-images-cache-disabled.json)
 and
-[enabled-cache](../benchmarks/ttfr/results/2026-07-22T091028Z-xteink-x3-pg30155-images-cache-enabled.json)
+[enabled-cache](../benchmarks/ttfr/results/2026-07-22T110420Z-xteink-x3-pg30155-images-cache-enabled.json)
 records:
 
 | Milestone | TTFR median (range) | SD read median (range) | Read bytes | SD write median (range) | Write bytes | SD metadata median (range) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Disabled, readable | 1,937 ms (1,931–1,988) | 397 ms (397–414) | 25,043 | 285 ms (280–291) | 4,484 | 116 ms (115–145) |
-| Disabled, complete | 3,871 ms (3,762–3,878) | 838 ms (838–844) | 50,279 (48,152–50,279) | 696 ms (567–702) | 20,518 (17,244–20,518) | 157 ms (156–186) |
-| Enabled, readable/complete | 3,580 ms (3,577–3,583) | 488 ms (488–490) | 20,621 | 0 ms | 0 | 2,480 ms (2,478–2,482) |
+| Disabled, readable | 1,895 ms (1,895–1,944) | 380 ms (378–392) | 25,200 | 272 ms (272–280) | 4,484 | 111 ms (111–140) |
+| Disabled, complete | 4,521 ms (4,516–4,564) | 801 ms (800–814) | 50,436 | 681 ms (676–690) | 20,518 | 151 ms (149–179) |
+| Enabled, readable/complete | 4,184 ms (4,177–4,193) | 468 ms (465–469) | 20,778 | 0 ms | 0 | 2,395 ms (2,391–2,399) |
 
-Disabled-cache phase medians were `open` 1,035 ms, `target` 901 ms, `images`
-1,939 ms, and cumulative `present` 1,595 ms. Every run used three Fast base
+Disabled-cache phase medians were `open` 1,011 ms, `target` 885 ms, `images`
+2,624 ms, and cumulative `present` 2,309 ms. Every run used three Fast base
 refreshes and zero Half/Full. The fully warmed enabled cache (`build=no` after
-39/39 sections) needed one Fast base refresh and 571 ms cumulative present;
-its 3,580 ms median is dominated by 2,480 ms of FAT metadata walking. Every
+39/39 sections) needed one Fast base refresh and 1,290 ms cumulative present;
+its 4,184 ms median is dominated by 2,395 ms of FAT metadata walking. Every
 disabled readable sample had one missing image and every complete sample had
 none. Forced builds invalidate an existing pixel file when its image reference
 is resolved, so later runs cannot display the previous run's image while its
 replacement decode is pending.
+
+### Page-map metadata optimization
+
+Page-map v5 replaces the warm-open validation that statted every decoded
+section with one content token shared by the map header and completed-cache
+marker. A rebuild writes generation zero immediately; map completion writes a
+nonzero token only after the map file, so interrupted, missing, and stale maps
+remain rejected without the per-section metadata walk.
+
+The final five-run production records are
+[disabled-cache](../benchmarks/ttfr/results/2026-07-22T122024Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[enabled-cache](../benchmarks/ttfr/results/2026-07-22T122251Z-xteink-x3-pg30155-images-cache-enabled.json),
+with the matching final
+[enabled profile](../benchmarks/ttfr/profiles/2026-07-22T122339Z-xteink-x3-pg30155-images-cache-enabled.json):
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Warm TTFR readable/complete | 4,184 ms | 1,929 ms | −2,255 ms (−53.9%) |
+| Warm SD metadata | 2,395 ms | 142 ms | −2,253 ms (−94.1%) |
+| Profile `pagemap.load` inclusive | 2,599.607 ms | 224.529 ms | −2,375.078 ms (−91.4%) |
+| Profile `sd.metadata` | 2,506.099 ms | 145.325 ms | −2,360.774 ms (−94.2%) |
+| Cold TTFR readable | 1,895 ms | 1,907 ms | +12 ms (+0.6%) |
+| Cold TTFR complete | 4,521 ms | 4,609 ms | +88 ms (+1.9%) |
+
+All final production runs remained Fast-only: one refresh per warm run and
+three per cold run, with zero Half/Full refreshes.
 
 ## Deterministic host benchmark
 
