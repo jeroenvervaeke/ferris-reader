@@ -45,6 +45,7 @@ impl Progress {
     /// it can still parse (every unparsed book just opens at the start).
     #[must_use]
     pub fn load(storage: &mut dyn Storage) -> Self {
+        crate::profile_scope!("progress.load");
         // Heap, not stack: this runs on the firmware main-task stack alongside
         // the SD block cache during the same call (see the same note in
         // `RecentBooks::load`). Fallibly: the reader autosaves places *during*

@@ -145,6 +145,16 @@ pub fn epub_bytes_deflated(sections: &[(&str, &str)]) -> Vec<u8> {
     epub_bytes_variant("", "", sections, &[], true)
 }
 
+/// The real-book combination used by the TTFR stress benchmark: DEFLATEd
+/// XHTML sections plus stored image entries.
+#[allow(dead_code)]
+pub fn epub_bytes_deflated_with_images(
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
+    epub_bytes_variant("", "", sections, images, true)
+}
+
 /// The shared builder behind every fixture variant.
 fn epub_bytes_full(
     title: &str,

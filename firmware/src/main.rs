@@ -30,6 +30,7 @@ mod input;
 mod luts;
 mod panel;
 mod probe;
+mod profile;
 mod runner;
 mod sdfs;
 mod sdstats;
@@ -202,6 +203,7 @@ async fn main(spawner: Spawner) {
     let software_interrupt =
         esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+    profile::init();
 
     println!(
         "\n[BOOT] {} v{} on Xteink X3 (target build)",

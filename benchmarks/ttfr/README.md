@@ -1,0 +1,61 @@
+# TTFR benchmark records
+
+Each file in `results/` is one five-or-more-run hardware series encoded as
+`ferris-reader.ttfr.v1`. `schema-v1.json` is the normative JSON Schema. Records
+contain every raw run as well as derived median/min/max summaries, so future
+tools do not have to scrape terminal output.
+
+Create a timestamped record with:
+
+```bash
+scripts/benchmark-ttfr.sh --cache disabled
+scripts/benchmark-ttfr.sh --cache enabled
+```
+
+The cache-enabled command is accepted only when the complete cache was already
+ready at the start of every measured run. Both commands reject any measured
+Half or Full panel refresh. Override the output path with `--record FILE` or
+`FERRIS_TTFR_RECORD`; existing files are never overwritten.
+
+Compare any two records with:
+
+```bash
+scripts/compare-ttfr.py benchmarks/ttfr/results/base.json \
+  benchmarks/ttfr/results/candidate.json
+```
+
+The comparison's delta is always candidate minus base. Keep cache modes equal
+when checking a code regression; comparing different modes is useful for
+quantifying the cache behavior itself.
+
+Function-level profiles live separately in `profiles/` and use
+`ferris-reader.ttfr-profile.v1`, defined by `profile-schema-v1.json`. Build and
+flash profiling firmware, then record a series:
+
+```bash
+cd firmware
+cargo espflash flash --release --features bench-profile
+cd ..
+scripts/profile-ttfr.sh --cache disabled
+scripts/profile-ttfr.sh --cache enabled
+```
+
+The collector retains aggregate calls/inclusive/self/min/max only: its bounded
+RAM footprint is written into each record and its event-buffer size is zero.
+Instrumented TTFR is intentionally rejected by `--record`; profile records may
+be compared only to other profile records:
+
+```bash
+scripts/compare-ttfr-profiles.py benchmarks/ttfr/profiles/base.json \
+  benchmarks/ttfr/profiles/candidate.json
+```
+
+The current X3 records are:
+
+- `results/2026-07-22T090909Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-22T091028Z-xteink-x3-pg30155-images-cache-enabled.json`
+
+The accompanying fixed-memory diagnostic series are:
+
+- `profiles/2026-07-22T090543Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `profiles/2026-07-22T090708Z-xteink-x3-pg30155-images-cache-enabled.json`

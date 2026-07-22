@@ -160,6 +160,10 @@ impl ActivityState {
         self.as_dyn().has_background_work()
     }
 
+    pub(crate) fn benchmark_cache_ready(&self) -> bool {
+        matches!(self, ActivityState::Reader(reader) if reader.benchmark_cache_ready())
+    }
+
     pub fn poll_machines(
         &mut self,
         cx: &mut core::task::Context<'_>,

@@ -62,6 +62,18 @@ pub enum DebugCommand {
     /// counters, and the last decode error. The introspection that three
     /// silent decode deaths had to be diagnosed without.
     Status,
+    /// Start a time-to-first-restored-page run by injecting Confirm on the
+    /// currently selected library book. The firmware reports TTFR-readable
+    /// and TTFR-complete only after their respective panel presents return.
+    Ttfr,
+    /// Start a self-contained TTFR run from any activity (`benchmark
+    /// disabled|enabled <book-path>`). The firmware opens the path directly,
+    /// applies a session-only cache override, and validates Fast-only measured
+    /// refreshes, so no UI navigation is part of benchmark setup.
+    Benchmark { disable_cache: bool, path: SdPath },
+    /// End serial benchmark mode and restore the user's in-memory cache
+    /// preference (`benchmark restore`).
+    BenchmarkRestore,
     /// Begin a file upload to the SD card (`put <path> <bytes>`): truncate/
     /// create the file, then expect exactly `<bytes>` bytes via
     /// [`PutChunk`](Self::PutChunk) lines. Lets a host push fixture books onto
@@ -238,6 +250,28 @@ impl DebugCommand {
         if verb.eq_ignore_ascii_case("stat") {
             return Ok(DebugCommand::Stat(rest()?));
         }
+        if verb.eq_ignore_ascii_case("benchmark") {
+            let tail = trimmed.get(verb.len()..).unwrap_or("").trim();
+            if tail.eq_ignore_ascii_case("restore") {
+                return Ok(DebugCommand::BenchmarkRestore);
+            }
+            let mode = tail
+                .split_whitespace()
+                .next()
+                .ok_or("benchmark needs disabled|enabled <book-path>")?;
+            let path = tail.get(mode.len()..).unwrap_or("").trim();
+            let disable_cache = if mode.eq_ignore_ascii_case("disabled") {
+                true
+            } else if mode.eq_ignore_ascii_case("enabled") {
+                false
+            } else {
+                return Err("benchmark cache mode must be disabled or enabled");
+            };
+            return Ok(DebugCommand::Benchmark {
+                disable_cache,
+                path: SdPath::parse(path)?,
+            });
+        }
         let arg = parts.next();
         if parts.next().is_some() {
             return Err("too many arguments");
@@ -282,6 +316,9 @@ impl DebugCommand {
         }
         if verb.eq_ignore_ascii_case("status") {
             return no_arg(arg, DebugCommand::Status);
+        }
+        if verb.eq_ignore_ascii_case("ttfr") {
+            return no_arg(arg, DebugCommand::Ttfr);
         }
         Err("unknown command")
     }
@@ -738,10 +775,36 @@ mod tests {
     fn parses_gray_with_no_argument() {
         assert_eq!(DebugCommand::parse("gray"), Ok(DebugCommand::Gray));
         assert_eq!(DebugCommand::parse("status"), Ok(DebugCommand::Status));
+        assert_eq!(DebugCommand::parse("ttfr"), Ok(DebugCommand::Ttfr));
         assert_eq!(
             DebugCommand::parse("gray on"),
             Err("command takes no argument")
         );
+    }
+
+    #[test]
+    fn parses_self_contained_benchmark_commands() {
+        let path = SdPath::parse("/Books/Albert Einstein.epub").unwrap();
+        assert_eq!(
+            DebugCommand::parse("benchmark disabled /Books/Albert Einstein.epub"),
+            Ok(DebugCommand::Benchmark {
+                disable_cache: true,
+                path,
+            })
+        );
+        assert_eq!(
+            DebugCommand::parse("benchmark enabled /book.epub"),
+            Ok(DebugCommand::Benchmark {
+                disable_cache: false,
+                path: SdPath::parse("/book.epub").unwrap(),
+            })
+        );
+        assert_eq!(
+            DebugCommand::parse("benchmark restore"),
+            Ok(DebugCommand::BenchmarkRestore)
+        );
+        assert!(DebugCommand::parse("benchmark warm /book.epub").is_err());
+        assert!(DebugCommand::parse("benchmark disabled relative.epub").is_err());
     }
 
     #[test]

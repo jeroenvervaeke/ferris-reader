@@ -47,6 +47,80 @@
 
 extern crate alloc;
 
+/// One compile-time-selected profiling scope. The literal names are matched by
+/// the firmware's fixed aggregate table; with `bench-profile` absent this
+/// expands to nothing and pulls no profiling code into production firmware.
+#[cfg(feature = "bench-profile")]
+macro_rules! profile_scope {
+    ($name:literal) => {
+        let _profile_span = crate::profile::Scope::new($name);
+    };
+}
+
+#[cfg(not(feature = "bench-profile"))]
+macro_rules! profile_scope {
+    ($name:literal) => {};
+}
+
+pub(crate) use profile_scope;
+
+/// Minimal profiling hook used by benchmark firmware. This deliberately has
+/// tracing-style RAII spans without tracing-core's allocator and atomic
+/// dispatcher, neither of which is appropriate for the ESP32-C3 target.
+#[cfg(feature = "bench-profile")]
+pub mod profile {
+    use core::cell::Cell;
+
+    use critical_section::Mutex;
+
+    /// Firmware callbacks installed once, before the executor starts polling
+    /// application futures.
+    #[derive(Clone, Copy)]
+    pub struct Hooks {
+        pub enter: fn(&'static str),
+        pub exit: fn(&'static str),
+    }
+
+    static HOOKS: Mutex<Cell<Option<Hooks>>> = Mutex::new(Cell::new(None));
+
+    /// Install the platform clock and aggregate collector callbacks.
+    pub fn set_hooks(hooks: Hooks) {
+        critical_section::with(|cs| HOOKS.borrow(cs).set(Some(hooks)));
+    }
+
+    fn hooks() -> Option<Hooks> {
+        critical_section::with(|cs| HOOKS.borrow(cs).get())
+    }
+
+    /// A stage that reports its elapsed and self time when dropped.
+    pub struct Scope {
+        name: &'static str,
+        entered: bool,
+    }
+
+    impl Scope {
+        pub fn new(name: &'static str) -> Self {
+            let entered = if let Some(hooks) = hooks() {
+                (hooks.enter)(name);
+                true
+            } else {
+                false
+            };
+            Self { name, entered }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if self.entered {
+                if let Some(hooks) = hooks() {
+                    (hooks.exit)(self.name);
+                }
+            }
+        }
+    }
+}
+
 pub mod activity;
 pub mod app;
 pub mod debug;
@@ -73,7 +147,7 @@ pub mod doc;
 mod test_support;
 
 pub use activity::{Ctx, Event};
-pub use app::App;
+pub use app::{App, ReaderPageState};
 pub use framebuffer::{FrameBuffer, Rotation};
 pub use settings::Settings;
 

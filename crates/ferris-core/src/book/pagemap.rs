@@ -106,6 +106,7 @@ impl PageMap {
         key: MapKey,
         storage: &mut dyn Storage,
     ) -> Option<PageMap> {
+        crate::profile_scope!("pagemap.load");
         let path = map_path(cache_dir);
         let len = storage.len(&path).ok()?;
         // A sane ceiling: a full header plus the entry cap. Anything larger is
@@ -259,6 +260,7 @@ impl MapBuilder {
     /// read error).
     /// [`step`](MapBuilder::step) with a real waker (the decode task's entry).
     pub fn poll_step(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
+        crate::profile_scope!("pagemap.poll");
         match self.machine.poll_slice(cx) {
             core::task::Poll::Ready(polled) => core::task::Poll::Ready(self.absorb(polled)),
             core::task::Poll::Pending => core::task::Poll::Pending,

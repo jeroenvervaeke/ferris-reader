@@ -27,7 +27,7 @@ use std::task::{Context, Poll, Waker};
 
 use ferris_core::activity::{Ctx, Event};
 use ferris_core::render::{Dimensions, Element};
-use ferris_core::{App, FrameBuffer, Rotation, Settings};
+use ferris_core::{App, FrameBuffer, ReaderPageState, Rotation, Settings};
 use ferris_hal::{
     BatteryReading, Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage,
 };
@@ -36,7 +36,9 @@ pub use env::HostEnv;
 pub use paced::PacedEmulator;
 pub use panel::{EmulatedPanel, GrayOverlay, RecordedFrame, SleepingEmulatedPanel};
 pub use profile::{DeviceProfile, RefreshTimings};
-pub use storage::{DirStorage, MemoryStorage};
+pub use storage::{
+    CountingStorage, DirStorage, LatencyModel, MemoryStorage, StorageMetrics, StorageProbe,
+};
 
 /// Errors the emulator can report. The emulator is strict about device
 /// capabilities: feeding a fuel-gauge reading to an X4 is a test bug, not a
@@ -583,5 +585,13 @@ impl Emulator {
     pub fn scene(&self) -> Vec<Element<'_>> {
         let (width, height) = self.fb.size();
         self.app.scene(Dimensions { width, height })
+    }
+
+    /// TTFR readiness of the reader page currently recorded on the emulated
+    /// panel. The deterministic harness presents synchronously, so this has
+    /// the same after-panel-completion boundary as the firmware measurement.
+    pub fn reader_page_state(&self) -> Option<ReaderPageState> {
+        let (width, height) = self.fb.size();
+        self.app.reader_page_state(Dimensions { width, height })
     }
 }

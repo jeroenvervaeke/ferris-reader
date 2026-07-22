@@ -438,6 +438,7 @@ pub fn execute(
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
 ) {
+    crate::profile_scope!("render.execute");
     execute_pass(elements, fb, RenderPass::Bw, storage, scratch);
 }
 

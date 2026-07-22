@@ -22,6 +22,9 @@ cargo build --release
 
 # flash + monitor (requires: cargo install espflash)
 cargo run --release
+
+# diagnostic-only fixed-memory profiler build
+cargo espflash flash --release --features bench-profile
 ```
 
 This build is hardcoded for the **Xteink X3** (UC8253 792x528).
@@ -46,6 +49,8 @@ What it does on real hardware:
   | `shot` | dump the framebuffer as base64 (`[SHOT]` lines; it *is* a P4 bitmap) |
   | `trace on\|off` | log `[TRACE]` lines: `dirty activity=<a>` when the app has a new frame the glass does not show yet, and `rendered mode=<m> activity=<a> fb=0x<hash>` when a frame is actually pushed |
   | `status` | one-line reader internals dump (decode progress, image cache, last error, heap) |
+  | `ttfr` | from the Library, inject Confirm and report TTFR-readable/complete only after the relevant panel BUSY waits; includes SD totals and phase timing |
+  | `benchmark disabled\|enabled <book-path>` | start a self-contained TTFR run from any screen with a session-only cache override and Fast-only refresh accounting; `benchmark restore` restores the prior in-memory cache setting |
   | `put <path> <bytes>` / `putc <hex>` / `putd` | upload a file to the SD card: `put` truncates/creates and announces the expected size, each `putc` appends one hex chunk (≤96 bytes) and is acked, `putd` verifies the byte count. For pushing fixture books without touching the card — use the host CLI's `put` below, which paces chunks on the acks |
   | `ls <path>` | list a directory: one `[LS]` line per entry (`d`/`f` flag, size, name), streamed from the scan (never buffered whole). Assert what is on the card without pulling it |
   | `get <path>` | stream a file back to the host as base64 `[GET]` lines (a `bytes=` header, body, `end`) — the download counterpart to `put`, for cache/`.fim`/`.src` inspection. Use the host CLI's `get … --out <local>` below, which decodes and length-checks it |
@@ -65,6 +70,8 @@ What it does on real hardware:
   cargo run -p ferris-debug -- --port /dev/ttyACM1 put fixture.epub /test/fixture.epub
   cargo run -p ferris-debug -- --port /dev/ttyACM1 ls /ferris/cache
   cargo run -p ferris-debug -- --port /dev/ttyACM1 stat /test/fixture.epub
+  scripts/benchmark-ttfr.sh                    # also writes a versioned JSON record
+  scripts/profile-ttfr.sh                      # requires bench-profile firmware
   cargo run -p ferris-debug -- --port /dev/ttyACM1 --out got.fbk get /ferris/cache/<hash>/0.fbk
   cargo run -p ferris-debug -- --port /dev/ttyACM1 rm /test/fixture.epub
   cargo run -p ferris-debug -- --port /dev/ttyACM1           # interactive REPL
@@ -72,7 +79,9 @@ What it does on real hardware:
 
   The command grammar and the scene/framebuffer serializers are the pure,
   host-tested `ferris_core::debug` module; the firmware crate owns the wire I/O
-  and `ferris-debug` owns the host end.
+  and `ferris-debug` owns the host end. The reproducible five-run TTFR fixture,
+  mid-book bookmark, cache modes, and baseline are in
+  [`docs/ttfr.md`](../docs/ttfr.md).
 - **E-ink display** via the UC8253 driver ported from the freeink-sdk
   production driver (`Uc8253X3Driver.cpp` + `EpdBus.cpp`): verbatim OEM init
   and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST

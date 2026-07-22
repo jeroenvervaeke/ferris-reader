@@ -87,6 +87,69 @@ hands-off. To re-profile a **cold** decode, either leave Settings → "Disable
 cache" On (every open re-decodes; see below) or `rm` that book's
 `/ferris/cache/<hash>` files first.
 
+### TTFR benchmark and fixed-memory profiler
+
+The reproducible hardware benchmark uses
+`testdata/books/pg30155-images.epub` at `/pg30155-images.epub` with this
+mid-book bookmark (page 180/397, section 21, local offset 3,081):
+
+```text
+9223372127049092105.0 /pg30155-images.epub
+```
+
+Do not navigate the UI to benchmark it. The host sends
+`benchmark disabled|enabled <book-path>` directly over serial; firmware opens
+the book from any screen, uses a session-only cache override, forces Fast-only
+base refresh accounting, and `benchmark restore` restores the in-memory
+setting. The host rejects every series containing a Half or Full base refresh.
+
+Before replacing `/ferris/progress.txt`, download it with `ferris-debug get`.
+After the series, upload that exact backup and download it again to verify it
+with `cmp`; benchmark bookmarks must never leak into the developer's real
+progress. Run at least five samples per mode:
+
+```bash
+scripts/benchmark-ttfr.sh --cache disabled
+scripts/benchmark-ttfr.sh --cache enabled
+```
+
+The disabled mode forces a rebuild on every measured open. Before enabled-mode
+measurement, warm the book outside timing and wait until serial `status`
+reports `build=no`; the host also requires `cache_ready_at_start=true` in every
+enabled run. Normal records use `ferris-reader.ttfr.v1`, live under
+`benchmarks/ttfr/results/`, and must contain readable and complete milestones,
+phase totals, entire-run SD totals, cache state, and every base refresh. The
+schema and formatted comparison tooling are in `benchmarks/ttfr/schema-v1.json`
+and `scripts/compare-ttfr.py`.
+
+For bottleneck work, flash the diagnostic-only build and use the separate
+profile workflow:
+
+```bash
+cd firmware
+cargo espflash flash --release --features bench-profile
+cd ..
+scripts/profile-ttfr.sh --cache disabled
+scripts/profile-ttfr.sh --cache enabled
+```
+
+`bench-profile` adds selected RAII spans around open/resume/pagination/decode/
+image/render work and explicit generation-tagged SD wall timers. It aggregates
+calls, inclusive time, self time, minimum, and maximum as spans close: the X3
+build uses a 596-byte fixed table and a 0-byte event buffer. It deliberately
+does not use `tracing-core`, whose dispatcher requires pointer-sized atomics
+the ESP32-C3 target lacks. The feature is absent from production builds, and
+profiled firmware is forbidden from writing a normal TTFR record.
+
+Profile records use `ferris-reader.ttfr-profile.v1`, live under
+`benchmarks/ttfr/profiles/`, and are compared with
+`scripts/compare-ttfr-profiles.py`. Compare only profile records with profile
+records. The initial hardware profiles found cold-cache SD reads/writes plus
+image/build CPU to be the main costs; warm-cache TTFR is dominated by FAT
+metadata walking during `pagemap.load`. Exact records, current measurements,
+schemas, and interpretation are maintained in `docs/ttfr.md` and
+`benchmarks/ttfr/README.md`.
+
 ### Verify pixels, not state
 
 When a claim is about **what the user sees**, prove it against the glass, not

@@ -9,6 +9,10 @@ license = "MIT"
 # own .cargo/config.toml, separate from the host workspace at the repo root.
 [workspace]
 
+[features]
+default = []
+bench-profile = ["ferris-core/bench-profile", "dep:critical-section"]
+
 [dependencies]
 ferris-hal = { path = "../crates/ferris-hal" }
 ferris-input = { path = "../crates/ferris-input" }
@@ -61,6 +65,7 @@ heapless = "0.9"
 # The shared SPI bus RefCell must be 'static (Spi<'static> is invariant in
 # its lifetime, so &RefCell<Spi<'static>> can only be &'static).
 static_cell = "2"
+critical-section = { version = "1.2", optional = true }
 
 [profile.release]
 opt-level = "s"

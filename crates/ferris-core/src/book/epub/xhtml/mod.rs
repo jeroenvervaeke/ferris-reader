@@ -279,6 +279,7 @@ impl BlockEmitter {
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
+        crate::profile_scope!("xhtml.push");
         // A capped emitter must not consume new input ahead of the parked
         // backlog (older in document order) — park the chunk behind it. The
         // driver drains between pumps, but one reader pump can split into two
