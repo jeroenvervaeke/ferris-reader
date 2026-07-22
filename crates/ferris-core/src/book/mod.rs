@@ -673,14 +673,14 @@ struct Run {
     /// this makes each unique image pay that at most once per session.
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
     /// Image slots awaiting a dimension probe — inline entries *and* block-level
-    /// figures — as `(id-field byte offset in `records`, raw href)`, in document
-    /// order. Each is a zeroed placeholder already written into its record;
+    /// figures — as `(id-field offset, record start, raw href)` in `records`.
+    /// Each is a zeroed placeholder already written into its record;
     /// [`resolve_probe`](Run::resolve_probe) probes one per slice (a probe costs
     /// a directory scan on device, so an equation- or chart-dense chunk must not
     /// burst dozens into one slice) and patches the dimensions in place. A
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
-    pending_probes: alloc::collections::VecDeque<(usize, String)>,
+    pending_probes: alloc::collections::VecDeque<(usize, usize, String)>,
     /// The in-flight image job's id and how many slices it has consumed —
     /// surfaced through [`BuildYield`] to the `status` debug line.
     job_id: u32,
@@ -845,6 +845,12 @@ impl Builder {
     #[must_use]
     pub fn image_debug(&self) -> (u32, u32) {
         self.image
+    }
+
+    /// Stop the target section's temporary early flushes once the reader has
+    /// laid out one complete restored page.
+    pub fn target_page_complete(&self) {
+        self.machine.notify();
     }
 
     /// The streaming section's decode progress as `(consumed, total)`
@@ -1163,7 +1169,14 @@ async fn run_build_inner<E: DecodeEnv>(
                     let mut g = env.lock().await;
                     run.resolve_probe(&mut g).await;
                 }
-                io.pause(run.quiet()).await;
+                let revealed = if run.target_flush_ready(io.notified()) {
+                    let mut g = env.lock().await;
+                    let (storage, _pool) = g.parts();
+                    run.flush_records(storage).await?
+                } else {
+                    false
+                };
+                io.pause(run.slice(revealed, false)).await;
             }
             // An image pixel decode in flight takes next priority: one bounded
             // slice each, so a multi-megabyte figure costs many short slices
@@ -1176,7 +1189,7 @@ async fn run_build_inner<E: DecodeEnv>(
             // below before the jobs run): the section's *words* must reveal
             // before its pictures start decoding, not after.
             while !run.image_jobs.is_empty()
-                && !run.defer_images()
+                && !run.defer_images(io.notified())
                 && (!run.text_done || run.records.is_empty())
             {
                 // In the target section the queue is only complete once its
@@ -1265,7 +1278,9 @@ async fn run_build_inner<E: DecodeEnv>(
                 let mut g = env.lock().await;
                 run.embed_images(&mut g).await;
             }
-            if run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES {
+            if run.target_flush_ready(io.notified())
+                || (run.pending_probes.is_empty() && run.records.len() >= FLUSH_BYTES)
+            {
                 let mut g = env.lock().await;
                 let (storage, _pool) = g.parts();
                 revealed |= run.flush_records(storage).await?;
@@ -1436,12 +1451,35 @@ impl Run {
     /// Whether image pixel decodes should wait: only while the **target
     /// section's** text is still pumping — every other section interleaves as
     /// before (its queue order already is document order).
-    fn defer_images(&self) -> bool {
-        !self.text_done
+    fn defer_images(&self, target_page_complete: bool) -> bool {
+        !target_page_complete
+            && !self.text_done
             && self
                 .sched
                 .target
                 .is_some_and(|(section, _)| section == self.sched.cursor)
+    }
+
+    /// Complete record bytes that may be exposed while the target page is
+    /// still being established. A record with an unresolved image slot and
+    /// everything after it stay buffered until the probe runs.
+    fn target_flush_ready(&self, target_page_complete: bool) -> bool {
+        let Some((section, local)) = self.sched.target else {
+            return false;
+        };
+        if target_page_complete || section != self.sched.cursor {
+            return false;
+        }
+        let safe = self.flush_len();
+        safe > 0 && self.section_flushed + safe as u64 > local
+    }
+
+    fn flush_len(&self) -> usize {
+        self.pending_probes
+            .iter()
+            .map(|&(_, record_at, _)| record_at)
+            .min()
+            .unwrap_or(self.records.len())
     }
 
     /// Rotate the current section's image queue so the first job at or past the
@@ -1513,7 +1551,7 @@ impl Run {
         // the decode trough (#53's freeze class). On refusal the section's
         // images are dropped (tombstones) and the prose flows on.
         let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
-        let mut inline: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
+        let mut inline: alloc::vec::Vec<(usize, usize, String)> = alloc::vec::Vec::new();
         if figures.try_reserve_exact(pending.len()).is_err()
             || inline.try_reserve_exact(pending.len()).is_err()
         {
@@ -1534,7 +1572,7 @@ impl Run {
                 image.href
             };
             if image.inline {
-                inline.push((image.at, href));
+                inline.push((image.at, image.record_at, href));
             } else {
                 figures.push((image.at, href));
             }
@@ -1545,14 +1583,15 @@ impl Run {
         // Splice figures first; each insertion shifts the offsets of the inline
         // slots that follow it, so map every inline offset through the shifts.
         let shifts = self.splice_figures(figures);
-        for (off, href) in inline {
+        for (off, record_at, href) in inline {
             let shift: usize = shifts
                 .iter()
                 .filter(|&&(at, _)| at <= off)
                 .map(|&(_, len)| len)
                 .sum();
             if self.pending_probes.try_reserve(1).is_ok() {
-                self.pending_probes.push_back((off + shift, href));
+                self.pending_probes
+                    .push_back((off + shift, record_at + shift, href));
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
@@ -1618,8 +1657,11 @@ impl Run {
             if self.pending_probes.try_reserve(1).is_ok() {
                 // The href *moves* into the queue — its owned copy was made
                 // once, bounded, at parse time (see the emitter's MAX_HREF).
-                self.pending_probes
-                    .push_back((end + rank * record.len() + 2, href));
+                self.pending_probes.push_back((
+                    end + rank * record.len() + 2,
+                    end + rank * record.len(),
+                    href,
+                ));
             }
             // On OOM the probe slot stays unqueued and the placeholder a
             // zeroed tombstone — the image is dropped, the prose keeps
@@ -1634,7 +1676,7 @@ impl Run {
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
     async fn resolve_probe<G: DecodeGuard>(&mut self, g: &mut G) {
-        let Some((off, href)) = self.pending_probes.pop_front() else {
+        let Some((off, _, href)) = self.pending_probes.pop_front() else {
             return;
         };
         // The section is held open while image slots are pending, so its base
@@ -1880,24 +1922,37 @@ impl Run {
 
     /// Write the buffered records to the current section's file: the first write
     /// truncates (replacing any leftover partial from an interrupted build), the
-    /// rest append. Returns whether anything was written (so the caller knows the
-    /// section file — the reader's decoded frontier — grew).
+    /// rest append. An unresolved image record and its tail remain buffered.
+    /// Returns whether the reader's decoded frontier grew.
     async fn flush_records(
         &mut self,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<bool, EpubError> {
-        if self.records.is_empty() {
+        if self.flush_len() == 0 {
             return Ok(false);
         }
         let path = section_file(&self.dir, self.sched.cursor);
+        let bytes = self
+            .records
+            .get(..self.flush_len())
+            .unwrap_or(&self.records);
         if self.section_written {
-            storage.append_file(&path, &self.records).await?;
+            storage.append_file(&path, bytes).await?;
         } else {
-            storage.write_file(&path, &self.records).await?;
+            storage.write_file(&path, bytes).await?;
             self.section_written = true;
         }
-        self.section_flushed += self.records.len() as u64;
-        self.records.clear();
+        let len = self.flush_len();
+        self.section_flushed += len as u64;
+        if len == self.records.len() {
+            self.records.clear();
+        } else {
+            self.records.drain(..len);
+            for (off, record_at, _) in &mut self.pending_probes {
+                *off -= len;
+                *record_at -= len;
+            }
+        }
         Ok(true)
     }
 }
@@ -4472,6 +4527,140 @@ mod tests {
             fims_in_order.first(),
             ids.get(1),
             "the saved page's (late) figure decodes before the chapter's earlier one"
+        );
+    }
+
+    #[test]
+    fn target_page_flushes_before_the_next_batch_and_following_image_probe() {
+        use crate::doc::paginate::Pager;
+        use crate::doc::structured::section_position;
+        use crate::doc::Position;
+        use crate::typography::{Font, ReadSize};
+        use std::boxed::Box;
+
+        let prose = "The restored page needs enough ordinary prose to fill the panel before the following figure is measured. ";
+        let mut body = String::new();
+        for i in 0..320 {
+            if i == 190 {
+                body.push_str("<img src=\"after.png\"/>");
+            }
+            body.push_str(&std::format!("<p>Boundary paragraph {i}. {prose}</p>"));
+        }
+        let png = tiny_png();
+        let epub = epub::tests::build_epub_with_images(
+            &[("body", body.as_str())],
+            &[("after.png", png.as_slice())],
+        );
+
+        // Learn the real first flush boundary from a normal decode. The figure
+        // sits later in the same would-be second batch.
+        let mut before_image = std::vec::Vec::new();
+        for i in 0..190 {
+            crate::doc::structured::write_paragraph(
+                &mut before_image,
+                &std::format!("Boundary paragraph {i}. {prose}"),
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        let following_image = before_image.len() as u64;
+        let mut baseline = SyncEnv::new(MemStorage::default());
+        baseline.seed("/book.epub", &epub);
+        let env = baseline.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut baseline,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open baseline");
+        let section = section_file(&prepared.cache_dir, 0);
+        while !prepared
+            .build
+            .as_mut()
+            .expect("build")
+            .step()
+            .unwrap()
+            .revealed
+        {}
+        let boundary = baseline.files().get(&section).expect("first flush").len() as u64;
+        assert!(
+            following_image < boundary + FLUSH_BYTES as u64,
+            "the following image must precede the next normal flush"
+        );
+        drop(prepared);
+
+        // Cold targeted decode: trial-layout each reveal exactly as the reader
+        // does, then acknowledge the first complete page back to the builder.
+        let mut storage = SyncEnv::new(MemStorage::default());
+        storage.seed("/book.epub", &epub);
+        let env = storage.clone();
+        let mut restored = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            Some((0, boundary)),
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open restore");
+        let mut pager = Pager::open(
+            Box::new(SectionedDocument::new(
+                restored.cache_dir.clone(),
+                restored.marker.clone(),
+                &mut storage,
+            )),
+            480,
+            650,
+            Font::Reading(ReadSize::Large),
+            &mut storage,
+        );
+        let position = Position {
+            block: section_position(0, boundary),
+            within: 0,
+        };
+        let builder = restored.build.as_mut().expect("targeted build");
+        let revealed_at = loop {
+            let step = builder.step().expect("step");
+            if step.revealed {
+                pager.seek(&mut storage, position);
+                if pager.item_count() > 0 && !pager.at_end() {
+                    builder.target_page_complete();
+                    break storage.files().get(&section).expect("section").len() as u64;
+                }
+            }
+        };
+
+        assert!(
+            revealed_at < boundary + FLUSH_BYTES as u64,
+            "complete page must reveal before another full batch: {revealed_at}"
+        );
+        assert!(
+            revealed_at <= following_image,
+            "records after the complete page need not be flushed: {revealed_at} > {following_image}"
+        );
+        assert!(
+            storage.with_sync(|s, _| s.dirs.iter().all(|path| {
+                path == FERRIS_DIR || path == CACHE_DIR || path == &restored.cache_dir
+            })),
+            "the following image must not be probed before reveal"
+        );
+        let next_reveal = loop {
+            if builder.step().unwrap().revealed {
+                break storage.files().get(&section).unwrap().len() as u64;
+            }
+        };
+        assert!(
+            next_reveal - revealed_at >= FLUSH_BYTES as u64,
+            "normal batching resumes after the page lands"
         );
     }
 

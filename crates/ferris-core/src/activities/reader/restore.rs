@@ -70,8 +70,9 @@ impl ReaderActivity {
 
     /// While a restore is pending, try to land on the saved place now that more
     /// of the book has decoded. A [`Pager::seek`] to the place succeeds — and
-    /// clears the pending place — once its content is reachable (a non-empty
-    /// page); otherwise the reader is put back on the page it was showing.
+    /// clears the pending place — once pagination finds a complete page (or
+    /// the decode finishes on a genuinely short last page); otherwise the
+    /// reader is put back on the page it was showing.
     /// `O(1)`: one layout, no re-pagination. Returns whether the visible page
     /// changed.
     ///
@@ -85,8 +86,16 @@ impl ReaderActivity {
         };
         let showing = pager.position();
         pager.seek(storage, target);
-        if pager.item_count() > 0 {
+        let complete = !pager.at_end()
+            || self
+                .build
+                .as_ref()
+                .is_none_or(crate::book::Builder::is_finished);
+        if pager.item_count() > 0 && complete {
             self.pending_resume = None; // reached the saved place
+            if let Some(build) = &self.build {
+                build.target_page_complete();
+            }
             return true;
         }
         // The saved offset may no longer sit on a record boundary — the cache

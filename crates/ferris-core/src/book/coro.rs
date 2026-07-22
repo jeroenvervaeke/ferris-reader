@@ -79,6 +79,7 @@ impl<Y, R> StepMachine<Y, R> {
         probe(core::mem::size_of::<Slot<Y>>())?;
         let slot = Box::new(Slot {
             yielded: Cell::new(None),
+            notified: Cell::new(false),
         });
         let io = Io {
             slot: NonNull::from(slot.as_ref()),
@@ -129,6 +130,13 @@ impl<Y, R> StepMachine<Y, R> {
             }
         }
     }
+
+    /// Notify the future while it is parked at a slice boundary. The decode
+    /// builder uses this to stop its temporary target-page flushes as soon as
+    /// pagination confirms that the restored page is complete.
+    pub fn notify(&self) {
+        self.slot.notified.set(true);
+    }
 }
 
 /// The future-side handle: end a bounded slice with [`pause`](Io::pause).
@@ -146,6 +154,12 @@ impl<Y> Clone for Io<Y> {
 impl<Y> Copy for Io<Y> {}
 
 impl<Y> Io<Y> {
+    /// Whether the machine owner has latched a notification for this future.
+    pub fn notified(self) -> bool {
+        // SAFETY: see [`pause`](Self::pause); both handles share the same slot.
+        unsafe { self.slot.as_ref() }.notified.get()
+    }
+
     /// End the current bounded slice: deposit `yielded` as this slice's value
     /// and suspend until the next poll.
     pub async fn pause(self, yielded: Y) {
@@ -162,6 +176,7 @@ impl<Y> Io<Y> {
 /// for the slice that just ran.
 struct Slot<Y> {
     yielded: Cell<Option<Y>>,
+    notified: Cell<bool>,
 }
 
 /// Suspends exactly once: `Pending` on the first poll, `Ready` after — the
