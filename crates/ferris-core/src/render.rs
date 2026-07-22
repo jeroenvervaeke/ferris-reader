@@ -437,9 +437,9 @@ pub fn execute(
     fb: &mut FrameBuffer,
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
-) {
+) -> bool {
     crate::profile_scope!("render.execute");
-    execute_pass(elements, fb, RenderPass::Bw, storage, scratch);
+    execute_pass(elements, fb, RenderPass::Bw, storage, scratch)
 }
 
 /// The session-lifetime scratch buffer for banded image draws, carved while
@@ -482,8 +482,9 @@ pub fn execute_pass(
     pass: RenderPass,
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
-) {
+) -> bool {
     fb.clear_white();
+    let mut images_drawn = true;
     for element in elements {
         match element {
             Element::Fill { x, y, w, h, color } => {
@@ -555,7 +556,9 @@ pub fn execute_pass(
                 h,
                 data: ImageData::Banded(band),
                 ..
-            } => draw_banded_image(fb, band, *x, *y, *w, *h, pass, storage, scratch),
+            } => {
+                images_drawn &= draw_banded_image(fb, band, *x, *y, *w, *h, pass, storage, scratch);
+            }
             Element::Image {
                 x,
                 y,
@@ -563,9 +566,13 @@ pub fn execute_pass(
                 h,
                 data: ImageData::Missing,
                 ..
-            } => draw_image_placeholder(fb, *x, *y, *w, *h, pass),
+            } => {
+                images_drawn = false;
+                draw_image_placeholder(fb, *x, *y, *w, *h, pass);
+            }
         }
     }
+    images_drawn
 }
 
 /// The bordered box an image draws as when its pixels are unavailable (not
@@ -639,9 +646,9 @@ fn draw_banded_image(
     pass: RenderPass,
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
-) {
+) -> bool {
     if w == 0 || h == 0 || band.width() == 0 || band.height() == 0 {
-        return;
+        return true;
     }
     let stride = GrayImage::stride(band.width());
     let band_rows = (BandImage::BAND_SCRATCH_BYTES / stride).clamp(1, band.height() as usize);
@@ -651,7 +658,7 @@ fn draw_banded_image(
         // MAX_SRC_WIDTH), so this tops the buffer up at most once per session.
         if scratch.try_reserve_exact(want - scratch.len()).is_err() {
             draw_image_placeholder(fb, x, y, w, h, pass);
-            return;
+            return false;
         }
         scratch.resize(want, 0);
     }
@@ -668,20 +675,21 @@ fn draw_banded_image(
         if loaded == 0 || u32::from(sy) >= u32::from(loaded_start) + loaded as u32 {
             let rows = band_rows.min((band.height() - sy) as usize);
             let Some(chunk) = buf.get_mut(..stride * rows) else {
-                return;
+                return false;
             };
             if !band.read_rows(sy, chunk, storage) {
-                return;
+                return false;
             }
             loaded_start = sy;
             loaded = rows;
         }
         let start = (sy - loaded_start) as usize * stride;
         let Some(row) = buf.get(start..start + stride) else {
-            return;
+            return false;
         };
         blit_image_row(fb, row, band.width(), x, py, w, pass);
     }
+    true
 }
 
 /// Nearest source row for destination row `dy` of a `src_h`-tall image drawn
@@ -1292,7 +1300,7 @@ mod tests {
     #[test]
     fn image_without_data_draws_a_placeholder_border_of_its_size() {
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute(
+        let complete = execute(
             &[Element::Image {
                 x: 10,
                 y: 10,
@@ -1305,6 +1313,7 @@ mod tests {
             &mut MemStorage::default(),
             &mut alloc::vec::Vec::new(),
         );
+        assert!(!complete, "placeholder means image pixels are incomplete");
         // The outline is inked (corners on the border) but the interior is not.
         assert!(fb.pixel(10, 10), "top-left corner of the border is inked");
         assert!(
@@ -1722,7 +1731,7 @@ mod tests {
         let band = BandImage::open("/c", 4, &mut storage, |_, _| ToneMap::Keep).expect("open");
         storage.files.clear();
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
-        execute(
+        let complete = execute(
             &[Element::Image {
                 x: 0,
                 y: 0,
@@ -1735,6 +1744,7 @@ mod tests {
             &mut storage,
             &mut alloc::vec::Vec::new(),
         );
+        assert!(!complete, "missing band pixels must be observable");
         assert_eq!(black_pixels(&fb), 0, "no rows drawn, no stray ink");
     }
 }

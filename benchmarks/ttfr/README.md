@@ -14,7 +14,11 @@ scripts/benchmark-ttfr.sh --cache enabled
 
 The cache-enabled command is accepted only when the complete cache was already
 ready at the start of every measured run. Both commands reject any measured
-Half or Full panel refresh. Override the output path with `--record FILE` or
+Half or Full panel refresh. The scripts pass an explicit resume position and
+the host verifies the standard book's device size against the repository copy;
+the user's saved progress and settings are untouched. Source metadata is
+stamped into the flashed firmware, not inferred from the host checkout.
+Override the output path with `--record FILE` or
 `FERRIS_TTFR_RECORD`; existing files are never overwritten.
 
 Compare any two records with:
@@ -52,10 +56,10 @@ scripts/compare-ttfr-profiles.py benchmarks/ttfr/profiles/base.json \
 
 The current X3 records are:
 
-- `results/2026-07-22T090909Z-xteink-x3-pg30155-images-cache-disabled.json`
-- `results/2026-07-22T091028Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `results/2026-07-22T110500Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-22T110420Z-xteink-x3-pg30155-images-cache-enabled.json`
 
 The accompanying fixed-memory diagnostic series are:
 
-- `profiles/2026-07-22T090543Z-xteink-x3-pg30155-images-cache-disabled.json`
-- `profiles/2026-07-22T090708Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `profiles/2026-07-22T110349Z-xteink-x3-pg30155-images-cache-enabled.json`

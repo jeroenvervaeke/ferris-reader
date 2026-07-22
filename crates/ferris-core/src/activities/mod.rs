@@ -95,6 +95,7 @@ impl ActivityState {
                 settings.disable_cache,
                 settings.font_size,
                 settings.image_tones,
+                None,
                 storage,
                 pool,
                 env,

@@ -37,8 +37,9 @@ def delta(base: int, candidate: int) -> str:
 
 def source(record: dict[str, Any]) -> str:
     commit = record["source"].get("git_commit") or "unknown"
+    fingerprint = record["source"].get("tree_fingerprint") or "unknown"
     dirty = " + dirty" if record["source"].get("working_tree_dirty") else ""
-    return f"{commit[:12]}{dirty}"
+    return f"{commit[:12]} / {fingerprint}{dirty}"
 
 
 def main() -> None:

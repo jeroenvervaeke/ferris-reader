@@ -21,10 +21,11 @@
     "source": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["git_commit", "working_tree_dirty"],
+      "required": ["git_commit", "working_tree_dirty", "tree_fingerprint"],
       "properties": {
-        "git_commit": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
-        "working_tree_dirty": { "type": "boolean" }
+        "git_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "working_tree_dirty": { "type": "boolean" },
+        "tree_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
       }
     },
     "device": {
@@ -43,33 +44,31 @@
       "properties": {
         "device_path": { "type": "string" },
         "repository_path": { "type": ["string", "null"] },
-        "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "size_bytes": { "type": "integer", "minimum": 0 },
         "resume": {
-          "anyOf": [
-            { "type": "null" },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["encoded_position", "page", "page_count", "spine_section", "local_offset"],
-              "properties": {
-                "encoded_position": { "type": "string" },
-                "page": { "type": "integer", "minimum": 0 },
-                "page_count": { "type": "integer", "minimum": 1 },
-                "spine_section": { "type": "integer", "minimum": 0 },
-                "local_offset": { "type": "integer", "minimum": 0 }
-              }
-            }
-          ]
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["encoded_position", "page", "page_count", "spine_section", "local_offset"],
+          "properties": {
+            "encoded_position": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+            "page": { "type": ["integer", "null"], "minimum": 0 },
+            "page_count": { "type": ["integer", "null"], "minimum": 1 },
+            "spine_section": { "type": ["integer", "null"], "minimum": 0 },
+            "local_offset": { "type": ["integer", "null"], "minimum": 0 }
+          }
         }
       }
     },
     "configuration": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["cache", "cache_ready_at_start", "base_refresh_policy", "slow_refreshes_allowed"],
+      "required": ["cache", "cache_ready_at_start", "font_size", "image_tones", "rotation", "base_refresh_policy", "slow_refreshes_allowed"],
       "properties": {
         "cache": { "enum": ["disabled", "enabled"] },
         "cache_ready_at_start": { "type": "boolean" },
+        "font_size": { "const": "large" },
+        "image_tones": { "const": "gray" },
+        "rotation": { "const": "portrait" },
         "base_refresh_policy": { "const": "fast-only" },
         "slow_refreshes_allowed": { "const": false }
       }
@@ -117,9 +116,11 @@
     "metric": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["elapsed_ms", "sd_read_ms", "sd_read_bytes", "sd_write_ms", "sd_write_bytes", "sd_metadata_ms"],
+      "required": ["elapsed_ms", "images", "missing_images", "sd_read_ms", "sd_read_bytes", "sd_write_ms", "sd_write_bytes", "sd_metadata_ms"],
       "properties": {
         "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "images": { "type": "integer", "minimum": 0 },
+        "missing_images": { "type": "integer", "minimum": 0 },
         "sd_read_ms": { "type": "integer", "minimum": 0 },
         "sd_read_bytes": { "type": "integer", "minimum": 0 },
         "sd_write_ms": { "type": "integer", "minimum": 0 },

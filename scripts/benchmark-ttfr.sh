@@ -24,6 +24,7 @@ while [ "$#" -gt 0 ]; do
         -h|--help)
             echo "usage: $0 [--cache disabled|enabled] [--record FILE] [serial-port] [runs]"
             echo "defaults: FERRIS_PORT=/dev/ttyACM1 FERRIS_TTFR_RUNS=5 FERRIS_TTFR_BOOK=/pg30155-images.epub"
+            echo "          FERRIS_TTFR_POSITION=9223372127049092105.0"
             echo "          FERRIS_TTFR_RECORD=benchmarks/ttfr/results/<UTC>-xteink-x3-pg30155-images-cache-<mode>.json"
             exit 0
             ;;
@@ -54,6 +55,7 @@ fi
 port=${1:-${FERRIS_PORT:-/dev/ttyACM1}}
 runs=${2:-${FERRIS_TTFR_RUNS:-5}}
 book=${FERRIS_TTFR_BOOK:-/pg30155-images.epub}
+position=${FERRIS_TTFR_POSITION:-9223372127049092105.0}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_dir=$(dirname -- "$script_dir")
 if [ -z "$record" ]; then
@@ -63,5 +65,5 @@ fi
 
 cd "$repo_dir"
 exec cargo run --quiet -p ferris-debug -- \
-    --port "$port" --expect-cache "$cache" --book "$book" \
+    --port "$port" --expect-cache "$cache" --book "$book" --position "$position" \
     --record "$record" ttfr "$runs"
