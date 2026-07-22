@@ -56,8 +56,12 @@ scripts/compare-ttfr-profiles.py benchmarks/ttfr/profiles/base.json \
 
 The current X3 records are:
 
-- `results/2026-07-22T143100Z-xteink-x3-pg30155-images-cache-disabled.json`
-- `results/2026-07-22T143300Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `results/2026-07-22T235000Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-22T235100Z-xteink-x3-pg30155-images-cache-enabled.json`
+
+Issue #79's 3,259-image corpus validation is:
+
+- `results/2026-07-22T234700Z-xteink-x3-pml-intro-chapter004-cache-disabled.json`
 
 The accompanying fixed-memory diagnostic series are:
 
