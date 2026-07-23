@@ -383,6 +383,38 @@ unchanged or faster. Every sample remained Fast-only with zero Half/Full
 refreshes. The host peak-heap guard measured 162,960 bytes against its
 171,000-byte decode budget.
 
+### Fallible nested parser strings
+
+Issue #75 makes OPF manifest, spine, stylesheet, metadata, and CSS selector
+string growth fallible. Allocation refusal now stops parsing as a recoverable
+out-of-memory error without invalidating entries already collected. The X3
+also completed a normal 39-section background decode with no retry or decode
+error.
+
+The clean candidate and exact-master same-device controls each use five
+Fast-only samples:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,023 ms | 2,024 ms | +1 ms (+0.0%) |
+| Cold TTFR complete | 4,601 ms | 4,690 ms | +89 ms (+1.9%) |
+| Warm TTFR readable/complete | 1,873 ms | 1,917 ms | +44 ms (+2.3%) |
+| Cold present (cumulative) | 2,304 ms | 2,306 ms | +2 ms (+0.1%) |
+
+The
+[cold master](../benchmarks/ttfr/results/2026-07-23T212300Z-xteink-x3-pg30155-images-cache-disabled-issue75-base-rerun.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-23T211700Z-xteink-x3-pg30155-images-cache-disabled-issue75-candidate.json),
+[warm master](../benchmarks/ttfr/results/2026-07-23T212200Z-xteink-x3-pg30155-images-cache-enabled-issue75-base-rerun.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-23T212042Z-xteink-x3-pg30155-images-cache-enabled-issue75-candidate.json)
+have identical I/O byte counts within each cache mode. Cold readable was
+unchanged; the complete-only difference came with 81 ms more aggregate SD
+wall time. The warm path does not execute the changed parser, and its 44 ms
+difference is exactly 33 ms more SD-read plus 11 ms more FAT-metadata time.
+Cumulative panel time moved only 2 ms in both modes, with zero Half/Full
+refreshes. The records therefore show no I/O-shape, panel, or material parser
+timing regression.
+
 ## Deterministic host benchmark
 
 Run:
