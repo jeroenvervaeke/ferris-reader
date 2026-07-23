@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
-use self::css::Emphasis;
+use self::css::{Emphasis, SharedEmphasis};
 use self::xhtml::{entity_span, BlockEmitter};
 pub use self::zip::ZipError;
 use self::zip::{Archive, EntryReader, RawEntry, RawEntryLocation};
@@ -75,9 +75,9 @@ pub struct Epub {
     spine: Vec<usize>,
     /// Book-wide CSS emphasis map (which classes/elements/inline styles render
     /// bold or italic), parsed once from every stylesheet the manifest lists.
-    /// Cloned into each section's decoder, which augments it with that section's
-    /// in-document `<style>` rules.
-    emphasis: Emphasis,
+    /// Shared by section decoders, each of which keeps in-document `<style>`
+    /// rules in a separate local overlay.
+    emphasis: Option<SharedEmphasis>,
     /// Title/author from the OPF metadata.
     meta: BookMeta,
 }
@@ -194,6 +194,15 @@ impl Epub {
             }
         }
 
+        let emphasis = if emphasis.is_empty() {
+            None
+        } else {
+            Some(SharedEmphasis::try_new(emphasis).ok_or_else(|| {
+                crate::book::inflate::mark(35);
+                EpubError::OutOfMemory
+            })?)
+        };
+
         Ok(Self {
             archive,
             spine,
@@ -210,7 +219,7 @@ impl Epub {
 
     #[cfg(test)]
     pub(crate) fn rule_count(&self) -> usize {
-        self.emphasis.rule_count()
+        self.emphasis.as_deref().map_or(0, Emphasis::rule_count)
     }
 
     /// Number of spine sections (reading-order documents).
@@ -231,23 +240,9 @@ impl Epub {
             .archive
             .open_entry_at(entry_index, storage, pool)
             .await?;
-        let emphasis = match self.emphasis.try_clone() {
-            Some(copy) => copy,
-            None => {
-                // Out of heap for the section's emphasis copy: surface a
-                // recoverable decode error (the reader's backed-off retry
-                // absorbs it). The infallible `.clone()` here panicked the
-                // executor instead — the silent freeze.
-                crate::book::inflate::mark(35);
-                reader.reclaim(pool);
-                return Err(EpubError::OutOfMemory);
-            }
-        };
         Ok(SectionText {
             reader: Some(reader),
-            // Each section decodes against its own copy of the book-wide emphasis
-            // map, so its in-document `<style>` rules stay local to it.
-            emitter: BlockEmitter::with_css(emphasis),
+            emitter: BlockEmitter::with_css(self.emphasis.clone()),
             utf8: Utf8Reassembler::new(),
             base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
             text_drained: false,
@@ -1476,36 +1471,57 @@ pub(crate) mod tests {
         assert!(image::stored_dims(&image::fim_path(cache, bogus), &mut storage).is_none());
     }
 
-    /// Build a one-section EPUB whose manifest lists a stylesheet (`css`), so the
-    /// full external-CSS path is exercised: manifest → read the sheet → emphasis
-    /// map → styled runs. `body` is the section's XHTML body.
-    fn build_epub_with_css(css: &str, body: &str) -> Vec<u8> {
+    /// Build an EPUB whose manifest lists a stylesheet (`css`), so the full
+    /// external-CSS path is exercised: manifest → read the sheet → emphasis map
+    /// → styled runs.
+    fn build_epub_with_css(css: &str, bodies: &[&str]) -> Vec<u8> {
         let container = "<?xml version=\"1.0\"?><container><rootfiles>\
             <rootfile full-path=\"OPS/content.opf\"/></rootfiles></container>";
-        let opf = "<package><manifest>\
-            <item id=\"s0\" href=\"s0.xhtml\" media-type=\"application/xhtml+xml\"/>\
-            <item id=\"css0\" href=\"style.css\" media-type=\"text/css\"/>\
-            </manifest><spine><itemref idref=\"s0\"/></spine></package>";
-        let doc = std::format!("<html><body>{body}</body></html>");
-        let entries: Vec<(&str, &[u8])> = std::vec![
-            ("mimetype", b"application/epub+zip".as_slice()),
-            ("META-INF/container.xml", container.as_bytes()),
-            ("OPS/content.opf", opf.as_bytes()),
-            ("OPS/style.css", css.as_bytes()),
-            ("OPS/s0.xhtml", doc.as_bytes()),
+        let mut manifest =
+            String::from("<item id=\"css0\" href=\"style.css\" media-type=\"text/css\"/>");
+        let mut spine = String::new();
+        let mut docs = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            manifest.push_str(&std::format!(
+                "<item id=\"s{i}\" href=\"s{i}.xhtml\" \
+                 media-type=\"application/xhtml+xml\"/>"
+            ));
+            spine.push_str(&std::format!("<itemref idref=\"s{i}\"/>"));
+            docs.push((
+                std::format!("OPS/s{i}.xhtml"),
+                std::format!("<html>{body}</html>").into_bytes(),
+            ));
+        }
+        let opf = std::format!(
+            "<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        );
+        let mut entries = std::vec![
+            ("mimetype".to_string(), b"application/epub+zip".to_vec()),
+            (
+                "META-INF/container.xml".to_string(),
+                container.as_bytes().to_vec(),
+            ),
+            ("OPS/content.opf".to_string(), opf.into_bytes()),
+            ("OPS/style.css".to_string(), css.as_bytes().to_vec()),
         ];
-        super::zip::tests::build_zip(&entries)
+        entries.extend(docs);
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        super::zip::tests::build_zip(&refs)
     }
 
-    /// The `(text, style)` runs of the first block of a single-section book.
-    fn first_block_runs(
+    /// The `(text, style)` runs of the first block of one section.
+    fn first_block_runs_at(
         epub: &Epub,
+        idx: usize,
         storage: &mut MemStorage,
     ) -> Vec<(String, crate::doc::InlineStyle)> {
         let mut records = Vec::new();
         let mut pool = crate::book::inflate::InflatePool::new();
         let mut section =
-            crate::book::drive(epub.section_text(0, storage, &mut pool)).expect("section");
+            crate::book::drive(epub.section_text(idx, storage, &mut pool)).expect("section");
         while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump") {}
         let mut decode_storage = MemStorage::default();
         decode_storage.seed("/d.fbk", &records);
@@ -1550,7 +1566,7 @@ pub(crate) mod tests {
             "/book.epub",
             &build_epub_with_css(
                 ".i { font-style: italic }",
-                "<p>plain <span class=\"i\">slanted</span></p>",
+                &["<body><p>plain <span class=\"i\">slanted</span></p></body>"],
             ),
         );
         let epub = crate::book::drive(Epub::open(
@@ -1565,11 +1581,84 @@ pub(crate) mod tests {
             "the linked stylesheet's rule was parsed"
         );
         assert_eq!(
-            first_block_runs(&epub, &mut storage),
+            first_block_runs_at(&epub, 0, &mut storage),
             std::vec![
                 ("plain ".to_string(), InlineStyle::PLAIN),
                 ("slanted".to_string(), InlineStyle::ITALIC),
             ]
+        );
+    }
+
+    #[test]
+    fn section_local_emphasis_does_not_leak_to_the_next_section() {
+        use crate::doc::InlineStyle;
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_epub_with_css(
+                ".base { font-weight: bold }",
+                &[
+                    "<head><style>.local { font-style: italic }</style></head>\
+                     <body><p><span class=\"base\">base</span> \
+                     <span class=\"local\">local</span></p></body>",
+                    "<body><p><span class=\"base\">base</span> \
+                     <span class=\"local\">plain</span></p></body>",
+                ],
+            ),
+        );
+        let epub = crate::book::drive(Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        ))
+        .expect("open");
+
+        assert_eq!(
+            first_block_runs_at(&epub, 0, &mut storage),
+            std::vec![
+                ("base".to_string(), InlineStyle::BOLD),
+                (" ".to_string(), InlineStyle::PLAIN),
+                ("local".to_string(), InlineStyle::ITALIC),
+            ]
+        );
+        assert_eq!(
+            first_block_runs_at(&epub, 1, &mut storage),
+            std::vec![
+                ("base".to_string(), InlineStyle::BOLD),
+                (" plain".to_string(), InlineStyle::PLAIN),
+            ]
+        );
+    }
+
+    #[test]
+    fn stylesheet_heavy_section_opens_do_not_allocate_for_emphasis() {
+        const SECTIONS: usize = 24;
+        const RULES: usize = 96;
+
+        let mut css = String::new();
+        for i in 0..RULES {
+            css.push_str(&std::format!(".rule-{i}{{font-style:italic}}"));
+        }
+        let bodies = std::vec!["<body><p>plain</p></body>"; SECTIONS];
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &build_epub_with_css(&css, &bodies));
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let epub =
+            crate::book::drive(Epub::open("/book.epub", &mut storage, &mut pool)).expect("open");
+        assert_eq!(epub.rule_count(), RULES);
+
+        let ((), allocations) = count_allocations(|| {
+            for idx in 0..SECTIONS {
+                let section = crate::book::drive(epub.section_text(idx, &mut storage, &mut pool))
+                    .expect("section");
+                section.reclaim(&mut pool);
+            }
+        });
+
+        assert_eq!(
+            allocations,
+            SECTIONS * 2,
+            "only the archive path and section base allocate per open"
         );
     }
 

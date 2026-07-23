@@ -51,7 +51,7 @@ use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
 use tokenize::{tag_span, RawTag};
 
-use super::css::Emphasis;
+use super::css::{Emphasis, SharedEmphasis};
 
 /// A streaming XHTML-to-blocks converter. Feed it chunks with [`push`] and end
 /// with [`finish`]; encoded block records are appended to the caller's buffer.
@@ -68,12 +68,13 @@ pub struct BlockEmitter {
     /// The open inline elements — the styling half of the parse, kept apart from
     /// the block text it decorates.
     styles: StyleStack,
-    /// The book's CSS emphasis map, consulted per element so a class-styled or
-    /// inline-styled run gets its bold/italic (see [`super::css`]). Augmented in
-    /// place by this section's own `<style>` blocks as they are parsed.
-    css: Emphasis,
+    /// The immutable book-wide CSS emphasis map. Sharing it avoids cloning its
+    /// owned rule names at every section boundary.
+    css: Option<SharedEmphasis>,
+    /// Rules from this section's own `<style>` blocks.
+    local_css: Emphasis,
     /// Accumulates the text of the `<style>` element currently open, parsed into
-    /// [`css`](Self::css) at its close.
+    /// [`local_css`](Self::local_css) at its close.
     style_buf: String,
     /// Input carried from a previous `push` that ended mid-token.
     carry: String,
@@ -204,17 +205,18 @@ impl BlockEmitter {
     /// the tests and any caller without a stylesheet.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_css(Emphasis::default())
+        Self::with_css(None)
     }
 
     /// A decoder that resolves class/inline emphasis through `css` (the book's
     /// stylesheet map), on top of the semantic emphasis tags.
     #[must_use]
-    pub fn with_css(css: Emphasis) -> Self {
+    pub fn with_css(css: Option<SharedEmphasis>) -> Self {
         Self {
             skip: heapless::Vec::new(),
             styles: StyleStack::default(),
             css,
+            local_css: Emphasis::default(),
             style_buf: String::new(),
             carry: String::new(),
             parked: alloc::collections::VecDeque::new(),
@@ -473,7 +475,7 @@ impl BlockEmitter {
     /// decoding.
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
-        self.error.is_some() || self.css.out_of_memory()
+        self.error.is_some() || self.local_css.out_of_memory()
     }
 
     /// Park post-cap markup for [`resume`](Self::resume), split into
@@ -773,7 +775,7 @@ impl BlockEmitter {
                         // frees its capacity — in-document styles are rare
                         // enough that holding it would only fragment the heap.
                         let mut sheet = core::mem::take(&mut self.style_buf).into_bytes();
-                        self.css.parse_into_bytes(&mut sheet);
+                        self.local_css.parse_into_bytes(&mut sheet);
                     }
                     self.skip.pop();
                 }
@@ -806,7 +808,7 @@ impl BlockEmitter {
                 // block boundary clears it, so a nested styled block resets it;
                 // the flat, common case is what this covers.
                 if !closing {
-                    let style = self.css.for_element(name, attrs);
+                    let style = self.element_style(name, attrs);
                     if style != InlineStyle::PLAIN {
                         self.styles.open(style);
                     }
@@ -840,10 +842,18 @@ impl BlockEmitter {
                 } else if !self_closing {
                     let style = inline::style_of(name)
                         .unwrap_or(InlineStyle::PLAIN)
-                        .with(self.css.for_element(name, attrs));
+                        .with(self.element_style(name, attrs));
                     self.styles.open(style);
                 }
             }
+        }
+    }
+
+    fn element_style(&self, name: &str, attrs: &str) -> InlineStyle {
+        match (&self.css, self.local_css.is_empty()) {
+            (Some(base), true) => base.for_element(name, attrs),
+            (Some(base), false) => base.for_element_with(&self.local_css, name, attrs),
+            (None, _) => self.local_css.for_element(name, attrs),
         }
     }
 
@@ -1716,7 +1726,9 @@ mod tests {
     fn styled_css(css: &str, input: &str) -> Vec<Vec<(String, crate::doc::InlineStyle)>> {
         let mut emphasis = super::super::css::Emphasis::default();
         emphasis.parse_into_bytes(&mut css.as_bytes().to_vec());
-        let mut emitter = BlockEmitter::with_css(emphasis);
+        let mut emitter = BlockEmitter::with_css(Some(
+            super::super::css::SharedEmphasis::try_new(emphasis).expect("shared emphasis"),
+        ));
         let mut out = Vec::new();
         emitter.push(input, &mut out);
         finish_all(&mut emitter, &mut out);
