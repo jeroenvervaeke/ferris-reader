@@ -1813,13 +1813,6 @@ impl Run {
     /// zeroed tombstone the reader skips, and the prose flows on without it —
     /// an image never fails a book.
     async fn embed_images<G: DecodeGuard>(&mut self, g: &mut G) {
-        let Some(base) = self
-            .section
-            .as_ref()
-            .map(|section| String::from(section.base()))
-        else {
-            return;
-        };
         // A payload dropped after handing bytes over: its spill is dead.
         // Reset before anything else so no fresh bytes land in it.
         if self
@@ -1873,7 +1866,13 @@ impl Run {
                     None => continue,
                 }
             } else {
-                self.epub.image_name(&base, &image.href)
+                let Some(base) = self.section.as_ref().map(epub::SectionText::base) else {
+                    continue;
+                };
+                let Some(href) = self.epub.image_name(base, &image.href) else {
+                    continue;
+                };
+                href
             };
             if image.inline {
                 inline.push((image.at, image.record_at, href));
