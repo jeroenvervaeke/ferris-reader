@@ -34,7 +34,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ferris_hal::Storage;
+use ferris_hal::{Storage, StorageError};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
@@ -310,6 +310,183 @@ pub fn bucket_dir(dir: &str, id: u32) -> String {
     // Masked to 0..16, so `from_digit` always succeeds.
     s.push(char::from_digit(id & 0xF, 16).unwrap_or('0'));
     s
+}
+
+/// Book-wide index of complete `.fim` files. A valid empty index is
+/// authoritative: cold builds skip every missing-file probe. Each fixed-size
+/// record carries its own checksum, so an interrupted append or corrupt byte
+/// resets the derived index and lets the normal decode path rebuild it.
+pub(super) struct Manifest {
+    path: String,
+    entries: Vec<(u32, u16, u16)>,
+    persisted: bool,
+}
+
+const MANIFEST_MAGIC: &[u8; 4] = b"FMI\x01";
+const MANIFEST_RECORD: usize = 16;
+const MANIFEST_MAX_RECORDS: usize = 4096;
+
+impl Manifest {
+    pub(super) fn empty(dir: &str) -> Self {
+        Self {
+            path: manifest_path(dir),
+            entries: Vec::new(),
+            persisted: false,
+        }
+    }
+
+    pub(super) fn load(dir: &str, reset: bool, storage: &mut dyn Storage) -> Self {
+        let mut manifest = Self::empty(dir);
+        if reset {
+            manifest.discard(storage);
+            return manifest;
+        }
+
+        let len = match storage.len(&manifest.path) {
+            Ok(len) => match usize::try_from(len) {
+                Ok(len) => len,
+                Err(_) => return manifest,
+            },
+            Err(StorageError::NotFound) => return manifest,
+            Err(_) => return manifest,
+        };
+        let max = MANIFEST_MAGIC.len() + MANIFEST_RECORD * MANIFEST_MAX_RECORDS;
+        if len < MANIFEST_MAGIC.len()
+            || len > max
+            || !(len - MANIFEST_MAGIC.len()).is_multiple_of(MANIFEST_RECORD)
+        {
+            manifest.reset(storage);
+            return manifest;
+        }
+        let records = (len - MANIFEST_MAGIC.len()) / MANIFEST_RECORD;
+        if manifest.entries.try_reserve_exact(records).is_err() {
+            return manifest;
+        }
+        let mut magic = [0u8; MANIFEST_MAGIC.len()];
+        if storage.read_at(&manifest.path, 0, &mut magic) != Ok(magic.len())
+            || &magic != MANIFEST_MAGIC
+        {
+            manifest.reset(storage);
+            return manifest;
+        }
+        let mut buf = [0u8; MANIFEST_RECORD * 32];
+        let mut offset = MANIFEST_MAGIC.len();
+        while offset < len {
+            let take = (len - offset).min(buf.len());
+            let Some(chunk) = buf.get_mut(..take) else {
+                manifest.reset(storage);
+                return manifest;
+            };
+            if storage.read_at(&manifest.path, offset as u64, chunk) != Ok(take) {
+                manifest.reset(storage);
+                return manifest;
+            }
+            for record in chunk.chunks_exact(MANIFEST_RECORD) {
+                let Some(entry) = parse_manifest_record(record) else {
+                    manifest.reset(storage);
+                    return manifest;
+                };
+                manifest.entries.push(entry);
+            }
+            offset += take;
+        }
+        if manifest.entries.len() != records {
+            manifest.reset(storage);
+            return manifest;
+        }
+        manifest.persisted = true;
+        manifest
+    }
+
+    pub(super) fn get(&self, id: u32) -> Option<(u16, u16)> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|&(known, width, height)| (known == id).then_some((width, height)))
+    }
+
+    pub(super) async fn record(
+        &mut self,
+        id: u32,
+        width: u16,
+        height: u16,
+        storage: &mut (impl ferris_hal::AsyncStorage + ?Sized),
+    ) {
+        if self.len() >= MANIFEST_MAX_RECORDS
+            || self.get(id) == Some((width, height))
+            || self.entries.try_reserve_exact(1).is_err()
+        {
+            return;
+        }
+        let Some(file_len) = stored_len(width, height) else {
+            return;
+        };
+        let mut record = [0u8; MANIFEST_RECORD];
+        record[..4].copy_from_slice(&id.to_le_bytes());
+        record[4..6].copy_from_slice(&width.to_le_bytes());
+        record[6..8].copy_from_slice(&height.to_le_bytes());
+        record[8..12].copy_from_slice(&file_len.to_le_bytes());
+        let checksum = manifest_checksum(&record[..12]);
+        record[12..].copy_from_slice(&checksum.to_le_bytes());
+
+        let written = if self.persisted {
+            storage.append_file(&self.path, &record).await
+        } else {
+            let mut first = [0u8; MANIFEST_MAGIC.len() + MANIFEST_RECORD];
+            let (magic, entry) = first.split_at_mut(MANIFEST_MAGIC.len());
+            magic.copy_from_slice(MANIFEST_MAGIC);
+            entry.copy_from_slice(&record);
+            storage.write_file(&self.path, &first).await
+        };
+        self.persisted = written.is_ok();
+        self.entries.push((id, width, height));
+    }
+
+    fn reset(&mut self, storage: &mut dyn Storage) {
+        self.entries.clear();
+        self.persisted = storage.write_file(&self.path, MANIFEST_MAGIC).is_ok();
+    }
+
+    fn discard(&mut self, storage: &mut dyn Storage) {
+        self.entries.clear();
+        let _ = storage.remove_file(&self.path);
+        self.persisted = false;
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn parse_manifest_record(record: &[u8]) -> Option<(u32, u16, u16)> {
+    let id = u32::from_le_bytes(record.get(..4)?.try_into().ok()?);
+    let width = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
+    let height = u16::from_le_bytes(record.get(6..8)?.try_into().ok()?);
+    let file_len = u32::from_le_bytes(record.get(8..12)?.try_into().ok()?);
+    let checksum = u32::from_le_bytes(record.get(12..)?.try_into().ok()?);
+    (stored_len(width, height) == Some(file_len)
+        && manifest_checksum(record.get(..12)?) == checksum)
+        .then_some((id, width, height))
+}
+
+fn manifest_path(dir: &str) -> String {
+    let mut path = String::from(dir);
+    path.push_str("/images.fmi");
+    path
+}
+
+fn stored_len(width: u16, height: u16) -> Option<u32> {
+    let len = (FIM_HEADER as u64)
+        .checked_add((GrayImage::stride(width) as u64).checked_mul(u64::from(height))?)?;
+    u32::try_from(len).ok()
+}
+
+fn manifest_checksum(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &byte in bytes {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 /// The dimensions of the *complete* `.fim` file at `path`, or `None` if it is
@@ -1024,6 +1201,38 @@ mod tests {
         }
         writer.finish(&mut storage).expect("finish");
         storage.files.get("/t.fim").expect("written").clone()
+    }
+
+    #[test]
+    fn manifest_round_trips_and_corruption_resets_to_empty() {
+        let mut storage = MemStorage::default();
+        let mut manifest = Manifest::load("/cache", false, &mut storage);
+        assert_eq!(manifest.len(), 0);
+        crate::book::drive(manifest.record(7, 4, 2, &mut storage));
+        assert_eq!(
+            Manifest::load("/cache", false, &mut storage).get(7),
+            Some((4, 2))
+        );
+
+        storage.files.get_mut(&manifest_path("/cache")).unwrap()[4] ^= 1;
+        let repaired = Manifest::load("/cache", false, &mut storage);
+        assert_eq!(repaired.len(), 0);
+        assert_eq!(
+            storage.files.get(&manifest_path("/cache")).unwrap(),
+            MANIFEST_MAGIC
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_an_interrupted_append() {
+        let mut storage = MemStorage::default();
+        let mut manifest = Manifest::load("/cache", false, &mut storage);
+        crate::book::drive(manifest.record(7, 4, 2, &mut storage));
+        storage
+            .append_file(&manifest_path("/cache"), b"torn")
+            .unwrap();
+
+        assert_eq!(Manifest::load("/cache", false, &mut storage).len(), 0);
     }
 
     /// A JPEG fixture from the shared corpus.

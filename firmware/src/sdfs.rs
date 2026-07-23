@@ -111,8 +111,8 @@ struct ReadHandle {
 }
 
 /// A closed file ready for the next append. Unlike [`ReadHandle`], this keeps
-/// no [`File`] open: the context is inert between calls, so archive reads and
-/// sibling file creation still obey embedded-fatfs's single-writer rule.
+/// no [`File`] open. Drop it before mutating any other path: its cached FAT
+/// directory entry can be invalidated by that mutation.
 struct AppendContext {
     path: heapless::String<MAX_APPEND_PATH>,
     entry: FsEntry,
@@ -263,17 +263,6 @@ impl Ready {
         }
     }
 
-    /// A truncate or removal makes a saved append position for `path` stale.
-    fn forget_append_of(&mut self, path: &str) {
-        if self
-            .append
-            .as_ref()
-            .is_some_and(|known| known.path.as_str() == path)
-        {
-            self.append = None;
-        }
-    }
-
     async fn read_at_inner(
         &mut self,
         path: &str,
@@ -378,7 +367,7 @@ impl Ready {
     async fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.forget_stat(path);
         self.close_read_of(path);
-        self.forget_append_of(path);
+        self.append = None;
         if path.len() > MAX_APPEND_PATH {
             let mut file = self
                 .fs
@@ -390,9 +379,8 @@ impl Ready {
             file.write_all(bytes).await.map_err(map_err)?;
             return file.close().await.map(|_| ()).map_err(map_err);
         }
-        // Keep an allocation-free entry token from the one path walk so future
-        // appends can resume this closed file directly. FAT sibling creation
-        // only fills a free directory slot; it does not relocate this one.
+        // Keep an allocation-free entry token from the one path walk so
+        // consecutive appends can resume this closed file directly.
         let entry = self
             .fs
             .root_dir()
@@ -417,6 +405,10 @@ impl Ready {
     async fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         self.forget_stat(path);
         self.close_read_of(path);
+        let cached = self
+            .append
+            .take()
+            .filter(|cached| cached.path.as_str() == path);
         if path.len() > MAX_APPEND_PATH {
             let mut file = self
                 .fs
@@ -428,15 +420,6 @@ impl Ready {
             file.write_all(bytes).await.map_err(map_err)?;
             return file.close().await.map(|_| ()).map_err(map_err);
         }
-        let cached = if self
-            .append
-            .as_ref()
-            .is_some_and(|cached| cached.path.as_str() == path)
-        {
-            self.append.take()
-        } else {
-            None
-        };
         let (mut file, mut entry) = match cached {
             Some(cached) => {
                 let entry = cached.entry;
@@ -513,6 +496,7 @@ impl Ready {
     async fn create_dir_inner(&mut self, path: &str) -> Result<(), StorageError> {
         // create_dir succeeds when the directory already exists (trait
         // contract) — embedded-fatfs's create_dir opens an existing one.
+        self.append = None;
         self.fs
             .root_dir()
             .create_dir(rel(path))
@@ -525,7 +509,7 @@ impl Ready {
         // A delete invalidates any warm handle/length memo for the path.
         self.forget_stat(path);
         self.close_read_of(path);
-        self.forget_append_of(path);
+        self.append = None;
         // `Dir::remove` would silently drop an empty directory; the trait
         // refuses directories, so gate on the entry kind first (`open_meta`
         // resolves either kind).

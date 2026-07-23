@@ -369,12 +369,13 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     let marker = cache_file(&key, "don");
     let met = cache_file(&key, "met");
 
-    let (read_state, fragment_allowed) = if force {
-        (None, fast_target)
+    let (read_state, fragment_allowed, image_manifest_valid) = if force {
+        (None, fast_target, false)
     } else if fast_target {
         read_marker_for_target(&marker, storage)
     } else {
-        (read_marker(&marker, storage), false)
+        let (state, images_valid) = read_marker_for_open(&marker, storage);
+        (state, false, images_valid)
     };
     let marker_state = (!force).then_some(read_state).flatten();
     // A current progress stamp is sufficient when the cache was deleted, but
@@ -414,12 +415,20 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
         extra: None,
     });
 
-    let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
-    let meta = epub.meta().clone();
-    let total = epub.section_count();
     storage.create_dir(FERRIS_DIR)?;
     storage.create_dir(CACHE_DIR)?;
     storage.create_dir(&dir)?;
+    // Load or invalidate the manifest before opening the archive leaves sticky
+    // FAT readers behind. Forced runs keep it memory-only and stamp their
+    // marker invalid instead, so repeated cold benchmarks pay no extra SD walk.
+    let image_manifest = if force {
+        image::Manifest::empty(&dir)
+    } else {
+        image::Manifest::load(&dir, !image_manifest_valid, storage)
+    };
+    let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
+    let meta = epub.meta().clone();
+    let total = epub.section_count();
     // No page map may survive a cache rebuild: its positions index the cache
     // bytes this builder is about to replace.
     pagemap::invalidate(&dir, storage)?;
@@ -433,7 +442,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     if resume.complete.min(total) >= total {
         // Nothing to decode (an empty book): record completion so later opens
         // take the fast path.
-        drive(write_marker(&marker, total, total, None, storage))?;
+        drive(write_marker(&marker, total, total, None, !force, storage))?;
         return Ok(Prepared {
             cache_dir: dir,
             marker,
@@ -464,6 +473,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
         },
         !force,
         image_width,
+        image_manifest,
         storage,
         records,
         env,
@@ -525,6 +535,8 @@ pub struct Step {
 /// front.
 struct ImageJob {
     id: u32,
+    width: u16,
+    height: u16,
     source: JobSource,
     path: String,
     at: u64,
@@ -621,6 +633,7 @@ const APPROX_PAGE_BYTES: usize = 1024;
 pub struct Builder {
     machine: coro::StepMachine<BuildYield, Result<BuildYield, EpubError>>,
     marker: String,
+    reuse_images: bool,
     total: usize,
     /// Fully-cached contiguous prefix (sections `0..complete`), as of the last
     /// slice (state only changes inside a slice, so this is exact between
@@ -722,6 +735,9 @@ struct Run {
     /// rebuilds deliberately re-decode images too, so repeated cold benchmark
     /// runs cannot become image-warm after their first sample.
     reuse_images: bool,
+    /// Complete `.fim` files persisted once per book. A valid empty manifest
+    /// makes cold absence a memory lookup instead of one FAT walk per image.
+    image_manifest: image::Manifest,
     /// Image decodes queued for the in-flight section, oldest first. Their
     /// records are already spliced (dimensions probed from the headers), but a
     /// queued job is just the entry/file names — its decoder state (inflate
@@ -794,6 +810,7 @@ impl Builder {
         plan: BuildPlan,
         reuse_images: bool,
         image_width: u32,
+        image_manifest: image::Manifest,
         storage: &mut dyn Storage,
         records: alloc::vec::Vec<u8>,
         env: E,
@@ -847,6 +864,7 @@ impl Builder {
             records,
             image_width,
             reuse_images,
+            image_manifest,
             image_jobs: alloc::collections::VecDeque::new(),
             resolved_images: alloc::vec::Vec::new(),
             pending_probes: alloc::collections::VecDeque::new(),
@@ -869,6 +887,7 @@ impl Builder {
         Ok(Self {
             machine,
             marker,
+            reuse_images,
             total,
             complete,
             run,
@@ -1003,6 +1022,7 @@ impl Builder {
             self.complete,
             self.total,
             self.run,
+            self.reuse_images,
             storage,
         ))
     }
@@ -1328,11 +1348,13 @@ async fn run_build_inner<E: DecodeEnv>(
                 run.job_id = run.image_jobs.front().map_or(0, |job| job.id);
                 run.job_steps = 0;
                 loop {
-                    let more = {
+                    let result = {
                         let mut g = env.lock().await;
                         let (storage, _pool) = g.sync_parts();
-                        matches!(build.step(storage), Ok(true))
+                        build.step(storage)
                     };
+                    let more = matches!(result, Ok(true));
+                    let complete = matches!(result, Ok(false));
                     run.job_steps = run.job_steps.saturating_add(1);
                     // The hostage cap: a healthy multi-megabyte chart costs a
                     // few hundred slices; an image still "in progress" after
@@ -1340,6 +1362,10 @@ async fn run_build_inner<E: DecodeEnv>(
                     // it (the partial `.fim` reads as not-decoded — a
                     // placeholder), keep the book.
                     let hostage = run.job_steps > IMAGE_JOB_SLICE_CAP;
+                    if complete {
+                        let mut g = env.lock().await;
+                        run.record_front_image(&mut g).await;
+                    }
                     if !more || hostage {
                         run.image_jobs.pop_front();
                     }
@@ -1559,6 +1585,7 @@ impl Run {
             self.sched.complete,
             self.sched.total,
             self.sched.run,
+            self.reuse_images,
             storage,
         )
         .await
@@ -1614,6 +1641,20 @@ impl Run {
         };
         let (storage, pool) = g.sync_parts();
         image::ImageBuild::new(source, storage, self.image_width, &job.path, pool).ok()
+    }
+
+    /// Advertise the front job only after its writer reported a complete
+    /// `.fim`; failed or interrupted jobs never reach the manifest.
+    async fn record_front_image<G: DecodeGuard>(&mut self, g: &mut G) {
+        let Some(job) = self.image_jobs.front() else {
+            return;
+        };
+        let (storage, _pool) = g.parts();
+        if self.reuse_images {
+            self.image_manifest
+                .record(job.id, job.width, job.height, storage)
+                .await;
+        }
     }
 
     /// Whether image pixel decodes should wait: only while the **target
@@ -1990,14 +2031,12 @@ impl Run {
         {
             return Some(crate::doc::ImageRef { id, width, height });
         }
-        let path = image::fim_path(&self.dir, id);
-        let (storage, _pool) = g.sync_parts();
         if self.reuse_images {
-            if let Some((width, height)) = image::stored_dims(&path, storage) {
-                self.remember_image(id, width, height);
+            if let Some((width, height)) = self.image_manifest.get(id) {
                 return Some(crate::doc::ImageRef { id, width, height });
             }
         }
+        let path = image::fim_path(&self.dir, id);
         let source = if data.is_some() {
             data_source? // nothing stored and no bytes: a tombstone
         } else {
@@ -2043,6 +2082,8 @@ impl Run {
         }
         self.image_jobs.push_back(ImageJob {
             id,
+            width,
+            height,
             source,
             path,
             at,
@@ -2058,7 +2099,7 @@ impl Run {
     /// identical to one already decoded goes pathless instead (no file, no
     /// job — the probe resolves from the session cache or the stored `.fim`).
     /// `None` drops the image: a placeholder tombstone, like any failed one.
-    async fn place_data_image<G: DecodeGuard>(&mut self, href: &str, g: &mut G) -> Option<String> {
+    async fn place_data_image<G: DecodeGuard>(&mut self, href: &str, _g: &mut G) -> Option<String> {
         let (id, len, _) = parse_data_href(href)?;
         // The payload's file was closed when its completion drained (possibly
         // several steps ago); claim it.
@@ -2085,10 +2126,7 @@ impl Run {
             .resolved_images
             .iter()
             .any(|&(known, _, _)| known == id)
-            || {
-                let (storage, _pool) = g.sync_parts();
-                image::stored_dims(&image::fim_path(&self.dir, id), storage).is_some()
-            };
+            || (self.reuse_images && self.image_manifest.get(id).is_some());
         if known {
             let mut pathless = String::new();
             pathless.try_reserve_exact(href.len()).ok()?;
@@ -2108,10 +2146,7 @@ impl Run {
             .resolved_images
             .iter()
             .any(|&(known, _, _)| known == id)
-            || {
-                let (storage, _pool) = g.sync_parts();
-                image::stored_dims(&image::fim_path(&self.dir, id), storage).is_some()
-            };
+            || (self.reuse_images && self.image_manifest.get(id).is_some());
         if known {
             if let Some(section) = self.section.as_mut() {
                 section.clear_data();
@@ -2313,6 +2348,7 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
 pub(crate) const CACHE_FORMAT: u8 = 8;
+const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds
 /// `"<format> <complete> <total> [<extra_start> <extra_len>]"`, five small
@@ -2366,11 +2402,13 @@ impl CacheState {
 /// [`SectionedDocument`](crate::doc::structured::SectionedDocument), which reads
 /// it to learn how far a background build has progressed.
 pub(crate) fn read_cache_state(marker: &str, storage: &mut dyn Storage) -> CacheState {
-    read_marker(marker, storage).unwrap_or(CacheState {
-        complete: 0,
-        total: 0,
-        extra: None,
-    })
+    read_marker_any(marker, storage)
+        .map(|(state, _)| state)
+        .unwrap_or(CacheState {
+            complete: 0,
+            total: 0,
+            extra: None,
+        })
 }
 
 /// The cache file path for section `index` within `dir` (`<dir>/<index>.fbk`).
@@ -2431,26 +2469,29 @@ fn write_meta_file(
     storage.write_file(path, body.as_bytes())
 }
 
-/// Parse the marker (`"<format> <complete> <total> [<extra_start>
-/// <extra_len>]"` — the optional pair records an out-of-order run, see
-/// [`CacheState::extra`]). `None` if missing, unreadable, malformed, or written
-/// by a different [`CACHE_FORMAT`] — the caller then rebuilds. A nonsensical
-/// extra run (overlapping the prefix, or past the total) is dropped rather than
-/// invalidating the whole marker: the prefix is still trustworthy, and the
-/// run's sections simply re-decode.
+/// Parse a normal marker for tests. A forced marker remains readable to the
+/// active document through [`read_cache_state`] but returns `None` here, just
+/// as it does to the next ordinary open.
+#[cfg(test)]
 fn read_marker(marker: &str, storage: &mut dyn Storage) -> Option<CacheState> {
+    read_marker_any(marker, storage).and_then(|(state, images_valid)| images_valid.then_some(state))
+}
+
+fn read_marker_any(marker: &str, storage: &mut dyn Storage) -> Option<(CacheState, bool)> {
     let mut buf = [0u8; MARKER_CAP];
     let n = storage.read_file(marker, &mut buf).ok()?;
     parse_marker(buf.get(..n).unwrap_or(&[]))
 }
 
-fn parse_marker(bytes: &[u8]) -> Option<CacheState> {
+fn parse_marker(bytes: &[u8]) -> Option<(CacheState, bool)> {
     let text = core::str::from_utf8(bytes).ok()?;
     let mut parts = text.split_whitespace();
     let format: u8 = parts.next()?.parse().ok()?;
-    if format != CACHE_FORMAT {
-        return None;
-    }
+    let images_valid = match format {
+        CACHE_FORMAT => true,
+        FORCED_CACHE_FORMAT => false,
+        _ => return None,
+    };
     let complete: usize = parts.next()?.parse().ok()?;
     let total: usize = parts.next()?.parse().ok()?;
     let extra = match (parts.next(), parts.next(), parts.next()) {
@@ -2462,38 +2503,61 @@ fn parse_marker(bytes: &[u8]) -> Option<CacheState> {
         (None, None, None) => None,
         _ => return None,
     };
-    Some(CacheState {
-        complete,
-        total,
-        extra,
-    })
+    Some((
+        CacheState {
+            complete,
+            total,
+            extra,
+        },
+        images_valid,
+    ))
 }
 
-fn read_marker_for_target(marker: &str, storage: &mut dyn Storage) -> (Option<CacheState>, bool) {
-    let mut buf = [0u8; MARKER_CAP];
-    match storage.read_file(marker, &mut buf) {
-        Err(StorageError::NotFound) => (None, true),
-        Err(_) => (None, false),
-        Ok(n) => {
-            let state = parse_marker(buf.get(..n).unwrap_or(&[]));
-            (state, state.is_some())
-        }
+fn read_marker_for_open(marker: &str, storage: &mut dyn Storage) -> (Option<CacheState>, bool) {
+    match read_marker_any(marker, storage) {
+        Some((state, true)) => (Some(state), true),
+        Some((_, false)) => (None, false),
+        None => (None, true),
     }
 }
 
-/// Stamp the marker with the current format, the section counts, and any
-/// out-of-order run.
+fn read_marker_for_target(
+    marker: &str,
+    storage: &mut dyn Storage,
+) -> (Option<CacheState>, bool, bool) {
+    let mut buf = [0u8; MARKER_CAP];
+    match storage.read_file(marker, &mut buf) {
+        Err(StorageError::NotFound) => (None, true, true),
+        Err(_) => (None, false, true),
+        Ok(n) => match parse_marker(buf.get(..n).unwrap_or(&[])) {
+            Some((state, true)) => (Some(state), true, true),
+            Some((_, false)) => (None, false, false),
+            None => (None, false, true),
+        },
+    }
+}
+
+/// Stamp the marker with the section counts and any out-of-order run. Forced
+/// builds use a distinct format byte: their active reader can consume it, but
+/// a later ordinary open rebuilds instead of trusting a possibly interrupted
+/// `.fim` plus stale manifest.
 async fn write_marker(
     marker: &str,
     complete: usize,
     total: usize,
     extra: Option<(usize, usize)>,
+    images_valid: bool,
     storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), StorageError> {
     use core::fmt::Write as _;
 
     let mut body = heapless::String::<MARKER_CAP>::new();
-    write!(&mut body, "{CACHE_FORMAT} {complete} {total}").map_err(|_| StorageError::Io)?;
+    let format = if images_valid {
+        CACHE_FORMAT
+    } else {
+        FORCED_CACHE_FORMAT
+    };
+    write!(&mut body, "{format} {complete} {total}").map_err(|_| StorageError::Io)?;
     if let Some((start, len)) = extra {
         write!(&mut body, " {start} {len}").map_err(|_| StorageError::Io)?;
     }
@@ -3919,6 +3983,7 @@ mod tests {
 
         let builder = prepared.build.as_mut().expect("build in progress");
         let mut worst = StorageOps::default();
+        let mut fim_probes = 0;
         let mut steps = 0u32;
         loop {
             let step = builder.step().expect("step");
@@ -3927,6 +3992,7 @@ mod tests {
             worst.opens = worst.opens.max(used.opens);
             worst.bytes = worst.bytes.max(used.bytes);
             worst.scanned = worst.scanned.max(used.scanned);
+            fim_probes += used.fim_probes;
             steps += 1;
             assert!(steps < 100_000, "must terminate");
             if step.finished {
@@ -3955,6 +4021,10 @@ mod tests {
              the flat pre-bucketing cache layout blows this: every op on a \
              `.fim` re-scanned a directory holding all of them",
             worst.scanned
+        );
+        assert_eq!(
+            fim_probes, 0,
+            "cold-cache metadata work must not grow with missing image count"
         );
     }
 
@@ -4033,6 +4103,11 @@ mod tests {
             .cloned()
             .expect("image decoded before the section committed");
         let fim_before = storage.files().get(&fim_path).cloned().expect("fim");
+        assert_eq!(
+            image::Manifest::load(&prepared.cache_dir, false, &mut storage).len(),
+            1,
+            "the complete image is durable in the manifest"
+        );
         drop(prepared); // close mid-book
 
         let env = storage.clone();
@@ -4058,6 +4133,71 @@ mod tests {
         assert!(
             blocks.iter().any(|(k, _)| k == "image"),
             "the image still pages after the resume: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn a_partial_reopen_resolves_completed_images_without_fim_probes() {
+        let png = tiny_png();
+        let mut storage = SyncEnv::new(CountingStorage::default());
+        storage.with_sync(|s, _| {
+            s.inner.seed(
+                "/book.epub",
+                &epub::tests::build_epub_with_images(
+                    &[
+                        ("one", "<p>a</p><img src=\"pic.png\"/>"),
+                        ("two", "<p>b</p><img src=\"pic.png\"/>"),
+                    ],
+                    &[("pic.png", &png)],
+                ),
+            );
+        });
+        let env = storage.clone();
+        let mut prepared = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("open");
+        let marker = prepared.marker.clone();
+        while read_cache_state(&marker, &mut storage).complete < 1 {
+            prepared
+                .build
+                .as_mut()
+                .expect("partial build")
+                .step()
+                .expect("step");
+        }
+        drop(prepared);
+        storage.take();
+
+        let env = storage.clone();
+        let mut reopened = open_epub(
+            "/book.epub",
+            &mut storage,
+            false,
+            480,
+            None,
+            RestoreWindow::default(),
+            &mut inflate::InflatePool::new(),
+            env,
+        )
+        .expect("reopen");
+        while let Some(builder) = reopened.build.as_mut() {
+            if builder.is_finished() {
+                break;
+            }
+            builder.step().expect("step");
+        }
+        assert_eq!(
+            storage.take().fim_probes,
+            0,
+            "the partial build must answer from its manifest"
         );
     }
 
@@ -4151,6 +4291,11 @@ mod tests {
             None,
             "a partial file must not pass the reuse probe"
         );
+        assert_eq!(
+            image::Manifest::load(&prepared.cache_dir, false, &mut storage).len(),
+            0,
+            "an interrupted .fim must not be advertised"
+        );
         drop(prepared); // close mid-image; the marker never advanced
 
         let env = storage.clone();
@@ -4172,6 +4317,11 @@ mod tests {
             Some((480, 640)),
             "the resume re-decodes the interrupted image in full"
         );
+        assert_eq!(
+            image::Manifest::load(&reopened.cache_dir, false, &mut storage).len(),
+            1,
+            "only the completed replacement reaches the manifest"
+        );
         let blocks = decoded_blocks(&mut storage, &reopened);
         assert!(
             blocks.iter().any(|(k, _)| k == "image"),
@@ -4182,7 +4332,15 @@ mod tests {
     #[test]
     fn marker_round_trips_with_and_without_an_extra_run() {
         let mut storage = SyncEnv::new(MemStorage::default());
-        drive(write_marker("/m.don", 3, 10, Some((6, 2)), &mut storage)).unwrap();
+        drive(write_marker(
+            "/m.don",
+            3,
+            10,
+            Some((6, 2)),
+            true,
+            &mut storage,
+        ))
+        .unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
@@ -4191,7 +4349,7 @@ mod tests {
                 extra: Some((6, 2)),
             })
         );
-        drive(write_marker("/m.don", 10, 10, None, &mut storage)).unwrap();
+        drive(write_marker("/m.don", 10, 10, None, true, &mut storage)).unwrap();
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
@@ -4199,6 +4357,22 @@ mod tests {
                 total: 10,
                 extra: None,
             })
+        );
+
+        drive(write_marker("/m.don", 3, 10, None, false, &mut storage)).unwrap();
+        assert_eq!(
+            read_marker("/m.don", &mut storage),
+            None,
+            "a normal open must rebuild after a forced run"
+        );
+        assert_eq!(
+            read_cache_state("/m.don", &mut storage),
+            CacheState {
+                complete: 3,
+                total: 10,
+                extra: None,
+            },
+            "the active forced run must remain readable"
         );
         // The pre-run three-field marker still parses (no format break).
         storage.seed("/m.don", std::format!("{CACHE_FORMAT} 2 5").as_bytes());
