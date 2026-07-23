@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
 use ferris_core::typography::{Slant, Weight};
-use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
+use ferris_emulator::{
+    CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
+};
 use ferris_hal::Button;
 
 mod common;
@@ -251,6 +253,49 @@ fn a_turned_page_autosaves_without_an_exit() {
         autosaved_page,
         "the place survives a reboot without an exit"
     );
+}
+
+#[test]
+fn every_autosave_trigger_reuses_the_session_progress_model() {
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let counted = CountingStorage::new(store, LatencyModel::X3_SD);
+    let probe = counted.probe();
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(counted));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    common::settle_open(&mut emu);
+
+    let assert_one_save_without_reload = |metrics: StorageMetrics| {
+        assert_eq!(
+            metrics.read_file_calls, 0,
+            "an autosave must not reload progress"
+        );
+        assert_eq!(metrics.write_file_calls, 1, "one trigger writes once");
+    };
+
+    probe.reset();
+    emu.press(Button::Down);
+    emu.run_background_to_idle();
+    assert_one_save_without_reload(probe.snapshot());
+
+    probe.reset();
+    emu.press(Button::Down);
+    emu.tick();
+    emu.step_background();
+    assert_one_save_without_reload(probe.snapshot());
+
+    probe.reset();
+    emu.press(Button::Down);
+    emu.press(Button::Power);
+    assert_one_save_without_reload(probe.snapshot());
+
+    emu.press(Button::Power);
+    probe.reset();
+    emu.press(Button::Down);
+    emu.press(Button::Back);
+    assert_one_save_without_reload(probe.snapshot());
 }
 
 #[test]

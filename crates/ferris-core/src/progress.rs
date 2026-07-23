@@ -11,8 +11,8 @@
 //! stamp lets an EPUB rebuild trust its section-local offset for a fast restore.
 //! A torn write at worst forgets a place, never corrupts a book.
 
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use ferris_hal::{Storage, StorageError};
 
@@ -28,16 +28,23 @@ pub const MAX_ENTRIES: usize = 64;
 /// this; anything past it is foreign garbage and the tail is dropped.
 const FILE_MAX_BYTES: usize = 8192;
 
+/// Longest serialized prefix before a path: two integer positions, the cache
+/// stamp, separators, and the trailing space.
+const MAX_PREFIX_BYTES: usize = 20 + 1 + 10 + 1 + 3 + 1;
+
 /// Reading positions, most-recently-touched first. Never longer than
 /// [`MAX_ENTRIES`] by construction.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Progress {
-    entries: Vec<Entry>,
+    /// The validated on-disk representation is also the save buffer. It is
+    /// tightened after the one-time read and warmed for the active book, so
+    /// repeated autosaves reuse one small allocation.
+    data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    path: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry<'a> {
+    path: &'a str,
     pos: Position,
     cache_format: Option<u8>,
 }
@@ -55,124 +62,202 @@ impl Progress {
         // a decode, at the build's heap trough — an infallible buffer here
         // panicked the device mid-book ("memory allocation of 8192 bytes
         // failed"). No memory = no saved places, same as no file.
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(FILE_MAX_BYTES).is_err() {
-            return Self {
-                entries: Vec::new(),
-            };
+        let mut data = Vec::new();
+        if data.try_reserve_exact(FILE_MAX_BYTES).is_err() {
+            return Self::default();
         }
-        buf.resize(FILE_MAX_BYTES, 0);
-        let n = storage.read_file(PROGRESS_PATH, &mut buf).unwrap_or(0);
+        data.resize(FILE_MAX_BYTES, 0);
+        let n = storage.read_file(PROGRESS_PATH, &mut data).unwrap_or(0);
         // Salvage the valid UTF-8 prefix: at the FILE_MAX_BYTES cap the read
         // can stop mid-character, and dropping only that incomplete tail (which
         // `parse_line` then rejects) keeps the earlier places instead of
         // throwing every one away.
-        // `n` and `valid_up_to()` are both <= buf.len(), so the `&[]` fallbacks
-        // are unreachable; an empty slice would just parse to no entries.
-        let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or_else(|e| {
-            core::str::from_utf8(buf.get(..e.valid_up_to()).unwrap_or(&[])).unwrap_or("")
-        });
-        // Same trough-safety as the buffer above: the list is reserved once,
-        // fallibly, and filled without growth (a `collect` here was an
-        // infallible doubling at the autosave's worst moment).
-        let mut entries = Vec::new();
-        if entries.try_reserve_exact(MAX_ENTRIES).is_err() {
-            return Self {
-                entries: Vec::new(),
-            };
+        data.truncate(n.min(data.len()));
+        let valid = core::str::from_utf8(&data).map_or_else(|e| e.valid_up_to(), str::len);
+        data.truncate(valid);
+
+        // Compact valid entries in place. The same allocation remains the
+        // canonical model and later save buffer, so loading performs no nested
+        // path copies and repeated saves have nothing to allocate or free.
+        let mut read = 0;
+        let mut write = 0;
+        let mut entries = 0;
+        while read < data.len() && entries < MAX_ENTRIES {
+            let tail = data.get(read..).unwrap_or(&[]);
+            let line_end = tail
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(data.len(), |offset| read + offset);
+            let next = (line_end + usize::from(line_end < data.len())).min(data.len());
+            let keep = data
+                .get(read..line_end)
+                .and_then(|line| core::str::from_utf8(line).ok())
+                .and_then(parse_line)
+                .is_some();
+            if keep {
+                data.copy_within(read..next, write);
+                write += next - read;
+                entries += 1;
+            }
+            read = next;
         }
-        entries.extend(text.lines().filter_map(parse_line).take(MAX_ENTRIES));
-        Self { entries }
+        data.truncate(write);
+        data.shrink_to_fit();
+        Self { data }
     }
 
     /// The saved [`Position`] for `path`, if any.
     #[must_use]
     pub fn position_for(&self, path: &str) -> Option<Position> {
-        self.entries.iter().find(|e| e.path == path).map(|e| e.pos)
+        self.entries()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.pos)
     }
 
     /// Whether `path`'s saved EPUB offset was written by this cache format.
     /// Unstamped/older bookmarks remain resumable through the safe full-section
     /// rebuild, but must not steer the target-fragment fast path.
     pub(crate) fn current_cache_position_for(&self, path: &str) -> Option<Position> {
-        self.entries
-            .iter()
-            .find(|e| e.path == path && e.cache_format == Some(crate::book::CACHE_FORMAT))
-            .map(|e| e.pos)
+        self.entries()
+            .find(|entry| {
+                entry.path == path && entry.cache_format == Some(crate::book::CACHE_FORMAT)
+            })
+            .map(|entry| entry.pos)
+    }
+
+    /// Reserve once, at reader open while the heap is whole, for the largest
+    /// position record this book can produce. A refusal is harmless: `set`
+    /// retries growth before mutation when a save eventually needs it.
+    pub(crate) fn prepare_for(&mut self, path: &str) {
+        let Some(record_len) = MAX_PREFIX_BYTES
+            .checked_add(path.len())
+            .and_then(|n| n.checked_add(1))
+        else {
+            return;
+        };
+        let Some((_, final_len)) = self.replacement(path, record_len) else {
+            return;
+        };
+        let additional = final_len.saturating_sub(self.data.len());
+        if additional > 0 {
+            let _ = self.data.try_reserve_exact(additional);
+        }
     }
 
     /// Record `path`'s place, moving it to the front and trimming to the
-    /// bound. Replacing any earlier place for the same book. A refused
-    /// allocation (the trough again) keeps the old entries — this save cycle
-    /// is skipped, the next one retries.
+    /// bound. Replacing any earlier place for the same book. The loaded buffer
+    /// normally has room for the update; any required growth is attempted
+    /// before mutation, so a refusal keeps the old entries intact.
     pub fn set(&mut self, path: &str, pos: Position) {
-        let mut owned_path = String::new();
-        if owned_path.try_reserve_exact(path.len()).is_err() {
-            return;
-        }
-        owned_path.push_str(path);
+        use core::fmt::Write;
 
-        let existing = self.entries.iter().position(|e| e.path == path);
-        if existing.is_none()
-            && self.entries.len() < MAX_ENTRIES
-            && self.entries.len() == self.entries.capacity()
-            && self.entries.try_reserve(1).is_err()
+        let mut prefix = heapless::String::<48>::new();
+        if write!(
+            prefix,
+            "{}.{}@{} ",
+            pos.block,
+            pos.within,
+            crate::book::CACHE_FORMAT
+        )
+        .is_err()
         {
             return;
         }
+        let Some(record_len) = prefix
+            .len()
+            .checked_add(path.len())
+            .and_then(|n| n.checked_add(1))
+        else {
+            return;
+        };
 
-        if let Some(index) = existing {
-            self.entries.remove(index);
-        } else if self.entries.len() == MAX_ENTRIES {
-            self.entries.pop();
+        let Some((removed, final_len)) = self.replacement(path, record_len) else {
+            return;
+        };
+        let additional = final_len.saturating_sub(self.data.len());
+        if additional > 0 && self.data.try_reserve_exact(additional).is_err() {
+            return;
         }
-        self.entries.insert(
-            0,
-            Entry {
-                path: owned_path,
-                pos,
-                cache_format: Some(crate::book::CACHE_FORMAT),
-            },
-        );
+
+        if let Some(range) = removed {
+            let len = self.data.len();
+            self.data.copy_within(range.end..len, range.start);
+            self.data.truncate(len - range.len());
+        }
+        let old_len = self.data.len();
+        self.data.resize(old_len + record_len, 0);
+        self.data.copy_within(0..old_len, record_len);
+        let prefix_end = prefix.len();
+        let path_end = prefix_end + path.len();
+        let Some(prefix_dest) = self.data.get_mut(..prefix_end) else {
+            return;
+        };
+        prefix_dest.copy_from_slice(prefix.as_bytes());
+        let Some(path_dest) = self.data.get_mut(prefix_end..path_end) else {
+            return;
+        };
+        path_dest.copy_from_slice(path.as_bytes());
+        let Some(newline) = self.data.get_mut(path_end) else {
+            return;
+        };
+        *newline = b'\n';
     }
 
-    /// Persist to storage, creating [`FERRIS_DIR`] if needed. Callers log
-    /// failures; the in-memory list stays usable either way.
+    /// Persist the already-serialized model, creating [`FERRIS_DIR`] if needed.
+    /// Callers log failures; the in-memory list stays usable either way.
     pub fn save(&self, storage: &mut dyn Storage) -> Result<(), StorageError> {
-        use core::fmt::Write;
-        // Reserve the whole encoding up front (a u64 is at most 20 digits), so
-        // the `write!`s below never grow the buffer — the autosave runs at the
-        // decode's heap trough, where an infallible growth is a panic. An
-        // `Err` here just means this save is skipped; the retry cadence
-        // (turn count / dwell / idle) tries again.
-        let needed: usize = self
-            .entries
-            .iter()
-            .map(|entry| 20 + 1 + 20 + 1 + 3 + 1 + entry.path.len() + 1)
-            .sum();
-        let mut text = String::new();
-        text.try_reserve_exact(needed)
-            .map_err(|_| StorageError::Io)?;
-        for entry in &self.entries {
-            match entry.cache_format {
-                Some(format) => {
-                    let _ = writeln!(
-                        text,
-                        "{}.{}@{} {}",
-                        entry.pos.block, entry.pos.within, format, entry.path
-                    );
-                }
-                None => {
-                    let _ = writeln!(
-                        text,
-                        "{}.{} {}",
-                        entry.pos.block, entry.pos.within, entry.path
-                    );
-                }
-            }
-        }
         storage.create_dir(FERRIS_DIR)?;
-        storage.write_file(PROGRESS_PATH, text.as_bytes())
+        storage.write_file(PROGRESS_PATH, &self.data)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        core::str::from_utf8(&self.data)
+            .unwrap_or("")
+            .lines()
+            .filter_map(parse_line)
+            .take(MAX_ENTRIES)
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entries().count()
+    }
+
+    fn range_for(&self, path: &str) -> Option<Range<usize>> {
+        self.ranges()
+            .find(|(entry, _)| entry.path == path)
+            .map(|(_, range)| range)
+    }
+
+    fn last_range(&self) -> Option<Range<usize>> {
+        self.ranges().last().map(|(_, range)| range)
+    }
+
+    fn replacement(&self, path: &str, record_len: usize) -> Option<(Option<Range<usize>>, usize)> {
+        let removed = self.range_for(path).or_else(|| {
+            (self.entry_count() == MAX_ENTRIES)
+                .then(|| self.last_range())
+                .flatten()
+        });
+        let removed_len = removed.as_ref().map_or(0, Range::len);
+        let final_len = self
+            .data
+            .len()
+            .checked_sub(removed_len)?
+            .checked_add(record_len)?;
+        Some((removed, final_len))
+    }
+
+    fn ranges(&self) -> impl Iterator<Item = (Entry<'_>, Range<usize>)> {
+        let mut offset = 0;
+        core::str::from_utf8(&self.data)
+            .unwrap_or("")
+            .split_inclusive('\n')
+            .filter_map(move |line| {
+                let start = offset;
+                offset += line.len();
+                parse_line(line.strip_suffix('\n').unwrap_or(line))
+                    .map(|entry| (entry, start..offset))
+            })
     }
 }
 
@@ -180,7 +265,7 @@ impl Progress {
 /// line (unparseable position, no path) so foreign content is skipped, not
 /// guessed. A bare `<offset>` (no dot) from an older file reads as block
 /// `offset`, within 0 — which still resumes on the right page.
-fn parse_line(line: &str) -> Option<Entry> {
+fn parse_line(line: &str) -> Option<Entry<'_>> {
     let (pos, path) = line.trim().split_once(' ')?;
     if path.is_empty() {
         return None;
@@ -200,7 +285,7 @@ fn parse_line(line: &str) -> Option<Entry> {
         },
     };
     Some(Entry {
-        path: path.to_string(),
+        path,
         pos,
         cache_format,
     })
@@ -257,10 +342,10 @@ mod tests {
         progress.set("/a.txt", at(999));
         assert_eq!(progress.position_for("/a.txt"), Some(at(999)));
         assert_eq!(
-            progress.entries.first().map(|e| e.path.as_str()),
+            progress.entries().next().map(|entry| entry.path),
             Some("/a.txt")
         );
-        assert_eq!(progress.entries.len(), 2);
+        assert_eq!(progress.entry_count(), 2);
     }
 
     #[test]
@@ -269,7 +354,7 @@ mod tests {
         for i in 0..(MAX_ENTRIES + 5) {
             progress.set(&std::format!("/book-{i}.txt"), at(i as u64));
         }
-        assert_eq!(progress.entries.len(), MAX_ENTRIES);
+        assert_eq!(progress.entry_count(), MAX_ENTRIES);
         // The oldest were dropped; the most recent survive.
         assert_eq!(progress.position_for("/book-0.txt"), None);
         assert!(progress
@@ -309,7 +394,7 @@ mod tests {
         );
         assert_eq!(progress.position_for("/old.txt"), Some(at(7))); // bare offset -> within 0
         assert_eq!(progress.current_cache_position_for("/ok.txt"), None);
-        assert_eq!(progress.entries.len(), 2);
+        assert_eq!(progress.entry_count(), 2);
     }
 
     #[test]
@@ -359,7 +444,7 @@ mod tests {
         storage.seed(PROGRESS_PATH, b"42.0 /ok.txt\n\xFF\xFE binary\n");
         let progress = Progress::load(&mut storage);
         assert_eq!(progress.position_for("/ok.txt"), Some(at(42)));
-        assert_eq!(progress.entries.len(), 1);
+        assert_eq!(progress.entry_count(), 1);
     }
 
     #[test]
