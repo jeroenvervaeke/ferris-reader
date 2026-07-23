@@ -96,8 +96,8 @@ Issue #75's nested-parser allocation candidate and exact-master controls are:
 
 Issue #76's shared-emphasis candidate is:
 
-- `results/2026-07-23T215240Z-xteink-x3-pg30155-images-cache-disabled.json`
-- `results/2026-07-23T215703Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `results/2026-07-23T220018Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-23T220003Z-xteink-x3-pg30155-images-cache-enabled.json`
 
 The accompanying fixed-memory diagnostic series are:
 

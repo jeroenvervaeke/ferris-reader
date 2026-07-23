@@ -423,18 +423,18 @@ deep-cloning every owned rule name at each spine section. Section-local
 39-section warm-up with no retry or decode error.
 
 The five-run
-[cold](../benchmarks/ttfr/results/2026-07-23T215240Z-xteink-x3-pg30155-images-cache-disabled.json)
+[cold](../benchmarks/ttfr/results/2026-07-23T220018Z-xteink-x3-pg30155-images-cache-disabled.json)
 and
-[warm](../benchmarks/ttfr/results/2026-07-23T215703Z-xteink-x3-pg30155-images-cache-enabled.json)
+[warm](../benchmarks/ttfr/results/2026-07-23T220003Z-xteink-x3-pg30155-images-cache-enabled.json)
 candidate records compare against issue #75's candidate records, which are the
 current-master firmware:
 
 | Metric | Master | Candidate | Change |
 | --- | ---: | ---: | ---: |
-| Cold TTFR readable | 2,024 ms | 1,991 ms | −33 ms (−1.6%) |
-| Cold TTFR complete | 4,690 ms | 4,619 ms | −71 ms (−1.5%) |
+| Cold TTFR readable | 2,024 ms | 1,990 ms | −34 ms (−1.7%) |
+| Cold TTFR complete | 4,690 ms | 4,617 ms | −73 ms (−1.6%) |
 | Warm TTFR readable/complete | 1,917 ms | 1,897 ms | −20 ms (−1.0%) |
-| Cold present (cumulative) | 2,306 ms | 2,304 ms | −2 ms (−0.1%) |
+| Cold present (cumulative) | 2,306 ms | 2,305 ms | −1 ms (<0.1%) |
 
 Every sample remained Fast-only with zero Half/Full refreshes. The unchanged
 I/O byte counts and panel time, plus slightly lower medians in both cache
