@@ -915,6 +915,7 @@ dependencies = [
 name = "ferris-core"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "critical-section",
  "embedded-graphics",
  "ferris-hal",

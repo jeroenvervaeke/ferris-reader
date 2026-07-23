@@ -138,20 +138,12 @@ pub(crate) fn warm_jpeg_build(pool: &mut crate::book::inflate::InflatePool) {
 /// Fallibly box a decoder build stage. The JPEG build carries its Huffman
 /// tables inline — a ~4.4 KB `Box` on device — and boxing it infallibly was
 /// the allocation the on-device tracer pinned under every captured #53
-/// panic: a JPEG job starting at the decode trough. Probe the exact size
-/// first (the freed probe leaves a hole `Box::new` immediately reuses — the
-/// `InflatePool::take` pattern), so an out-of-memory surfaces as a job
-/// error the build machinery retries, never a panic.
+/// panic: a JPEG job starting at the decode trough.
 fn try_boxed<T>(value: T) -> Result<Box<T>, ImageError> {
-    let mut probe: Vec<u8> = Vec::new();
-    probe
-        .try_reserve_exact(core::mem::size_of::<T>())
-        .map_err(|_| {
-            crate::book::inflate::mark_sized(36, core::mem::size_of::<T>());
-            ImageError::OutOfMemory
-        })?;
-    drop(probe);
-    Ok(Box::new(value))
+    crate::book::try_boxed_with(|| value).ok_or_else(|| {
+        crate::book::inflate::mark_sized(36, core::mem::size_of::<T>());
+        ImageError::OutOfMemory
+    })
 }
 
 /// The stored (scaled-down, never up) dimensions for a source image, with the
@@ -1321,6 +1313,17 @@ mod tests {
             warmed,
             "the first job reused the warmed box"
         );
+    }
+
+    #[test]
+    fn jpeg_build_box_allocation_failure_is_recoverable() {
+        let (build, refused) = crate::book::epub::tests::with_refused_layout(
+            core::alloc::Layout::new::<jpeg::JpegBuild>(),
+            || try_boxed(jpeg::JpegBuild::empty()),
+        );
+
+        assert!(refused, "test allocator did not see the JPEG build layout");
+        assert!(matches!(build, Err(ImageError::OutOfMemory)));
     }
 
     #[test]

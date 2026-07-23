@@ -1155,6 +1155,8 @@ pub(crate) mod tests {
 
     std::thread_local! {
         static ALLOC_MODE: Cell<u8> = const { Cell::new(0) };
+        static REFUSED_LAYOUT: Cell<bool> = const { Cell::new(false) };
+        static REFUSE_LAYOUT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     }
     static PATH_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1168,10 +1170,22 @@ pub(crate) mod tests {
         })
     }
 
+    fn refuse_layout(layout: Layout) -> bool {
+        REFUSE_LAYOUT.with(|target| {
+            if target.get() == Some((layout.size(), layout.align())) {
+                target.set(None);
+                REFUSED_LAYOUT.with(|refused| refused.set(true));
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let mode = allocation_mode();
-            if mode == REFUSE_NEXT {
+            if mode == REFUSE_NEXT || refuse_layout(layout) {
                 return core::ptr::null_mut();
             }
             let ptr = unsafe { System.alloc(layout) };
@@ -1207,6 +1221,14 @@ pub(crate) mod tests {
         let value = f();
         ALLOC_MODE.with(|mode| mode.set(0));
         (value, PATH_ALLOCATIONS.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn with_refused_layout<T>(layout: Layout, f: impl FnOnce() -> T) -> (T, bool) {
+        REFUSED_LAYOUT.with(|refused| refused.set(false));
+        REFUSE_LAYOUT.with(|target| target.set(Some((layout.size(), layout.align()))));
+        let value = f();
+        REFUSE_LAYOUT.with(|target| target.set(None));
+        (value, REFUSED_LAYOUT.with(Cell::get))
     }
 
     /// Build a minimal but real EPUB (STORE + DEFLATE entries, valid central

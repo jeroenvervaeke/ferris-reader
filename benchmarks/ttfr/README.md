@@ -76,6 +76,12 @@ Issue #73's path-allocation candidate and same-device warm control are:
 - `results/2026-07-23T190548Z-xteink-x3-pg30155-images-cache-enabled.json`
 - `results/2026-07-23T185501Z-xteink-x3-pg30155-images-cache-enabled.json`
 
+Issue #69's exact-master cold control and final fallible-box candidate are:
+
+- `results/2026-07-23T195245Z-xteink-x3-pg30155-images-cache-disabled-base.json`
+- `results/2026-07-23T200454Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-23T200437Z-xteink-x3-pg30155-images-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`

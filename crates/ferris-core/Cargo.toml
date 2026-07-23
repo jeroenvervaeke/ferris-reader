@@ -11,6 +11,7 @@ default = []
 bench-profile = ["dep:critical-section"]
 
 [dependencies]
+allocator-api2 = { version = "0.3.1", default-features = false, features = ["alloc"] }
 ferris-hal = { workspace = true }
 embedded-graphics = { workspace = true }
 heapless = { workspace = true }

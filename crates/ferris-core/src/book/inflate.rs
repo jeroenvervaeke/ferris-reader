@@ -204,16 +204,8 @@ impl InflatePool {
                 return Some(state);
             }
         }
-        // Probe fallibly before the infallible `new_boxed`, so an
-        // out-of-memory stays an error, not a panic. Dropping the probe
-        // leaves a same-size hole the allocator immediately reuses.
         mark_sized(1, core::mem::size_of::<InflateState>());
-        let mut probe: Vec<u8> = Vec::new();
-        probe
-            .try_reserve_exact(core::mem::size_of::<InflateState>())
-            .ok()?;
-        drop(probe);
-        Some(InflateState::new_boxed(format))
+        super::try_boxed(InflateState::new(format))
     }
 
     /// Return a window for reuse. With every slot full (can't happen with
@@ -266,4 +258,22 @@ pub(crate) fn last_marked_size() -> u32 {
 /// The last stamped site (for the `status` dump).
 pub(crate) fn last_marked() -> u8 {
     LAST_BIG_ALLOC.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::alloc::Layout;
+
+    use super::*;
+    use crate::book::epub::tests::with_refused_layout;
+
+    #[test]
+    fn inflate_box_allocation_failure_is_recoverable() {
+        let mut pool = InflatePool::new();
+        let (state, refused) =
+            with_refused_layout(Layout::new::<InflateState>(), || pool.take(DataFormat::Raw));
+
+        assert!(refused, "test allocator did not see the inflate layout");
+        assert!(state.is_none());
+    }
 }
