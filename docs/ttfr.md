@@ -305,6 +305,30 @@ controls stayed within run noise: readable moved from 2,006 to 2,018 ms
 2,050-image host target's X3 model improved 9.1%; the ordinary complete-cache
 restore was unchanged.
 
+### Fallible EPUB image paths
+
+Issue #73 resolves each image href in one fallibly allocated final buffer,
+removing the short-lived base, decoded href, segment vector, and joined path.
+The candidate's five-run
+[cold](../benchmarks/ttfr/results/2026-07-23T190044Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-07-23T190548Z-xteink-x3-pg30155-images-cache-enabled.json)
+records retained the expected image boundary and used only Fast refreshes.
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,018 ms | 2,011 ms | −7 ms (−0.3%) |
+| Cold TTFR complete | 4,579 ms | 4,574 ms | −5 ms (−0.1%) |
+| Warm TTFR readable/complete | 1,846 ms | 1,862 ms | +16 ms (+0.9%) |
+
+The cold control is the immediately preceding current-tree standard record.
+The warm
+[master control](../benchmarks/ttfr/results/2026-07-23T185501Z-xteink-x3-pg30155-images-cache-enabled.json)
+was reflashed and measured against the same complete cache. Warm restore never
+executes image-path resolution; its 16 ms difference came with 18 ms more SD
+read time while cumulative panel time was 9 ms lower. No measured path showed
+a material timing regression.
+
 ## Deterministic host benchmark
 
 Run:

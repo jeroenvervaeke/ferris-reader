@@ -157,7 +157,7 @@ impl Epub {
         let mut spine: Vec<usize> = Vec::new();
         for idref in &idrefs {
             if let Some(item) = items.iter().find(|item| item.id == *idref) {
-                let name = resolve(base, &item.href);
+                let name = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
                 if let Some(index) = archive.entry_index(&name) {
                     spine.try_reserve(1).map_err(|_| {
                         crate::book::inflate::mark(21);
@@ -176,7 +176,7 @@ impl Epub {
         // costs some class emphasis) — never a reason to fail opening the book.
         let mut emphasis = Emphasis::default();
         for href in css_hrefs.iter().take(MAX_STYLESHEETS) {
-            let name = resolve(base, href);
+            let name = resolve(base, href).ok_or(EpubError::OutOfMemory)?;
             let Ok(mut bytes) = archive.read_small(&name, SMALL_CAP, storage, pool).await else {
                 continue;
             };
@@ -250,9 +250,10 @@ impl Epub {
 
     /// The archive entry name an image `href` (relative to a section's
     /// directory `base`) resolves to — pure string work, no storage. What the
-    /// cache builder keys its per-image bookkeeping on.
+    /// cache builder keys its per-image bookkeeping on. `None` drops only this
+    /// image when the final owned name cannot be allocated.
     #[must_use]
-    pub fn image_name(&self, base: &str, href: &str) -> String {
+    pub fn image_name(&self, base: &str, href: &str) -> Option<String> {
         resolve(base, href)
     }
 
@@ -713,57 +714,110 @@ fn parent_dir(path: &str) -> &str {
 }
 
 /// Resolve a manifest `href` (relative to the OPF directory `base`) to a ZIP
-/// entry name: percent-decoded, fragment-stripped, and path-normalised.
-fn resolve(base: &str, href: &str) -> String {
+/// entry name: percent-decoded, fragment-stripped, and path-normalised. The
+/// one fallible allocation becomes the returned `String`; decoding and
+/// normalisation use that buffer in place.
+fn resolve(base: &str, href: &str) -> Option<String> {
     let href = href.split('#').next().unwrap_or(href);
-    let href = percent_decode(href);
-    let combined = if base.is_empty() {
-        href
-    } else {
-        let mut s = String::from(base);
-        s.push('/');
-        s.push_str(&href);
-        s
-    };
-    normalize(&combined)
-}
-
-/// Collapse `.`/`..` segments in a `/`-separated path.
-fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
+    let capacity = base
+        .len()
+        .checked_add(usize::from(!base.is_empty()))?
+        .checked_add(href.len())?;
+    let mut path = Vec::new();
+    path.try_reserve_exact(capacity).ok()?;
+    append_base(&mut path, base);
+    append_percent_decoded(&mut path, href);
+    // Preserve the old all-or-nothing decode behaviour: one invalid escape
+    // leaves the complete href encoded, using the same buffer.
+    if core::str::from_utf8(&path).is_err() {
+        path.clear();
+        append_base(&mut path, base);
+        path.extend_from_slice(href.as_bytes());
     }
-    parts.join("/")
+    normalize(&mut path);
+    String::from_utf8(path).ok()
 }
 
-/// Decode `%XX` escapes in a manifest href (EPUB hrefs are URL-encoded).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    // `.get` drives the loop, so a `%` near the end (no two trailing hex digits)
-    // falls through to the literal-copy branch instead of indexing past the end.
-    while let Some(&byte) = bytes.get(i) {
+/// Append the section directory and its separator to the reserved result.
+fn append_base(path: &mut Vec<u8>, base: &str) {
+    if !base.is_empty() {
+        path.extend_from_slice(base.as_bytes());
+        path.push(b'/');
+    }
+}
+
+/// Percent-decode straight into the reserved result.
+fn append_percent_decoded(path: &mut Vec<u8>, href: &str) {
+    let bytes = href.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
         if byte == b'%' {
-            let hi = bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16));
-            let lo = bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16));
+            let hi = bytes.get(at + 1).and_then(|&byte| hex(byte));
+            let lo = bytes.get(at + 2).and_then(|&byte| hex(byte));
             if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
+                path.push(hi << 4 | lo);
+                at += 3;
                 continue;
             }
         }
-        out.push(byte);
-        i += 1;
+        path.push(byte);
+        at += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Collapse `.`/`..` segments in place. `read` never trails `write`, so bytes
+/// can safely move toward the front of the same buffer.
+fn normalize(path: &mut Vec<u8>) {
+    let mut read = 0;
+    let mut write = 0;
+    while read < path.len() {
+        while path.get(read) == Some(&b'/') {
+            read += 1;
+        }
+        let start = read;
+        while path.get(read).is_some_and(|&byte| byte != b'/') {
+            read += 1;
+        }
+        match path.get(start..read) {
+            Some(b"") | Some(b".") => {}
+            Some(b"..") => {
+                while write > 0 {
+                    write -= 1;
+                    if path.get(write) == Some(&b'/') {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                if write > 0 {
+                    if let Some(slot) = path.get_mut(write) {
+                        *slot = b'/';
+                    }
+                    write += 1;
+                }
+                for source in start..read {
+                    let Some(byte) = path.get(source).copied() else {
+                        break;
+                    };
+                    if let Some(slot) = path.get_mut(write) {
+                        *slot = byte;
+                    }
+                    write += 1;
+                }
+            }
+            None => break,
+        }
+    }
+    path.truncate(write);
 }
 
 /// A manifest `<item>` we keep: a content document's id and href.
@@ -1083,6 +1137,9 @@ fn attr<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 pub(crate) mod tests {
     extern crate std;
 
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::string::{String, ToString};
     use std::vec::Vec;
 
@@ -1090,6 +1147,67 @@ pub(crate) mod tests {
     use crate::doc::structured::StructuredDocument;
     use crate::doc::Document;
     use crate::test_support::MemStorage;
+
+    struct CountingAllocator;
+
+    const COUNT: u8 = 1;
+    const REFUSE_NEXT: u8 = 2;
+
+    std::thread_local! {
+        static ALLOC_MODE: Cell<u8> = const { Cell::new(0) };
+    }
+    static PATH_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    fn allocation_mode() -> u8 {
+        ALLOC_MODE.with(|mode| {
+            let current = mode.get();
+            if current == REFUSE_NEXT {
+                mode.set(0);
+            }
+            current
+        })
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let mode = allocation_mode();
+            if mode == REFUSE_NEXT {
+                return core::ptr::null_mut();
+            }
+            let ptr = unsafe { System.alloc(layout) };
+            if mode == COUNT && !ptr.is_null() {
+                PATH_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let mode = allocation_mode();
+            if mode == REFUSE_NEXT {
+                return core::ptr::null_mut();
+            }
+            let ptr = unsafe { System.realloc(ptr, layout, size) };
+            if mode == COUNT && !ptr.is_null() {
+                PATH_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            ptr
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        PATH_ALLOCATIONS.store(0, Ordering::Relaxed);
+        ALLOC_MODE.with(|mode| mode.set(COUNT));
+        let value = f();
+        ALLOC_MODE.with(|mode| mode.set(0));
+        (value, PATH_ALLOCATIONS.load(Ordering::Relaxed))
+    }
 
     /// Build a minimal but real EPUB (STORE + DEFLATE entries, valid central
     /// directory) with the given content documents in spine order. Shared with
@@ -1442,13 +1560,52 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_normalizes_relative_hrefs() {
-        assert_eq!(resolve("OPS", "c01.xhtml"), "OPS/c01.xhtml");
         assert_eq!(
-            resolve("OPS/text", "../images/../c01.xhtml"),
-            "OPS/c01.xhtml"
+            resolve("OPS", "c01.xhtml").as_deref(),
+            Some("OPS/c01.xhtml")
         );
-        assert_eq!(resolve("", "c01.xhtml"), "c01.xhtml");
-        assert_eq!(resolve("OPS", "a%20b.xhtml"), "OPS/a b.xhtml");
+        assert_eq!(
+            resolve("OPS/text", "../images/../c01.xhtml").as_deref(),
+            Some("OPS/c01.xhtml")
+        );
+        assert_eq!(resolve("", "/cover.xhtml").as_deref(), Some("cover.xhtml"));
+        assert_eq!(
+            resolve("OPS/text", "%2e%2e/images/%E2%82%AC.png#page").as_deref(),
+            Some("OPS/images/€.png")
+        );
+        assert_eq!(
+            resolve("OPS", "a%2Fb/./c.png").as_deref(),
+            Some("OPS/a/b/c.png")
+        );
+        assert_eq!(resolve("OPS", "%FF.png").as_deref(), Some("OPS/%FF.png"));
+        assert_eq!(resolve("OPS", "a%2Fb/%FF/..").as_deref(), Some("OPS/a%2Fb"));
+    }
+
+    #[test]
+    fn image_dense_path_resolution_allocates_once_per_image() {
+        const IMAGES: usize = 128;
+        let hrefs: Vec<String> = (0..IMAGES)
+            .map(|index| std::format!("../images/./equation%20{index}.png#answer"))
+            .collect();
+        let mut paths = Vec::with_capacity(IMAGES);
+
+        let ((), allocations) = count_allocations(|| {
+            for href in &hrefs {
+                paths.push(resolve("OPS/text", href));
+            }
+        });
+
+        assert!(paths.iter().all(Option::is_some));
+        assert_eq!(
+            allocations, IMAGES,
+            "each image keeps its one final owned path and allocates nothing temporary"
+        );
+    }
+
+    #[test]
+    fn refused_image_path_allocation_drops_only_that_path() {
+        ALLOC_MODE.with(|mode| mode.set(REFUSE_NEXT));
+        assert!(resolve("OPS/text", "../images/cover.png").is_none());
     }
 
     #[test]

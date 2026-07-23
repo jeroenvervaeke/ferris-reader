@@ -70,6 +70,12 @@ Issue #80's partial-cache image-manifest A/B and paired cold control are:
 - `results/2026-07-23T085200Z-xteink-x3-pg30155-images-cache-disabled-base-control.json`
 - `results/2026-07-23T085800Z-xteink-x3-pg30155-images-cache-disabled-candidate.json`
 
+Issue #73's path-allocation candidate and same-device warm control are:
+
+- `results/2026-07-23T190044Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-23T190548Z-xteink-x3-pg30155-images-cache-enabled.json`
+- `results/2026-07-23T185501Z-xteink-x3-pg30155-images-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
