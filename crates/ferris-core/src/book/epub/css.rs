@@ -21,7 +21,7 @@
 //! The resolved emphasis is baked into the block cache, so a change here is a
 //! cache-format change — bump `CACHE_FORMAT` (see [`crate::book`]).
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::doc::InlineStyle;
@@ -58,9 +58,7 @@ impl Emphasis {
             let mut out = Vec::new();
             out.try_reserve_exact(rules.len()).ok()?;
             for (name, style) in rules {
-                let mut copy = String::new();
-                copy.try_reserve_exact(name.len()).ok()?;
-                copy.push_str(name);
+                let copy = super::try_string(name)?;
                 out.push((copy, *style));
             }
             Some(out)
@@ -194,12 +192,11 @@ impl Emphasis {
         if is_tag {
             // Element selectors are few and matched case-insensitively, so store
             // lowercased and merge by a plain scan.
-            let mut lower = String::new();
-            if lower.try_reserve(name.len()).is_err() {
+            let Some(mut lower) = super::try_string(name) else {
                 self.oom = true;
                 return;
-            }
-            lower.extend(name.chars().map(|c| c.to_ascii_lowercase()));
+            };
+            lower.make_ascii_lowercase();
             if let Some(entry) = self.tags.iter_mut().find(|(k, _)| *k == lower) {
                 entry.1 = entry.1.with(style);
                 return;
@@ -226,11 +223,15 @@ impl Emphasis {
                 if self.classes.len() >= MAX_RULES {
                     return; // full: drop further rules (graceful, bounded)
                 }
+                let Some(name) = super::try_string(name) else {
+                    self.oom = true;
+                    return;
+                };
                 if self.classes.try_reserve(1).is_err() {
                     self.oom = true;
                     return;
                 }
-                self.classes.insert(i, (name.to_string(), style));
+                self.classes.insert(i, (name, style));
             }
         }
     }
@@ -499,6 +500,27 @@ mod tests {
         }
         // An unknown class between two known ones still resolves to plain.
         assert_eq!(e.for_element("span", "class=\"aaa\""), InlineStyle::PLAIN);
+    }
+
+    #[test]
+    fn refused_nested_class_string_keeps_existing_rules() {
+        let mut e = Emphasis::default();
+        e.add_rule(false, "keep", InlineStyle::BOLD);
+        e.classes.try_reserve(1).expect("spare outer capacity");
+
+        let name = "refused-class";
+        let layout = std::alloc::Layout::array::<u8>(name.len()).expect("layout");
+        let ((), refused) = super::super::tests::with_refused_layout(layout, || {
+            e.add_rule(false, name, InlineStyle::ITALIC);
+        });
+
+        assert!(refused);
+        assert!(e.out_of_memory());
+        assert_eq!(e.for_element("span", "class=\"keep\""), InlineStyle::BOLD);
+        assert_eq!(
+            e.for_element("span", "class=\"refused-class\""),
+            InlineStyle::PLAIN
+        );
     }
 
     #[test]

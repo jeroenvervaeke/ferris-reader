@@ -47,18 +47,22 @@ impl BookMeta {
     /// Record a captured metadata text into `field` if it is the first
     /// non-empty one — a book may declare several creators (author,
     /// illustrator, …); the first is the primary author by convention.
-    fn store(&mut self, field: MetaField, raw: &str) {
-        let text = decode_meta_text(raw);
-        if text.is_empty() {
-            return;
-        }
+    fn store(&mut self, field: MetaField, raw: &str) -> bool {
         let slot = match field {
             MetaField::Title => &mut self.title,
             MetaField::Author => &mut self.author,
         };
-        if slot.is_none() {
-            *slot = Some(text);
+        if slot.is_some() {
+            return true;
         }
+        let Some(text) = decode_meta_text(raw) else {
+            return false;
+        };
+        if text.is_empty() {
+            return true;
+        }
+        *slot = Some(text);
+        true
     }
 }
 
@@ -125,7 +129,7 @@ impl Epub {
             .read_small(CONTAINER, SMALL_CAP, storage, pool)
             .await?;
         let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
-        if !archive.has(&opf_path) {
+        if !archive.has(opf_path) {
             return Err(EpubError::Malformed);
         }
 
@@ -133,7 +137,7 @@ impl Epub {
         let mut parser = OpfParser::new();
         let mut utf8 = Utf8Reassembler::new();
         archive
-            .stream(&opf_path, storage, pool, &mut |bytes| {
+            .stream(opf_path, storage, pool, &mut |bytes| {
                 if !utf8.feed(bytes, &mut |text| parser.push(text)) {
                     parser.out_of_memory = true;
                     return false;
@@ -151,9 +155,12 @@ impl Epub {
             idrefs,
             css_hrefs,
             meta,
-        } = parser.finish();
+        } = parser.finish().ok_or_else(|| {
+            crate::book::inflate::mark(20);
+            EpubError::OutOfMemory
+        })?;
 
-        let base = parent_dir(&opf_path);
+        let base = parent_dir(opf_path);
         let mut spine: Vec<usize> = Vec::new();
         for idref in &idrefs {
             if let Some(item) = items.iter().find(|item| item.id == *idref) {
@@ -564,12 +571,12 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
     let container =
         crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool))?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
-    if !archive.has(&opf_path) {
+    if !archive.has(opf_path) {
         return Err(EpubError::Malformed);
     }
     let mut parser = OpfParser::new();
     let mut utf8 = Utf8Reassembler::new();
-    crate::book::drive(archive.stream(&opf_path, storage, &mut pool, &mut |bytes| {
+    crate::book::drive(archive.stream(opf_path, storage, &mut pool, &mut |bytes| {
         if !utf8.feed(bytes, &mut |text| parser.push(text)) {
             parser.out_of_memory = true;
             return false;
@@ -582,7 +589,10 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
     if parser.out_of_memory {
         return Err(EpubError::OutOfMemory);
     }
-    Ok(parser.finish().meta)
+    parser
+        .finish()
+        .map(|doc| doc.meta)
+        .ok_or(EpubError::OutOfMemory)
 }
 
 /// Fixed path of the EPUB container manifest.
@@ -689,7 +699,7 @@ impl Utf8Reassembler {
 }
 
 /// The OPF path named in `container.xml`'s `<rootfile full-path="…"/>`.
-fn find_opf(container: &[u8]) -> Option<String> {
+fn find_opf(container: &[u8]) -> Option<&str> {
     let text = core::str::from_utf8(container).ok()?;
     // `find + ASCII len` is a char boundary; `.get` keeps the slice total.
     let start = text.find("full-path")? + "full-path".len();
@@ -704,7 +714,16 @@ fn find_opf(container: &[u8]) -> Option<String> {
     }
     let value = after.get(1..)?; // `after[0]` is the (ASCII) quote
     let end = value.find(quote)?;
-    Some(value.get(..end)?.to_string())
+    value.get(..end)
+}
+
+/// Copy a borrowed parser field into one exactly-sized, fallibly allocated
+/// buffer. Callers prepare these before mutating their destination collection.
+fn try_string(value: &str) -> Option<String> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(value.len()).ok()?;
+    owned.push_str(value);
+    Some(owned)
 }
 
 /// The directory portion of an entry path (`"OPS/content.opf"` → `"OPS"`,
@@ -890,7 +909,7 @@ impl OpfParser {
             return;
         }
         self.carry.push_str(chunk);
-        let buf = core::mem::take(&mut self.carry);
+        let mut buf = core::mem::take(&mut self.carry);
         let mut rest = buf.as_str();
         loop {
             let Some(lt) = rest.find('<') else {
@@ -910,7 +929,9 @@ impl OpfParser {
             self.tag(tag_start.get(1..gt).unwrap_or(""));
             rest = tag_start.get(gt + 1..).unwrap_or("");
         }
-        self.carry = rest.into();
+        let keep_from = buf.len().saturating_sub(rest.len());
+        buf.drain(..keep_from);
+        self.carry = buf;
         // A never-closing '<' must not grow the carry unbounded.
         if self.carry.len() > MAX_TAG {
             self.carry.clear();
@@ -922,7 +943,10 @@ impl OpfParser {
         // Any tag — normally the matching `</dc:…>` — ends a metadata text
         // capture: Dublin Core elements hold plain text, never nested markup.
         if let Some(capture) = self.capture.take() {
-            self.meta.store(capture.field, &capture.text);
+            if !self.meta.store(capture.field, &capture.text) {
+                self.out_of_memory = true;
+                return;
+            }
         }
         if let Some(closing) = body.strip_prefix('/') {
             if local_name(closing.trim_end()).eq_ignore_ascii_case("metadata") {
@@ -938,31 +962,44 @@ impl OpfParser {
                 if let Some(href) = attr(body, "href") {
                     if is_content_href(href) {
                         if let Some(id) = attr(body, "id") {
+                            let Some(id) = try_string(id) else {
+                                self.out_of_memory = true;
+                                return;
+                            };
+                            let Some(href) = try_string(href) else {
+                                self.out_of_memory = true;
+                                return;
+                            };
                             if self.items.try_reserve(1).is_err() {
                                 self.out_of_memory = true;
                                 return;
                             }
-                            self.items.push(Item {
-                                id: id.to_string(),
-                                href: href.to_string(),
-                            });
+                            self.items.push(Item { id, href });
                         }
                     } else if is_css_href(href) {
+                        let Some(href) = try_string(href) else {
+                            self.out_of_memory = true;
+                            return;
+                        };
                         if self.css_hrefs.try_reserve(1).is_err() {
                             self.out_of_memory = true;
                             return;
                         }
-                        self.css_hrefs.push(href.to_string());
+                        self.css_hrefs.push(href);
                     }
                 }
             }
             "itemref" => {
                 if let Some(idref) = attr(body, "idref") {
+                    let Some(idref) = try_string(idref) else {
+                        self.out_of_memory = true;
+                        return;
+                    };
                     if self.idrefs.try_reserve(1).is_err() {
                         self.out_of_memory = true;
                         return;
                     }
-                    self.idrefs.push(idref.to_string());
+                    self.idrefs.push(idref);
                 }
             }
             name => {
@@ -1012,17 +1049,22 @@ impl OpfParser {
         }
     }
 
-    fn finish(mut self) -> OpfDoc {
+    fn finish(mut self) -> Option<OpfDoc> {
+        if self.out_of_memory {
+            return None;
+        }
         // A capture the document never closed (truncated OPF) still counts.
         if let Some(capture) = self.capture.take() {
-            self.meta.store(capture.field, &capture.text);
+            if !self.meta.store(capture.field, &capture.text) {
+                return None;
+            }
         }
-        OpfDoc {
+        Some(OpfDoc {
             items: self.items,
             idrefs: self.idrefs,
             css_hrefs: self.css_hrefs,
             meta: self.meta,
-        }
+        })
     }
 }
 
@@ -1037,8 +1079,10 @@ fn local_name(name: &str) -> &str {
 /// Decode a captured metadata text for display: character entities resolved
 /// (`&amp;` → `&`), whitespace runs collapsed to single spaces, and the ends
 /// trimmed — OPF pretty-printing wraps long titles across indented lines.
-fn decode_meta_text(raw: &str) -> String {
-    let mut decoded = String::new();
+fn decode_meta_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(raw.len()).ok()?;
+    let mut whitespace = false;
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
         if c == '&' {
@@ -1046,25 +1090,35 @@ fn decode_meta_text(raw: &str) -> String {
             // always resolved — never deferred for more input.
             if let Some((consumed, resolved)) = entity_span(rest, true) {
                 match resolved {
-                    Some(ch) => decoded.push(ch),
+                    Some(ch) => push_meta_char(&mut out, ch, &mut whitespace),
                     // Unknown entity: keep it literally, like the prose pass.
-                    None => decoded.push_str(rest.get(..consumed).unwrap_or("")),
+                    None => {
+                        for ch in rest.get(..consumed).unwrap_or("").chars() {
+                            push_meta_char(&mut out, ch, &mut whitespace);
+                        }
+                    }
                 }
                 rest = rest.get(consumed..).unwrap_or("");
                 continue;
             }
         }
-        decoded.push(c);
+        push_meta_char(&mut out, c, &mut whitespace);
         rest = rest.get(c.len_utf8()..).unwrap_or("");
     }
-    let mut out = String::new();
-    for word in decoded.split_whitespace() {
-        if !out.is_empty() {
+    Some(out)
+}
+
+/// Append one decoded metadata character while collapsing whitespace in place.
+fn push_meta_char(out: &mut String, c: char, whitespace: &mut bool) {
+    if c.is_whitespace() {
+        *whitespace = !out.is_empty();
+    } else {
+        if *whitespace {
             out.push(' ');
+            *whitespace = false;
         }
-        out.push_str(word);
+        out.push(c);
     }
-    out
 }
 
 /// Longest incomplete tag buffered between OPF chunks before giving up on it.
@@ -1478,7 +1532,7 @@ pub(crate) mod tests {
             </manifest><spine><itemref idref=\"s0\"/></spine></package>";
         let mut p = OpfParser::new();
         p.push(opf);
-        let doc = p.finish();
+        let doc = p.finish().expect("parse");
         assert_eq!(doc.items.len(), 1, "one content item");
         assert_eq!(doc.idrefs, std::vec!["s0".to_string()]);
         assert_eq!(
@@ -1634,7 +1688,7 @@ pub(crate) mod tests {
     fn find_opf_pulls_the_rootfile_path() {
         let container = b"<container><rootfiles><rootfile full-path='OEBPS/pkg.opf' \
             media-type='application/oebps-package+xml'/></rootfiles></container>";
-        assert_eq!(find_opf(container).as_deref(), Some("OEBPS/pkg.opf"));
+        assert_eq!(find_opf(container), Some("OEBPS/pkg.opf"));
     }
 
     #[test]
@@ -1657,6 +1711,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refused_nested_item_string_keeps_existing_items() {
+        let mut parser = OpfParser::new();
+        parser.tag("item id=\"keep\" href=\"keep.xhtml\"");
+        parser.items.try_reserve(1).expect("spare outer capacity");
+
+        let href = "refused-item.xhtml";
+        let body = std::format!("item id=\"next\" href=\"{href}\"");
+        let layout = Layout::array::<u8>(href.len()).expect("layout");
+        let ((), refused) = with_refused_layout(layout, || parser.tag(&body));
+
+        assert!(refused);
+        assert!(parser.out_of_memory);
+        assert_eq!(parser.items.len(), 1);
+        assert_eq!(parser.items[0].id, "keep");
+        assert_eq!(parser.items[0].href, "keep.xhtml");
+    }
+
+    #[test]
+    fn refused_nested_css_href_and_idref_are_recoverable() {
+        let cases = [
+            ("item href=\"refused-sheet.css\"", "refused-sheet.css"),
+            ("itemref idref=\"refused-spine\"", "refused-spine"),
+        ];
+        for (body, value) in cases {
+            let mut parser = OpfParser::new();
+            parser.css_hrefs.try_reserve(1).expect("outer CSS capacity");
+            parser.idrefs.try_reserve(1).expect("outer spine capacity");
+
+            let layout = Layout::array::<u8>(value.len()).expect("layout");
+            let ((), refused) = with_refused_layout(layout, || parser.tag(body));
+
+            assert!(refused, "{body}");
+            assert!(parser.out_of_memory, "{body}");
+            assert!(parser.css_hrefs.is_empty(), "{body}");
+            assert!(parser.idrefs.is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn refused_metadata_decode_keeps_existing_fields() {
+        let mut parser = OpfParser::new();
+        parser.meta.title = Some("Kept title".to_string());
+        parser.begin_capture(MetaField::Author, "dc:creator");
+        let raw = "Refused Author";
+        parser.capture_text(raw);
+
+        let layout = Layout::array::<u8>(raw.len()).expect("layout");
+        let ((), refused) = with_refused_layout(layout, || parser.tag("/dc:creator"));
+
+        assert!(refused);
+        assert!(parser.out_of_memory);
+        assert_eq!(parser.meta.title.as_deref(), Some("Kept title"));
+        assert_eq!(parser.meta.author, None);
+    }
+
+    #[test]
     fn a_non_epub_is_rejected() {
         let mut storage = MemStorage::default();
         storage.seed("/x.epub", b"definitely not a zip");
@@ -1674,7 +1784,7 @@ pub(crate) mod tests {
     fn meta_of(opf: &str) -> BookMeta {
         let mut p = OpfParser::new();
         p.push(opf);
-        p.finish().meta
+        p.finish().expect("parse").meta
     }
 
     #[test]
@@ -1722,7 +1832,7 @@ pub(crate) mod tests {
             p.push(core::str::from_utf8(chunk).expect("ascii"));
             at = end;
         }
-        let meta = p.finish().meta;
+        let meta = p.finish().expect("parse").meta;
         assert_eq!(meta.title.as_deref(), Some("Split Right Through"));
         assert_eq!(meta.author.as_deref(), Some("Chunk Ed"));
     }
@@ -1759,7 +1869,7 @@ pub(crate) mod tests {
         );
         let mut p = OpfParser::new();
         p.push(&opf);
-        let doc = p.finish();
+        let doc = p.finish().expect("parse");
         let title = doc.meta.title.expect("truncated, not dropped");
         assert!(title.len() <= MAX_META_TEXT, "bounded: {}", title.len());
         // Parsing carried on past the oversized element.
