@@ -168,6 +168,9 @@ impl Emphasis {
         if let Some(overlay) = overlay {
             style = style.with(overlay.rule_style(name, class_attr));
         }
+        if attrs.is_empty() {
+            return style;
+        }
         if let Some(inline) = super::attr(attrs, "style") {
             style = style.with(declarations_style(inline));
         }
