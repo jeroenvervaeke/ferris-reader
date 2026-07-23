@@ -87,6 +87,13 @@ Issue #74's reused progress-state candidate is:
 - `results/2026-07-23T203036Z-xteink-x3-pg30155-images-cache-disabled.json`
 - `results/2026-07-23T202814Z-xteink-x3-pg30155-images-cache-enabled.json`
 
+Issue #75's nested-parser allocation candidate and exact-master controls are:
+
+- `results/2026-07-23T212300Z-xteink-x3-pg30155-images-cache-disabled-issue75-base-rerun.json`
+- `results/2026-07-23T211700Z-xteink-x3-pg30155-images-cache-disabled-issue75-candidate.json`
+- `results/2026-07-23T212200Z-xteink-x3-pg30155-images-cache-enabled-issue75-base-rerun.json`
+- `results/2026-07-23T212042Z-xteink-x3-pg30155-images-cache-enabled-issue75-candidate.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
