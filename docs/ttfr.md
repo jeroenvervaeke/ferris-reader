@@ -354,6 +354,35 @@ was 1,880 ms, 18 ms (+1.0%) above the preceding current-device warm record;
 cumulative panel time was unchanged at 1,293 ms. No measured path showed a
 material timing regression.
 
+### Reused progress autosave state
+
+Issue #74 keeps one compact serialized progress model for the reader session
+instead of rebuilding owned paths and a second output string on every save.
+The X3 page-turn check persisted the bookmark in one 55 ms background slice
+with heap free unchanged at 93,776 bytes; the original progress file was then
+restored byte-for-byte.
+
+Five-run production
+[cold](../benchmarks/ttfr/results/2026-07-23T203036Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-07-23T202814Z-xteink-x3-pg30155-images-cache-enabled.json)
+records compare with the immediately preceding current-device controls:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,024 ms | 1,976 ms | −48 ms (−2.4%) |
+| Cold TTFR complete | 4,546 ms | 4,611 ms | +65 ms (+1.4%) |
+| Cold open | 1,141 ms | 1,103 ms | −38 ms (−3.3%) |
+| Warm TTFR readable/complete | 1,880 ms | 1,873 ms | −7 ms (−0.4%) |
+| Present (cumulative) | 2,311 ms | 2,300 ms | −11 ms (−0.5%) |
+
+The cold-complete difference came with 60 ms and 3,276 bytes of additional
+background SD writes crossing the completion boundary; SD reads, metadata,
+panel time, open, target, readable TTFR, and the fully warmed path were
+unchanged or faster. Every sample remained Fast-only with zero Half/Full
+refreshes. The host peak-heap guard measured 162,960 bytes against its
+171,000-byte decode budget.
+
 ## Deterministic host benchmark
 
 Run:

@@ -54,6 +54,10 @@ pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
     /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
+    /// Session-owned progress database. Its validated input buffer is retained
+    /// as the serialized model, so autosaves update and write it without
+    /// reconstructing heap state at the decode trough.
+    progress: Progress,
     /// Title shown at the top: the book's OPF title when its metadata declares
     /// one, else the file name without directory or extension.
     title: String,
@@ -233,7 +237,8 @@ impl ReaderActivity {
         // The saved place is loaded *before* the EPUB is opened: its section
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
-        let progress = Progress::load(storage);
+        let mut progress = Progress::load(storage);
+        progress.prepare_for(&path);
         let fast_target =
             resume_override.is_some() || progress.current_cache_position_for(&path).is_some();
         let mut saved_pos = resume_override.or_else(|| progress.position_for(&path));
@@ -392,6 +397,7 @@ impl ReaderActivity {
         });
         let mut activity = Self {
             path,
+            progress,
             title,
             notice,
             pager,
@@ -551,9 +557,8 @@ impl ReaderActivity {
     /// [`save_place`](Self::save_place) for the gates).
     fn persist_place(&mut self, storage: &mut dyn Storage) {
         if let Some(pager) = &self.pager {
-            let mut progress = Progress::load(storage);
-            progress.set(&self.path, pager.position());
-            let _ = progress.save(storage);
+            self.progress.set(&self.path, pager.position());
+            let _ = self.progress.save(storage);
         }
         // Cleared even on the (unreachable) no-pager path, so `owes_save`
         // can never wedge the background loop on a save that cannot happen.

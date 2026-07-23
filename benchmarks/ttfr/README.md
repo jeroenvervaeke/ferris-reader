@@ -82,6 +82,11 @@ Issue #69's exact-master cold control and final fallible-box candidate are:
 - `results/2026-07-23T200454Z-xteink-x3-pg30155-images-cache-disabled.json`
 - `results/2026-07-23T200437Z-xteink-x3-pg30155-images-cache-enabled.json`
 
+Issue #74's reused progress-state candidate is:
+
+- `results/2026-07-23T203036Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-23T202814Z-xteink-x3-pg30155-images-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
