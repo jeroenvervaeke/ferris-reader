@@ -63,6 +63,13 @@ Issue #79's 3,259-image corpus validation is:
 
 - `results/2026-07-22T234700Z-xteink-x3-pml-intro-chapter004-cache-disabled.json`
 
+Issue #80's partial-cache image-manifest A/B and paired cold control are:
+
+- `results/2026-07-23T084800Z-xteink-x3-pml-intro-chapter004-cache-enabled-partial-base.json`
+- `results/2026-07-23T085900Z-xteink-x3-pml-intro-chapter004-cache-enabled-partial-candidate.json`
+- `results/2026-07-23T085200Z-xteink-x3-pg30155-images-cache-disabled-base-control.json`
+- `results/2026-07-23T085800Z-xteink-x3-pg30155-images-cache-disabled-candidate.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`

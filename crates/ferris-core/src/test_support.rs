@@ -163,6 +163,9 @@ pub struct StorageOps {
     pub append_calls: u64,
     /// Appends that missed the firmware-style closed context and walked a path.
     pub append_opens: u64,
+    /// Completeness probes of `.fim` paths (`read_file`/`len`). A cold image
+    /// manifest makes this zero regardless of the number of missing images.
+    pub fim_probes: u64,
     /// Bytes moved in either direction.
     pub bytes: u64,
     /// Directory entries walked resolving paths — the FAT scan-cost model:
@@ -233,6 +236,7 @@ impl Storage for CountingStorage {
         let n = self.inner.read_file(path, buf);
         self.counts
             .count(1, scanned, n.as_ref().copied().unwrap_or(0));
+        self.counts.fim_probes += u64::from(path.ends_with(".fim"));
         n
     }
 
@@ -247,6 +251,7 @@ impl Storage for CountingStorage {
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
         let scanned = self.scan_cost(path);
         self.counts.count(1, scanned, 0);
+        self.counts.fim_probes += u64::from(path.ends_with(".fim"));
         self.inner.len(path)
     }
 

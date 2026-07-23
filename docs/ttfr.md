@@ -274,6 +274,37 @@ traffic therefore stayed below 0.42 MB rather than paying the old estimated
 device path resolves to the same size-verified FAT file while isolating the
 series from its pre-existing cache tree.
 
+### Persisted image manifest
+
+Issue #80 replaces one `.fim` completeness probe per unique image with a
+checksummed book manifest. Only completed pixel files are appended; interrupted
+or corrupt manifests fall back to rebuilding. Forced-cache runs keep the
+manifest memory-only and mark their existing progress record as unsafe for a
+later normal open, avoiding new I/O in the cold benchmark path.
+
+The image-heavy X3 comparison uses separate fresh case-variant cache keys and
+five cache-enabled direct opens. The first run seeds a partial cache; each
+following run reopens exactly that interrupted state. Raw
+[base](../benchmarks/ttfr/results/2026-07-23T084800Z-xteink-x3-pml-intro-chapter004-cache-enabled-partial-base.json)
+and
+[candidate](../benchmarks/ttfr/results/2026-07-23T085900Z-xteink-x3-pml-intro-chapter004-cache-enabled-partial-candidate.json)
+records include all five samples:
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| TTFR readable/complete | 12,973 ms | 8,717 ms | −4,256 ms (−32.8%) |
+| Target phase | 10,017 ms | 5,499 ms | −4,518 ms (−45.1%) |
+| SD read time | 6,557 ms | 2,794 ms | −3,763 ms (−57.4%) |
+
+The paired standard-book forced-cache
+[base](../benchmarks/ttfr/results/2026-07-23T085200Z-xteink-x3-pg30155-images-cache-disabled-base-control.json)
+and
+[candidate](../benchmarks/ttfr/results/2026-07-23T085800Z-xteink-x3-pg30155-images-cache-disabled-candidate.json)
+controls stayed within run noise: readable moved from 2,006 to 2,018 ms
+(+0.6%), while complete moved from 4,611 to 4,579 ms (−0.7%). The deterministic
+2,050-image host target's X3 model improved 9.1%; the ordinary complete-cache
+restore was unchanged.
+
 ## Deterministic host benchmark
 
 Run:

@@ -334,7 +334,8 @@ pub fn backfill_image(
     storage: &mut dyn Storage,
 ) -> Backfill {
     let fim = image::fim_path(cache_dir, id);
-    if image::stored_dims(&fim, storage).is_some() {
+    if let Some((width, height)) = image::stored_dims(&fim, storage) {
+        remember_image(cache_dir, id, width, height, storage);
         return Backfill::Ok; // already decoded (by the build, or a prior backfill)
     }
     let source = {
@@ -377,11 +378,17 @@ pub fn backfill_image(
         }
     }
     build.reclaim(pool);
-    if image::stored_dims(&fim, storage).is_some() {
+    if let Some((width, height)) = image::stored_dims(&fim, storage) {
+        remember_image(cache_dir, id, width, height, storage);
         Backfill::Ok
     } else {
         Backfill::DecodeFailed
     }
+}
+
+fn remember_image(cache_dir: &str, id: u32, width: u16, height: u16, storage: &mut dyn Storage) {
+    let mut manifest = image::Manifest::load(cache_dir, false, storage);
+    crate::book::drive(manifest.record(id, width, height, storage));
 }
 
 /// A section being decoded to block records, one bounded step per [`pump`].
