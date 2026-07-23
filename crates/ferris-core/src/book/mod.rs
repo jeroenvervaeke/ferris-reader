@@ -524,6 +524,7 @@ pub struct Step {
 /// decoder state is a local of [`run_build`], built when the job reaches the
 /// front.
 struct ImageJob {
+    id: u32,
     source: JobSource,
     path: String,
     at: u64,
@@ -533,7 +534,7 @@ struct ImageJob {
 /// for a `data:` image (#55) — the payload's spill file in the cache
 /// directory, written while the emitter streamed it.
 enum JobSource {
-    Entry(String),
+    Entry(epub::ImageEntry),
     Data { path: String, len: u64 },
 }
 
@@ -1324,10 +1325,7 @@ async fn run_build_inner<E: DecodeEnv>(
                     io.pause(run.quiet()).await;
                     continue;
                 };
-                run.job_id = run.image_jobs.front().map_or(0, |job| match &job.source {
-                    JobSource::Entry(name) => fnv32(name.as_bytes()),
-                    JobSource::Data { path, .. } => fnv32(path.as_bytes()),
-                });
+                run.job_id = run.image_jobs.front().map_or(0, |job| job.id);
                 run.job_steps = 0;
                 loop {
                     let more = {
@@ -1601,12 +1599,13 @@ impl Run {
     /// and parsing its headers). `None` abandons the job — the record already
     /// flows without pixels, and the reader shows a placeholder.
     async fn init_front_image<G: DecodeGuard>(&mut self, g: &mut G) -> Option<image::ImageBuild> {
+        // Every queued archive job already owns its verified byte locator. A
+        // very large name index only competes with the pixel decoder now; later
+        // sections refill requested names a batch at a time.
+        self.epub.release_large_image_index();
         let job = self.image_jobs.front()?;
         let source = match &job.source {
-            JobSource::Entry(name) => {
-                let (storage, _pool) = g.parts();
-                self.epub.image_source(name, storage).await?
-            }
+            JobSource::Entry(entry) => self.epub.image_source(*entry),
             JobSource::Data { path, len } => image::Source::File {
                 path: path.clone(),
                 offset: 0,
@@ -1773,9 +1772,13 @@ impl Run {
     /// zeroed tombstone the reader skips, and the prose flows on without it —
     /// an image never fails a book.
     async fn embed_images<G: DecodeGuard>(&mut self, g: &mut G) {
-        if self.section.is_none() {
+        let Some(base) = self
+            .section
+            .as_ref()
+            .map(|section| String::from(section.base()))
+        else {
             return;
-        }
+        };
         // A payload dropped after handing bytes over: its spill is dead.
         // Reset before anything else so no fresh bytes land in it.
         if self
@@ -1829,7 +1832,7 @@ impl Run {
                     None => continue,
                 }
             } else {
-                image.href
+                self.epub.image_name(&base, &image.href)
             };
             if image.inline {
                 inline.push((image.at, image.record_at, href));
@@ -1840,6 +1843,17 @@ impl Run {
         // Payload bytes with no completion this slice (a big image mid-
         // stream): spill them so the emitter's bounded buffer frees up.
         self.spill_data(g).await;
+        // The names now match the ZIP exactly. If this batch fell beyond the
+        // resident cap, replace unneeded index slots in one directory walk;
+        // the paced probes below then do only their local-header reads.
+        {
+            let names = figures
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .chain(inline.iter().map(|(_, _, name)| name.as_str()))
+                .filter(|name| !name.starts_with(epub::DATA_HREF_PREFIX));
+            self.epub.prepare_images(names);
+        }
         // Splice figures first; each insertion shifts the offsets of the inline
         // slots that follow it, so map every inline offset through the shifts.
         let shifts = self.splice_figures(figures);
@@ -1939,13 +1953,8 @@ impl Run {
         let Some((off, _, href)) = self.pending_probes.pop_front() else {
             return;
         };
-        // The section is held open while image slots are pending, so its base
-        // for href resolution is available.
-        let Some(base) = self.section.as_ref().map(|s| String::from(s.base())) else {
-            return;
-        };
         let at = self.section_flushed + off as u64;
-        if let Some(reference) = self.image_ref(&base, &href, at, g).await {
+        if let Some(reference) = self.image_ref(&href, at, g).await {
             crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
         }
     }
@@ -1956,7 +1965,6 @@ impl Run {
     /// byte offset of the referencing record (the queue's priority key).
     async fn image_ref<G: DecodeGuard>(
         &mut self,
-        base: &str,
         href: &str,
         at: u64,
         g: &mut G,
@@ -1967,21 +1975,14 @@ impl Run {
         // central-directory scan. A `data:` image (#55) carries its
         // content-hash id and spill file in its synthetic href; a pathless one
         // (a repeated payload) can only resolve from the caches below.
-        let (id, source) = if let Some((id, len, spill)) = parse_data_href(href) {
-            (
-                id,
-                spill.map(|path| JobSource::Data {
-                    path: String::from(path),
-                    len,
-                }),
-            )
-        } else {
-            let name = self.epub.image_name(base, href);
-            // ponytail: 32-bit FNV of the entry name, like the cache key — a
-            // collision between two images in one book would show the wrong
-            // picture; widen if that ever bites.
-            (fnv32(name.as_bytes()), Some(JobSource::Entry(name)))
-        };
+        let data = parse_data_href(href);
+        let id = data.map_or_else(|| fnv32(href.as_bytes()), |(id, _, _)| id);
+        let data_source = data.and_then(|(_, len, spill)| {
+            spill.map(|path| JobSource::Data {
+                path: String::from(path),
+                len,
+            })
+        });
         if let Some(&(_, width, height)) = self
             .resolved_images
             .iter()
@@ -1997,15 +1998,17 @@ impl Run {
                 return Some(crate::doc::ImageRef { id, width, height });
             }
         }
-        let source = source?; // nothing stored and no bytes: a tombstone
-                              // Probe the headers for the record's dimensions (no decoder state
-                              // built); the pixel decode runs later as bounded background slices,
-                              // one job's state alive at a time.
+        let source = if data.is_some() {
+            data_source? // nothing stored and no bytes: a tombstone
+        } else {
+            let (storage, _pool) = g.parts();
+            JobSource::Entry(self.epub.image_entry(href, storage).await?)
+        };
+        // Probe the headers for the record's dimensions (no decoder state
+        // built); the pixel decode runs later as bounded background slices,
+        // one job's state alive at a time.
         let probe_source = match &source {
-            JobSource::Entry(name) => {
-                let (storage, _pool) = g.parts();
-                self.epub.image_source(name, storage).await?
-            }
+            JobSource::Entry(entry) => self.epub.image_source(*entry),
             JobSource::Data { path, len } => image::Source::File {
                 path: path.clone(),
                 offset: 0,
@@ -2038,7 +2041,12 @@ impl Run {
         if !self.reuse_images && storage.write_file(&path, b"").is_err() {
             return None;
         }
-        self.image_jobs.push_back(ImageJob { source, path, at });
+        self.image_jobs.push_back(ImageJob {
+            id,
+            source,
+            path,
+            at,
+        });
         self.remember_image(id, width, height);
         Some(crate::doc::ImageRef { id, width, height })
     }

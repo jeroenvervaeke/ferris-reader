@@ -43,28 +43,51 @@ pub struct Archive {
     eocd: Eocd,
     /// Compact index of the decodable binary entries (images), built during
     /// the same directory walk that collects the content entries: a name hash
-    /// plus the location fields — ~16 bytes per image instead of its name, so
+    /// plus the location fields — 12 bytes per image instead of its name, so
     /// a 600-image book costs ~10 KB, not ~40 KB of `String`s. Looked up by
     /// hash and *verified against the local file header's name* before use, so
     /// a hash collision degrades to the slow directory re-scan, never to the
-    /// wrong image. Capped at [`MAX_BINARY_INDEX`]; entries beyond the cap
-    /// fall back to the re-scan too.
+    /// wrong image. Capped at [`MAX_BINARY_INDEX`]; a pending batch beyond the
+    /// cap replaces unneeded slots in one directory walk.
     binary_index: Vec<BinEntry>,
+    /// Hash/length keys requested by the current XHTML batch. The first miss
+    /// refills them together, keeping the common indexed path synchronous.
+    pending_keys: Vec<u64>,
 }
 
 /// One indexed binary entry: FNV-1a hash of its full name, plus the fields
 /// needed to open it.
+#[derive(Clone, Copy)]
+#[repr(C)]
 struct BinEntry {
     name_hash: u32,
-    name_len: u16,
-    method: u16,
-    encrypted: bool,
-    comp_size: u64,
-    local_offset: u64,
+    /// Low 31 bits are compressed size; bit 31 selects DEFLATE over STORE.
+    comp_method: u32,
+    local_offset: u32,
 }
 
-/// Most binary entries the compact index holds (~32 KB worst case).
-const MAX_BINARY_INDEX: usize = 2048;
+#[cfg(target_arch = "riscv32")]
+const _: [(); 12] = [(); core::mem::size_of::<BinEntry>()];
+
+const BIN_DEFLATE: u32 = 1 << 31;
+const BIN_SIZE_MASK: u32 = !BIN_DEFLATE;
+
+impl BinEntry {
+    fn method(self) -> u16 {
+        if self.comp_method & BIN_DEFLATE == 0 {
+            METHOD_STORE
+        } else {
+            METHOD_DEFLATE
+        }
+    }
+
+    fn comp_size(self) -> u64 {
+        u64::from(self.comp_method & BIN_SIZE_MASK)
+    }
+}
+
+/// Most binary entries the compact index holds (48 KiB worst case).
+const MAX_BINARY_INDEX: usize = 4096;
 
 /// FNV-1a over an entry name, for the compact binary index.
 fn name_hash(name: &str) -> u32 {
@@ -74,6 +97,43 @@ fn name_hash(name: &str) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+fn bin_key(hash: u32, name_len: u16) -> u64 {
+    (u64::from(hash) << 16) | u64::from(name_len)
+}
+
+fn index_has_key(index: &[BinEntry], key: u64) -> bool {
+    let hash = (key >> 16) as u32;
+    index
+        .binary_search_by_key(&hash, |entry| entry.name_hash)
+        .is_ok()
+}
+
+fn pending_has_hash(keys: &[u64], hash: u32) -> bool {
+    let start = keys.partition_point(|key| (*key >> 16) < u64::from(hash));
+    keys.get(start)
+        .is_some_and(|key| (*key >> 16) as u32 == hash)
+}
+
+fn binary_entry(name: &str, entry: &Entry) -> Option<BinEntry> {
+    if entry.encrypted {
+        return None;
+    }
+    let comp_size = u32::try_from(entry.comp_size).ok()?;
+    if comp_size > BIN_SIZE_MASK {
+        return None;
+    }
+    let method = match entry.method {
+        METHOD_STORE => 0,
+        METHOD_DEFLATE => BIN_DEFLATE,
+        _ => return None,
+    };
+    Some(BinEntry {
+        name_hash: name_hash(name),
+        comp_method: comp_size | method,
+        local_offset: u32::try_from(entry.local_offset).ok()?,
+    })
 }
 
 /// Why reading a ZIP failed. Coarse on purpose — the reader turns any of these
@@ -136,6 +196,7 @@ impl Archive {
             entries,
             eocd,
             binary_index,
+            pending_keys: Vec::new(),
         })
     }
 
@@ -269,6 +330,104 @@ impl Archive {
         self.entries.iter().find(|e| e.name == name)
     }
 
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Release an oversized index once a section's image locators are queued.
+    /// Later sections refill their requested batch in one directory walk.
+    pub(super) fn release_large_binary_index(&mut self) {
+        if self.binary_index.len() > 2048 {
+            self.binary_index = Vec::new();
+        }
+    }
+
+    /// Ensure every requested image that fits the fixed resident budget is in
+    /// the compact index. A batch beyond the initial cap costs one directory
+    /// walk; matching entries replace slots the batch does not need, so memory
+    /// stays at the 48 KiB ceiling.
+    pub(super) fn prepare_entries<'a, I>(&mut self, names: I) -> Result<(), ZipError>
+    where
+        I: Clone + Iterator<Item = &'a str>,
+    {
+        let needs_refill = names.clone().any(|name| {
+            u16::try_from(name.len()).is_ok_and(|name_len| {
+                !index_has_key(&self.binary_index, bin_key(name_hash(name), name_len))
+            })
+        });
+        if !needs_refill {
+            self.pending_keys = Vec::new();
+            return Ok(());
+        }
+        self.pending_keys.clear();
+        reserve(&mut self.pending_keys, names.clone().count())?;
+        for name in names {
+            if let Ok(name_len) = u16::try_from(name.len()) {
+                self.pending_keys.push(bin_key(name_hash(name), name_len));
+            }
+        }
+        self.pending_keys.sort_unstable();
+        self.pending_keys.dedup();
+        self.binary_index
+            .try_reserve(
+                self.pending_keys
+                    .len()
+                    .min(MAX_BINARY_INDEX - self.binary_index.len()),
+            )
+            .map_err(|_| ZipError::OutOfMemory)
+    }
+
+    async fn refill_pending(
+        &mut self,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<(), ZipError> {
+        let wanted = &self.pending_keys;
+        let mut victim = self.binary_index.len();
+        let index = &mut self.binary_index;
+        scan_directory(&self.path, &self.eocd, storage, &mut |name, entry| {
+            let Ok(name_len) = u16::try_from(name.len()) else {
+                return true;
+            };
+            let key = bin_key(name_hash(name), name_len);
+            if wanted.binary_search(&key).is_err() {
+                return true;
+            }
+            let Some(found) = binary_entry(name, &entry) else {
+                return true;
+            };
+            // The directory walk sees the whole requested batch, including
+            // entries already resident so their slots are protected below.
+            // Do not spend another slot on those same central entries.
+            if index
+                .iter()
+                .any(|entry| entry.local_offset == found.local_offset)
+            {
+                return true;
+            }
+            if index.len() < MAX_BINARY_INDEX {
+                if index.try_reserve(1).is_ok() {
+                    index.push(found);
+                }
+                return true;
+            }
+            while victim > 0 {
+                victim -= 1;
+                let Some(slot) = index.get_mut(victim) else {
+                    break;
+                };
+                if !pending_has_hash(wanted, slot.name_hash) {
+                    *slot = found;
+                    break;
+                }
+            }
+            true
+        })
+        .await?;
+        index.sort_unstable_by_key(|entry| entry.name_hash);
+        self.pending_keys = Vec::new();
+        Ok(())
+    }
+
     /// An entry's raw bytes for a *binary* consumer (the image decoder), as a
     /// byte-window descriptor into the archive file — never buffered here. A
     /// STOREd entry's window is its data verbatim; a DEFLATEd one's window is
@@ -278,40 +437,49 @@ impl Archive {
     /// of image names would exhaust the device heap — the reason the list is
     /// filtered), so a miss re-scans the central directory from storage: a
     /// bounded rolling read, paid once per unique image at cache-build time.
+    #[cfg(test)]
     pub async fn raw_entry(
-        &self,
+        &mut self,
         name: &str,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<RawEntry, ZipError> {
-        let found;
-        let entry = match self.entry(name) {
-            Some(entry) => entry,
-            None => {
-                // Fast path: the compact index (name-verified). Fallback: a
-                // full central-directory re-scan.
-                found = match self.indexed_entry(name, storage).await? {
-                    Some(entry) => entry,
-                    None => scan_for(&self.path, &self.eocd, name, storage)
-                        .await?
-                        .ok_or(ZipError::NotFound)?,
-                };
-                &found
-            }
-        };
-        if entry.encrypted {
-            return Err(ZipError::Unsupported);
+        Ok(self
+            .raw_entry_location(name, storage)
+            .await?
+            .with_path(self.path.clone()))
+    }
+
+    /// Locate a binary entry without copying the archive path. The cache
+    /// builder keeps this compact locator with a queued image, so its later
+    /// pixel decode cannot trigger another directory lookup.
+    pub(super) async fn raw_entry_location(
+        &mut self,
+        name: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<RawEntryLocation, ZipError> {
+        if let Some(entry) = self.entry(name) {
+            let offset = self.entry_data_start(entry, storage).await?;
+            return raw_location(entry.method, entry.encrypted, entry.comp_size, offset);
         }
-        let make = match entry.method {
-            METHOD_STORE => RawEntry::Stored,
-            METHOD_DEFLATE => RawEntry::Deflated,
-            _ => return Err(ZipError::Unsupported),
-        };
-        let offset = self.entry_data_start(entry, storage).await?;
-        Ok(make(EntryWindow {
-            path: self.path.clone(),
-            offset,
-            len: entry.comp_size,
-        }))
+        // The verified index read already has the local header, including the
+        // data offset. Only a true miss pays a central-directory scan.
+        if let Some((entry, offset)) = self.indexed_entry(name, storage).await? {
+            return raw_location(entry.method, entry.encrypted, entry.comp_size, offset);
+        }
+        let key = u16::try_from(name.len())
+            .ok()
+            .map(|name_len| bin_key(name_hash(name), name_len));
+        if key.is_some_and(|key| self.pending_keys.binary_search(&key).is_ok()) {
+            self.refill_pending(storage).await?;
+            if let Some((entry, offset)) = self.indexed_entry(name, storage).await? {
+                return raw_location(entry.method, entry.encrypted, entry.comp_size, offset);
+            }
+        }
+        let entry = scan_for(&self.path, &self.eocd, name, storage)
+            .await?
+            .ok_or(ZipError::NotFound)?;
+        let offset = self.entry_data_start(&entry, storage).await?;
+        raw_location(entry.method, entry.encrypted, entry.comp_size, offset)
     }
 
     /// Locate a binary entry by its FNV-1a name hash — the image content id the
@@ -330,29 +498,32 @@ impl Archive {
         id: u32,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<Option<RawEntry>, ZipError> {
-        let Some(hit) = self.binary_index.iter().find(|e| e.name_hash == id) else {
+        let Ok(at) = self
+            .binary_index
+            .binary_search_by_key(&id, |entry| entry.name_hash)
+        else {
             return Ok(None);
         };
-        if hit.encrypted {
+        let Some(&hit) = self.binary_index.get(at) else {
             return Ok(None);
-        }
-        let make = match hit.method {
+        };
+        let make = match hit.method() {
             METHOD_STORE => RawEntry::Stored,
             METHOD_DEFLATE => RawEntry::Deflated,
             _ => return Ok(None),
         };
         let entry = Entry {
             name: String::new(),
-            method: hit.method,
-            encrypted: hit.encrypted,
-            comp_size: hit.comp_size,
-            local_offset: hit.local_offset,
+            method: hit.method(),
+            encrypted: false,
+            comp_size: hit.comp_size(),
+            local_offset: u64::from(hit.local_offset),
         };
         let offset = self.entry_data_start(&entry, storage).await?;
         Ok(Some(make(EntryWindow {
             path: self.path.clone(),
             offset,
-            len: hit.comp_size,
+            len: hit.comp_size(),
         })))
     }
 
@@ -364,39 +535,86 @@ impl Archive {
         &self,
         name: &str,
         storage: &mut (impl AsyncStorage + ?Sized),
-    ) -> Result<Option<Entry>, ZipError> {
+    ) -> Result<Option<(Entry, u64)>, ZipError> {
         let hash = name_hash(name);
-        let hit = self
+        let start = self
             .binary_index
+            .partition_point(|entry| entry.name_hash < hash);
+        for &hit in self
+            .binary_index
+            .get(start..)
+            .unwrap_or(&[])
             .iter()
-            .find(|e| e.name_hash == hash && usize::from(e.name_len) == name.len());
-        let Some(hit) = hit else {
-            return Ok(None);
-        };
-        // Verify against the local header's name (it follows the fixed 30-byte
-        // header). A short or non-matching read is a collision/corruption:
-        // report "not indexed" and let the scan decide.
+            .take_while(|entry| entry.name_hash == hash)
+        {
+            let Some(data_start) = self.verify_indexed_name(name, hit, storage).await? else {
+                continue;
+            };
+            return Ok(Some((
+                Entry {
+                    name: String::from(name),
+                    method: hit.method(),
+                    encrypted: false,
+                    comp_size: hit.comp_size(),
+                    local_offset: u64::from(hit.local_offset),
+                },
+                data_start,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Verify the complete local-header name, not just its prefix, and return
+    /// the data offset from that same header read. A collision can therefore
+    /// only cause a fallback scan, never select another image.
+    async fn verify_indexed_name(
+        &self,
+        name: &str,
+        hit: BinEntry,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<Option<u64>, ZipError> {
+        let prefix_len = name.len().min(MAX_VERIFY_NAME);
         let mut header = [0u8; LOCAL_HEADER_LEN + MAX_VERIFY_NAME];
-        let want = LOCAL_HEADER_LEN + usize::from(hit.name_len).min(MAX_VERIFY_NAME);
-        let Some(buf) = header.get_mut(..want) else {
-            return Ok(None);
-        };
-        let n = storage.read_at(&self.path, hit.local_offset, buf).await?;
+        let want = LOCAL_HEADER_LEN + prefix_len;
+        let n = storage
+            .read_at(
+                &self.path,
+                u64::from(hit.local_offset),
+                header.get_mut(..want).unwrap_or(&mut []),
+            )
+            .await?;
         if n < want || u32_le(&header, 0) != Some(SIG_LOCAL) {
             return Ok(None);
         }
-        let stored = header.get(LOCAL_HEADER_LEN..want).unwrap_or(&[]);
-        let expect = name.as_bytes().get(..stored.len()).unwrap_or(&[]);
-        if stored != expect {
-            return Ok(None); // hash collision: fall back to the scan
+        let local_name_len = u16_le(&header, 26).ok_or(ZipError::Corrupt)? as usize;
+        let extra_len = u16_le(&header, 28).ok_or(ZipError::Corrupt)? as u64;
+        if local_name_len != name.len()
+            || header.get(LOCAL_HEADER_LEN..want) != name.as_bytes().get(..prefix_len)
+        {
+            return Ok(None);
         }
-        Ok(Some(Entry {
-            name: String::from(name),
-            method: hit.method,
-            encrypted: hit.encrypted,
-            comp_size: hit.comp_size,
-            local_offset: hit.local_offset,
-        }))
+        let mut checked = prefix_len;
+        let mut chunk = [0u8; MAX_VERIFY_NAME];
+        while checked < name.len() {
+            let take = (name.len() - checked).min(chunk.len());
+            let got = storage
+                .read_at(
+                    &self.path,
+                    u64::from(hit.local_offset) + LOCAL_HEADER_LEN as u64 + checked as u64,
+                    chunk.get_mut(..take).unwrap_or(&mut []),
+                )
+                .await?;
+            if got < take || chunk.get(..take) != name.as_bytes().get(checked..checked + take) {
+                return Ok(None);
+            }
+            checked += take;
+        }
+        Ok(Some(
+            u64::from(hit.local_offset)
+                + LOCAL_HEADER_LEN as u64
+                + local_name_len as u64
+                + extra_len,
+        ))
     }
 
     /// The byte offset where an entry's (compressed) data begins. The local
@@ -427,6 +645,41 @@ pub enum RawEntry {
     Stored(EntryWindow),
     /// The compressed byte window of a DEFLATEd entry (raw DEFLATE stream).
     Deflated(EntryWindow),
+}
+
+/// A raw entry without the archive path duplicated. Queued image jobs retain
+/// this fixed-size locator and ask the owning archive for a path only when the
+/// decoder starts.
+#[derive(Clone, Copy)]
+pub(super) enum RawEntryLocation {
+    Stored { offset: u64, len: u64 },
+    Deflated { offset: u64, len: u64 },
+}
+
+impl RawEntryLocation {
+    #[cfg(test)]
+    fn with_path(self, path: String) -> RawEntry {
+        match self {
+            Self::Stored { offset, len } => RawEntry::Stored(EntryWindow { path, offset, len }),
+            Self::Deflated { offset, len } => RawEntry::Deflated(EntryWindow { path, offset, len }),
+        }
+    }
+}
+
+fn raw_location(
+    method: u16,
+    encrypted: bool,
+    len: u64,
+    offset: u64,
+) -> Result<RawEntryLocation, ZipError> {
+    if encrypted {
+        return Err(ZipError::Unsupported);
+    }
+    match method {
+        METHOD_STORE => Ok(RawEntryLocation::Stored { offset, len }),
+        METHOD_DEFLATE => Ok(RawEntryLocation::Deflated { offset, len }),
+        _ => Err(ZipError::Unsupported),
+    }
 }
 
 /// A byte range of the archive file on storage.
@@ -534,6 +787,11 @@ async fn read_directory(
 ) -> Result<(Vec<Entry>, Vec<BinEntry>), ZipError> {
     let mut entries = Vec::new();
     let mut index = Vec::new();
+    // The EOCD already gives a strict upper bound. One exact allocation avoids
+    // Vec's 2,048 -> 4,096 growth peak (24 KiB + 48 KiB live together),
+    // which can truncate a large index when a low-heap image backfill reopens
+    // the archive. Failure remains best-effort through the per-entry reserves.
+    let _ = index.try_reserve_exact(usize::from(eocd.entry_count).min(MAX_BINARY_INDEX));
     let mut failure = None;
     scan_directory(path, eocd, storage, &mut |name, entry| {
         if is_content(name) {
@@ -548,15 +806,10 @@ async fn read_directory(
         } else if is_decodable_image(name) && index.len() < MAX_BINARY_INDEX {
             // Index growth is best-effort: past the cap (or on OOM) lookups
             // fall back to the directory re-scan.
-            if index.try_reserve(1).is_ok() {
-                index.push(BinEntry {
-                    name_hash: name_hash(name),
-                    name_len: name.len().min(usize::from(u16::MAX)) as u16,
-                    method: entry.method,
-                    encrypted: entry.encrypted,
-                    comp_size: entry.comp_size,
-                    local_offset: entry.local_offset,
-                });
+            if let Some(entry) = binary_entry(name, &entry) {
+                if index.try_reserve(1).is_ok() {
+                    index.push(entry);
+                }
             }
         }
         true
@@ -564,7 +817,10 @@ async fn read_directory(
     .await?;
     match failure {
         Some(err) => Err(err),
-        None => Ok((entries, index)),
+        None => {
+            index.sort_unstable_by_key(|entry| entry.name_hash);
+            Ok((entries, index))
+        }
     }
 }
 
@@ -720,9 +976,8 @@ fn is_decodable_image(name: &str) -> bool {
     EXTS.iter().any(|ext| ends_with_ci(name, ext))
 }
 
-/// Longest name prefix verified against the local header on an index hit.
-/// Real entry names are shorter; a longer one only weakens the check to its
-/// first bytes (the length is compared exactly regardless).
+/// Name-verification chunk: ordinary names fit beside the local header in one
+/// read; longer hostile names are checked completely in bounded follow-ups.
 const MAX_VERIFY_NAME: usize = 96;
 
 fn ends_with_ci(name: &str, suffix: &str) -> bool {
@@ -753,7 +1008,7 @@ pub(crate) mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage};
     use ferris_hal::Storage;
 
     /// Build a minimal ZIP in memory: a STORE entry and a DEFLATE entry, with a
@@ -829,6 +1084,136 @@ pub(crate) mod tests {
         out
     }
 
+    fn image_zip(count: usize) -> (Vec<String>, Vec<u8>) {
+        let names: Vec<String> = (0..count)
+            .map(|i| std::format!("images/figure-{i:04}.jpg"))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), b"jpeg".as_slice()))
+            .collect();
+        let zip = build_zip(&entries);
+        (names, zip)
+    }
+
+    #[test]
+    fn binary_index_stays_within_its_device_budget() {
+        assert_eq!(core::mem::size_of::<BinEntry>(), 12);
+        assert_eq!(
+            MAX_BINARY_INDEX * core::mem::size_of::<BinEntry>(),
+            48 * 1024
+        );
+    }
+
+    #[test]
+    fn more_than_2048_images_stay_on_the_indexed_read_budget() {
+        let (names, zip) = image_zip(3_259);
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", &zip);
+        let mut archive =
+            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        storage.take();
+
+        let name = names.last().expect("last image");
+        crate::book::drive(archive.raw_entry(name, &mut storage)).expect("indexed image");
+        let reads = storage.take();
+        assert_eq!(reads.ops, 1, "one verified local-header read: {reads:?}");
+        assert_eq!(reads.bytes, (LOCAL_HEADER_LEN + name.len()) as u64);
+
+        crate::book::drive(archive.raw_entry_by_id(name_hash(name), &mut storage))
+            .expect("backfill lookup")
+            .expect("last image remains indexed");
+        let reads = storage.take();
+        assert_eq!(reads.ops, 1, "backfill reads one local header: {reads:?}");
+
+        archive.release_large_binary_index();
+        assert!(archive.binary_index.is_empty());
+    }
+
+    #[test]
+    fn overflow_batch_scans_the_directory_once_then_reads_only_headers() {
+        let (names, zip) = image_zip(MAX_BINARY_INDEX + 2);
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", &zip);
+        let mut archive =
+            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        let existing = names[..MAX_BINARY_INDEX]
+            .iter()
+            .max_by_key(|name| name_hash(name))
+            .expect("resident image");
+        let overflow = &names[MAX_BINARY_INDEX..];
+        let wanted = [
+            existing.as_str(),
+            overflow[0].as_str(),
+            overflow[1].as_str(),
+        ];
+        storage.take();
+
+        archive
+            .prepare_entries(wanted.iter().copied())
+            .expect("prepare overflow batch");
+        let first = wanted.get(1).expect("first overflow image");
+        crate::book::drive(archive.raw_entry(first, &mut storage)).expect("prepared image");
+        let scan = storage.take();
+        assert_eq!(
+            scan.bytes,
+            archive.eocd.directory_size + (LOCAL_HEADER_LEN + first.len()) as u64,
+            "one complete central-directory walk: {scan:?}"
+        );
+
+        crate::book::drive(archive.raw_entry(existing, &mut storage))
+            .expect("resident batch image");
+        let reads = storage.take();
+        assert_eq!(reads.ops, 1, "resident entry was not evicted: {reads:?}");
+        assert_eq!(reads.bytes, (LOCAL_HEADER_LEN + existing.len()) as u64);
+
+        let second = wanted.get(2).expect("second overflow image");
+        crate::book::drive(archive.raw_entry(second, &mut storage)).expect("prepared image");
+        let reads = storage.take();
+        assert_eq!(reads.ops, 1, "one header for the second image: {reads:?}");
+        assert_eq!(reads.bytes, (LOCAL_HEADER_LEN + second.len()) as u64);
+    }
+
+    #[test]
+    fn a_full_length_hash_collision_cannot_select_the_wrong_image() {
+        let prefix = "p".repeat(MAX_VERIFY_NAME + 8);
+        let wanted = std::format!("images/{prefix}-a.jpg");
+        let collision = std::format!("images/{prefix}-b.jpg");
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_zip(&[(wanted.as_str(), b"right"), (collision.as_str(), b"wrong")]),
+        );
+        let mut archive =
+            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        let wanted_hash = name_hash(&wanted);
+        let collision_at = archive
+            .binary_index
+            .iter()
+            .position(|entry| entry.name_hash == name_hash(&collision))
+            .expect("collision entry");
+        let wanted_at = archive
+            .binary_index
+            .iter()
+            .position(|entry| entry.name_hash == wanted_hash)
+            .expect("wanted entry");
+        archive.binary_index[collision_at].name_hash = wanted_hash;
+        archive.binary_index[wanted_at].name_hash = wanted_hash.wrapping_add(1);
+        archive
+            .binary_index
+            .sort_unstable_by_key(|entry| entry.name_hash);
+
+        let RawEntry::Stored(window) =
+            crate::book::drive(archive.raw_entry(&wanted, &mut storage)).expect("wanted image")
+        else {
+            panic!("the first fixture entry is stored")
+        };
+        let mut bytes = [0; 5];
+        Storage::read_at(&mut storage, &window.path, window.offset, &mut bytes)
+            .expect("image bytes");
+        assert_eq!(&bytes, b"right");
+    }
+
     #[test]
     fn reads_stored_and_deflated_entries() {
         // `build_zip` stores even entries and deflates odd ones, so this covers
@@ -860,7 +1245,8 @@ pub(crate) mod tests {
                 ("fonts/serif.otf", b"OTTO"),
             ]),
         );
-        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        let mut archive =
+            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
         assert!(archive.has("OPS/ch1.xhtml"));
         assert!(
             archive.has("OPS/style.css"),
@@ -895,7 +1281,8 @@ pub(crate) mod tests {
             "/book.epub",
             &build_zip(&[("a.jpg", payload.as_slice()), ("b.png", payload.as_slice())]),
         );
-        let archive = crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+        let mut archive =
+            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
         match crate::book::drive(archive.raw_entry("a.jpg", &mut storage)).expect("stored") {
             RawEntry::Stored(w) => {
                 assert_eq!(w.len as usize, payload.len(), "STORE keeps the exact size");

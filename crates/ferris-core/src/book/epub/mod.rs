@@ -28,7 +28,7 @@ use ferris_hal::{AsyncStorage, Storage, StorageError};
 use self::css::Emphasis;
 use self::xhtml::{entity_span, BlockEmitter};
 pub use self::zip::ZipError;
-use self::zip::{Archive, EntryReader, RawEntry};
+use self::zip::{Archive, EntryReader, RawEntry, RawEntryLocation};
 pub(crate) use self::zip::{IN_CHUNK as ZIP_IN_CHUNK, OUT_CHUNK as ZIP_OUT_CHUNK};
 use super::image;
 
@@ -77,6 +77,11 @@ pub struct Epub {
     /// Title/author from the OPF metadata.
     meta: BookMeta,
 }
+
+/// Fixed-size archive locator retained by a queued image decode. The archive
+/// path stays owned once by [`Epub`].
+#[derive(Clone, Copy)]
+pub(super) struct ImageEntry(RawEntryLocation);
 
 /// Why an EPUB could not be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,30 +256,47 @@ impl Epub {
         resolve(base, href)
     }
 
-    /// Open the raw bytes of the image entry `name` (from
-    /// [`image_name`](Epub::image_name)) for the decoder. `None` when the
-    /// entry doesn't exist or can't be read — the caller then simply emits no
-    /// image block.
-    pub async fn image_source(
-        &self,
+    /// Refill the fixed-capacity binary index for one pending image batch. A
+    /// batch beyond the initial 4,096 entries costs one directory walk.
+    pub fn prepare_images<'a, I>(&mut self, names: I)
+    where
+        I: Clone + Iterator<Item = &'a str>,
+    {
+        let _ = self.archive.prepare_entries(names);
+    }
+
+    /// Give a large archive index back before queued pixel decoders allocate.
+    pub fn release_large_image_index(&mut self) {
+        self.archive.release_large_binary_index();
+    }
+
+    /// Locate `name` once for both its dimension probe and queued pixel decode.
+    pub async fn image_entry(
+        &mut self,
         name: &str,
         storage: &mut (impl AsyncStorage + ?Sized),
-    ) -> Option<image::Source> {
+    ) -> Option<ImageEntry> {
+        Some(ImageEntry(
+            self.archive.raw_entry_location(name, storage).await.ok()?,
+        ))
+    }
+
+    /// Turn a retained locator into the decoder's streaming source.
+    pub fn image_source(&self, entry: ImageEntry) -> image::Source {
         // Either way the decoder gets a streaming byte window — a DEFLATEd
         // multi-megabyte chart is inflated as it is pulled, never buffered.
-        let source = match self.archive.raw_entry(name, storage).await.ok()? {
-            RawEntry::Stored(w) => image::Source::File {
-                path: w.path,
-                offset: w.offset,
-                len: w.len,
+        match entry.0 {
+            RawEntryLocation::Stored { offset, len } => image::Source::File {
+                path: String::from(self.archive.path()),
+                offset,
+                len,
             },
-            RawEntry::Deflated(w) => image::Source::Deflated {
-                path: w.path,
-                offset: w.offset,
-                len: w.len,
+            RawEntryLocation::Deflated { offset, len } => image::Source::Deflated {
+                path: String::from(self.archive.path()),
+                offset,
+                len,
             },
-        };
-        Some(source)
+        }
     }
 }
 
@@ -315,21 +337,23 @@ pub fn backfill_image(
     if image::stored_dims(&fim, storage).is_some() {
         return Backfill::Ok; // already decoded (by the build, or a prior backfill)
     }
-    let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
-        return Backfill::ArchiveError;
-    };
-    let source = match crate::book::drive(archive.raw_entry_by_id(id, storage)) {
-        Ok(Some(RawEntry::Stored(w))) => image::Source::File {
-            path: w.path,
-            offset: w.offset,
-            len: w.len,
-        },
-        Ok(Some(RawEntry::Deflated(w))) => image::Source::Deflated {
-            path: w.path,
-            offset: w.offset,
-            len: w.len,
-        },
-        _ => return Backfill::NotIndexed, // no entry hashes to this id
+    let source = {
+        let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
+            return Backfill::ArchiveError;
+        };
+        match crate::book::drive(archive.raw_entry_by_id(id, storage)) {
+            Ok(Some(RawEntry::Stored(w))) => image::Source::File {
+                path: w.path,
+                offset: w.offset,
+                len: w.len,
+            },
+            Ok(Some(RawEntry::Deflated(w))) => image::Source::Deflated {
+                path: w.path,
+                offset: w.offset,
+                len: w.len,
+            },
+            _ => return Backfill::NotIndexed, // no entry hashes to this id
+        }
     };
     if storage
         .create_dir(&image::bucket_dir(cache_dir, id))

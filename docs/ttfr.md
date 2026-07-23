@@ -234,6 +234,46 @@ both restored-page milestones; the X3 model's complete-cache restore fell from
 599.75 ms to 514 ms (−14.3%), and the late-single-section stress case fell
 18.1%.
 
+### Compact ZIP image index
+
+The binary-entry index now holds 4,096 12-byte entries in a 48 KiB device
+budget, below the former 2,048-entry layout's 64 KiB (#79). Entries are sorted for
+binary lookup, local-header names are verified in full, and an overflow image
+batch is filled by one central-directory pass. A queued pixel decode retains
+the verified entry location from its dimension probe instead of looking the
+name up again.
+
+The final five-run production records are
+[disabled-cache](../benchmarks/ttfr/results/2026-07-22T235000Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[enabled-cache](../benchmarks/ttfr/results/2026-07-22T235100Z-xteink-x3-pg30155-images-cache-enabled.json):
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Warm TTFR readable/complete | 1,898 ms | 1,786 ms | −112 ms (−5.9%) |
+| Warm SD read | 445 ms / 16,578 B | 394 ms / 15,498 B | −51 ms / −1,080 B |
+| Cold TTFR readable | 2,009 ms | 2,007 ms | −2 ms (−0.1%) |
+| Cold TTFR complete | 4,670 ms | 4,451 ms | −219 ms (−4.7%) |
+| Cold complete SD read | 835 ms | 733 ms | −102 ms (−12.2%) |
+| Cold image phase | 2,664 ms | 2,443 ms | −221 ms (−8.3%) |
+
+All samples remained Fast-only: one refresh per warm run and three per cold
+run, with zero Half/Full refreshes. The deterministic host fixture removes one
+`read_at` call and 30 bytes at readable, and three calls and 127 bytes at
+complete. Separate counting fixtures cover 3,259 indexed images and an
+overflow batch beyond 4,096 entries; the latter reads the central directory
+once, then only the requested entries' local headers.
+
+The matching five-run
+[PML Introduction chapter 004 record](../benchmarks/ttfr/results/2026-07-22T234700Z-xteink-x3-pml-intro-chapter004-cache-disabled.json)
+opens a 19,451,942-byte EPUB containing 3,259 JPEG/PNG entries. Cold complete
+TTFR was 12,802 ms median (12,312–13,417 ms) with 419,479 median SD-read bytes
+and zero missing images; all samples used only Fast refreshes. Total archive
+traffic therefore stayed below 0.42 MB rather than paying the old estimated
+37 MB of repeated central-directory scans for this corpus. The case-variant
+device path resolves to the same size-verified FAT file while isolating the
+series from its pre-existing cache tree.
+
 ## Deterministic host benchmark
 
 Run:
