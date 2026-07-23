@@ -64,31 +64,23 @@ impl<Y, R> StepMachine<Y, R> {
     /// closure itself). `None` when the heap cannot hold the machine: the
     /// future is the *whole* pipeline's state (KBs), it is rebuilt at every
     /// decode-retry, and boxing it infallibly at the decode trough was a #53
-    /// panic — the probes (freed immediately, their holes reused by the
-    /// allocations right after) turn that into an error the caller degrades
-    /// on.
+    /// panic — fallible final-layout allocations turn that into an error the
+    /// caller degrades on.
     pub fn new<F, Fut>(f: F) -> Option<Self>
     where
         F: FnOnce(Io<Y>) -> Fut,
         Fut: Future<Output = R> + 'static,
     {
-        let probe = |len: usize| {
-            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-            v.try_reserve_exact(len).ok()
-        };
-        probe(core::mem::size_of::<Slot<Y>>())?;
-        let slot = Box::new(Slot {
+        let slot = super::try_boxed(Slot {
             yielded: Cell::new(None),
             notified: Cell::new(false),
-        });
+        })?;
         let io = Io {
             slot: NonNull::from(slot.as_ref()),
         };
-        let future = f(io);
-        probe(core::mem::size_of_val(&future))?;
         Some(Self {
             slot,
-            future: Some(Box::pin(future)),
+            future: Some(Box::into_pin(super::try_boxed_with(|| f(io))?)),
         })
     }
 
@@ -203,6 +195,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::book::epub::tests::with_refused_layout;
     use crate::book::{DecodeEnv, DecodeGuard, SyncEnv};
     use crate::test_support::MemStorage;
     use ferris_hal::AsyncStorage as _;
@@ -263,5 +256,43 @@ mod tests {
         assert!(matches!(machine.step(), Polled::Yielded(())));
         drop(machine);
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[repr(align(64))]
+    struct Aligned(u8);
+
+    #[test]
+    fn slot_allocation_failure_is_recoverable() {
+        let (machine, refused) =
+            with_refused_layout(core::alloc::Layout::new::<Slot<Aligned>>(), || {
+                StepMachine::<Aligned, ()>::new(|_| async {})
+            });
+
+        assert!(refused, "test allocator did not see the slot layout");
+        assert!(machine.is_none());
+    }
+
+    async fn aligned_future(_io: Io<()>, value: Aligned) {
+        core::future::pending::<()>().await;
+        let _ = value.0;
+    }
+
+    #[test]
+    fn future_allocation_failure_is_recoverable() {
+        let future = aligned_future(
+            Io {
+                slot: NonNull::dangling(),
+            },
+            Aligned(0),
+        );
+        let layout = core::alloc::Layout::for_value(&future);
+        drop(future);
+
+        let (machine, refused) = with_refused_layout(layout, || {
+            StepMachine::<(), ()>::new(|io| aligned_future(io, Aligned(0)))
+        });
+
+        assert!(refused, "test allocator did not see the future layout");
+        assert!(machine.is_none());
     }
 }

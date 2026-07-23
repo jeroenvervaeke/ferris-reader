@@ -329,6 +329,31 @@ executes image-path resolution; its 16 ms difference came with 18 ms more SD
 read time while cumulative panel time was 9 ms lower. No measured path showed
 a material timing regression.
 
+### Fallible decoder and coroutine boxes
+
+Issue #69 replaces byte-buffer probes followed by infallible box allocations
+with final-layout fallible allocations for Inflate, image builds, coroutine
+slots, and coroutine futures. The X3 completed a full 39-section build through
+the fragmented-heap trough with no retry or decode error.
+
+The exact-master
+[cold control](../benchmarks/ttfr/results/2026-07-23T195245Z-xteink-x3-pg30155-images-cache-disabled-base.json)
+and final
+[cold candidate](../benchmarks/ttfr/results/2026-07-23T200454Z-xteink-x3-pg30155-images-cache-disabled.json)
+used five Fast-only samples:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| TTFR readable | 2,015 ms | 2,024 ms | +9 ms (+0.4%) |
+| TTFR complete | 4,614 ms | 4,546 ms | −68 ms (−1.5%) |
+| Present (cumulative) | 2,304 ms | 2,311 ms | +7 ms (+0.3%) |
+
+The five-run
+[warm candidate](../benchmarks/ttfr/results/2026-07-23T200437Z-xteink-x3-pg30155-images-cache-enabled.json)
+was 1,880 ms, 18 ms (+1.0%) above the preceding current-device warm record;
+cumulative panel time was unchanged at 1,293 ms. No measured path showed a
+material timing regression.
+
 ## Deterministic host benchmark
 
 Run:

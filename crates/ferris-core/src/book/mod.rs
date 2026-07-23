@@ -28,11 +28,36 @@ mod inflate;
 pub use inflate::InflatePool;
 pub mod pagemap;
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
+
+/// Allocate and initialize the final `Box` in one fallible operation.
+#[inline(always)]
+pub(crate) fn try_boxed<T>(value: T) -> Option<Box<T>> {
+    let boxed = allocator_api2::boxed::Box::try_new(value).ok()?;
+    let ptr = allocator_api2::boxed::Box::into_raw(boxed);
+    // SAFETY: allocator-api2's `Global` and alloc's `Box` use the same global
+    // allocator and `Layout<T>`; ownership transfers through the raw pointer.
+    Some(unsafe { Box::from_raw(ptr) })
+}
+
+/// Allocate the final `Box` before constructing a large value into it.
+#[inline(always)]
+pub(crate) fn try_boxed_with<T>(init: impl FnOnce() -> T) -> Option<Box<T>> {
+    let mut boxed = allocator_api2::boxed::Box::<T>::try_new_uninit().ok()?;
+    // SAFETY: the allocation has `Layout<T>` and `init` writes its one value
+    // before the box is assumed initialized. Ownership then transfers between
+    // two global-allocator boxes through the raw pointer.
+    unsafe {
+        boxed.as_mut_ptr().write(init());
+        let ptr = allocator_api2::boxed::Box::into_raw(boxed.assume_init());
+        Some(Box::from_raw(ptr))
+    }
+}
 
 /// Drive an **always-ready** future to completion synchronously — the bridge
 /// for sync callers (the UI-turn open path, idle backfill, host tests) into
