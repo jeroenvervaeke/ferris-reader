@@ -72,6 +72,66 @@ fn opens_a_text_book_and_renders_content() {
 }
 
 #[test]
+fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+    use ferris_emulator::{DARK_GRAY, LIGHT_GRAY};
+    use ferris_hal::RefreshMode;
+
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            text_antialias: true,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+
+    let mut emu = open_book(store);
+    assert_eq!(
+        emu.gray_refreshes(),
+        1,
+        "the first text page gets one gray pass"
+    );
+    assert!(
+        emu.gray_frame()
+            .pixels
+            .iter()
+            .any(|pixel| matches!(*pixel, LIGHT_GRAY | DARK_GRAY)),
+        "glyph edges reach the composed glass as gray pixels"
+    );
+    snapshot(&emu, "x4-reader-text-antialias");
+
+    emu.press(Button::Down);
+    assert_eq!(emu.gray_refreshes(), 2, "one gray refresh per text page");
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Half),
+        "the page after gray uses the existing residue scrub"
+    );
+}
+
+#[test]
+fn text_antialias_off_keeps_text_pages_on_the_bw_path() {
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let mut emu = open_book(store);
+
+    assert_eq!(emu.gray_refreshes(), 0);
+    emu.press(Button::Down);
+    assert_eq!(emu.gray_refreshes(), 0);
+    assert!(
+        emu.gray_frame()
+            .pixels
+            .iter()
+            .all(|pixel| matches!(*pixel, 0 | 255)),
+        "default text pages stay pure black/white"
+    );
+}
+
+#[test]
 fn paging_forward_then_back_returns_to_the_same_pages() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());

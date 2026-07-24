@@ -9,7 +9,8 @@ engine, and the `ferris-core::book` module). That makes the structural plumbing
 the reader renders — block kinds plus bold *and* italic emphasis (whether from a
 semantic tag or a CSS `font-weight`/`font-style` rule) — while leaving the rest of
 presentation (the remaining CSS, fonts, layout) out of scope for now. Body
-text renders in a serif reading face at a user-selectable size.
+text renders in a serif reading face at a user-selectable size, with optional
+four-level anti-aliasing.
 
 EPUB layers, for reference: an EPUB is a ZIP **OCF container** holding a **package
 document (OPF)** — metadata, a manifest of resources, and a spine (reading order)
@@ -116,7 +117,9 @@ every ebook shares — OCF ZIP → `container.xml` → OPF spine → XHTML readi
 and extracts clean, reflowable, resumable **text** with true bold *and* italic
 emphasis, from semantic tags or CSS `font-weight`/`font-style` rules (see the
 styling table), typographically correct punctuation (em dashes, curly quotes,
-ellipsis) and Greek, at a user-selectable reading size. It does **not** do the
+ellipsis) and Greek, at a user-selectable reading size. An opt-in Settings
+toggle renders those reading faces from packed 2-bit glyphs through the panel's
+grayscale passes. It does **not** do the
 rest of presentation or rich media: no CSS beyond those emphasis properties, no
 custom fonts, no tables (beyond flattening), no MathML, no vector SVG, no
 navigation/TOC, no fixed layout, no audio/scripting, and no DRM. Covers and
