@@ -136,12 +136,20 @@ impl ReaderActivity {
             // above, so a restore that just landed is never overridden.
             repaint |= self.land_first_content(storage);
         }
-        // The screen may be wearing a progress marker ("Restoring your
-        // place — N%" while parked, "Decoding N%" at the decoded edge). A
-        // completed section moved that percent — repaint so the progress
-        // reads as alive, not frozen. (Checked after the resume attempt: a
-        // restore that just landed cleared the marker and already repaints.)
+        // A completed section may have grown a page beyond the old decoded
+        // edge. Pick it up now: otherwise `at_end` stays stale and the first
+        // page wears "Decoding N%" until the whole book finishes even though
+        // Next is already readable.
         if done_after != done_before && !step.finished {
+            if self.pending_resume.is_none() {
+                if let Some(pager) = &mut self.pager {
+                    if pager.at_end() {
+                        repaint |= pager.refresh_tail(storage);
+                    }
+                }
+            }
+            // Keep a real wait visibly moving: either the saved place has not
+            // landed, or the refreshed cache still has no following page.
             repaint |=
                 self.pending_resume.is_some() || self.pager.as_ref().is_some_and(|p| p.at_end());
         }

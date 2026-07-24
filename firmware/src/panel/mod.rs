@@ -281,7 +281,7 @@ impl<'d> Uc8253X3Panel<'d> {
         // rebased) must be scrubbed before a BW refresh can trust the planes
         // — Uc8253X3Driver::display's grayscaleRevert entry.
         if self.in_grayscale_mode {
-            self.grayscale_revert().await?;
+            self.scrub_white().await?;
         }
         let mode = if !self.is_screen_on && power == PowerAfter::StayOn {
             RefreshMode::Half // wake transition gets a stronger waveform
@@ -352,12 +352,9 @@ impl<'d> Uc8253X3Panel<'d> {
         Ok(())
     }
 
-    /// Uc8253X3Driver::grayscaleRevert — scrub the panel to clean white with
-    /// both planes white and the HALF bank, leaving DTM1 in sync (white) so
-    /// the display that follows takes the normal white-baseline path. The
-    /// recovery for a gray sequence that never rebased; a completed sequence
-    /// never comes through here.
-    async fn grayscale_revert(&mut self) -> PanelResult {
+    /// Scrub the panel to clean white with both planes white and the HALF bank,
+    /// leaving DTM1 in sync for either grayscale recovery or a clean repaint.
+    async fn scrub_white(&mut self) -> PanelResult {
         self.in_grayscale_mode = false;
         self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
@@ -381,6 +378,16 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
 
     async fn push_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
         self.display(frame, mode, PowerAfter::StayOn).await
+    }
+
+    async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> PanelResult {
+        assert!(
+            frame.geometry() == GEOMETRY,
+            "frame rendered for a different panel geometry"
+        );
+        self.scrub_white().await?;
+        self.display(frame, RefreshMode::Half, PowerAfter::StayOn)
+            .await
     }
 
     /// Uc8253X3Driver::copyGrayscaleLsb / copyGrayscaleMsb — one nudge plane

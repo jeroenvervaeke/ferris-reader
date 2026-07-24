@@ -96,6 +96,12 @@ pub trait EinkPanel: Sized {
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
 
+    /// Clear retained charge before presenting `frame`. Panels without a
+    /// dedicated cleaning sequence fall back to an ordinary Full refresh.
+    async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
+        self.push_frame(frame, RefreshMode::Full).await
+    }
+
     /// Write one grayscale nudge plane into controller RAM (no refresh).
     ///
     /// Grayscale is a **second pass over an already-displayed BW frame**

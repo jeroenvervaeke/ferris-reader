@@ -72,6 +72,28 @@ fn opens_a_text_book_and_renders_content() {
 }
 
 #[test]
+fn reader_refresh_button_scrubs_white_without_turning_the_page() {
+    use ferris_hal::RefreshMode;
+
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let mut emu = open_book(store);
+    let page = frame(&emu);
+    let before = emu.display_busy_ms();
+    let timings = DeviceProfile::x4().timings;
+
+    emu.press(Button::Confirm);
+
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(
+        emu.display_busy_ms() - before,
+        timings.half_ms * 2,
+        "manual Refresh scrubs white before driving every pixel to target"
+    );
+    assert_eq!(frame(&emu), page);
+}
+
+#[test]
 fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;
@@ -111,6 +133,20 @@ fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
         Some(RefreshMode::Half),
         "the page after gray uses the existing residue scrub"
     );
+
+    emu.press(Button::Confirm);
+    assert_eq!(
+        emu.gray_refreshes(),
+        2,
+        "manual Refresh stops after the clean black/white repaint"
+    );
+    assert!(
+        emu.gray_frame()
+            .pixels
+            .iter()
+            .all(|pixel| matches!(*pixel, 0 | 255)),
+        "manual Refresh leaves no grayscale pass on the glass"
+    );
 }
 
 #[test]
@@ -128,6 +164,39 @@ fn text_antialias_off_keeps_text_pages_on_the_bw_path() {
             .iter()
             .all(|pixel| matches!(*pixel, 0 | 255)),
         "default text pages stay pure black/white"
+    );
+}
+
+#[test]
+fn x3_text_antialias_setting_stays_on_the_bw_path() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            text_antialias: true,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    common::settle_open(&mut emu);
+
+    assert_eq!(emu.gray_refreshes(), 0);
+    emu.press(Button::Down);
+    assert_eq!(emu.gray_refreshes(), 0);
+    assert!(
+        emu.gray_frame()
+            .pixels
+            .iter()
+            .all(|pixel| matches!(*pixel, 0 | 255)),
+        "X3 text pages stay pure black/white even when text antialiasing is enabled"
     );
 }
 
@@ -640,7 +709,7 @@ fn cache_disabled_skips_the_page_map_build() {
 }
 
 #[test]
-fn the_decoded_edge_shows_a_progress_percent_while_decoding() {
+fn a_ready_next_page_clears_the_decode_banner_before_the_book_finishes() {
     // A large book decodes in the background; at the decoded edge the marker
     // shows how far along it is, so a slow first decode reads as working rather
     // than a frozen "· Decoding… ·". Four spine sections make the percent
@@ -673,7 +742,24 @@ fn the_decoded_edge_shows_a_progress_percent_while_decoding() {
         "marker shows a progress percent, not a bare ellipsis: {marker:?}"
     );
 
-    // Once fully decoded the marker becomes the true end, no percent.
+    // Once the next section is complete, the pager must discover that the
+    // cover is no longer the decoded edge. The rest of the book is still
+    // building, but it must not look as if the first page is still opening.
+    while emu
+        .scene()
+        .iter()
+        .any(|e| matches!(e, Element::Text { text, .. } if text.contains("Decoding")))
+    {
+        assert!(emu.step_background(), "the next page must become readable");
+    }
+    assert!(
+        emu.has_background_work(),
+        "later sections still decode in the background"
+    );
+    let cover = frame(&emu);
+    emu.press(Button::Down);
+    assert_ne!(frame(&emu), cover, "Next reaches the ready page");
+
     emu.run_background_to_idle();
     assert!(!emu.has_background_work());
 }
@@ -1137,28 +1223,38 @@ fn reader_lays_out_in_the_configured_font_size() {
 }
 
 #[test]
-fn opening_a_book_never_triggers_a_full_flash() {
-    use ferris_core::settings::RefreshFrequency;
-    use ferris_core::state_paths::SETTINGS_PATH;
-    use ferris_core::Settings;
+fn book_open_keeps_progress_fast_then_full_refreshes_the_reading_page() {
     use ferris_hal::RefreshMode;
 
-    // Tightest ghost-clearing period: every *counting* Fast escalates to a ~2.7s
-    // Full flash. A book open must still present as the quick ~0.5s Fast — it opts
-    // out of the streak so the open itself never becomes the flash.
-    let settings = Settings {
-        refresh_frequency: RefreshFrequency::Every1,
-        ..Settings::default()
-    };
     let store = MemoryStorage::new();
-    store.seed("/book.txt", multi_page_book().as_bytes());
-    store.seed(SETTINGS_PATH, &settings.encode());
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("chapter.xhtml", "<h1>Chapter One</h1><p>Ready.</p>")]),
+    );
 
-    let emu = open_book(store);
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Confirm); // Library
+    emu.press(Button::Confirm); // cold EPUB -> reader
     assert_eq!(
         emu.last_refresh(),
         Some(RefreshMode::Fast),
-        "opening a book is always a fast differential update, never a full flash"
+        "the temporary cold-open progress screen stays fast"
+    );
+
+    emu.run_background_to_idle();
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Full),
+        "the settled first page clears the previous screen"
+    );
+
+    emu.press(Button::Back);
+    emu.press(Button::Confirm); // warm EPUB -> reader
+    assert_eq!(
+        emu.last_refresh(),
+        Some(RefreshMode::Full),
+        "a ready warm page clears the previous screen immediately"
     );
 }
 

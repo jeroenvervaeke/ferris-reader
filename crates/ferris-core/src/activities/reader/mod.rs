@@ -522,6 +522,29 @@ impl ReaderActivity {
         self.pending_resume.is_some()
     }
 
+    /// Whether the page reached during a normal book open is ready for its
+    /// ghost-clearing presentation. Progress/restore screens stay fast; the
+    /// first page without a decode banner or recoverable image placeholder
+    /// gets one clean Full refresh.
+    pub(crate) fn open_page_ready(&self) -> bool {
+        if self.pending_resume.is_some() {
+            return false;
+        }
+        let Some(pager) = &self.pager else {
+            return true; // a notice is already the final open screen
+        };
+        if pager.errored() || (pager.item_count() == 0 && self.build.is_none()) {
+            return true;
+        }
+        if pager.item_count() == 0 || (self.build.is_some() && pager.at_end()) {
+            return false;
+        }
+        self.page_image_ids
+            .iter()
+            .all(|&id| self.has_page_image(id))
+            || (self.build.is_none() && !self.wants_image_backfill())
+    }
+
     /// Whether all persistent artifacts needed by a warm-cache TTFR open were
     /// present at construction. Neighbour prefetch deliberately does not count:
     /// it runs after the visible restored page is already complete and therefore
@@ -607,6 +630,9 @@ impl Activity for ReaderActivity {
             event,
             Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
+        if matches!(event, Event::Input(InputEvent::Press(Button::Confirm))) {
+            return Outcome::Stay(RenderRequest::Full);
+        }
 
         let decoding = self.build.is_some();
         let Some(pager) = &mut self.pager else {
@@ -672,7 +698,7 @@ impl Activity for ReaderActivity {
     fn button_labels(&self) -> ButtonLabels {
         ButtonLabels {
             back: Some("Back"),
-            confirm: None,
+            confirm: Some("Refresh"),
             left: Some("Prev"),
             right: Some("Next"),
         }
