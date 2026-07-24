@@ -37,26 +37,28 @@ pub fn progress_banner(message: String, dims: Dimensions) -> Widget<'static> {
     let area_top = METRICS.content_top as i32;
     let area_bottom = dims.height as i32 - METRICS.sheet_height as i32;
     let y = area_top + (area_bottom - area_top - h as i32) / 2;
-    let elements = alloc::vec![
-        Element::FillRounded {
-            x,
-            y,
-            w,
-            h,
-            radius: METRICS.corner_radius,
-        },
-        Element::Text {
-            text: Cow::Owned(message),
-            font,
-            weight: Weight::Regular,
-            slant: Slant::Regular,
-            align: Align::Center,
-            x: x + w as i32 / 2,
-            // Mono anchors at its baseline; +5 centers its 20px cell on the
-            // pill's centerline (the same offset `layout` uses for Mono rows).
-            y: y + h as i32 / 2 + 5,
-            color: Ink::White,
-        },
-    ];
+    let mut elements = alloc::vec::Vec::new();
+    if elements.try_reserve_exact(2).is_err() {
+        return Widget::Skip;
+    }
+    elements.push(Element::FillRounded {
+        x,
+        y,
+        w,
+        h,
+        radius: METRICS.corner_radius,
+    });
+    elements.push(Element::Text {
+        text: Cow::Owned(message),
+        font,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Center,
+        x: x + w as i32 / 2,
+        // Mono anchors at its baseline; +5 centers its 20px cell on the
+        // pill's centerline (the same offset `layout` uses for Mono rows).
+        y: y + h as i32 / 2 + 5,
+        color: Ink::White,
+    });
     Widget::Absolute(elements)
 }

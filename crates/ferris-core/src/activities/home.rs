@@ -2,10 +2,8 @@
 //! `HomeActivity`.
 
 use alloc::borrow::Cow;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::render::Ink;
 use ferris_hal::{Button, InputEvent};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
@@ -125,32 +123,23 @@ impl Activity for HomeActivity {
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        let mut children = vec![
-            widgets::text(Cow::Borrowed(FIRMWARE_NAME), Font::Title, Align::Center),
-            Widget::Spacer { height: 40 },
-        ];
+        let mut children = Vec::new();
+        if children.try_reserve_exact(8).is_err() {
+            return Widget::Skip;
+        }
+        children.push(widgets::text(
+            Cow::Borrowed(FIRMWARE_NAME),
+            Font::Title,
+            Align::Center,
+        ));
+        children.push(Widget::Spacer { height: 40 });
 
         for item in MenuItem::ALL {
             let selected = item == self.selected;
-            let ink = if selected { Ink::White } else { Ink::Black };
-            let mut cell = Vec::new();
-            if selected {
-                // Highlight bar; the label draws inverted over it.
-                cell.push(Widget::Highlight {
-                    radius: METRICS.corner_radius,
-                    inset_x: -4,
-                    inset_y: 3,
-                });
-            }
-            cell.push(widgets::colored(
-                Cow::Borrowed(item.label()),
-                Font::Mono,
-                Align::Center,
-                ink,
-            ));
-            children.push(Widget::Stack {
+            children.push(Widget::MenuRow {
+                label: item.label(),
+                selected,
                 height: MENU_ROW_HEIGHT,
-                children: cell,
             });
         }
 
@@ -162,11 +151,12 @@ impl Activity for HomeActivity {
             Align::Center,
         ));
 
-        widgets::margin(Widget::Column {
+        Widget::Column {
             spacing: 0,
             main_align: MainAlign::Start,
+            inset: METRICS.margin,
             children,
-        })
+        }
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -184,7 +174,7 @@ impl Activity for HomeActivity {
 mod tests {
     use super::*;
     use crate::layout::Rect;
-    use crate::render::{Dimensions, Element};
+    use crate::render::{Dimensions, Element, Ink};
     use ferris_hal::DeviceModel;
 
     fn ctx() -> RenderCtx {

@@ -15,7 +15,7 @@ pub(super) const W: u32 = 480;
 pub(super) const CONTENT_W: u32 = W - 2 * METRICS.margin as u32;
 
 /// Lay a widget out into the content area and collect its elements.
-pub(super) fn lay(widget: &Widget<'_>) -> Vec<Element<'static>> {
+pub(super) fn lay(widget: Widget<'_>) -> Vec<Element<'static>> {
     let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
     widget.layout(Rect::new(METRICS.margin, 0, CONTENT_W, 200), &mut out);
     // The row tests only inspect kind/text/color, which are owned or

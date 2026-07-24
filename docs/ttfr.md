@@ -534,6 +534,50 @@ records have identical I/O byte counts within each cache mode. Every sample
 had zero Half/Full refreshes; all TTFR and panel medians stayed within 0.7%,
 showing no material device-performance regression.
 
+### Bounded UI repaint allocations
+
+Issue #72 moves owned widget data through layout and lowers standard screens,
+list rows, and home-menu rows directly instead of assembling nested vectors
+and boxes. Battery, clock, and settings labels are cached when their source
+state changes. All scene-vector growth remains fallible.
+
+The isolated host allocation regression measures 32 repaints per scene, plus
+32 real home-navigation repaints:
+
+| Path | Master allocations/repaint | Candidate allocations/repaint | Candidate peak delta |
+| --- | ---: | ---: | ---: |
+| Home | 11 | 2 | 4,224 B |
+| Library | 61 | 2 | 4,704 B |
+| Recents | 29 | 2 | 4,464 B |
+| Settings | 38 | 2 | 4,128 B |
+| Reader | 5 | 2 | 4,128 B |
+| Home navigation | 11 | 2 | 4,224 B |
+
+Every candidate series had balanced allocations/deallocations and zero live
+heap growth. The two remaining allocations are the fallibly reserved activity
+widget list and final element list. The release firmware uses 279,644 bytes of
+BSS and retains a 31,388-byte stack, respectively +20 and −68 bytes versus
+master.
+
+The clean candidate and same-device controls each use five Fast-only samples
+per cache mode:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,037 ms | 2,049 ms | +12 ms (+0.6%) |
+| Cold TTFR complete | 4,624 ms | 4,657 ms | +33 ms (+0.7%) |
+| Warm TTFR readable/complete | 1,904 ms | 1,897 ms | −7 ms (−0.4%) |
+| Cold present (cumulative) | 2,305 ms | 2,299 ms | −6 ms (−0.3%) |
+
+The
+[cold master](../benchmarks/ttfr/results/2026-07-24-issue72-base-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-24T122446Z-xteink-x3-pg30155-images-cache-disabled-issue72-candidate.json),
+[same-fingerprint warm master control](../benchmarks/ttfr/results/2026-07-24T112624Z-xteink-x3-pg30155-images-cache-enabled-issue78-candidate.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-24T122821Z-xteink-x3-pg30155-images-cache-enabled-issue72-candidate.json)
+all completed with zero Half/Full refreshes. The sub-percent TTFR and panel
+changes show no material device-performance regression.
+
 ## Deterministic host benchmark
 
 Run:

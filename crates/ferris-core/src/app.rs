@@ -11,6 +11,7 @@
 //! why that matters on this hardware).
 
 use alloc::{string::String, vec::Vec};
+use core::fmt::Write as _;
 
 use ferris_hal::{
     BatteryReading, Button, Clock, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
@@ -84,10 +85,12 @@ pub struct App {
     /// `None` until the first poll arrives (and always on fuel-gauge-less
     /// models, whose shells never send one).
     battery: Option<BatteryReading>,
+    battery_label: heapless::String<4>,
     /// Latest wall-clock reading from the shell, drawn as the clock indicator.
     /// `None` until the first poll arrives (and always on clock-less models,
     /// whose shells never send one).
     clock: Option<Clock>,
+    clock_label: heapless::String<5>,
     /// A time the user set via the clock setter, waiting for the shell to write
     /// it to the RTC. Collected by [`take_clock_write`](Self::take_clock_write),
     /// mirroring the settings-persistence handshake.
@@ -160,7 +163,9 @@ impl App {
             overlay: heapless::Vec::new(),
             refresh,
             battery: None,
+            battery_label: heapless::String::new(),
             clock: None,
+            clock_label: heapless::String::new(),
             clock_write_pending: None,
             navigated: false,
             sleeping: false,
@@ -194,6 +199,8 @@ impl App {
     /// [`Event::Battery`] via [`handle_event`](Self::handle_event).
     pub fn set_battery(&mut self, reading: BatteryReading) {
         self.battery = Some(reading);
+        self.battery_label.clear();
+        let _ = write!(self.battery_label, "{}%", reading.percent.min(100));
     }
 
     /// The last fuel-gauge sample, if any has arrived.
@@ -216,6 +223,13 @@ impl App {
         let minute_rolled =
             self.clock.map(|c| (c.hour(), c.minute())) != Some((clock.hour(), clock.minute()));
         self.clock = Some(clock);
+        self.clock_label.clear();
+        let _ = write!(
+            self.clock_label,
+            "{:02}:{:02}",
+            clock.hour(),
+            clock.minute()
+        );
         if minute_rolled && !self.sleeping {
             self.refresh.request_quiet();
         }
@@ -748,11 +762,16 @@ impl App {
         if self.benchmark_rotation_original.is_none()
             && self.top().button_labels() != crate::activity::ButtonLabels::NONE
         {
-            if let Some(clock) = self.clock {
-                crate::ui::widgets::clock_indicator(&mut sink, clock, dimensions);
+            if self.clock.is_some() {
+                crate::ui::widgets::clock_indicator(&mut sink, &self.clock_label, dimensions);
             }
             if let Some(reading) = self.battery {
-                crate::ui::widgets::battery_indicator(&mut sink, reading, dimensions);
+                crate::ui::widgets::battery_indicator(
+                    &mut sink,
+                    reading,
+                    &self.battery_label,
+                    dimensions,
+                );
             }
         }
         // A truncated sink (a refused growth, or the activity handing back

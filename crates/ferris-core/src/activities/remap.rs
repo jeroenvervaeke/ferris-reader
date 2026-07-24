@@ -134,6 +134,9 @@ impl Activity for ButtonRemapActivity {
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
         let mut body: Vec<Widget<'_>> = Vec::new();
+        if body.try_reserve_exact(8).is_err() {
+            return Widget::Skip;
+        }
 
         // Role table; the row being assigned gets the highlight.
         for (i, role) in ROLES.iter().enumerate() {
