@@ -110,6 +110,11 @@ pub struct ReaderActivity {
     ///
     /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
     page_images: Vec<(u32, images::PageImage)>,
+    /// Image ids on the visible page, reused by every sync. The pager bounds
+    /// this to 64 page items plus 64 inline-image anchors; keeping the
+    /// 516-byte device buffer in this existing heap box avoids both recurring
+    /// heap churn and a large firmware-stack temporary.
+    page_image_ids: images::PageImageIds,
     /// The page whose prev/next neighbours have already been prefetched into
     /// [`page_images`](Self::page_images) — `None` (or stale, after any page
     /// change) means the background loop owes a prefetch pass.
@@ -408,6 +413,7 @@ impl ReaderActivity {
             image_dir,
             marker: marker_path,
             page_images: Vec::new(),
+            page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
             pending_resume,
             fast_target,

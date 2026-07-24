@@ -440,6 +440,35 @@ Every sample remained Fast-only with zero Half/Full refreshes. The unchanged
 I/O byte counts and panel time, plus slightly lower medians in both cache
 modes, show no device-performance regression.
 
+### Reused page-image ID scratch
+
+Issue #77 keeps the visible page's bounded image-ID list in the reader box
+instead of constructing and dropping a heap vector on every background decode
+slice. The allocation regression drove 20 repeated image-bearing syncs against
+an otherwise identical text-only control and measured no additional
+allocations or deallocations. The host peak-heap guard measured 163,392 bytes
+against its 171,000-byte decode budget.
+
+The clean candidate and exact-master same-device controls each use five
+Fast-only samples:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,038 ms | 2,036 ms | −2 ms (−0.1%) |
+| Cold TTFR complete | 4,543 ms | 4,529 ms | −14 ms (−0.3%) |
+| Warm TTFR readable/complete | 1,897 ms | 1,891 ms | −6 ms (−0.3%) |
+| Cold present (cumulative) | 2,304 ms | 2,298 ms | −6 ms (−0.3%) |
+
+The
+[cold master](../benchmarks/ttfr/results/2026-07-24T081300Z-xteink-x3-pg30155-images-cache-disabled-issue77-base.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-24T080812Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-24T081700Z-xteink-x3-pg30155-images-cache-enabled-issue77-base.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-24T081144Z-xteink-x3-pg30155-images-cache-enabled.json)
+have identical I/O byte counts within each cache mode. Every sample completed
+with the visible image present and zero Half/Full refreshes, so neither the
+page flow nor device performance regressed.
+
 ## Deterministic host benchmark
 
 Run:
