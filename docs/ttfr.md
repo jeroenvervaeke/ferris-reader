@@ -500,6 +500,38 @@ have identical I/O byte counts within each cache mode. Every sample completed
 with the visible image present and zero Half/Full refreshes; the sub-percent
 timing changes are run noise, with no device-performance regression.
 
+### Reused library listing storage
+
+Issue #78 retains one high-water-mark entry pool across library directory
+loads, including each filename's capacity. Vector and filename growth are
+fallible; allocation refusal leaves a sorted, usable partial listing.
+
+The host allocation regression forced a filename allocation failure, then
+drove ten loads between two full 200-entry directories. The warmed loads
+totalled 1,170 allocations and deallocations including complete UI rendering,
+with a 9,038-byte peak delta against a 16,384-byte ceiling. On the X3, ten
+round trips through a real SD directory grew the retained high-water mark once
+by 180 bytes; five more warmed round trips left heap free unchanged at 141,260
+bytes.
+
+The clean candidate and exact-master same-device controls each use five
+Fast-only cold-cache samples:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| TTFR readable | 1,985 ms | 1,991 ms | +6 ms (+0.3%) |
+| TTFR complete | 4,592 ms | 4,623 ms | +31 ms (+0.7%) |
+| Open | 1,117 ms | 1,119 ms | +2 ms (+0.2%) |
+| Present (cumulative) | 2,299 ms | 2,305 ms | +6 ms (+0.3%) |
+
+The
+[master](../benchmarks/ttfr/results/2026-07-24T111614Z-xteink-x3-pg30155-images-cache-disabled-issue78-base.json)
+and
+[candidate](../benchmarks/ttfr/results/2026-07-24T111822Z-xteink-x3-pg30155-images-cache-disabled-issue78-candidate.json)
+records have identical I/O byte counts. Every sample had zero Half/Full
+refreshes; all median changes stayed below 1% and track 2–7 ms of additional
+SD wall time, showing no material device-performance regression.
+
 ## Deterministic host benchmark
 
 Run:
