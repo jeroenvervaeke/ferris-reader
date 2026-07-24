@@ -129,6 +129,11 @@ Issue #72's bounded UI-repaint candidate and cold exact-master control are:
 The warm control is issue #78's candidate record above: its firmware tree
 fingerprint is the same as the merged master used for issue #72.
 
+Issue #44's opt-in text-antialiasing PR-head and exact-master controls are:
+
+- `results/2026-07-24-issue44-base-cache-disabled.json`
+- `results/2026-07-24-issue44-head-cache-disabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
