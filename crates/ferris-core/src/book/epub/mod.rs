@@ -1264,12 +1264,19 @@ pub(crate) mod tests {
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-    fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    pub(crate) fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
         PATH_ALLOCATIONS.store(0, Ordering::Relaxed);
         ALLOC_MODE.with(|mode| mode.set(COUNT));
         let value = f();
         ALLOC_MODE.with(|mode| mode.set(0));
         (value, PATH_ALLOCATIONS.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn with_refused_next<T>(f: impl FnOnce() -> T) -> T {
+        ALLOC_MODE.with(|mode| mode.set(REFUSE_NEXT));
+        let value = f();
+        ALLOC_MODE.with(|mode| mode.set(0));
+        value
     }
 
     pub(crate) fn with_refused_layout<T>(layout: Layout, f: impl FnOnce() -> T) -> (T, bool) {
@@ -1769,8 +1776,8 @@ pub(crate) mod tests {
 
     #[test]
     fn refused_image_path_allocation_drops_only_that_path() {
-        ALLOC_MODE.with(|mode| mode.set(REFUSE_NEXT));
-        assert!(resolve("OPS/text", "../images/cover.png").is_none());
+        let path = with_refused_next(|| resolve("OPS/text", "../images/cover.png"));
+        assert!(path.is_none());
     }
 
     #[test]

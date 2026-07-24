@@ -7,7 +7,9 @@ use alloc::string::String;
 use crate::render::Ink;
 
 use crate::layout::Widget;
-use crate::typography::{text_width, Align, Font, Weight};
+use crate::typography::{char_width, text_width, Align, Font, Slant, Weight};
+
+const ELLIPSIS: &str = "...";
 
 /// A centered helper sentence (medium font) — e.g. an empty-list message or a
 /// wizard prompt. Placed wherever the caller stacks it.
@@ -33,21 +35,54 @@ pub fn footer_hint(message: &str) -> Widget<'static> {
 /// A file path as centered small print, left-truncated with `...` so the deepest
 /// path segment stays visible. `content_w` is the width it lays out into.
 #[must_use]
-pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
-    let mut line = String::from(path);
-    if text_width(Font::Small, Weight::Regular, path) > content_w {
-        line = String::from("...");
-        for (i, _) in path.char_indices().skip(1) {
-            let mut out = String::from("...");
-            // `i` is a char boundary from `char_indices`, so this slice is valid.
-            out.push_str(path.get(i..).unwrap_or(""));
-            if text_width(Font::Small, Weight::Regular, &out) <= content_w {
-                line = out;
-                break;
+pub fn path_footer<'a>(path: Cow<'a, str>, content_w: u32) -> Widget<'a> {
+    if text_width(Font::Small, Weight::Regular, &path) <= content_w {
+        return text(path, Font::Small, Align::Center);
+    }
+
+    let ellipsis_w = text_width(Font::Small, Weight::Regular, ELLIPSIS);
+    if ellipsis_w > content_w {
+        return text(Cow::Borrowed(""), Font::Small, Align::Center);
+    }
+
+    let mut width = ellipsis_w;
+    let mut start = path.len();
+    for (i, ch) in path.char_indices().rev() {
+        let next =
+            width.saturating_add(char_width(Font::Small, Weight::Regular, Slant::Regular, ch));
+        if next > content_w {
+            break;
+        }
+        width = next;
+        start = i;
+    }
+
+    let line = match path {
+        Cow::Borrowed(path) => {
+            let suffix = path.get(start..).unwrap_or("");
+            let mut out = String::new();
+            if out
+                .try_reserve_exact(ELLIPSIS.len().saturating_add(suffix.len()))
+                .is_err()
+            {
+                Cow::Borrowed(suffix)
+            } else {
+                out.push_str(ELLIPSIS);
+                out.push_str(suffix);
+                Cow::Owned(out)
             }
         }
-    }
-    text(Cow::Owned(line), Font::Small, Align::Center)
+        Cow::Owned(mut path) => {
+            let growth = ELLIPSIS.len().saturating_sub(start);
+            if path.try_reserve_exact(growth).is_err() {
+                path.replace_range(..start, "");
+            } else {
+                path.replace_range(..start, ELLIPSIS);
+            }
+            Cow::Owned(path)
+        }
+    };
+    text(line, Font::Small, Align::Center)
 }
 
 /// A book title as centered small print, right-truncated with `...` so an
@@ -55,20 +90,59 @@ pub fn path_footer(path: &str, content_w: u32) -> Widget<'static> {
 /// `content_w`. Borrows straight through when it already fits.
 #[must_use]
 pub fn title_line(title: &str, content_w: u32) -> Widget<'_> {
-    if text_width(Font::Small, Weight::Regular, title) <= content_w {
-        return text(Cow::Borrowed(title), Font::Small, Align::Center);
+    text(
+        fit_prefix(Cow::Borrowed(title), Font::Small, content_w),
+        Font::Small,
+        Align::Center,
+    )
+}
+
+/// Right-truncate one line, reusing an owned input or allocating one exact
+/// output buffer. If that allocation is refused, borrow the fitting prefix.
+pub(super) fn fit_prefix<'a>(content: Cow<'a, str>, font: Font, available: u32) -> Cow<'a, str> {
+    if text_width(font, Weight::Regular, &content) <= available {
+        return content;
     }
-    let ellipsis_w = text_width(Font::Small, Weight::Regular, "...");
-    let mut out = String::new();
-    for c in title.chars() {
-        out.push(c);
-        if text_width(Font::Small, Weight::Regular, &out) + ellipsis_w > content_w {
-            out.pop();
+
+    let ellipsis_w = text_width(font, Weight::Regular, ELLIPSIS);
+    if ellipsis_w > available {
+        return Cow::Borrowed("");
+    }
+
+    let mut width: u32 = 0;
+    let mut end = 0;
+    for (i, ch) in content.char_indices() {
+        let next = width.saturating_add(char_width(font, Weight::Regular, Slant::Regular, ch));
+        if next > available - ellipsis_w {
             break;
         }
+        width = next;
+        end = i + ch.len_utf8();
     }
-    out.push_str("...");
-    text(Cow::Owned(out), Font::Small, Align::Center)
+
+    match content {
+        Cow::Borrowed(content) => {
+            let prefix = content.get(..end).unwrap_or("");
+            let mut out = String::new();
+            if out
+                .try_reserve_exact(prefix.len().saturating_add(ELLIPSIS.len()))
+                .is_err()
+            {
+                Cow::Borrowed(prefix)
+            } else {
+                out.push_str(prefix);
+                out.push_str(ELLIPSIS);
+                Cow::Owned(out)
+            }
+        }
+        Cow::Owned(mut content) => {
+            content.truncate(end);
+            if content.try_reserve_exact(ELLIPSIS.len()).is_ok() {
+                content.push_str(ELLIPSIS);
+            }
+            Cow::Owned(content)
+        }
+    }
 }
 
 /// A single line of text in `font`/`align`, normal ink.
@@ -92,8 +166,16 @@ pub fn colored(content: Cow<'_, str>, font: Font, align: Align, color: Ink) -> W
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{count_allocations, with_refused_next};
     use crate::ui::widgets::test_util::{lay, texts, CONTENT_W};
     use alloc::string::ToString;
+
+    fn content<'a>(widget: &'a Widget<'_>) -> &'a str {
+        let Widget::Text { text, .. } = widget else {
+            panic!("expected text widget");
+        };
+        text
+    }
 
     #[test]
     fn title_line_borrows_a_fitting_title_unchanged() {
@@ -117,5 +199,55 @@ mod tests {
             crate::typography::text_width(Font::Small, Weight::Regular, text) <= CONTENT_W,
             "the truncated line fits the content width"
         );
+    }
+
+    #[test]
+    fn title_line_truncates_ascii_and_utf8_on_character_boundaries() {
+        for title in [
+            "A long ASCII title with enough words to exceed the available width",
+            "L'été très très long à Zürich: édition révisée et augmentée",
+        ] {
+            let widget = title_line(title, 120);
+            let elements = lay(&widget);
+            let (text, _) = &texts(&elements)[0];
+            assert!(text.ends_with(ELLIPSIS), "{text:?}");
+            assert!(text.is_char_boundary(text.len()));
+            assert!(text_width(Font::Small, Weight::Regular, text) <= 120);
+        }
+    }
+
+    #[test]
+    fn path_footer_keeps_ascii_and_utf8_suffixes() {
+        for path in [
+            "/long/ascii/directory/with/a/deep/book-title.epub",
+            "/livres/écrivain-très-prolifique/édition-révisée-à-Zürich.epub",
+        ] {
+            let widget = path_footer(Cow::Borrowed(path), 120);
+            let elements = lay(&widget);
+            let (text, _) = &texts(&elements)[0];
+            assert!(text.starts_with(ELLIPSIS), "{text:?}");
+            assert!(path.ends_with(text.trim_start_matches(ELLIPSIS)));
+            assert!(text_width(Font::Small, Weight::Regular, text) <= 120);
+        }
+    }
+
+    #[test]
+    fn truncated_title_and_path_allocate_once_and_survive_refusal() {
+        const LONG: &str = "A very long title or path component repeated until it cannot fit";
+
+        let (title, allocations) = count_allocations(|| title_line(LONG, 100));
+        assert_eq!(allocations, 1);
+        drop(title);
+        let (path, allocations) = count_allocations(|| path_footer(Cow::Borrowed(LONG), 100));
+        assert_eq!(allocations, 1);
+        drop(path);
+
+        let title = with_refused_next(|| title_line(LONG, 100));
+        assert!(!content(&title).is_empty());
+        assert!(!content(&title).ends_with(ELLIPSIS));
+
+        let path = with_refused_next(|| path_footer(Cow::Borrowed(LONG), 100));
+        assert!(!content(&path).is_empty());
+        assert!(!content(&path).starts_with(ELLIPSIS));
     }
 }

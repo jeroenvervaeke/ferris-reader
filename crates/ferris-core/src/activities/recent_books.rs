@@ -128,7 +128,10 @@ impl Activity for RecentBooksActivity {
         // The selected entry's full path under the list, like the browser.
         if let Some(path) = self.recents.paths().get(self.selected) {
             body.push(Widget::Spacer { height: 16 });
-            body.push(widgets::path_footer(path, content_w));
+            body.push(widgets::path_footer(
+                Cow::Borrowed(path.as_str()),
+                content_w,
+            ));
         }
         widgets::screen("Recent Books", body)
     }

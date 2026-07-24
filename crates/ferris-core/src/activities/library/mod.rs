@@ -159,9 +159,9 @@ impl Activity for LibraryActivity {
         if self.browser.truncated() {
             let mut path_line = String::from(path);
             path_line.push_str(" +");
-            body.push(widgets::path_footer(&path_line, content_w));
+            body.push(widgets::path_footer(Cow::Owned(path_line), content_w));
         } else {
-            body.push(widgets::path_footer(path, content_w));
+            body.push(widgets::path_footer(Cow::Borrowed(path), content_w));
         }
         widgets::screen(title, body)
     }
