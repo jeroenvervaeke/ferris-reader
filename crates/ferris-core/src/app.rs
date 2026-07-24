@@ -124,6 +124,12 @@ pub struct App {
     band_scratch: Vec<u8>,
     /// Reader state from the exact scene whose panel present completed.
     presented_reader_page: Option<ReaderPageState>,
+    /// A normal book open still showing a temporary decode/restore screen.
+    /// Cleared when the first settled page receives its clean Full refresh.
+    reader_open_pending: bool,
+    /// The reader's explicit Refresh button requested the panel's strongest
+    /// cleaning sequence for the next Full presentation.
+    clean_refresh_pending: bool,
     /// User rotation parked while direct benchmark mode fixes presentation.
     benchmark_rotation_original: Option<Rotation>,
     /// User refresh state parked so pending/gray residue cannot taint a run.
@@ -172,6 +178,8 @@ impl App {
             rotation: Rotation::default(),
             band_scratch: crate::render::warm_band_scratch(),
             presented_reader_page: None,
+            reader_open_pending: false,
+            clean_refresh_pending: false,
             benchmark_rotation_original: None,
             benchmark_refresh_original: None,
         }
@@ -547,18 +555,25 @@ impl App {
             Outcome::Stay(request) => match request {
                 RenderRequest::None => {}
                 RenderRequest::Fast => self.refresh.request_quiet(),
-                RenderRequest::Navigate => self.refresh.request(Some(RefreshMode::Fast)),
-                RenderRequest::Full => self.refresh.request(Some(RefreshMode::Full)),
+                RenderRequest::Navigate => {
+                    let open_ready = self.reader_open_pending
+                        && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
+                    if open_ready {
+                        self.reader_open_pending = false;
+                        self.refresh.request(Some(RefreshMode::Full));
+                    } else {
+                        self.refresh.request(Some(RefreshMode::Fast));
+                    }
+                }
+                RenderRequest::Full => {
+                    self.clean_refresh_pending = true;
+                    self.refresh.request(Some(RefreshMode::Full));
+                }
             },
             Outcome::Push(kind) => {
-                // Opening a book must feel instant. A book open is a full-screen
-                // swap, so as a *counting* Fast it advances the ghost-clearing
-                // streak and, whenever it lands on the Nth update, escalates to a
-                // ~2.7s Full flash instead of the ~0.5s Fast — a slow open at
-                // unpredictable times. Present it as a non-counting (quiet) Fast so
-                // it is *always* the quick differential update, never the flash;
-                // the reader's own page-turn streak clears any ghosting it leaves.
-                // Other pushes (menus) stay counting.
+                // A cold book open first paints its temporary progress screen
+                // quickly. A ready warm page gets the Full white-baseline pass
+                // immediately so the previous Library frame cannot ghost through.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
@@ -580,7 +595,14 @@ impl App {
                 if pushed.is_ok() {
                     self.navigated = true;
                     if opening_book {
-                        self.refresh.request_quiet();
+                        self.reader_open_pending = true;
+                        let open_ready = matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
+                        if open_ready {
+                            self.reader_open_pending = false;
+                            self.refresh.request(Some(RefreshMode::Full));
+                        } else {
+                            self.refresh.request_quiet();
+                        }
                     } else {
                         self.refresh.request(Some(RefreshMode::Fast));
                     }
@@ -589,7 +611,11 @@ impl App {
             Outcome::Pop => {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
+                let closing_reader = matches!(self.top(), ActivityState::Reader(_));
                 if self.overlay.pop().is_some() {
+                    if closing_reader {
+                        self.reader_open_pending = false;
+                    }
                     self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
@@ -695,12 +721,17 @@ impl App {
     ) {
         let background = self.top_mut().run_background(storage, pool);
         if background.repaint {
-            // Quiet: background repaints (a restore landing on the saved page, a
-            // decode-progress percent stepping) must never advance the ghost-
-            // clearing streak — a decode completes in dozens of slices, and
-            // counting them would fire the ~2.7s Full flash mid-read at random.
-            // The reader's own page turns clear any ghosting soon enough.
-            self.refresh.request_quiet();
+            let open_ready = self.reader_open_pending
+                && self.benchmark_rotation_original.is_none()
+                && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
+            if open_ready {
+                self.reader_open_pending = false;
+                self.refresh.request(Some(RefreshMode::Full));
+            } else {
+                // Decode-progress repaints stay quiet: dozens of slices must not
+                // drive the periodic ghost-clearing counter.
+                self.refresh.request_quiet();
+            }
         }
     }
 
@@ -855,12 +886,19 @@ impl App {
         }
         // Direct TTFR fixes every presentation setting to its default; the
         // user's AA toggle must not silently add a gray refresh to the run.
-        let text_antialias =
-            self.benchmark_rotation_original.is_none() && self.settings.text_antialias;
+        let clean_refresh = self.clean_refresh_pending;
+        let text_antialias = self.benchmark_rotation_original.is_none()
+            && self.model != DeviceModel::X3
+            && self.settings.text_antialias
+            && !clean_refresh;
         let mut images_drawn =
             execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
         if let Some(frame) = fb.packed() {
-            panel.push_frame(frame, mode).await?;
+            if clean_refresh {
+                panel.clean_frame(frame).await?;
+            } else {
+                panel.push_frame(frame, mode).await?;
+            }
         }
         // A scene with gray ink gets the grayscale pass on top of the BW base
         // just pushed: the two nudge planes are rendered *into the same
@@ -932,6 +970,9 @@ impl App {
         drop(elements);
         self.band_scratch = scratch;
         self.presented_reader_page = presented_reader_page;
+        if clean_refresh {
+            self.clean_refresh_pending = false;
+        }
         if render_gray {
             self.refresh.note_gray_presented();
         }

@@ -2,7 +2,7 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=27
+[SCENE] begin count=28
 [SCENE] 0 Text { text: "Relativity: The Special and General Theory", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
 [SCENE] 1 Text { text: "Title", font: Reading(Large), weight: Bold, slant: Regular, align: Left, x: 24, y: 89, color: Black }
 [SCENE] 2 Text { text: ": Relativity: The Special and", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 82, y: 89, color: Black }
@@ -25,9 +25,10 @@ expression: scene
 [SCENE] 19 Text { text: "www.gutenberg.org/ebooks/30155", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 667, color: Black }
 [SCENE] 20 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 21 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 22 TabOutline { x: 157, y: 777, w: 80, h: 16, radius: 6, corners: Top }
-[SCENE] 23 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 24 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 25 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 26 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 22 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 23 Text { text: "Refresh", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 24 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 25 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 26 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 27 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

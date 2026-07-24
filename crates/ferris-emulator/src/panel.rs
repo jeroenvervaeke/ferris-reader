@@ -228,6 +228,17 @@ impl EinkPanel for EmulatedPanel {
         Ok(())
     }
 
+    async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
+        assert_eq!(
+            frame.geometry(),
+            self.geometry(),
+            "frame rendered for a different device than this panel emulates"
+        );
+        self.busy_ms += self.profile.timings.half_ms;
+        self.gray.in_gray_mode = false;
+        self.push_frame(frame, RefreshMode::Half).await
+    }
+
     async fn push_gray_plane(
         &mut self,
         plane: GrayPlane,
