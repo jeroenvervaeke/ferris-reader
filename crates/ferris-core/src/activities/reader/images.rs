@@ -3,8 +3,6 @@
 //! exhaust the device heap, and the tones collapse that lets B&W modes present
 //! in a single refresh.
 
-use alloc::vec::Vec;
-
 use ferris_hal::Storage;
 
 use crate::book::image::BandImage;
@@ -33,6 +31,11 @@ const MAX_PAGE_IMAGE_BYTES_DECODING: usize = 16 * 1024;
 /// and symbols run ~12–30 px at the stored size, so this catches them all
 /// with headroom while every real figure stays comfortably above it.
 const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
+
+/// The pager holds at most 64 page items and 64 inline-image anchors.
+const MAX_PAGE_IMAGE_IDS: usize = 128;
+
+pub(super) type PageImageIds = heapless::Vec<u32, MAX_PAGE_IMAGE_IDS>;
 
 /// One entry of the reader's per-page image cache: either the decoded pixels
 /// themselves (small images, under the byte budget) or a [`BandImage`] handle
@@ -92,19 +95,24 @@ impl ReaderActivity {
     /// picture.
     pub(super) fn sync_page_images(&mut self, storage: &mut dyn Storage) -> bool {
         crate::profile_scope!("page_images.sync");
-        let Some(dir) = &self.image_dir else {
+        if self.image_dir.is_none() {
             return false;
-        };
+        }
         let Some(pager) = &self.pager else {
             return false;
         };
-        let wanted = page_image_ids(pager);
-        if wanted.iter().all(|&id| self.has_page_image(id)) {
+        collect_page_image_ids(pager, &mut self.page_image_ids);
+        if self
+            .page_image_ids
+            .iter()
+            .all(|&id| self.has_page_image(id))
+        {
             // Every visible image is loaded. Keep the warm spares only while
             // storage-idle — during a decode (or its retry) the inflate
             // windows own that heap, exactly as before the prefetch existed.
             if self.build.is_some() || self.decode_retry.is_some() {
-                self.page_images.retain(|(id, _)| wanted.contains(id));
+                self.page_images
+                    .retain(|(id, _)| self.page_image_ids.contains(id));
             } else {
                 // Idle: entries banded under the decode-time budget squeeze
                 // upgrade to resident now that the full budget applies —
@@ -117,21 +125,32 @@ impl ReaderActivity {
         // A visible image needs a cold load: give it the whole budget by
         // evicting the off-page spares first (they are RAM-only — the coming
         // load pays the storage walk either way).
-        self.page_images.retain(|(id, _)| wanted.contains(id));
+        self.page_images
+            .retain(|(id, _)| self.page_image_ids.contains(id));
+        self.load_collected_page_images(storage)
+    }
+
+    /// Load the ids currently in the reusable page scratch without evicting
+    /// anything already cached. Returns whether any missing pixels arrived.
+    fn load_collected_page_images(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(dir) = self.image_dir.as_deref() else {
+            return false;
+        };
         let cap = self.image_bytes_cap();
-        let mut budget =
-            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
+        let tones = self.image_tones;
+        let page_images = &mut self.page_images;
+        let mut budget = cap.saturating_sub(page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
-        for id in wanted {
-            if self.has_page_image(id) {
+        for &id in &self.page_image_ids {
+            if page_images.iter().any(|(image_id, _)| *image_id == id) {
                 continue;
             }
-            let Some(image) = load_page_image(dir, id, self.image_tones, budget, storage) else {
+            let Some(image) = load_page_image(dir, id, tones, budget, storage) else {
                 continue; // not decoded yet, or unreadable
             };
             budget = budget.saturating_sub(image.byte_len());
-            if self.page_images.try_reserve(1).is_ok() {
-                self.page_images.push((id, image));
+            if page_images.try_reserve(1).is_ok() {
+                page_images.push((id, image));
                 gained = true;
             }
         }
@@ -213,42 +232,40 @@ impl ReaderActivity {
         // idle with an empty box on screen" path (two distinct ones were
         // found on device; this covers the class).
         let repaint = self.sync_page_images(storage);
-        let Some(pager) = &mut self.pager else {
+        let Some(position) = self.pager.as_ref().map(Pager::position) else {
             return repaint;
         };
         // Mark up front: even a partial pass (budget exhausted, images not yet
         // decoded) shouldn't re-run until the page changes again.
-        self.prefetched_at = Some(pager.position());
-        let mut wanted = Vec::new();
-        if pager.next_page(storage) {
-            wanted = page_image_ids(pager);
-            pager.prev_page(storage);
+        self.prefetched_at = Some(position);
+        let moved_next = self
+            .pager
+            .as_mut()
+            .is_some_and(|pager| pager.next_page(storage));
+        if moved_next {
+            if let Some(pager) = &self.pager {
+                collect_page_image_ids(pager, &mut self.page_image_ids);
+            }
+            self.load_collected_page_images(storage);
+            if let Some(pager) = &mut self.pager {
+                pager.prev_page(storage);
+            }
         }
-        if pager.prev_page(storage) {
-            for id in page_image_ids(pager) {
-                if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
-                    wanted.push(id);
-                }
+        let moved_prev = self
+            .pager
+            .as_mut()
+            .is_some_and(|pager| pager.prev_page(storage));
+        if moved_prev {
+            if let Some(pager) = &self.pager {
+                collect_page_image_ids(pager, &mut self.page_image_ids);
             }
-            pager.next_page(storage);
+            self.load_collected_page_images(storage);
+            if let Some(pager) = &mut self.pager {
+                pager.next_page(storage);
+            }
         }
-        let Some(dir) = &self.image_dir else {
-            return repaint;
-        };
-        let cap = self.image_bytes_cap();
-        let mut budget =
-            cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
-        for id in wanted {
-            if self.has_page_image(id) {
-                continue;
-            }
-            let Some(image) = load_page_image(dir, id, self.image_tones, budget, storage) else {
-                continue; // not decoded yet, or unreadable
-            };
-            budget = budget.saturating_sub(image.byte_len());
-            if self.page_images.try_reserve(1).is_ok() {
-                self.page_images.push((id, image));
-            }
+        if let Some(pager) = &self.pager {
+            collect_page_image_ids(pager, &mut self.page_image_ids);
         }
         repaint
     }
@@ -284,8 +301,10 @@ impl ReaderActivity {
         self.image_dir.is_some()
             && !pager.errored()
             && self.backfilled_at != Some(pager.position())
-            && page_image_ids(pager)
-                .into_iter()
+            && self
+                .page_image_ids
+                .iter()
+                .copied()
                 .any(|id| !self.has_page_image(id))
     }
 
@@ -302,10 +321,10 @@ impl ReaderActivity {
         storage: &mut dyn Storage,
         pool: &mut crate::book::InflatePool,
     ) -> bool {
-        let (Some(dir), Some(pager)) = (self.image_dir.as_deref(), self.pager.as_ref()) else {
+        let Some(dir) = self.image_dir.as_deref() else {
             return false;
         };
-        let target = page_image_ids(pager).into_iter().find(|&id| {
+        let target = self.page_image_ids.iter().copied().find(|&id| {
             !self.has_page_image(id)
                 && !self.backfill_failed.contains(&id)
                 && crate::book::image::stored_dims(&crate::book::image::fim_path(dir, id), storage)
@@ -377,29 +396,30 @@ fn tone_map(tones: ImageTones, height: u16) -> ToneMap {
 
 /// Every image id the pager's current page shows — block-level figures and
 /// inline images alike, deduplicated, in page order.
-fn page_image_ids(pager: &Pager) -> Vec<u32> {
-    let mut wanted: Vec<u32> = Vec::new();
-    let want = |id: u32, wanted: &mut Vec<u32>| {
-        if !wanted.contains(&id) && wanted.try_reserve(1).is_ok() {
-            wanted.push(id);
-        }
-    };
+fn collect_page_image_ids(pager: &Pager, wanted: &mut PageImageIds) {
+    wanted.clear();
     for i in 0..pager.item_count() {
         match pager.item(i) {
             // A block-level figure or own-row image.
-            Some(PageItem::Image(image)) => want(image.id, &mut wanted),
+            Some(PageItem::Image(image)) => push_page_image_id(wanted, image.id),
             // Inline images flowing within a line need preloading too.
             Some(PageItem::Line { .. }) => {
                 for frag in pager.line_fragments(i) {
                     if let LineFragment::Image(image) = frag {
-                        want(image.id, &mut wanted);
+                        push_page_image_id(wanted, image.id);
                     }
                 }
             }
             _ => {}
         }
     }
-    wanted
+}
+
+fn push_page_image_id(wanted: &mut PageImageIds, id: u32) {
+    if !wanted.contains(&id) {
+        debug_assert!(!wanted.is_full(), "pager image-id bound exceeded");
+        let _ = wanted.push(id);
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +449,23 @@ mod tests {
     /// image's height and apply it.
     fn apply_tones(tones: ImageTones, image: &mut GrayImage) {
         image.apply_tone(tone_map(tones, image.height()));
+    }
+
+    #[test]
+    fn page_image_scratch_deduplicates_maximum_ids_in_page_order() {
+        let mut ids = PageImageIds::new();
+        // The two discovery sources at their combined bound: 64 block images,
+        // then 64 inline anchors, with duplicates mixed through both.
+        for id in 0..64 {
+            push_page_image_id(&mut ids, id);
+            push_page_image_id(&mut ids, id);
+        }
+        for id in 64..MAX_PAGE_IMAGE_IDS as u32 {
+            push_page_image_id(&mut ids, id - 64);
+            push_page_image_id(&mut ids, id);
+        }
+        assert!(ids.is_full());
+        assert!(ids.iter().copied().eq(0..MAX_PAGE_IMAGE_IDS as u32));
     }
 
     #[test]
