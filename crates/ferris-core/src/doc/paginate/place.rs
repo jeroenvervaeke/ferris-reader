@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use crate::doc::{
     Block, ImageRef, InlineImage, InlineStyle, Position, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
 };
-use crate::typography::{char_width, Font, Slant, Weight};
+use crate::typography::{char_width, Align, Font, Slant, Weight};
 
-use super::{ImageAnchor, Items, Placed, Placement, StyleMark};
+use super::{items_full, ImageAnchor, Items, Placed, Placement, StyleMark};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
@@ -41,11 +41,11 @@ impl Packer {
 
     /// Whether a component of height `h` fits the remaining budget. The first
     /// component (`y == 0`) always fits, guaranteeing forward progress.
-    fn fits(&self, h: u32) -> bool {
+    pub(super) fn fits(&self, h: u32) -> bool {
         self.y == 0 || self.y + h <= self.budget
     }
 
-    fn advance(&mut self, h: u32) {
+    pub(super) fn advance(&mut self, h: u32) {
         self.y += h;
     }
 }
@@ -68,10 +68,11 @@ pub fn place_spacer(
             within: within as u32,
         });
     }
-    let _ = items.push(Placed::Line {
+    items.push(Placed::Line {
         start: page_len,
         len: 0,
         font: metrics.body,
+        align: Align::Left,
     });
     pack.advance(adv);
     Placement::Placed
@@ -138,13 +139,13 @@ pub fn place_text(
                     anchor.image.height as u32,
                     cw,
                 );
-                if !pack.fits(h) || items.is_full() {
+                if !pack.fits(h) || items_full(items) {
                     return Placement::Full(Position {
                         block: from.block,
                         within: pos as u32,
                     });
                 }
-                let _ = items.push(Placed::Image(anchor.image));
+                items.push(Placed::Image(anchor.image));
                 pack.advance(h);
                 pos += OBJECT_REPLACEMENT.len_utf8();
                 continue;
@@ -181,17 +182,19 @@ pub fn place_text(
         else {
             break;
         };
-        let (visible, consumed, height) = measure_line(rest, cw, font, adv, &line_anchors);
-        if !pack.fits(height) || items.is_full() {
+        let (visible, consumed, height) =
+            measure_line(rest, cw, font, adv, &line_anchors, Weight::Regular);
+        if !pack.fits(height) || items_full(items) {
             return Placement::Full(Position {
                 block: from.block,
                 within: pos as u32,
             });
         }
-        let _ = items.push(Placed::Line {
+        items.push(Placed::Line {
             start: (base + pos) as u32,
             len: visible as u32,
             font,
+            align: block_align(block),
         });
         // Record the inline images that actually landed on this line so the
         // reader can interleave them with the line's text.
@@ -240,7 +243,7 @@ pub fn place_image(
             within: 0,
         });
     }
-    let _ = items.push(Placed::Image(image));
+    items.push(Placed::Image(image));
     pack.advance(h);
     Placement::Placed
 }
@@ -254,7 +257,7 @@ pub fn place_rule(pack: &mut Packer, items: &mut Items, at: u64) -> Placement {
             within: 0,
         });
     }
-    let _ = items.push(Placed::Rule);
+    items.push(Placed::Rule);
     pack.advance(RULE_HEIGHT);
     Placement::Placed
 }
@@ -279,10 +282,18 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
 /// body share a typeface and scale together with the reader's size.
 fn block_font(block: &Block<'_>, body: Font) -> Font {
     match block {
-        Block::Heading { .. } => body.reading_heading(),
+        Block::Heading { .. } | Block::Caption(_) => body.reading_heading(),
         // Paragraph, list item and quote read as body text for now; distinct
         // list/quote treatment (markers, indent) is a later stage.
         _ => body,
+    }
+}
+
+fn block_align(block: &Block<'_>) -> Align {
+    if matches!(block, Block::Caption(_)) {
+        Align::Center
+    } else {
+        Align::Left
     }
 }
 
@@ -295,12 +306,13 @@ fn block_font(block: &Block<'_>, body: Font) -> Font {
 /// otherwise). `s` is tab/CR-free; an image sentinel measures its image's width,
 /// not zero. Images that landed on the line are all *before* the break, so the
 /// height is exactly the tallest of them.
-fn measure_line(
+pub(super) fn measure_line(
     s: &str,
     max_width: u32,
     font: Font,
     line_advance: u32,
     anchors: &[(usize, u32, u32)],
+    weight: Weight,
 ) -> (usize, usize, u32) {
     // Last soft break: (visible bytes to keep, bytes to consume through the space
     // or past the image).
@@ -333,7 +345,7 @@ fn measure_line(
         if ch == '\n' {
             return (i, i + 1, height);
         }
-        let advance = char_width(font, Weight::Regular, Slant::Regular, ch);
+        let advance = char_width(font, weight, Slant::Regular, ch);
         // The first unit always fits (guarantees forward progress); after that,
         // break before a char that would overflow.
         if i > 0 && width + advance > max_width {

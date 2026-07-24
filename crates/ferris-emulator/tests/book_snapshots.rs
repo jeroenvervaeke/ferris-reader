@@ -48,6 +48,144 @@ fn darwin_origin_pg2009_first_pages_match_goldens() {
     snapshot_book("pg2009.epub");
 }
 
+#[test]
+fn table_torture_edge_cases_match_goldens() {
+    let mut emu = open_corpus_book("test_tables_torture.epub");
+    let mut captured = [false; 8];
+    let mut position_words = 0;
+    let mut all_text = String::new();
+    let mut previous_was_grid = false;
+
+    for page in 0..80 {
+        let scene = emu.scene();
+        let text = scene_text(&scene);
+        position_words += scene
+            .iter()
+            .filter_map(|element| match element {
+                Element::Text { text, .. } => Some(text.as_ref()),
+                _ => None,
+            })
+            .flat_map(str::split_whitespace)
+            .filter(|word| *word == "Position")
+            .count();
+        all_text.push_str(&text);
+        all_text.push('\n');
+
+        let grid = scene
+            .iter()
+            .any(|element| matches!(element, Element::TableBorders { .. }));
+        capture_once(&emu, &mut captured[0], grid, "tables-narrow-grid");
+        capture_once(
+            &emu,
+            &mut captured[1],
+            grid && previous_was_grid,
+            "tables-grid-page-break",
+        );
+        if text.contains("Table 6.1 Statistics") && !captured[2] {
+            assert!(
+                scene.iter().any(|element| matches!(
+                    element,
+                    Element::Text { text, align: ferris_core::typography::Align::Center, .. }
+                        if text.contains("Table 6.1 Statistics")
+                )),
+                "caption is centered"
+            );
+            captured[2] = true;
+        }
+        capture_once(
+            &emu,
+            &mut captured[3],
+            text.contains("Column 12"),
+            "tables-wide-stacked",
+        );
+        capture_once(
+            &emu,
+            &mut captured[4],
+            text.contains("Position management"),
+            "tables-giant-cell",
+        );
+        capture_once(
+            &emu,
+            &mut captured[5],
+            text.contains("inner A") || text.contains("inner B"),
+            "tables-nested",
+        );
+        if text.contains("Apples") && !captured[6] {
+            let apples_y = scene
+                .iter()
+                .find_map(|element| match element {
+                    Element::Text { text, y, .. } if text.contains("Apples") => Some(*y),
+                    _ => None,
+                })
+                .expect("normal-grid text");
+            let leftmost = scene
+                .iter()
+                .filter_map(|element| match element {
+                    Element::TableBorders {
+                        xs, count, y, h, ..
+                    } if *y <= apples_y && apples_y < *y + i32::from(*h) => {
+                        xs.iter().take(*count as usize).copied().min()
+                    }
+                    _ => None,
+                })
+                .min()
+                .map(i32::from)
+                .expect("normal grid has vertical borders");
+            assert!(
+                leftmost > 24, // reader content margin
+                "content-fit table is centered, not stretched"
+            );
+            captured[6] = true;
+        }
+        if text.contains("2005-2021 Summary") && !captured[7] {
+            let summary_y = scene
+                .iter()
+                .find_map(|element| match element {
+                    Element::Text { text, y, .. } if text.contains("2005-2021 Summary") => Some(*y),
+                    _ => None,
+                })
+                .expect("colspan header text");
+            let boundaries: usize = scene
+                .iter()
+                .filter(|element| match element {
+                    Element::TableBorders { y, h, .. } => {
+                        *y <= summary_y && summary_y < *y + i32::from(*h)
+                    }
+                    _ => false,
+                })
+                .map(|element| match element {
+                    Element::TableBorders { count, .. } => usize::from(*count),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(boundaries, 2, "colspan suppresses interior borders");
+            snapshot_page(&emu, "tables-colspan");
+            captured[7] = true;
+        }
+        previous_was_grid = grid;
+
+        if text.contains("· End ·") {
+            break;
+        }
+        emu.press(Button::Down);
+        assert!(page < 79, "table fixture did not reach its final page");
+    }
+
+    assert!(captured.into_iter().all(|done| done), "{captured:?}");
+    assert_eq!(position_words, 30, "giant cell text was lost or repeated");
+    for needle in ["inner A", "inner B", "inner C", "inner D", "tail text."] {
+        assert!(
+            all_text.contains(needle),
+            "missing nested-table text {needle:?}"
+        );
+    }
+    assert_eq!(
+        all_text.matches("1332").count(),
+        2,
+        "wide stacked table dropped a cell"
+    );
+}
+
 /// The corpus exists for Greek *symbols inside English prose* (β-rays, Δt,
 /// π, ρ — the supplement reading faces), not for front matter: page forward
 /// to the first page that actually draws a Greek glyph and golden it.
@@ -108,6 +246,24 @@ fn snapshot_page(emu: &Emulator, name: &str) {
     // not as a (meaningless here) presentation fingerprint.
     let scene = scene.replace(" fb=0x00000000", "");
     insta::assert_snapshot!(format!("{name}-scene"), scene);
+}
+
+fn capture_once(emu: &Emulator, captured: &mut bool, condition: bool, name: &str) {
+    if condition && !*captured {
+        snapshot_page(emu, name);
+        *captured = true;
+    }
+}
+
+fn scene_text(scene: &[Element<'_>]) -> String {
+    scene
+        .iter()
+        .filter_map(|element| match element {
+            Element::Text { text, .. } => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Open `file` from the corpus as the SD card's only book and fully decode

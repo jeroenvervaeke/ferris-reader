@@ -16,6 +16,7 @@
 //! other screen. The per-block packing against the budget lives in [`place`].
 
 mod place;
+mod table;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -25,15 +26,20 @@ use ferris_hal::{Storage, StorageError};
 
 use super::{
     Block, Document, ImageRef, InlineStyle, Position, RecordWindow, MAX_INLINE_IMAGES, MAX_RUNS,
-    OBJECT_REPLACEMENT,
+    MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
 };
-use crate::typography::Font;
+use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
+use table::{place_table_cell, place_table_row};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
 /// is only a runaway backstop.
 const MAX_ITEMS: usize = 64;
+
+/// Horizontal text inset inside a table cell. Shared with the final widget
+/// lowering so wrapping and drawing use identical geometry.
+pub(crate) const TABLE_CELL_PADDING: u32 = 3;
 
 /// One laid-out component of the current page, borrowed from the reused page
 /// buffer. The reader lowers each to a [`crate::layout::Widget`].
@@ -42,7 +48,19 @@ pub enum PageItem<'a> {
     /// spacer between paragraphs. The whole line's text is contiguous here; its
     /// inline styling is read separately via [`Pager::line_spans`], so a
     /// text-only consumer can ignore styling.
-    Line { text: &'a str, font: Font },
+    Line {
+        text: &'a str,
+        font: Font,
+        align: Align,
+    },
+    /// One visual line of a bordered table row.
+    TableLine {
+        cells: heapless::Vec<TableLineCell<'a>, MAX_TABLE_COLUMNS>,
+        font: Font,
+        top: bool,
+        bottom: bool,
+        height: u16,
+    },
     /// A whole image, laid out scaled-to-width by the layout pass.
     Image(ImageRef),
     /// A horizontal rule.
@@ -54,6 +72,15 @@ pub enum PageItem<'a> {
 pub struct Span<'a> {
     pub text: &'a str,
     pub style: InlineStyle,
+}
+
+/// One borrowed cell fragment on a [`PageItem::TableLine`].
+#[derive(Clone, Copy)]
+pub struct TableLineCell<'a> {
+    pub text: &'a str,
+    pub x: u16,
+    pub width: u16,
+    pub header: bool,
 }
 
 /// An inline-style boundary over the page buffer: the run style from byte offset
@@ -121,6 +148,8 @@ pub struct Pager {
     window: RecordWindow,
     /// The current page's laid-out components, reused every page.
     items: Items,
+    /// Cell fragments referenced by table-line items, reused every page.
+    table_cells: Vec<PlacedTableCell>,
 
     /// Start of the current page.
     position: Position,
@@ -136,13 +165,39 @@ pub struct Pager {
 /// [`Pager::page`] (`len == 0` is a blank spacer) plus the font it uses.
 #[derive(Clone, Copy)]
 enum Placed {
-    Line { start: u32, len: u32, font: Font },
+    Line {
+        start: u32,
+        len: u32,
+        font: Font,
+        align: Align,
+    },
+    TableLine {
+        cells_at: u16,
+        cells: u8,
+        font: Font,
+        top: bool,
+        bottom: bool,
+        height: u16,
+    },
     Image(ImageRef),
     Rule,
 }
 
-/// The current page's laid-out components, reused every page.
-type Items = heapless::Vec<Placed, MAX_ITEMS>;
+/// The current page's laid-out components, reserved once and reused every page.
+type Items = Vec<Placed>;
+
+fn items_full(items: &Items) -> bool {
+    items.len() >= MAX_ITEMS
+}
+
+#[derive(Clone, Copy)]
+struct PlacedTableCell {
+    start: u32,
+    len: u16,
+    x: u16,
+    width: u16,
+    header: bool,
+}
 
 /// Outcome of placing one block (or spacer) onto the page: either it fit and
 /// streaming continues, or the budget is full and the next page begins at the
@@ -194,10 +249,17 @@ impl Pager {
         let mut marks = Vec::new();
         let mut image_anchors = Vec::new();
         let mut scratch = Vec::new();
+        let mut items = Vec::new();
+        let mut table_cells = Vec::new();
         let mut back = VecDeque::new();
+        let table_cell_cap = ((page_height / body_font.line_advance().max(1) + 1) as usize)
+            .saturating_mul(MAX_TABLE_COLUMNS)
+            .min(MAX_ITEMS * MAX_TABLE_COLUMNS);
         let reserved = page.try_reserve_exact(PAGE_TEXT_CAP).is_ok()
             && marks.try_reserve_exact(PAGE_MARKS_CAP).is_ok()
             && image_anchors.try_reserve_exact(PAGE_ANCHORS_CAP).is_ok()
+            && items.try_reserve_exact(MAX_ITEMS).is_ok()
+            && table_cells.try_reserve_exact(table_cell_cap).is_ok()
             && scratch.try_reserve_exact(SCRATCH_BYTES).is_ok()
             && back.try_reserve(BACK_CAP).is_ok();
         scratch.resize(scratch.capacity().min(SCRATCH_BYTES), 0);
@@ -211,7 +273,8 @@ impl Pager {
             image_anchors,
             scratch,
             window: RecordWindow::default(),
-            items: heapless::Vec::new(),
+            items,
+            table_cells,
             position: Position::default(),
             next: None,
             back,
@@ -362,11 +425,47 @@ impl Pager {
     /// The `index`-th laid-out component, borrowing the page buffer for text.
     pub fn item(&self, index: usize) -> Option<PageItem<'_>> {
         match self.items.get(index)? {
-            Placed::Line { start, len, font } => {
+            Placed::Line {
+                start,
+                len,
+                font,
+                align,
+            } => {
                 let bytes = self.page.get(*start as usize..(*start + *len) as usize)?;
                 Some(PageItem::Line {
                     text: core::str::from_utf8(bytes).ok()?,
                     font: *font,
+                    align: *align,
+                })
+            }
+            Placed::TableLine {
+                cells_at,
+                cells,
+                font,
+                top,
+                bottom,
+                height,
+            } => {
+                let mut line = heapless::Vec::new();
+                let range = *cells_at as usize..*cells_at as usize + *cells as usize;
+                for cell in self.table_cells.get(range)? {
+                    let bytes = self
+                        .page
+                        .get(cell.start as usize..cell.start as usize + cell.len as usize)?;
+                    line.push(TableLineCell {
+                        text: core::str::from_utf8(bytes).ok()?,
+                        x: cell.x,
+                        width: cell.width,
+                        header: cell.header,
+                    })
+                    .ok()?;
+                }
+                Some(PageItem::TableLine {
+                    cells: line,
+                    font: *font,
+                    top: *top,
+                    bottom: *bottom,
+                    height: *height,
                 })
             }
             Placed::Image(image) => Some(PageItem::Image(*image)),
@@ -612,10 +711,15 @@ impl Pager {
         self.page.clear();
         self.marks.clear();
         self.image_anchors.clear();
+        self.table_cells.clear();
         self.items.clear();
         self.error = None;
         self.next = None;
         self.window.clear();
+        if self.items.capacity() < MAX_ITEMS {
+            self.error = Some(ferris_hal::StorageError::Io);
+            return;
+        }
 
         let mut pack = Packer::new(self.page_height);
         let metrics = Metrics {
@@ -628,7 +732,7 @@ impl Pager {
         let mut leading_blank = false;
 
         loop {
-            if self.items.is_full() {
+            if items_full(&self.items) {
                 self.next = Some(Position {
                     block: at,
                     within: within as u32,
@@ -684,6 +788,32 @@ impl Pager {
             }
 
             let placement = match &read.block {
+                Block::TableRow(row) => place_table_row(
+                    &mut pack,
+                    &mut self.page,
+                    &mut self.items,
+                    &mut self.table_cells,
+                    row,
+                    metrics,
+                    Position {
+                        block: at,
+                        within: within as u32,
+                    },
+                ),
+                Block::TableCell { last, .. } => place_table_cell(
+                    &mut pack,
+                    &mut self.page,
+                    &mut self.items,
+                    &mut self.marks,
+                    &mut self.image_anchors,
+                    &read.block,
+                    *last,
+                    metrics,
+                    Position {
+                        block: at,
+                        within: within as u32,
+                    },
+                ),
                 // `text().is_some()` covers every text-bearing variant; the arms
                 // below cover the rest. The final arm is unreachable, kept total.
                 block if block.text().is_some() => place_text(
@@ -1174,6 +1304,7 @@ mod tests {
                     font: Font::Body, ..
                 } => "body",
                 PageItem::Line { .. } => "line",
+                PageItem::TableLine { .. } => "table",
                 PageItem::Image(_) => "image",
                 PageItem::Rule => "rule",
             })
@@ -1260,6 +1391,75 @@ mod tests {
         (pager, storage)
     }
 
+    #[test]
+    fn narrow_table_headers_never_overflow_their_cells() {
+        use crate::doc::structured::{write_table_end, write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+        use crate::typography::{text_width_styled, Slant, Weight};
+
+        let labels = [
+            "Management DTE",
+            "Probability of Profit",
+            "Average P/L",
+            "Daily P/L",
+            "Standard Deviation",
+            "Conditional Value at Risk",
+        ];
+        let cells: heapless::Vec<TableCell<'_>, MAX_TABLE_COLUMNS> = labels
+            .iter()
+            .map(|text| TableCell {
+                text,
+                colspan: 1,
+                header: true,
+            })
+            .collect();
+        let mut records = std::vec::Vec::new();
+        write_table_row(&mut records, 6, &[12; MAX_TABLE_COLUMNS], &cells).unwrap();
+        write_table_end(&mut records).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let pager = Pager::open(doc, 240, budget(20), Font::Body, &mut storage);
+
+        let mut lines = 0;
+        for index in 0..pager.item_count() {
+            let Some(PageItem::TableLine { cells, font, .. }) = pager.item(index) else {
+                continue;
+            };
+            lines += 1;
+            for cell in cells {
+                assert!(
+                    text_width_styled(font, Weight::Bold, Slant::Regular, cell.text)
+                        <= cell.width as u32 - 2 * TABLE_CELL_PADDING,
+                    "{:?} overflows its {}px cell",
+                    cell.text,
+                    cell.width
+                );
+            }
+        }
+        assert!(lines > 1, "narrow headers must wrap");
+    }
+
+    #[test]
+    fn a_refused_item_buffer_never_grows_during_refresh() {
+        let mut storage = MemStorage::default();
+        storage.seed("/b.txt", b"one");
+        let layout = std::alloc::Layout::array::<Placed>(MAX_ITEMS).unwrap();
+        let (mut pager, refused) = crate::book::with_refused_layout(layout, || {
+            Pager::open(
+                Box::new(TextDocument::new("/b.txt".to_string())),
+                200,
+                200,
+                Font::Body,
+                &mut storage,
+            )
+        });
+        assert!(refused);
+        assert!(pager.errored());
+        assert!(!pager.refresh_tail(&mut storage));
+        assert!(pager.errored());
+    }
+
     fn inline_image(at: u32, width: u16, height: u16) -> crate::doc::InlineImage {
         crate::doc::InlineImage {
             at,
@@ -1277,6 +1477,7 @@ mod tests {
             .map(|i| match p.item(i).unwrap() {
                 PageItem::Line { text: "", .. } => "spacer",
                 PageItem::Line { .. } => "line",
+                PageItem::TableLine { .. } => "table",
                 PageItem::Image(_) => "image",
                 PageItem::Rule => "rule",
             })

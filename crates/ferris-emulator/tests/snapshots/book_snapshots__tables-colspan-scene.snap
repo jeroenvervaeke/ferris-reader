@@ -1,0 +1,32 @@
+---
+source: crates/ferris-emulator/tests/book_snapshots.rs
+expression: scene
+---
+[SCENE] begin count=26
+[SCENE] 0 Text { text: "Table Layout Torture Test", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
+[SCENE] 1 Text { text: "First row spans all three columns.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 TableBorders { xs: [108, 420, 0, 0, 0, 0, 0, 0, 0], count: 2, y: 140, h: 38, top: true, bottom: true }
+[SCENE] 3 Text { text: "2005-2021 Summary", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 264, y: 159, color: Black }
+[SCENE] 4 TableBorders { xs: [108, 212, 316, 420, 0, 0, 0, 0, 0], count: 4, y: 178, h: 38, top: true, bottom: true }
+[SCENE] 5 Text { text: "Year", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 160, y: 197, color: Black }
+[SCENE] 6 Text { text: "Trades", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 264, y: 197, color: Black }
+[SCENE] 7 Text { text: "P/L", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 368, y: 197, color: Black }
+[SCENE] 8 TableBorders { xs: [108, 212, 316, 420, 0, 0, 0, 0, 0], count: 4, y: 216, h: 38, top: true, bottom: true }
+[SCENE] 9 Text { text: "2005", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 111, y: 235, color: Black }
+[SCENE] 10 Text { text: "48", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 215, y: 235, color: Black }
+[SCENE] 11 Text { text: "$5,100", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 319, y: 235, color: Black }
+[SCENE] 12 TableBorders { xs: [108, 212, 316, 420, 0, 0, 0, 0, 0], count: 4, y: 254, h: 38, top: true, bottom: true }
+[SCENE] 13 Text { text: "2021", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 111, y: 273, color: Black }
+[SCENE] 14 Text { text: "52", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 215, y: 273, color: Black }
+[SCENE] 15 Text { text: "$6,240", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 319, y: 273, color: Black }
+[SCENE] 16 Fill { x: 24, y: 326, w: 480, h: 2, color: Black }
+[SCENE] 17 Text { text: "· End ·", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 346, color: Black }
+[SCENE] 18 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 19 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 20 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 21 Text { text: "Refresh", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 22 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 23 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 24 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 25 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] end

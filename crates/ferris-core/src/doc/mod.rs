@@ -30,6 +30,10 @@ pub const MAX_RUNS: usize = 32;
 /// in the next record; unlike a run overflow, an inline image is never dropped.
 pub const MAX_INLINE_IMAGES: usize = 16;
 
+/// Most columns rendered as a grid. Wider tables use the stacked cell stream,
+/// which preserves every cell without making a column too narrow to read.
+pub const MAX_TABLE_COLUMNS: usize = 8;
+
 /// Metadata for consecutive block reads buffered in a caller-owned scratch
 /// slice. The bytes stay in the paginator's existing allocation; documents
 /// only record which logical offset they start at and how many are valid.
@@ -149,10 +153,25 @@ pub enum Block<'a> {
         depth: u8,
         text: Text<'a>,
     },
+    /// A centered table caption.
+    Caption(Text<'a>),
+    /// One bounded row of a table grid. Oversized and overly wide rows are
+    /// represented as [`TableCell`] blocks instead.
+    ///
+    /// [`TableCell`]: Block::TableCell
+    TableRow(TableRow<'a>),
+    /// One full-width cell in a table's stacked fallback. `last` marks the
+    /// final record when a giant cell spans several bounded cache records.
+    TableCell {
+        text: Text<'a>,
+        last: bool,
+    },
+    /// Zero-height boundary after a table, used to restore normal paragraph
+    /// spacing without requiring the streaming decoder to retain its last row.
+    TableEnd,
     Image(ImageRef),
     Rule,
-    // Reserved for later stages: Pre (preformatted, wraps differently),
-    // Caption, Table, Math.
+    // Reserved for later stages: Pre (preformatted, wraps differently), Math.
 }
 
 impl<'a> Block<'a> {
@@ -163,10 +182,29 @@ impl<'a> Block<'a> {
             Block::Paragraph(t)
             | Block::Heading { text: t, .. }
             | Block::ListItem { text: t, .. }
-            | Block::Quote { text: t, .. } => Some(t),
-            Block::Image(_) | Block::Rule => None,
+            | Block::Quote { text: t, .. }
+            | Block::Caption(t)
+            | Block::TableCell { text: t, .. } => Some(t),
+            Block::TableRow(_) | Block::TableEnd | Block::Image(_) | Block::Rule => None,
         }
     }
+}
+
+/// One borrowed table row. Column width units are sampled once by the XHTML
+/// pass and repeated in each independent row record, so a saved page can begin
+/// in the middle of a table without replaying earlier records.
+pub struct TableRow<'a> {
+    pub columns: u8,
+    pub widths: [u16; MAX_TABLE_COLUMNS],
+    pub cells: heapless::Vec<TableCell<'a>, MAX_TABLE_COLUMNS>,
+}
+
+/// One borrowed cell in a grid row.
+#[derive(Clone, Copy)]
+pub struct TableCell<'a> {
+    pub text: &'a str,
+    pub colspan: u8,
+    pub header: bool,
 }
 
 /// Shared flowing text: a sequence of styled runs, plus any images that flow

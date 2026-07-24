@@ -44,6 +44,21 @@ pub(super) fn lay(widget: Widget<'_>) -> Vec<Element<'static>> {
                 color,
             },
             Element::Fill { x, y, w, h, color } => Element::Fill { x, y, w, h, color },
+            Element::TableBorders {
+                xs,
+                count,
+                y,
+                h,
+                top,
+                bottom,
+            } => Element::TableBorders {
+                xs,
+                count,
+                y,
+                h,
+                top,
+                bottom,
+            },
             Element::FillRounded { x, y, w, h, radius } => {
                 Element::FillRounded { x, y, w, h, radius }
             }

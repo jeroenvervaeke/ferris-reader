@@ -338,6 +338,16 @@ pub enum Element<'a> {
         h: u32,
         color: Ink,
     },
+    /// All borders for one visual table line. Grouping them keeps dense tables
+    /// inside the fixed scene-element budget without changing their pixels.
+    TableBorders {
+        xs: [u16; 9],
+        count: u8,
+        y: i32,
+        h: u16,
+        top: bool,
+        bottom: bool,
+    },
     /// Filled black rounded rectangle — the list-row selection highlight.
     FillRounded {
         x: i32,
@@ -506,7 +516,9 @@ pub(crate) fn uses_gray_with_text_aa(elements: &[Element<'_>], text_antialias: b
                     }))
         }
         Element::Image { data, .. } => data.has_gray(),
-        Element::FillRounded { .. } | Element::TabOutline { .. } => false,
+        Element::FillRounded { .. } | Element::TableBorders { .. } | Element::TabOutline { .. } => {
+            false
+        }
     })
 }
 
@@ -541,6 +553,42 @@ pub(crate) fn execute_pass_with_text_aa(
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
                     .into_styled(PrimitiveStyle::with_fill(color.for_pass(pass)))
                     .draw(fb);
+            }
+            Element::TableBorders {
+                xs,
+                count,
+                y,
+                h,
+                top,
+                bottom,
+            } => {
+                let count = (*count as usize).min(xs.len());
+                let color = Ink::Black.for_pass(pass);
+                for &x in xs.iter().take(count) {
+                    let _ =
+                        Rectangle::new(Point::new(i32::from(x), *y), Size::new(1, u32::from(*h)))
+                            .into_styled(PrimitiveStyle::with_fill(color))
+                            .draw(fb);
+                }
+                if let (Some(&start), Some(&end)) =
+                    (xs.first(), count.checked_sub(1).and_then(|i| xs.get(i)))
+                {
+                    let width = u32::from(end.saturating_sub(start));
+                    if *top {
+                        let _ =
+                            Rectangle::new(Point::new(i32::from(start), *y), Size::new(width, 1))
+                                .into_styled(PrimitiveStyle::with_fill(color))
+                                .draw(fb);
+                    }
+                    if *bottom {
+                        let _ = Rectangle::new(
+                            Point::new(i32::from(start), *y + i32::from(*h).saturating_sub(1)),
+                            Size::new(width, 1),
+                        )
+                        .into_styled(PrimitiveStyle::with_fill(color))
+                        .draw(fb);
+                    }
+                }
             }
             Element::FillRounded { x, y, w, h, radius } => {
                 let r = Size::new(*radius, *radius);
