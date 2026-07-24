@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use ferris_core::render::Element;
 use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
 use ferris_core::state_paths::SETTINGS_PATH;
 use ferris_core::typography::ReadSize;
@@ -155,6 +156,12 @@ fn confirm_toggles_text_antialias_and_it_persists() {
     assert!(!emu.settings().text_antialias, "off by default");
     emu.press(Button::Confirm);
     assert!(emu.settings().text_antialias);
+    assert!(
+        emu.scene()
+            .iter()
+            .any(|element| matches!(element, Element::Text { text, .. } if text == "On")),
+        "setting row shows its new value"
+    );
     drop(emu);
 
     assert!(boot_on(store).settings().text_antialias);

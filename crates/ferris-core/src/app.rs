@@ -609,6 +609,7 @@ impl App {
             }
             Outcome::UpdateSettings(settings) => {
                 self.settings = settings;
+                self.top_mut().on_settings_changed(settings);
                 self.settings_dirty = true;
                 // A value cycle stays on the same screen, changing one row —
                 // quiet, so toggling settings never drives a full flash.
