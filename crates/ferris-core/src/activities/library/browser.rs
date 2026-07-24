@@ -48,8 +48,10 @@ pub(super) enum Ascend {
 pub(super) struct FileBrowser {
     /// Current directory, absolute; `"/"` is the storage root.
     path: String,
-    /// Visible entries: directories first, then case-insensitive by name.
+    /// Reusable entry slots. The visible, sorted listing is the prefix ending
+    /// at `entry_count`; spare slots retain their filename capacity.
     entries: Vec<Entry>,
+    entry_count: usize,
     selected: usize,
     /// Why the listing is empty, when it failed (no card / IO error).
     error: Option<StorageError>,
@@ -63,6 +65,7 @@ impl FileBrowser {
         let mut browser = Self {
             path: String::from("/"),
             entries: Vec::new(),
+            entry_count: 0,
             selected: 0,
             error: None,
             truncated: false,
@@ -76,7 +79,7 @@ impl FileBrowser {
     }
 
     pub(super) fn entries(&self) -> &[Entry] {
-        &self.entries
+        self.entries.get(..self.entry_count).unwrap_or_default()
     }
 
     pub(super) fn selected(&self) -> usize {
@@ -92,13 +95,13 @@ impl FileBrowser {
     }
 
     pub(super) fn selected_entry(&self) -> Option<&Entry> {
-        self.entries.get(self.selected)
+        self.entries().get(self.selected)
     }
 
     /// Move the selection ±1 with wrap. Returns whether anything moved
     /// (false on an empty listing).
     pub(super) fn move_selection(&mut self, forward: bool) -> bool {
-        let len = self.entries.len();
+        let len = self.entry_count;
         if len == 0 {
             return false;
         }
@@ -114,7 +117,7 @@ impl FileBrowser {
     /// held-button continuous page scroll). `page_size` is how many rows the
     /// screen shows. Returns whether anything moved.
     pub(super) fn page(&mut self, page_size: usize, forward: bool) -> bool {
-        let len = self.entries.len();
+        let len = self.entry_count;
         if len == 0 {
             return false;
         }
@@ -139,7 +142,7 @@ impl FileBrowser {
     /// lists it) or return the chosen book's absolute path. `None` if the
     /// listing is empty.
     pub(super) fn open_selected(&mut self, storage: &mut dyn Storage) -> Option<Opened> {
-        let entry = self.entries.get(self.selected)?;
+        let entry = self.entries().get(self.selected)?;
         if entry.is_dir {
             self.path = child_path(&self.path, &entry.name);
             self.load(storage);
@@ -172,7 +175,7 @@ impl FileBrowser {
         };
         self.load(storage);
         self.selected = self
-            .entries
+            .entries()
             .iter()
             .position(|e| e.is_dir && e.name == child)
             .unwrap_or(0);
@@ -192,35 +195,63 @@ impl FileBrowser {
     /// (Re)list the current directory: filter to visible entries, cap at
     /// [`MAX_DIR_ENTRIES`], directories first then case-insensitive by name
     /// (ASCII-insensitive with byte order as a stable tiebreak for non-ASCII
-    /// names).
+    /// names). Allocation refusal leaves a sorted partial listing, marked
+    /// truncated and with a storage error; the retained slots remain reusable.
     fn load(&mut self, storage: &mut dyn Storage) {
         self.selected = 0;
         let at_root = self.path == "/";
-        let mut entries: Vec<Entry> = Vec::new();
+        let mut entry_count = 0;
         let mut truncated = false;
+        let mut allocation_failed = false;
+        let entries = &mut self.entries;
         let result = storage.read_dir(&self.path, &mut |entry| {
-            if !is_visible(&entry, at_root) {
+            if allocation_failed || !is_visible(&entry, at_root) {
                 return;
             }
-            if entries.len() >= MAX_DIR_ENTRIES {
+            if entry_count >= MAX_DIR_ENTRIES {
                 truncated = true;
                 return;
             }
-            entries.push(Entry {
-                name: entry.name.to_string(),
-                is_dir: entry.is_dir,
+            if entry_count == entries.len() {
+                if entries.try_reserve(1).is_err() {
+                    allocation_failed = true;
+                    return;
+                }
+                entries.push(Entry {
+                    name: String::new(),
+                    is_dir: entry.is_dir,
+                });
+            }
+            let Some(slot) = entries.get_mut(entry_count) else {
+                allocation_failed = true;
+                return;
+            };
+            slot.name.clear();
+            if slot.name.try_reserve_exact(entry.name.len()).is_err() {
+                allocation_failed = true;
+                return;
+            }
+            slot.name.push_str(entry.name);
+            slot.is_dir = entry.is_dir;
+            entry_count += 1;
+        });
+        if let Some(visible) = entries.get_mut(..entry_count) {
+            visible.sort_unstable_by(|a, b| {
+                b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    let a = a.name.bytes().map(|c| c.to_ascii_lowercase());
+                    let b = b.name.bytes().map(|c| c.to_ascii_lowercase());
+                    a.cmp(b)
+                })
             });
-        });
-        entries.sort_unstable_by(|a, b| {
-            b.is_dir.cmp(&a.is_dir).then_with(|| {
-                let a = a.name.bytes().map(|c| c.to_ascii_lowercase());
-                let b = b.name.bytes().map(|c| c.to_ascii_lowercase());
-                a.cmp(b)
-            })
-        });
-        self.entries = entries;
-        self.error = result.err();
-        self.truncated = truncated;
+        } else {
+            entry_count = 0;
+            allocation_failed = true;
+        }
+        self.entry_count = entry_count;
+        self.error = result
+            .err()
+            .or(allocation_failed.then_some(StorageError::Io));
+        self.truncated = truncated || allocation_failed;
     }
 }
 
