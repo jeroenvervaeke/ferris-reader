@@ -500,6 +500,40 @@ have identical I/O byte counts within each cache mode. Every sample completed
 with the visible image present and zero Half/Full refreshes; the sub-percent
 timing changes are run noise, with no device-performance regression.
 
+### Reused library listing storage
+
+Issue #78 retains one high-water-mark entry pool across library directory
+loads, including each filename's capacity. Vector and filename growth are
+fallible; allocation refusal leaves a sorted, usable partial listing.
+
+The host allocation regression forced a filename allocation failure, then
+drove ten loads between two full 200-entry directories. The warmed loads
+totalled 1,170 allocations and deallocations including complete UI rendering,
+with a 9,038-byte peak delta against a 16,384-byte ceiling. On the X3, ten
+round trips through a real SD directory grew the retained high-water mark once
+by 180 bytes; five more warmed round trips left heap free unchanged at 141,260
+bytes.
+
+The clean candidate and exact-master same-device controls each use five
+Fast-only samples per cache mode:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 1,985 ms | 1,991 ms | +6 ms (+0.3%) |
+| Cold TTFR complete | 4,592 ms | 4,623 ms | +31 ms (+0.7%) |
+| Warm TTFR readable/complete | 1,891 ms | 1,904 ms | +13 ms (+0.7%) |
+| Cold present (cumulative) | 2,299 ms | 2,305 ms | +6 ms (+0.3%) |
+
+The
+[cold master](../benchmarks/ttfr/results/2026-07-24T111614Z-xteink-x3-pg30155-images-cache-disabled-issue78-base.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-24T111822Z-xteink-x3-pg30155-images-cache-disabled-issue78-candidate.json),
+[warm master](../benchmarks/ttfr/results/2026-07-24T112718Z-xteink-x3-pg30155-images-cache-enabled-issue78-base.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-24T112624Z-xteink-x3-pg30155-images-cache-enabled-issue78-candidate.json)
+records have identical I/O byte counts within each cache mode. Every sample
+had zero Half/Full refreshes; all TTFR and panel medians stayed within 0.7%,
+showing no material device-performance regression.
+
 ## Deterministic host benchmark
 
 Run:
