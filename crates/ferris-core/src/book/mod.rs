@@ -22,6 +22,8 @@
 
 mod coro;
 mod epub;
+#[cfg(test)]
+pub(crate) use epub::tests::{count_allocations, with_refused_next};
 pub mod image;
 mod inflate;
 

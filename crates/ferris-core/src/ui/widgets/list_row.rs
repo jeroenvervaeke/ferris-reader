@@ -12,7 +12,7 @@ use crate::layout::Widget;
 use crate::typography::{text_width, Font, Weight};
 use crate::ui::METRICS;
 
-use super::text::colored;
+use super::text::{colored, fit_prefix};
 use crate::typography::Align;
 
 /// One list row: a fixed-height stack of the selection highlight (when
@@ -76,25 +76,13 @@ fn fit_label<'a>(label: Cow<'a, str>, value: &str, content_w: u32) -> Cow<'a, st
     let value_w = text_width(Font::Small, Weight::Regular, value);
     // Label runs from the content edge to where the value begins, less a gap.
     let available = content_w.saturating_sub(value_w + 24);
-    if text_width(Font::Body, Weight::Regular, &label) <= available {
-        return label;
-    }
-    let ellipsis_w = text_width(Font::Body, Weight::Regular, "...");
-    let mut out = String::new();
-    for c in label.chars() {
-        out.push(c);
-        if text_width(Font::Body, Weight::Regular, &out) + ellipsis_w > available {
-            out.pop();
-            break;
-        }
-    }
-    out.push_str("...");
-    Cow::Owned(out)
+    fit_prefix(label, Font::Body, available)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{count_allocations, with_refused_next};
     use crate::render::Element;
     use crate::ui::widgets::test_util::{lay, texts, CONTENT_W};
     use alloc::string::String;
@@ -144,6 +132,39 @@ mod tests {
             "expected an ellipsis, got {label:?}"
         );
         assert!(label.len() < long.len(), "truncated below the original");
+    }
+
+    #[test]
+    fn overlong_utf8_label_is_truncated_on_a_character_boundary() {
+        let long = "L'été très très long à Zürich, édition révisée et augmentée";
+        let row = list_row(Cow::Borrowed(long), "epub", false, 180);
+        let elements = lay(&row);
+        let (label, _) = &texts(&elements)[0];
+        assert!(label.ends_with("..."), "{label:?}");
+        assert!(
+            text_width(Font::Body, Weight::Regular, label)
+                <= 180 - text_width(Font::Small, Weight::Regular, "epub") - 24
+        );
+    }
+
+    #[test]
+    fn label_truncation_allocates_once_and_survives_refusal() {
+        const LONG: &str = "A very long label repeated until it cannot fit in the row";
+
+        let (label, allocations) =
+            count_allocations(|| fit_label(Cow::Borrowed(LONG), "epub", 180));
+        assert_eq!(allocations, 1);
+        drop(label);
+
+        let owned = String::from(LONG);
+        let (label, allocations) = count_allocations(|| fit_label(Cow::Owned(owned), "epub", 180));
+        assert_eq!(allocations, 0, "an owned label reuses its buffer");
+        assert!(label.ends_with("..."));
+        drop(label);
+
+        let label = with_refused_next(|| fit_label(Cow::Borrowed(LONG), "epub", 180));
+        assert!(!label.is_empty());
+        assert!(!label.ends_with("..."));
     }
 
     #[test]
