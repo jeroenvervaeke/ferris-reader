@@ -117,6 +117,8 @@ Issue #78's reused library-listing candidate and exact-master control are:
 
 - `results/2026-07-24T111614Z-xteink-x3-pg30155-images-cache-disabled-issue78-base.json`
 - `results/2026-07-24T111822Z-xteink-x3-pg30155-images-cache-disabled-issue78-candidate.json`
+- `results/2026-07-24T112718Z-xteink-x3-pg30155-images-cache-enabled-issue78-base.json`
+- `results/2026-07-24T112624Z-xteink-x3-pg30155-images-cache-enabled-issue78-candidate.json`
 
 The accompanying fixed-memory diagnostic series are:
 
