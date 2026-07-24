@@ -28,6 +28,7 @@ use crate::ui::{widgets, METRICS};
 enum Item {
     FrontButtons,
     FontSize,
+    TextAntialias,
     ImageTones,
     RefreshFrequency,
     DisableCache,
@@ -39,6 +40,7 @@ impl Item {
         match self {
             Item::FrontButtons => "Front buttons",
             Item::FontSize => "Font size",
+            Item::TextAntialias => "Text antialias",
             Item::ImageTones => "Image tones",
             Item::RefreshFrequency => "Full refresh",
             Item::DisableCache => "Disable cache",
@@ -91,10 +93,11 @@ impl SettingsActivity {
 
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 6> {
+    fn items(&self) -> heapless::Vec<Item, 7> {
         let mut items = heapless::Vec::new();
         let _ = items.push(Item::FrontButtons);
         let _ = items.push(Item::FontSize);
+        let _ = items.push(Item::TextAntialias);
         let _ = items.push(Item::ImageTones);
         let _ = items.push(Item::RefreshFrequency);
         let _ = items.push(Item::DisableCache);
@@ -133,6 +136,13 @@ impl SettingsActivity {
             }
             Item::FontSize => {
                 let _ = value.push_str(self.settings.font_size.label());
+            }
+            Item::TextAntialias => {
+                let _ = value.push_str(if self.settings.text_antialias {
+                    "On"
+                } else {
+                    "Off"
+                });
             }
             Item::ImageTones => {
                 let _ = value.push_str(self.settings.image_tones.label());
@@ -182,6 +192,10 @@ impl SettingsActivity {
             Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
             Item::FontSize => {
                 self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, true);
+                Outcome::UpdateSettings(self.settings)
+            }
+            Item::TextAntialias => {
+                self.settings.text_antialias = !self.settings.text_antialias;
                 Outcome::UpdateSettings(self.settings)
             }
             Item::ImageTones => {
@@ -252,7 +266,7 @@ impl Activity for SettingsActivity {
             confirm: Some(match self.selected {
                 Item::FrontButtons => "Remap",
                 Item::FontSize | Item::ImageTones | Item::RefreshFrequency => "Change",
-                Item::DisableCache => "Toggle",
+                Item::TextAntialias | Item::DisableCache => "Toggle",
                 Item::SetClock => "Set",
             }),
             left: Some("Up"),

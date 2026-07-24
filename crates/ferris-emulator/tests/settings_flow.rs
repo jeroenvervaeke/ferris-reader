@@ -87,6 +87,7 @@ fn confirm_cycles_refresh_frequency() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
     emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Text antialias
     emu.press(Button::Down); // Image tones
     emu.press(Button::Down); // select "Full refresh"
     emu.press(Button::Confirm);
@@ -123,6 +124,7 @@ fn confirm_cycles_image_tones_and_it_persists() {
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
     emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Text antialias
     emu.press(Button::Down); // select "Image tones"
     assert_eq!(emu.settings().image_tones, ImageTones::Gray, "gray default");
     emu.press(Button::Confirm);
@@ -144,11 +146,27 @@ fn confirm_cycles_image_tones_and_it_persists() {
 }
 
 #[test]
+fn confirm_toggles_text_antialias_and_it_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Text antialias
+    assert!(!emu.settings().text_antialias, "off by default");
+    emu.press(Button::Confirm);
+    assert!(emu.settings().text_antialias);
+    drop(emu);
+
+    assert!(boot_on(store).settings().text_antialias);
+}
+
+#[test]
 fn confirm_toggles_disable_cache_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
     emu.press(Button::Down); // Font size
+    emu.press(Button::Down); // Text antialias
     emu.press(Button::Down); // Image tones
     emu.press(Button::Down); // Full refresh
     emu.press(Button::Down); // Disable cache
@@ -287,6 +305,7 @@ fn settings_survive_a_reboot_through_the_store() {
     let mut first = boot_on(store.clone());
     open_settings(&mut first);
     first.press(Button::Down); // Font size
+    first.press(Button::Down); // Text antialias
     first.press(Button::Down); // Image tones
     first.press(Button::Down); // select "Full refresh"
     first.press(Button::Confirm); // Every15 -> Every30

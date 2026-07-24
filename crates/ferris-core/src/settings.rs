@@ -203,6 +203,9 @@ pub struct Settings {
     /// How images render: the panel's four tones, or collapsed to pure
     /// black/white (see [`ImageTones`]). Applies on the next book open.
     pub image_tones: ImageTones,
+    /// Render book text with four-level anti-aliased glyphs. Off by default:
+    /// an enabled text page pays the panel's grayscale refresh on every turn.
+    pub text_antialias: bool,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -215,8 +218,8 @@ const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
 /// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
-/// font-size index + image-tones index.
-const PAYLOAD_LEN: usize = 8;
+/// font-size index + image-tones index + text-antialias flag.
+const PAYLOAD_LEN: usize = 9;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -278,6 +281,7 @@ impl Settings {
             self.disable_cache as u8,
             read_size_index(self.font_size),
             self.image_tones as u8,
+            self.text_antialias as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -371,6 +375,10 @@ impl Settings {
                 settings.image_tones = tones;
             }
         }
+        // text_antialias appends after image_tones; old blobs default off.
+        if let Some(&raw) = payload.get(8) {
+            settings.text_antialias = raw != 0;
+        }
         Some(settings)
     }
 
@@ -425,14 +433,17 @@ mod tests {
                 for disable_cache in [false, true] {
                     for &font_size in &ReadSize::ALL {
                         for &image_tones in &ImageTones::ALL {
-                            let settings = Settings {
-                                front_buttons: map,
-                                refresh_frequency: freq,
-                                disable_cache,
-                                font_size,
-                                image_tones,
-                            };
-                            assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                            for text_antialias in [false, true] {
+                                let settings = Settings {
+                                    front_buttons: map,
+                                    refresh_frequency: freq,
+                                    disable_cache,
+                                    font_size,
+                                    image_tones,
+                                    text_antialias,
+                                };
+                                assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                            }
                         }
                     }
                 }
@@ -512,22 +523,27 @@ mod tests {
             ReadSize::default(),
             "missing size defaults"
         );
+        assert!(!settings.text_antialias, "missing AA flag defaults off");
     }
 
     #[test]
     fn future_longer_payload_still_decodes_known_fields() {
         let roles = FrontButtonMap::default().roles();
-        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 8];
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 10];
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
         blob.push(1); // disable_cache = on
         blob.push(read_size_index(ReadSize::ExtraLarge)); // font size
+        blob.push(ImageTones::BwAll as u8);
+        blob.push(1); // text antialias = on
         blob.push(9); // a trailing field this firmware doesn't know
         blob.push(crc8(&blob));
         let settings = Settings::decode(&blob).expect("valid longer blob");
         assert_eq!(settings.refresh_frequency, RefreshFrequency::Every30);
         assert!(settings.disable_cache);
         assert_eq!(settings.font_size, ReadSize::ExtraLarge);
+        assert_eq!(settings.image_tones, ImageTones::BwAll);
+        assert!(settings.text_antialias);
     }
 
     #[test]
@@ -574,6 +590,7 @@ mod tests {
             disable_cache: true,
             font_size: ReadSize::Small,
             image_tones: ImageTones::BwSmall,
+            text_antialias: true,
         }
     }
 

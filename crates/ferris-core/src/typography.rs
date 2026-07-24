@@ -319,6 +319,180 @@ pub(crate) fn supplement_renderer(
     })
 }
 
+/// One generated 2-bit reading face. The asset has a sorted `(codepoint,
+/// offset)` index, so glyph lookup is allocation-free and logarithmic.
+#[derive(Clone, Copy)]
+pub(crate) struct AaFont {
+    data: &'static [u8],
+}
+
+impl AaFont {
+    const HEADER_LEN: usize = 8;
+    const INDEX_LEN: usize = 4;
+
+    const fn new(data: &'static [u8]) -> Self {
+        Self { data }
+    }
+
+    pub(crate) fn ascent(self) -> i8 {
+        self.data.get(4).copied().unwrap_or_default() as i8
+    }
+
+    pub(crate) fn descent(self) -> i8 {
+        self.data.get(5).copied().unwrap_or_default() as i8
+    }
+
+    pub(crate) fn glyph(self, ch: char) -> Option<AaGlyph> {
+        if self.data.get(..4) != Some(b"FAA2") {
+            return None;
+        }
+        let count = usize::from(read_u16(self.data.get(6..8)?)?);
+        let encoding = u16::try_from(ch as u32).ok()?;
+        let mut low = 0;
+        let mut high = count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let entry = self.index(mid)?;
+            match entry.0.cmp(&encoding) {
+                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Greater => high = mid,
+                core::cmp::Ordering::Equal => {
+                    let end = self
+                        .index(mid + 1)
+                        .map_or(self.data.len(), |(_, offset)| usize::from(offset));
+                    let record = self.data.get(usize::from(entry.1)..end)?;
+                    return AaGlyph::new(record);
+                }
+            }
+        }
+        None
+    }
+
+    fn index(self, index: usize) -> Option<(u16, u16)> {
+        let count = usize::from(read_u16(self.data.get(6..8)?)?);
+        if index >= count {
+            return None;
+        }
+        let start = Self::HEADER_LEN.checked_add(index.checked_mul(Self::INDEX_LEN)?)?;
+        let entry = self.data.get(start..start + Self::INDEX_LEN)?;
+        Some((read_u16(entry.get(..2)?)?, read_u16(entry.get(2..4)?)?))
+    }
+}
+
+fn read_u16(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]))
+}
+
+/// A borrowed glyph record from an [`AaFont`].
+#[derive(Clone, Copy)]
+pub(crate) struct AaGlyph {
+    pub(crate) width: u8,
+    pub(crate) height: u8,
+    pub(crate) x_off: i8,
+    pub(crate) y_off: i8,
+    bits: &'static [u8],
+}
+
+impl AaGlyph {
+    fn new(record: &'static [u8]) -> Option<Self> {
+        let width = *record.first()?;
+        let height = *record.get(1)?;
+        let pixels = usize::from(width).checked_mul(usize::from(height))?;
+        let bits = record.get(4..4 + pixels.div_ceil(4))?;
+        Some(Self {
+            width,
+            height,
+            x_off: *record.get(2)? as i8,
+            y_off: *record.get(3)? as i8,
+            bits,
+        })
+    }
+
+    /// `0` transparent, `1` light gray, `2` dark gray, `3` black.
+    pub(crate) fn alpha(self, x: u8, y: u8) -> u8 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        let index = usize::from(y) * usize::from(self.width) + usize::from(x);
+        let shift = (3 - index % 4) * 2;
+        self.bits
+            .get(index / 4)
+            .map_or(0, |byte| (byte >> shift) & 3)
+    }
+
+    pub(crate) fn has_gray(self) -> bool {
+        self.bits
+            .iter()
+            .any(|byte| (0..4).any(|slot| matches!((byte >> (slot * 2)) & 3, 1 | 2)))
+    }
+}
+
+/// The generated anti-aliased face paired with a reading role. Its glyph
+/// advances deliberately remain the existing Luxi/supplement advances, so
+/// enabling AA never repaginates a book.
+pub(crate) fn aa_font(font: Font, weight: Weight, slant: Slant) -> Option<AaFont> {
+    use aa_fonts::*;
+    let italic = slant == Slant::Italic;
+    let (size, bold) = match font {
+        Font::Reading(size) => (size, weight == Weight::Bold),
+        Font::ReadingHeading(size) => {
+            let big = matches!(size, ReadSize::Large | ReadSize::ExtraLarge);
+            return Some(match (big, italic) {
+                (false, false) => B18,
+                (false, true) => BI18,
+                (true, false) => B24,
+                (true, true) => BI24,
+            });
+        }
+        _ => return None,
+    };
+    Some(match (size, bold, italic) {
+        (ReadSize::Small, false, false) => R12,
+        (ReadSize::Small, true, false) => B12,
+        (ReadSize::Small, false, true) => I12,
+        (ReadSize::Small, true, true) => BI12,
+        (ReadSize::Medium, false, false) => R14,
+        (ReadSize::Medium, true, false) => B14,
+        (ReadSize::Medium, false, true) => I14,
+        (ReadSize::Medium, true, true) => BI14,
+        (ReadSize::Large, false, false) => R18,
+        (ReadSize::Large, true, false) => B18,
+        (ReadSize::Large, false, true) => I18,
+        (ReadSize::Large, true, true) => BI18,
+        (ReadSize::ExtraLarge, false, false) => R24,
+        (ReadSize::ExtraLarge, true, false) => B24,
+        (ReadSize::ExtraLarge, false, true) => I24,
+        (ReadSize::ExtraLarge, true, true) => BI24,
+    })
+}
+
+mod aa_fonts {
+    use super::AaFont;
+
+    macro_rules! aa_font {
+        ($name:ident, $file:literal) => {
+            pub const $name: AaFont = AaFont::new(include_bytes!(concat!("../fonts/", $file)));
+        };
+    }
+
+    aa_font!(R12, "ferris_aaR12.aa2font");
+    aa_font!(R14, "ferris_aaR14.aa2font");
+    aa_font!(R18, "ferris_aaR18.aa2font");
+    aa_font!(R24, "ferris_aaR24.aa2font");
+    aa_font!(B12, "ferris_aaB12.aa2font");
+    aa_font!(B14, "ferris_aaB14.aa2font");
+    aa_font!(B18, "ferris_aaB18.aa2font");
+    aa_font!(B24, "ferris_aaB24.aa2font");
+    aa_font!(I12, "ferris_aaI12.aa2font");
+    aa_font!(I14, "ferris_aaI14.aa2font");
+    aa_font!(I18, "ferris_aaI18.aa2font");
+    aa_font!(I24, "ferris_aaI24.aa2font");
+    aa_font!(BI12, "ferris_aaBI12.aa2font");
+    aa_font!(BI14, "ferris_aaBI14.aa2font");
+    aa_font!(BI18, "ferris_aaBI18.aa2font");
+    aa_font!(BI24, "ferris_aaBI24.aa2font");
+}
+
 /// The generated supplement font binaries (see `crates/ferris-fontgen`),
 /// committed under `crates/ferris-core/fonts/` and registered with the
 /// `u8g2-fonts` renderer through its `Font` trait.
@@ -580,5 +754,32 @@ mod tests {
         assert!(thin > 0, "thin space must keep a real advance");
         assert!(thin < space, "thin={thin} space={space}");
         assert_eq!(zero_width, 0, "zero-width space must not advance");
+    }
+
+    #[test]
+    fn every_aa_face_covers_latin_punctuation_and_greek() {
+        for size in ReadSize::ALL {
+            for weight in [Weight::Regular, Weight::Bold] {
+                for slant in [Slant::Regular, Slant::Italic] {
+                    let font = aa_font(Font::Reading(size), weight, slant).unwrap();
+                    assert!(font.ascent() > 0);
+                    assert!(font.descent() < 0);
+                    for ch in ['A', '\u{00E9}', '\u{2014}', '\u{03A9}'] {
+                        let glyph = font.glyph(ch).unwrap_or_else(|| {
+                            panic!("missing {ch:?} in {size:?}/{weight:?}/{slant:?}")
+                        });
+                        assert!(glyph.width > 0);
+                        if ch != '\u{2014}' {
+                            assert!(
+                                (0..glyph.height).any(|y| {
+                                    (0..glyph.width).any(|x| matches!(glyph.alpha(x, y), 1 | 2))
+                                }),
+                                "{ch:?} has no AA edge pixels"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

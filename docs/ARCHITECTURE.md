@@ -151,7 +151,8 @@ scope, not a checklist to replicate one-to-one.
    blob via the `SettingsStore` trait: raw flash at the espflash `nvs`
    partition offset on device, file/memory in the emulator), Settings
    screen, and a refresh-frequency policy (every Nth consecutive Fast
-   update escalates to a Half scrub).
+   update escalates to a Half scrub), plus reading size/image tone and
+   opt-in text anti-alias controls.
 3. ✅ **Storage & library** — `Storage` trait (SD/SPI on device via
    embedded-sdmmc on the shared bus, host FS + in-memory in the emulator),
    file browser (with one-level-ahead directory prefetch so descending is
@@ -228,7 +229,15 @@ scope, not a checklist to replicate one-to-one.
    The reader preloads the visible page's pixels (byte-budgeted; over-budget
    images draw as placeholder boxes) and the renderer blits them through the
    same three-pass gray lowering as every other element, so only image pages
-   pay the ~230ms gray refresh — text pages keep the BW cadence.
+   pay the ~230ms gray refresh by default.
+
+   **Anti-aliased reading text** is opt-in in Settings. `ferris-fontgen`
+   rasterizes Liberation Serif into indexed, packed 2-bit assets for all 16
+   reading size/weight/slant faces. Their advances remain the Luxi/supplement
+   advances, so enabling AA does not repaginate. The renderer lowers glyph
+   cores and two edge levels through the same BW/LSB/MSB passes as images,
+   without render-time allocation; enabled text pages pay one gray refresh
+   and the next base refresh uses the existing Half residue scrub.
 
    Still remaining for EPUB: tables, navigation/TOC, markdown styling,
    and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
@@ -244,8 +253,8 @@ scope, not a checklist to replicate one-to-one.
    measured). The refresh that follows a gray present upgrades to the Half
    scrub — the nudge waveform leaves charge a Fast diff can't clear. The
    `gray` serial command opens a four-band test card as the built-in
-   calibration consumer; EPUB images now ride the same pipeline (dithered
-   to the four tones at cache-build time), with AA text later. The OEM
+   calibration consumer; EPUB images and opt-in AA reading text now ride the
+   same pipeline. The OEM
    windowed preconditioning path is deliberately unported (CrossPoint
    production doesn't fire it). Trigger for extracting a
    shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.

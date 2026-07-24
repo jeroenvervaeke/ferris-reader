@@ -23,7 +23,7 @@ use crate::doc::Position;
 use crate::framebuffer::{FrameBuffer, Rotation};
 use crate::layout::{ElementSink, Rect};
 use crate::refresh::RefreshPolicy;
-use crate::render::{execute, Dimensions, Element, RenderCtx};
+use crate::render::{execute_with_text_aa, Dimensions, Element, RenderCtx};
 use crate::settings::Settings;
 use crate::typography::Font;
 use crate::ui::METRICS;
@@ -852,7 +852,12 @@ impl App {
             self.refresh.request(Some(mode));
             return Ok(None);
         }
-        let mut images_drawn = execute(&elements, fb, storage, &mut scratch);
+        // Direct TTFR fixes every presentation setting to its default; the
+        // user's AA toggle must not silently add a gray refresh to the run.
+        let text_antialias =
+            self.benchmark_rotation_original.is_none() && self.settings.text_antialias;
+        let mut images_drawn =
+            execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
         if let Some(frame) = fb.packed() {
             panel.push_frame(frame, mode).await?;
         }
@@ -864,20 +869,34 @@ impl App {
         // `content_hash`/`shot` keep describing the pushed base, and hands the
         // panel the bits it needs to re-sync its RAM (`rebase_gray`) for the
         // next differential.
-        let render_gray = crate::render::uses_gray(&elements);
+        let render_gray = crate::render::uses_gray_with_text_aa(&elements, text_antialias);
         if render_gray {
-            use crate::render::{execute_pass, RenderPass};
+            use crate::render::{execute_pass_with_text_aa, RenderPass};
             use ferris_hal::GrayPlane;
-            images_drawn &= execute_pass(&elements, fb, RenderPass::GrayLsb, storage, &mut scratch);
+            images_drawn &= execute_pass_with_text_aa(
+                &elements,
+                fb,
+                RenderPass::GrayLsb,
+                storage,
+                &mut scratch,
+                text_antialias,
+            );
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
             }
-            images_drawn &= execute_pass(&elements, fb, RenderPass::GrayMsb, storage, &mut scratch);
+            images_drawn &= execute_pass_with_text_aa(
+                &elements,
+                fb,
+                RenderPass::GrayMsb,
+                storage,
+                &mut scratch,
+                text_antialias,
+            );
             if let Some(frame) = fb.packed() {
                 panel.push_gray_plane(GrayPlane::Msb, frame).await?;
             }
             panel.refresh_gray().await?;
-            let _ = execute(&elements, fb, storage, &mut scratch);
+            let _ = execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
             if let Some(frame) = fb.packed() {
                 panel.rebase_gray(frame).await?;
             }
@@ -1044,6 +1063,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.font_size = crate::typography::ReadSize::Small;
         settings.image_tones = crate::settings::ImageTones::BwAll;
+        settings.text_antialias = true;
         let mut app = App::new(
             Ctx {
                 model: DeviceModel::X3,

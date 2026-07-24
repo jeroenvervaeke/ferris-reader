@@ -1,6 +1,6 @@
 [package]
 name = "ferris-fontgen"
-description = "Host tool: generate the reading-face supplement fonts (General Punctuation + Greek) as u8g2 font binaries"
+description = "Host tool: generate reading-face supplement and 2-bit anti-aliased font assets"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,9 +1,6 @@
-//! Generate the reading-face **supplement fonts**: the General Punctuation
-//! and Greek glyphs the bundled Luxi u8g2 faces lack, rasterized from
-//! Liberation Serif (SIL OFL) into small standalone `.u8g2font` files —
-//! one per Luxi reading face, with the Luxi face's vertical header metrics
-//! cloned so both faces share a baseline under the renderer's
-//! `VerticalPosition` math.
+//! Generate two assets per reading face from Liberation Serif (SIL OFL):
+//! the existing 1-bit General Punctuation/Greek u8g2 supplement and a compact
+//! 2-bit anti-aliased face covering the Luxi face plus that supplement.
 //!
 //! Separate files rather than merged fonts because the Luxi license forbids
 //! adding glyphs to the Luxi fonts; `ferris-core::typography` falls back to
@@ -21,7 +18,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ferris_fontgen::{raster, u8g2};
+use ferris_fontgen::{aa, raster, u8g2};
 use u8g2_fonts::{fonts, Font};
 
 /// Codepoints every supplement face carries (when Liberation covers them).
@@ -149,6 +146,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 format!(
                     ", skipped absent: {}",
                     missing
+                        .iter()
+                        .map(|cp| format!("U+{cp:04X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            }
+        );
+
+        let primary = u8g2::decode(face.luxi_data)?;
+        let mut aa_glyphs = Vec::new();
+        let mut aa_missing = Vec::new();
+        for encoding in primary
+            .glyphs
+            .iter()
+            .chain(font.glyphs.iter())
+            .map(|glyph| glyph.encoding)
+        {
+            let Some(ch) = char::from_u32(encoding) else {
+                continue;
+            };
+            match raster.alpha_glyph(ch) {
+                Some(glyph) => aa_glyphs.push(glyph),
+                None => aa_missing.push(encoding),
+            }
+        }
+        aa_glyphs.sort_by_key(|glyph| glyph.encoding);
+        aa_glyphs.dedup_by_key(|glyph| glyph.encoding);
+        let encoded = aa::encode(metrics.ascent, metrics.descent, &aa_glyphs)?;
+        let aa_stem = face.out_stem.replacen("_sup", "_aa", 1);
+        let out_path = args.out_dir.join(format!("{aa_stem}.aa2font"));
+        std::fs::write(&out_path, &encoded)?;
+        println!(
+            "{}: {} glyphs, {} bytes{}",
+            out_path.display(),
+            aa_glyphs.len(),
+            encoded.len(),
+            if aa_missing.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", skipped absent: {}",
+                    aa_missing
                         .iter()
                         .map(|cp| format!("U+{cp:04X}"))
                         .collect::<Vec<_>>()

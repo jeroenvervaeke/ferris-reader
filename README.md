@@ -118,9 +118,9 @@ tests and exercised on real hardware:
   "coming soon" notice.
 - **Recent books** — bounded most-recent-first list, pruned of files that
   vanished; long-press to drop an entry.
-- **Settings** — compact list UI with an in-place front-button remap wizard and
-  a configurable refresh-frequency policy (every Nth fast update escalates to a
-  ghost-clearing scrub).
+- **Settings** — compact list UI with an in-place front-button remap wizard,
+  reading size, opt-in anti-aliased text, image tones, and a configurable
+  refresh-frequency policy.
 - **E-ink** — a real UC8253 driver (OEM init, LUT banks, DTM plane discipline)
   with a refresh policy that flashes on navigation and stays fast within a
   screen ([firmware/README.md](firmware/README.md) has the driver file map and
@@ -160,14 +160,14 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
 - **Images** — covers and inline figures (baseline JPEG and non-interlaced
   PNG) decode on-device to 4-level grayscale: luminance → ordered dither →
   packed pixel files next to the block cache, rendered through the panel's
-  grayscale pipeline. Text-only pages keep the plain BW refresh cadence.
+  grayscale pipeline. Reading text can opt into 2-bit anti-aliased glyphs
+  through Settings; the default keeps text-only pages on the plain BW cadence.
 - **Not supported** — CSS beyond the emphasis properties, GIF/WebP/SVG images,
   progressive JPEG, embedded fonts, MathML, columnar tables, TOC/navigation and
   internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (a navigable TOC, anti-aliased reading text on the grayscale
-pipeline) and IMU-driven auto-rotate are the next milestones — see the
-[roadmap](docs/ARCHITECTURE.md).
+Richer EPUB (a navigable TOC) and IMU-driven auto-rotate are the next
+milestones — see the [roadmap](docs/ARCHITECTURE.md).
 
 ## License
 

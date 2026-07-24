@@ -32,7 +32,8 @@ use ferris_hal::Storage;
 use crate::book::image::BandImage;
 use crate::framebuffer::FrameBuffer;
 use crate::typography::{
-    font_renderer, needs_supplement, supplement_renderer, Align, Font, Slant, Weight,
+    aa_font, char_width, font_renderer, needs_supplement, supplement_renderer, text_width_styled,
+    AaFont, Align, Font, Slant, Weight,
 };
 
 /// The four tones an element can paint in — the panel's 4-level grayscale
@@ -438,8 +439,25 @@ pub fn execute(
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
 ) -> bool {
+    execute_with_text_aa(elements, fb, storage, scratch, false)
+}
+
+pub(crate) fn execute_with_text_aa(
+    elements: &[Element<'_>],
+    fb: &mut FrameBuffer,
+    storage: &mut dyn Storage,
+    scratch: &mut alloc::vec::Vec<u8>,
+    text_antialias: bool,
+) -> bool {
     crate::profile_scope!("render.execute");
-    execute_pass(elements, fb, RenderPass::Bw, storage, scratch)
+    execute_pass_with_text_aa(
+        elements,
+        fb,
+        RenderPass::Bw,
+        storage,
+        scratch,
+        text_antialias,
+    )
 }
 
 /// The session-lifetime scratch buffer for banded image draws, carved while
@@ -464,8 +482,29 @@ pub fn warm_band_scratch() -> alloc::vec::Vec<u8> {
 /// needs the grayscale plane passes after the BW base frame.
 #[must_use]
 pub fn uses_gray(elements: &[Element<'_>]) -> bool {
+    uses_gray_with_text_aa(elements, false)
+}
+
+pub(crate) fn uses_gray_with_text_aa(elements: &[Element<'_>], text_antialias: bool) -> bool {
     elements.iter().any(|element| match element {
-        Element::Fill { color, .. } | Element::Text { color, .. } => color.is_gray(),
+        Element::Fill { color, .. } => color.is_gray(),
+        Element::Text {
+            text,
+            font,
+            weight,
+            slant,
+            color,
+            ..
+        } => {
+            color.is_gray()
+                || (text_antialias
+                    && *color == Ink::Black
+                    && aa_font(*font, *weight, *slant).is_some_and(|aa| {
+                        text.chars()
+                            .filter_map(|ch| aa.glyph(ch))
+                            .any(|glyph| glyph.has_gray())
+                    }))
+        }
         Element::Image { data, .. } => data.has_gray(),
         Element::FillRounded { .. } | Element::TabOutline { .. } => false,
     })
@@ -482,6 +521,17 @@ pub fn execute_pass(
     pass: RenderPass,
     storage: &mut dyn Storage,
     scratch: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    execute_pass_with_text_aa(elements, fb, pass, storage, scratch, false)
+}
+
+pub(crate) fn execute_pass_with_text_aa(
+    elements: &[Element<'_>],
+    fb: &mut FrameBuffer,
+    pass: RenderPass,
+    storage: &mut dyn Storage,
+    scratch: &mut alloc::vec::Vec<u8>,
+    text_antialias: bool,
 ) -> bool {
     fb.clear_white();
     let mut images_drawn = true;
@@ -539,7 +589,9 @@ pub fn execute_pass(
                 *align,
                 *x,
                 *y,
-                color.for_pass(pass),
+                *color,
+                pass,
+                text_antialias,
             ),
             Element::Image {
                 x,
@@ -733,8 +785,17 @@ fn draw_text(
     align: Align,
     x: i32,
     y: i32,
-    color: BinaryColor,
+    color: Ink,
+    pass: RenderPass,
+    text_antialias: bool,
 ) {
+    if text_antialias && color == Ink::Black {
+        if let Some(aa) = aa_font(font, weight, slant) {
+            draw_aa_text(fb, aa, text, font, weight, slant, align, x, y, pass);
+            return;
+        }
+    }
+    let color = color.for_pass(pass);
     if font == Font::Mono {
         let style = MonoTextStyle::new(&FONT_10X20, color);
         let _ = Text::with_alignment(text, Point::new(x, y), style, mono_align(align)).draw(fb);
@@ -764,6 +825,54 @@ fn draw_text(
         Align::Left => draw_left(&renderer, text, x, y, color, fb),
         Align::Center => draw_centered(&renderer, text, x, y, color, fb),
         Align::Right => draw_right(&renderer, text, x, y, color, fb),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aa_text(
+    fb: &mut FrameBuffer,
+    aa: AaFont,
+    text: &str,
+    font: Font,
+    weight: Weight,
+    slant: Slant,
+    align: Align,
+    x: i32,
+    y: i32,
+    pass: RenderPass,
+) {
+    let advance = text_width_styled(font, weight, slant, text) as i32;
+    let mut pen = match align {
+        Align::Left => x,
+        Align::Center => x - advance / 2,
+        Align::Right => x - advance + 1,
+    };
+    let ascent = i32::from(aa.ascent());
+    let descent = i32::from(aa.descent());
+    let baseline = y + (ascent - descent + 1) / 2 + descent;
+
+    for ch in text.chars() {
+        let Some(glyph) = aa.glyph(ch) else {
+            continue;
+        };
+        let left = pen + i32::from(glyph.x_off);
+        let top = baseline - (i32::from(glyph.height) + i32::from(glyph.y_off));
+        for gy in 0..glyph.height {
+            for gx in 0..glyph.width {
+                let ink = match glyph.alpha(gx, gy) {
+                    1 => Ink::LightGray,
+                    2 => Ink::DarkGray,
+                    3 => Ink::Black,
+                    _ => continue,
+                };
+                let px = left + i32::from(gx);
+                let py = top + i32::from(gy);
+                if px >= 0 && py >= 0 {
+                    fb.set_pixel(px as u32, py as u32, ink.for_pass(pass) == BinaryColor::On);
+                }
+            }
+        }
+        pen += char_width(font, weight, slant, ch) as i32;
     }
 }
 

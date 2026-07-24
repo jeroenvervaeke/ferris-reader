@@ -1,4 +1,4 @@
-//! TTF → 1-bit u8g2 glyphs via `fontdue`.
+//! TTF → 1-bit u8g2 supplements and 2-bit anti-aliased glyphs via `fontdue`.
 //!
 //! The supplement face must sit on the Luxi face's baseline at the Luxi cap
 //! height, so the pixel size is solved from the target cap height (the Luxi
@@ -6,7 +6,7 @@
 //! threshold, and search for the largest pixel size whose cap height still
 //! fits the target.
 
-use crate::u8g2::Glyph;
+use crate::{aa, u8g2::Glyph};
 
 /// Ink threshold on fontdue's 0-255 coverage. At the small sizes we target,
 /// 128 keeps strokes connected without bloating them.
@@ -54,6 +54,23 @@ impl Rasterizer {
             y_off: clamp_i8(metrics.ymin + ink.trimmed_bottom as i32, ch, "y offset"),
             advance: clamp_i8(advance, ch, "advance"),
             bitmap: ink.pixels,
+        })
+    }
+
+    /// Rasterize `ch` to four alpha levels for the anti-aliased reading face.
+    pub fn alpha_glyph(&self, ch: char) -> Option<aa::Glyph> {
+        if self.font.lookup_glyph_index(ch) == 0 {
+            return None;
+        }
+        let (metrics, coverage) = self.font.rasterize(ch, self.px);
+        let ink = AlphaBitmap::from_coverage(&coverage, metrics.width, metrics.height).trim();
+        Some(aa::Glyph {
+            encoding: ch as u32,
+            width: clamp_u8(ink.width, ch, "width"),
+            height: clamp_u8(ink.height, ch, "height"),
+            x_off: clamp_i8(metrics.xmin + ink.trimmed_left as i32, ch, "x offset"),
+            y_off: clamp_i8(metrics.ymin + ink.trimmed_bottom as i32, ch, "y offset"),
+            levels: ink.pixels,
         })
     }
 }
@@ -158,6 +175,65 @@ impl Bitmap {
     }
 }
 
+/// Four-level alpha bitmap. Coverage is rounded to the nearest of
+/// transparent/light/dark/black, so sub-1/6 fringe noise stays transparent.
+struct AlphaBitmap {
+    pixels: Vec<u8>,
+    width: usize,
+    height: usize,
+    trimmed_left: usize,
+    trimmed_bottom: usize,
+}
+
+impl AlphaBitmap {
+    fn from_coverage(coverage: &[u8], width: usize, height: usize) -> Self {
+        Self {
+            pixels: coverage
+                .iter()
+                .map(|&value| ((u16::from(value) + 42) / 85).min(3) as u8)
+                .collect(),
+            width,
+            height,
+            trimmed_left: 0,
+            trimmed_bottom: 0,
+        }
+    }
+
+    fn trim(self) -> Self {
+        let row_has_ink = |r: usize| (0..self.width).any(|c| self.pixels[r * self.width + c] != 0);
+        let col_has_ink = |c: usize| (0..self.height).any(|r| self.pixels[r * self.width + c] != 0);
+
+        let Some(top) = (0..self.height).find(|&r| row_has_ink(r)) else {
+            return Self {
+                pixels: Vec::new(),
+                width: 0,
+                height: 0,
+                trimmed_left: 0,
+                trimmed_bottom: 0,
+            };
+        };
+        let bottom = (0..self.height).rev().find(|&r| row_has_ink(r)).unwrap();
+        let left = (0..self.width).find(|&c| col_has_ink(c)).unwrap();
+        let right = (0..self.width).rev().find(|&c| col_has_ink(c)).unwrap();
+
+        let width = right - left + 1;
+        let height = bottom - top + 1;
+        let mut pixels = Vec::with_capacity(width * height);
+        for r in top..=bottom {
+            for c in left..=right {
+                pixels.push(self.pixels[r * self.width + c]);
+            }
+        }
+        Self {
+            pixels,
+            width,
+            height,
+            trimmed_left: left,
+            trimmed_bottom: self.height - 1 - bottom,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +255,13 @@ mod tests {
         let trimmed = Bitmap::from_coverage(&[0u8; 12], 3, 4).trim();
         assert_eq!((trimmed.width, trimmed.height), (0, 0));
         assert!(trimmed.pixels.is_empty());
+    }
+
+    #[test]
+    fn alpha_bitmap_quantizes_and_trims_the_fringe() {
+        let trimmed =
+            AlphaBitmap::from_coverage(&[1, 42, 43, 127, 128, 212, 213, 255], 4, 2).trim();
+        assert_eq!((trimmed.width, trimmed.height), (4, 2));
+        assert_eq!(trimmed.pixels, vec![0, 0, 1, 1, 2, 2, 3, 3]);
     }
 }
