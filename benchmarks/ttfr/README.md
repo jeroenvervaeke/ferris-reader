@@ -120,6 +120,15 @@ Issue #78's reused library-listing candidate and exact-master control are:
 - `results/2026-07-24T112718Z-xteink-x3-pg30155-images-cache-enabled-issue78-base.json`
 - `results/2026-07-24T112624Z-xteink-x3-pg30155-images-cache-enabled-issue78-candidate.json`
 
+Issue #72's bounded UI-repaint candidate and cold exact-master control are:
+
+- `results/2026-07-24-issue72-base-cache-disabled.json`
+- `results/2026-07-24T122446Z-xteink-x3-pg30155-images-cache-disabled-issue72-candidate.json`
+- `results/2026-07-24T122821Z-xteink-x3-pg30155-images-cache-enabled-issue72-candidate.json`
+
+The warm control is issue #78's candidate record above: its firmware tree
+fingerprint is the same as the merged master used for issue #72.
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
