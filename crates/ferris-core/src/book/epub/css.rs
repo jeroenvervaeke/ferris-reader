@@ -23,14 +23,15 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::ops::Deref;
+use core::ptr::NonNull;
 
 use crate::doc::InlineStyle;
 
 /// Emphasis rules gathered from a book's stylesheets: which class and element
-/// names switch on bold/italic. Cheap to clone (a handful of short names), so
-/// each section's decoder gets its own copy to augment with in-document
-/// `<style>` rules (see [`super::xhtml`]).
-#[derive(Default, Clone)]
+/// names switch on bold/italic.
+#[derive(Default)]
 pub struct Emphasis {
     /// `.class` (or `tag.class`, keyed on the class) → the emphasis it adds, kept
     /// **sorted by class name** so `for_element` binary-searches it in `O(log n)`
@@ -47,29 +48,67 @@ pub struct Emphasis {
     oom: bool,
 }
 
-impl Emphasis {
-    /// A fallible deep clone. The per-section copy this feeds (see
-    /// [`super::Epub::section_text`]) is multi-KB on a stylesheet-heavy book,
-    /// and the infallible `Clone` panicked a tight heap mid-decode — the
-    /// silent executor freeze. Failure surfaces as "no copy", which the
-    /// caller turns into a recoverable decode error.
-    pub fn try_clone(&self) -> Option<Self> {
-        fn copy_rules(rules: &[(String, InlineStyle)]) -> Option<Vec<(String, InlineStyle)>> {
-            let mut out = Vec::new();
-            out.try_reserve_exact(rules.len()).ok()?;
-            for (name, style) in rules {
-                let copy = super::try_string(name)?;
-                out.push((copy, *style));
-            }
-            Some(out)
-        }
-        Some(Self {
-            classes: copy_rules(&self.classes)?,
-            tags: copy_rules(&self.tags)?,
-            oom: self.oom,
+/// Fallibly allocated, non-atomic shared ownership for the immutable book-wide
+/// emphasis map. Decode is single-threaded, so an atomic [`Arc`](alloc::sync::Arc)
+/// would add unsupported pointer atomics on the X3 target; unlike [`Rc`](alloc::rc::Rc),
+/// construction here can report allocation failure instead of panicking.
+pub(super) struct SharedEmphasis(NonNull<SharedInner>);
+
+struct SharedInner {
+    refs: Cell<usize>,
+    value: Emphasis,
+}
+
+impl SharedEmphasis {
+    pub fn try_new(value: Emphasis) -> Option<Self> {
+        let boxed = allocator_api2::boxed::Box::try_new(SharedInner {
+            refs: Cell::new(1),
+            value,
         })
+        .ok()?;
+        Some(Self(NonNull::from(allocator_api2::boxed::Box::leak(boxed))))
     }
 
+    fn inner(&self) -> &SharedInner {
+        // SAFETY: `try_new` creates one allocation kept alive until the final
+        // `SharedEmphasis` drops; every clone increments `refs`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Clone for SharedEmphasis {
+    fn clone(&self) -> Self {
+        let refs = self.inner().refs.get();
+        assert!(refs < usize::MAX, "emphasis reference count overflow");
+        self.inner().refs.set(refs + 1);
+        Self(self.0)
+    }
+}
+
+impl Deref for SharedEmphasis {
+    type Target = Emphasis;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner().value
+    }
+}
+
+impl Drop for SharedEmphasis {
+    fn drop(&mut self) {
+        let refs = self.inner().refs.get();
+        if refs == 1 {
+            // SAFETY: this is the final owner of the pointer allocated by
+            // allocator-api2's global `Box` in `try_new`.
+            unsafe {
+                drop(allocator_api2::boxed::Box::from_raw(self.0.as_ptr()));
+            }
+        } else {
+            self.inner().refs.set(refs - 1);
+        }
+    }
+}
+
+impl Emphasis {
     /// Merge one stylesheet's emphasis rules into the map, blanking `/* … */`
     /// comments **in place** first. Taking the sheet as mutable bytes (rather
     /// than copying it comment-free) matters on device: the copy doubled a
@@ -110,6 +149,35 @@ impl Emphasis {
     /// emphasis ([`super::xhtml`]'s `style_of`).
     #[must_use]
     pub fn for_element(&self, name: &str, attrs: &str) -> InlineStyle {
+        self.for_element_layers(None, name, attrs)
+    }
+
+    /// Resolve the immutable book-wide rules plus one section's local overlay.
+    /// The caller uses this only after the overlay has rules, keeping the common
+    /// no-`<style>` path to one map lookup.
+    #[must_use]
+    pub fn for_element_with(&self, overlay: &Self, name: &str, attrs: &str) -> InlineStyle {
+        self.for_element_layers(Some(overlay), name, attrs)
+    }
+
+    fn for_element_layers(&self, overlay: Option<&Self>, name: &str, attrs: &str) -> InlineStyle {
+        let class_attr = (!attrs.is_empty())
+            .then(|| super::attr(attrs, "class"))
+            .flatten();
+        let mut style = self.rule_style(name, class_attr);
+        if let Some(overlay) = overlay {
+            style = style.with(overlay.rule_style(name, class_attr));
+        }
+        if attrs.is_empty() {
+            return style;
+        }
+        if let Some(inline) = super::attr(attrs, "style") {
+            style = style.with(declarations_style(inline));
+        }
+        style
+    }
+
+    fn rule_style(&self, name: &str, class_attr: Option<&str>) -> InlineStyle {
         let mut style = InlineStyle::PLAIN;
         // A bare element rule (`em { … }`).
         for (tag, s) in &self.tags {
@@ -120,26 +188,20 @@ impl Emphasis {
         // Fast path: an element with no attributes (`<em>`, `<p>`, most tags) can
         // carry neither a `class` nor an inline `style`, so nothing more applies —
         // skip the attribute scans entirely. This is the common element.
-        if attrs.is_empty() {
+        let Some(class_attr) = class_attr else {
             return style;
-        }
+        };
         // Each class the element carries (`class="a b"`), matched case-sensitively
         // as CSS class names are — binary-searched in the sorted index.
-        if let Some(class_attr) = super::attr(attrs, "class") {
-            for class in class_attr.split_whitespace() {
-                if let Ok(i) = self
-                    .classes
-                    .binary_search_by(|(k, _)| k.as_str().cmp(class))
-                {
-                    if let Some(&(_, s)) = self.classes.get(i) {
-                        style = style.with(s);
-                    }
+        for class in class_attr.split_whitespace() {
+            if let Ok(i) = self
+                .classes
+                .binary_search_by(|(k, _)| k.as_str().cmp(class))
+            {
+                if let Some(&(_, s)) = self.classes.get(i) {
+                    style = style.with(s);
                 }
             }
-        }
-        // An inline `style="…"` — highest authority, applied directly.
-        if let Some(inline) = super::attr(attrs, "style") {
-            style = style.with(declarations_style(inline));
         }
         style
     }
@@ -148,6 +210,11 @@ impl Emphasis {
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
         self.oom
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty() && self.tags.is_empty()
     }
 
     /// Total class + element rules held — a test probe for how much a stylesheet
@@ -521,6 +588,19 @@ mod tests {
             e.for_element("span", "class=\"refused-class\""),
             InlineStyle::PLAIN
         );
+    }
+
+    #[test]
+    fn refused_shared_map_allocation_is_recoverable() {
+        let mut e = Emphasis::default();
+        e.add_rule(false, "keep", InlineStyle::BOLD);
+        let layout = std::alloc::Layout::new::<SharedInner>();
+
+        let (shared, refused) =
+            super::super::tests::with_refused_layout(layout, || SharedEmphasis::try_new(e));
+
+        assert!(refused);
+        assert!(shared.is_none());
     }
 
     #[test]
