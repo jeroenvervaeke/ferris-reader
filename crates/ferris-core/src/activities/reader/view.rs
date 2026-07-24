@@ -20,7 +20,7 @@ use ferris_hal::DeviceModel;
 
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
 use crate::doc::InlineStyle;
-use crate::layout::{LineFrag, MainAlign, Segment, Widget};
+use crate::layout::{LineFrag, MainAlign, Segment, TableLineCell, Widget};
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
@@ -82,16 +82,40 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
 
     for i in 0..pager.item_count().min(item_count) {
         match pager.item(i) {
-            Some(PageItem::Line { text: "", font }) => {
+            Some(PageItem::Line { text: "", font, .. }) => {
                 // A blank spacer between paragraphs keeps its line height.
                 children.push(Widget::Spacer {
                     height: font.line_advance(),
                 });
             }
-            Some(PageItem::Line { text, font }) => {
-                children.push(reading_line(pager, i, text, font, |id| {
+            Some(PageItem::Line { text, font, align }) => {
+                children.push(reading_line(pager, i, text, font, align, |id| {
                     reader.page_image(id)
                 })?);
+            }
+            Some(PageItem::TableLine {
+                cells,
+                font,
+                top,
+                bottom,
+                height,
+            }) => {
+                let mut lowered = heapless::Vec::new();
+                for cell in cells {
+                    let _ = lowered.push(TableLineCell {
+                        text: cell.text,
+                        x: cell.x,
+                        width: cell.width,
+                        header: cell.header,
+                    });
+                }
+                children.push(Widget::TableLine {
+                    cells: lowered,
+                    font,
+                    top,
+                    bottom,
+                    height: height as u32,
+                });
             }
             Some(PageItem::Image(image)) => children.push(Widget::Image {
                 id: image.id,
@@ -216,6 +240,7 @@ fn reading_line<'a>(
     index: usize,
     text: &'a str,
     font: Font,
+    align: Align,
     image_data: impl Fn(u32) -> crate::render::ImageData<'a>,
 ) -> Option<Widget<'a>> {
     let fragments = pager.line_fragments(index);
@@ -224,7 +249,7 @@ fn reading_line<'a>(
         .iter()
         .all(|f| matches!(f, LineFragment::Text(s) if s.style == InlineStyle::PLAIN));
     if plain_text_only {
-        return Some(widgets::text(Cow::Borrowed(text), font, Align::Left));
+        return Some(widgets::text(Cow::Borrowed(text), font, align));
     }
     let mut lowered = Vec::new();
     lowered.try_reserve_exact(fragments.len()).ok()?;

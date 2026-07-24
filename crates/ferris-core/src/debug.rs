@@ -420,6 +420,17 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             }
             writeln!(w)
         }
+        Widget::TableLine {
+            font,
+            cells,
+            top,
+            bottom,
+            ..
+        } => writeln!(
+            w,
+            "TableLine h={h} {font:?} cells={} top={top} bottom={bottom}",
+            cells.len()
+        ),
         Widget::Rule { weight } => writeln!(w, "Rule h={h} weight={weight}"),
         Widget::Band { color } => writeln!(w, "Band {color:?}"),
         Widget::Image {

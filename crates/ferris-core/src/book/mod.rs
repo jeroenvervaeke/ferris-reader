@@ -23,7 +23,7 @@
 mod coro;
 mod epub;
 #[cfg(test)]
-pub(crate) use epub::tests::{count_allocations, with_refused_next};
+pub(crate) use epub::tests::{count_allocations, with_refused_layout, with_refused_next};
 pub mod image;
 mod inflate;
 
@@ -943,6 +943,21 @@ impl Builder {
         core::task::Poll::Ready(self.absorb(polled))
     }
 
+    /// Stop this build at its next bounded-slice boundary, returning all
+    /// checked-out decode buffers before reporting completion.
+    pub(crate) fn poll_cancel(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+        self.machine.cancel();
+        loop {
+            match self.machine.poll_slice(cx) {
+                core::task::Poll::Pending => return core::task::Poll::Pending,
+                core::task::Poll::Ready(coro::Polled::Yielded(_)) => continue,
+                core::task::Poll::Ready(coro::Polled::Done(_) | coro::Polled::Idle) => {
+                    return core::task::Poll::Ready(())
+                }
+            }
+        }
+    }
+
     pub fn step(&mut self) -> Result<Step, EpubError> {
         let polled = self.machine.step();
         self.absorb(polled)
@@ -1309,15 +1324,48 @@ async fn run_build<E: DecodeEnv>(
         let records = core::mem::take(&mut run.records);
         pool.give_records(records);
     }
-    result
+    match result {
+        Ok(yielded) => Ok(yielded),
+        Err(BuildStop::Error(error)) => Err(error),
+        Err(BuildStop::Cancelled) => Ok(run.slice(false, true)),
+    }
+}
+
+enum BuildStop {
+    Error(EpubError),
+    Cancelled,
+}
+
+impl From<EpubError> for BuildStop {
+    fn from(error: EpubError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<StorageError> for BuildStop {
+    fn from(error: StorageError) -> Self {
+        Self::Error(error.into())
+    }
+}
+
+async fn pause_build(io: coro::Io<BuildYield>, yielded: BuildYield) -> Result<(), BuildStop> {
+    io.pause(yielded).await;
+    if io.cancelled() {
+        Err(BuildStop::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 async fn run_build_inner<E: DecodeEnv>(
     io: coro::Io<BuildYield>,
     env: &E,
     run: &mut Run,
-) -> Result<BuildYield, EpubError> {
+) -> Result<BuildYield, BuildStop> {
     loop {
+        if io.cancelled() {
+            return Err(BuildStop::Cancelled);
+        }
         // Decode the cursor section until it is durable in full, one bounded
         // slice at a time.
         let revealed = loop {
@@ -1337,7 +1385,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 } else {
                     false
                 };
-                io.pause(run.slice(revealed, false)).await;
+                pause_build(io, run.slice(revealed, false)).await?;
             }
             // An image pixel decode in flight takes next priority: one bounded
             // slice each, so a multi-megabyte figure costs many short slices
@@ -1369,7 +1417,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 };
                 let Some(mut build) = front else {
                     run.image_jobs.pop_front();
-                    io.pause(run.quiet()).await;
+                    pause_build(io, run.quiet()).await?;
                     continue;
                 };
                 run.job_id = run.image_jobs.front().map_or(0, |job| job.id);
@@ -1396,7 +1444,12 @@ async fn run_build_inner<E: DecodeEnv>(
                     if !more || hostage {
                         run.image_jobs.pop_front();
                     }
-                    io.pause(run.quiet()).await;
+                    if pause_build(io, run.quiet()).await.is_err() {
+                        let mut g = env.lock().await;
+                        let (_storage, pool) = g.parts();
+                        build.reclaim(pool);
+                        return Err(BuildStop::Cancelled);
+                    }
                     if !more || hostage {
                         break;
                     }
@@ -1419,7 +1472,7 @@ async fn run_build_inner<E: DecodeEnv>(
                     let (_storage, pool) = g.parts();
                     run.restart_canonical(pool);
                 }
-                io.pause(run.quiet()).await;
+                pause_build(io, run.quiet()).await?;
                 continue;
             }
             // A text slice. `pending_probes` is empty here, so `records` holds
@@ -1460,7 +1513,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 FastScan::Seeking => {
                     // No canonical prefix bytes or image work escape this slice.
                     if more {
-                        io.pause(run.slice(false, false)).await;
+                        pause_build(io, run.slice(false, false)).await?;
                         continue;
                     }
                     {
@@ -1468,7 +1521,7 @@ async fn run_build_inner<E: DecodeEnv>(
                         let (_storage, pool) = g.parts();
                         run.restart_canonical(pool);
                     }
-                    io.pause(run.quiet()).await;
+                    pause_build(io, run.quiet()).await?;
                     continue;
                 }
                 FastScan::Invalid => {
@@ -1479,7 +1532,7 @@ async fn run_build_inner<E: DecodeEnv>(
                         let (_storage, pool) = g.parts();
                         run.restart_canonical(pool);
                     }
-                    io.pause(run.quiet()).await;
+                    pause_build(io, run.quiet()).await?;
                     continue;
                 }
                 FastScan::Ready => {}
@@ -1492,7 +1545,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 revealed |= run.flush_records(storage).await?;
             }
             if more {
-                io.pause(run.slice(revealed, false)).await;
+                pause_build(io, run.slice(revealed, false)).await?;
                 continue;
             }
             // Section text done: flush its tail (once inline dims are
@@ -1527,7 +1580,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 // images — instead of trusting half-written `.fim`s or
                 // unresolved records. (The pixel-decode loop above rotates the
                 // queue to the saved page once every probe has resolved.)
-                io.pause(run.slice(revealed, false)).await;
+                pause_build(io, run.slice(revealed, false)).await?;
                 continue;
             }
             if run.fast.is_some() {
@@ -1540,7 +1593,7 @@ async fn run_build_inner<E: DecodeEnv>(
                     let (_storage, pool) = g.parts();
                     run.restart_canonical(pool);
                 }
-                io.pause(run.slice(revealed, false)).await;
+                pause_build(io, run.slice(revealed, false)).await?;
                 continue;
             }
             break revealed;
@@ -1570,7 +1623,7 @@ async fn run_build_inner<E: DecodeEnv>(
         if finished {
             return Ok(yielded);
         }
-        io.pause(yielded).await;
+        pause_build(io, yielded).await?;
     }
 }
 
@@ -2368,12 +2421,13 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// v7 buckets the `.fim` pixel files into 16 subdirectories
 /// ([`image::bucket_dir`]) so a chart-heavy book's hundreds of images never
 /// pile into one FAT directory — a v6 cache's flat `.fim`s sit at paths the
-/// bucketed lookups never touch and must rebuild.)
+/// bucketed lookups never touch and must rebuild; v9 adds table row, stacked
+/// cell, caption, and boundary records, so older flattened XHTML must rebuild.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 8;
+pub(crate) const CACHE_FORMAT: u8 = 9;
 const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds

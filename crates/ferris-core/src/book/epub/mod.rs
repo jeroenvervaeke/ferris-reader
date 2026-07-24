@@ -480,7 +480,7 @@ impl SectionText {
         // resume per pump, mirroring an inflate step. This runs in the final
         // flush phase too: a drain point must reach the caller between any
         // two data-image completions, or their payloads would concatenate.
-        if self.emitter.backlog() {
+        if self.emitter.has_parked() {
             self.emitter.resume(out);
             if self.emitter.out_of_memory() {
                 return Err(EpubError::OutOfMemory);
@@ -502,12 +502,17 @@ impl SectionText {
             };
             let mut feed_oom = false;
             let more = entry_reader
-                .pump(storage, &mut |bytes| {
-                    if !utf8.feed(bytes, &mut |text| emitter.push(text, out)) {
+                .pump_partial(storage, &mut |bytes| {
+                    let Some(consumed) =
+                        utf8.feed_partial(bytes, &mut |text| emitter.push_borrowed(text, out))
+                    else {
                         feed_oom = true;
-                        return false;
+                        return 0;
+                    };
+                    if emitter.out_of_memory() {
+                        feed_oom = true;
                     }
-                    true
+                    consumed
                 })
                 .await?;
             if feed_oom || self.emitter.out_of_memory() {
@@ -622,23 +627,54 @@ impl Utf8Reassembler {
     /// not allocate — callers surface their own out-of-memory error.
     #[must_use]
     fn feed(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str)) -> bool {
-        let mut rest = bytes;
+        self.feed_partial(bytes, &mut |text| {
+            emit(text);
+            text.len()
+        })
+        .is_some_and(|consumed| consumed == bytes.len())
+    }
+
+    /// The borrowed-input variant: `emit` returns the accepted byte prefix and
+    /// this returns the corresponding prefix of `bytes`. A rejected suffix
+    /// stays in the inflater's output buffer for the next bounded slice.
+    fn feed_partial(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&str) -> usize) -> Option<usize> {
+        fn accepted(text: &str, requested: usize) -> usize {
+            let mut used = requested.min(text.len());
+            while !text.is_char_boundary(used) {
+                used -= 1;
+            }
+            used
+        }
+
+        let mut consumed = 0;
+        // A complete carried character may be waiting because the downstream
+        // paused just as it was assembled. Retry it before consuming new input.
+        if let Ok(text) = core::str::from_utf8(&self.carry) {
+            if !text.is_empty() {
+                if accepted(text, emit(text)) < text.len() {
+                    return Some(0);
+                }
+                self.carry.clear();
+            }
+        }
         // First finish the character split at the previous chunk boundary:
         // move bytes over one at a time until the carry parses, is provably
         // junk (a UTF-8 char is at most 4 bytes), or the input runs out.
         while !self.carry.is_empty() {
-            let Some((&byte, tail)) = rest.split_first() else {
-                return true;
+            let Some(&byte) = bytes.get(consumed) else {
+                return Some(consumed);
             };
             if self.carry.try_reserve(1).is_err() {
                 crate::book::inflate::mark_sized(34, 1);
-                return false;
+                return None;
             }
             self.carry.push(byte);
-            rest = tail;
+            consumed += 1;
             match core::str::from_utf8(&self.carry) {
                 Ok(text) => {
-                    emit(text);
+                    if accepted(text, emit(text)) < text.len() {
+                        return Some(consumed);
+                    }
                     self.carry.clear();
                 }
                 // Still a valid prefix of a longer character: keep collecting.
@@ -651,33 +687,33 @@ impl Utf8Reassembler {
         // skipping invalid sequences, until only a trailing incomplete
         // character (if any) remains for the carry.
         loop {
+            let rest = bytes.get(consumed..).unwrap_or(&[]);
             match core::str::from_utf8(rest) {
                 Ok(text) => {
-                    if !text.is_empty() {
-                        emit(text);
-                    }
-                    return true;
+                    return Some(consumed + accepted(text, emit(text)));
                 }
                 Err(e) => {
                     let valid = e.valid_up_to();
                     if let Ok(text) = core::str::from_utf8(rest.get(..valid).unwrap_or(&[])) {
-                        if !text.is_empty() {
-                            emit(text);
+                        let used = accepted(text, emit(text));
+                        if used < text.len() {
+                            return Some(consumed + used);
                         }
                     }
+                    consumed += valid;
                     let after = rest.get(valid..).unwrap_or(&[]);
                     match e.error_len() {
                         // An invalid sequence mid-chunk: skip it, keep going.
-                        Some(skip) => rest = after.get(skip..).unwrap_or(&[]),
+                        Some(skip) => consumed += skip.min(after.len()),
                         // An incomplete character at the chunk's end: carry it
                         // (at most 3 bytes).
                         None => {
                             if self.carry.try_reserve(after.len()).is_err() {
                                 crate::book::inflate::mark_sized(34, after.len());
-                                return false;
+                                return None;
                             }
                             self.carry.extend_from_slice(after);
-                            return true;
+                            return Some(consumed + after.len());
                         }
                     }
                 }

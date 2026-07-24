@@ -35,12 +35,14 @@
 mod datauri;
 mod inline;
 mod structure;
+mod table;
 mod tokenize;
 
 // The OPF metadata parser in [`super`] decodes entities in title/author text
 // with the same rules as prose.
 pub(super) use tokenize::entity_span;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -87,6 +89,10 @@ pub struct BlockEmitter {
     parked: alloc::collections::VecDeque<String>,
     /// The block currently being accumulated.
     cur: CurBlock,
+    /// The outer HTML table currently being decoded. Table parsing owns its
+    /// bounded row/cell state in the dedicated module; ordinary prose state
+    /// stays dormant until the matching `</table>`.
+    table: Option<Box<table::Table>>,
     /// Images seen in the markup, in document order: the byte offset in the
     /// output record buffer where each belongs, plus its raw `src` href. The
     /// emitter can't decode pixels (it is pure — no storage), so the cache
@@ -108,7 +114,7 @@ pub struct BlockEmitter {
     finishing: bool,
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
-    error: Option<alloc::collections::TryReserveError>,
+    error: bool,
     /// The `data:` image payload currently streaming through the lexer, if
     /// any (issue #55). While set, input is consumed by [`pump_data`] instead
     /// of the token lexer — the multi-KB payload never enters the carry.
@@ -221,10 +227,11 @@ impl BlockEmitter {
             carry: String::new(),
             parked: alloc::collections::VecDeque::new(),
             cur: CurBlock::new(BlockKind::Paragraph),
+            table: None,
             images: Vec::new(),
             capped: false,
             finishing: false,
-            error: None,
+            error: false,
             data: None,
             data_out: Vec::new(),
             data_abandoned: false,
@@ -239,9 +246,15 @@ impl BlockEmitter {
     /// pushing new input, or the backlog would grow past its bound.
     ///
     /// [`take_images`]: Self::take_images
+    #[cfg(test)]
     #[must_use]
     pub fn backlog(&self) -> bool {
         self.capped || !self.parked.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_parked(&self) -> bool {
+        !self.parked.is_empty()
     }
 
     /// Continue consuming the parked backlog (no new input), collecting up to
@@ -251,11 +264,11 @@ impl BlockEmitter {
             let Some(seg) = self.parked.pop_front() else {
                 // No parked segments: the token-seam carry still gets its
                 // own chance to make progress (the pre-segmentation path).
-                self.push_inner("", out);
+                self.push_inner("", out, true);
                 return;
             };
             let before = self.parked.len();
-            self.push_inner(&seg, out);
+            self.push_inner(&seg, out, true);
             // A capped stop inside the segment parked its remainder at the
             // back; rotate it to the front — it precedes the still-queued
             // segments in document order.
@@ -263,7 +276,7 @@ impl BlockEmitter {
             if added > 0 {
                 self.parked.rotate_right(added);
             }
-            if self.capped || self.error.is_some() {
+            if self.capped || self.error {
                 return;
             }
             if self.parked.is_empty() && self.carry.is_empty() {
@@ -283,6 +296,7 @@ impl BlockEmitter {
 
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
+    #[cfg(test)]
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         crate::profile_scope!("xhtml.push");
         // A capped emitter must not consume new input ahead of the parked
@@ -294,13 +308,23 @@ impl BlockEmitter {
             self.park(chunk);
             return;
         }
-        self.push_inner(chunk, out);
+        self.push_inner(chunk, out, true);
+    }
+
+    /// Feed input whose backing buffer remains alive until the next call.
+    /// Returns the consumed byte prefix, leaving an image-capped suffix in the
+    /// caller's buffer instead of copying it into [`parked`](Self::parked).
+    pub fn push_borrowed(&mut self, chunk: &str, out: &mut Vec<u8>) -> usize {
+        if !self.parked.is_empty() {
+            return 0;
+        }
+        self.push_inner(chunk, out, false)
     }
 
     /// [`push`](Self::push) without the backlog guard — the internal entry
     /// [`resume`](Self::resume) and [`finish`](Self::finish) use to consume
     /// parked segments themselves.
-    fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>) {
+    fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>, park_capped: bool) -> usize {
         self.capped = false;
         self.data_capped = false;
         let mut rest = chunk;
@@ -327,10 +351,10 @@ impl BlockEmitter {
                 step -= 1;
             }
             let piece = rest.get(..step).unwrap_or("");
-            if let Err(e) = self.carry.try_reserve(piece.len()) {
+            if self.carry.try_reserve(piece.len()).is_err() {
                 crate::book::inflate::mark_sized(30, piece.len());
-                self.error = Some(e);
-                return;
+                self.error = true;
+                return chunk.len().saturating_sub(rest.len());
             }
             self.carry.push_str(piece);
             rest = rest.get(step..).unwrap_or("");
@@ -349,17 +373,21 @@ impl BlockEmitter {
             if self.capped {
                 // Everything after an image-cap stop is real markup for
                 // `resume` — park it in small segments (see `parked`).
-                self.park(rest);
+                if park_capped {
+                    self.park(rest);
+                    rest = "";
+                }
             } else {
                 // An incomplete token's tail: it must end up contiguous for
                 // the lexer, so it goes to the carry whole. Bounded by
                 // MAX_CARRY (the stuck-token dump below), not content-sized.
-                if let Err(e) = self.carry.try_reserve(rest.len()) {
+                if self.carry.try_reserve(rest.len()).is_err() {
                     crate::book::inflate::mark_sized(30, rest.len());
-                    self.error = Some(e);
-                    return;
+                    self.error = true;
+                    return chunk.len().saturating_sub(rest.len());
                 }
                 self.carry.push_str(rest);
+                rest = "";
             }
         }
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
@@ -372,6 +400,7 @@ impl BlockEmitter {
                 self.push_text(&stuck, out);
             }
         }
+        chunk.len().saturating_sub(rest.len())
     }
 
     /// Flush any buffered input and the final open block at end of document; a
@@ -389,14 +418,14 @@ impl BlockEmitter {
         // must cross to the builder in bounded hops even at end of document.
         self.finishing = true;
         loop {
-            if self.error.is_some() {
+            if self.error {
                 break;
             }
             self.capped = false;
             self.data_capped = false;
             if let Some(seg) = self.parked.pop_front() {
                 let before = self.parked.len();
-                self.push_inner(&seg, out);
+                self.push_inner(&seg, out, true);
                 // A capped stop inside the segment parked its remainder at
                 // the back; rotate it to the front (as `resume` does).
                 let added = self.parked.len().saturating_sub(before);
@@ -428,6 +457,11 @@ impl BlockEmitter {
             if st.len > 0 {
                 self.data_abandoned = true;
                 self.data_out.clear();
+            }
+        }
+        if let Some(mut table) = self.table.take() {
+            if table.finish(out).is_err() {
+                self.error = true;
             }
         }
         self.flush_block(out);
@@ -475,7 +509,7 @@ impl BlockEmitter {
     /// decoding.
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
-        self.error.is_some() || self.local_css.out_of_memory()
+        self.error || self.local_css.out_of_memory()
     }
 
     /// Park post-cap markup for [`resume`](Self::resume), split into
@@ -484,9 +518,9 @@ impl BlockEmitter {
     /// parked segments stay queued; the section build aborts and retries).
     fn park(&mut self, mut rest: &str) {
         while !rest.is_empty() {
-            if let Err(e) = self.parked.try_reserve(1) {
+            if self.parked.try_reserve(1).is_err() {
                 crate::book::inflate::mark_sized(30, core::mem::size_of::<String>());
-                self.error = Some(e);
+                self.error = true;
                 return;
             }
             let mut step = rest.len().min(SEAM_STEP);
@@ -495,9 +529,9 @@ impl BlockEmitter {
             }
             let piece = rest.get(..step).unwrap_or("");
             let mut seg = String::new();
-            if let Err(e) = seg.try_reserve_exact(piece.len()) {
+            if seg.try_reserve_exact(piece.len()).is_err() {
                 crate::book::inflate::mark_sized(30, piece.len());
-                self.error = Some(e);
+                self.error = true;
                 return;
             }
             seg.push_str(piece);
@@ -518,7 +552,7 @@ impl BlockEmitter {
                 let step = self.pump_data(rest, out);
                 consumed += step;
                 rest = rest.get(step..).unwrap_or("");
-                if self.capped || self.error.is_some() || self.data.is_some() {
+                if self.capped || self.error || self.data.is_some() {
                     // Stopped at a drain point, or the payload continues in
                     // the next chunk — either way this chunk is done.
                     break;
@@ -552,7 +586,13 @@ impl BlockEmitter {
                         Probe::No => {}
                         Probe::Undecided => break, // wait for more input
                         Probe::Data { skip, kind, quote } => {
-                            self.data = Some(DataImage::new(kind, quote));
+                            let mut data = DataImage::new(kind, quote);
+                            // Table images are deliberately omitted, but their
+                            // payload still needs the streaming eater: handing
+                            // a multi-KB data URI to the tag lexer can overflow
+                            // its bounded carry and expose base64 as prose.
+                            data.dropped = self.table.is_some() || data.dropped;
+                            self.data = Some(data);
                             consumed += skip;
                             rest = rest.get(skip..).unwrap_or("");
                             continue;
@@ -585,7 +625,10 @@ impl BlockEmitter {
                         let literal = rest.get(..len).unwrap_or("");
                         match self.skip.last() {
                             None => match decoded {
-                                Some(ch) => self.push_char(ch, out),
+                                Some(ch) => {
+                                    let mut encoded = [0; 4];
+                                    self.push_text(ch.encode_utf8(&mut encoded), out);
+                                }
                                 None => self.push_text(literal, out),
                             },
                             // Preserve the literal bytes inside `<style>` (CSS has
@@ -786,6 +829,43 @@ impl BlockEmitter {
             }
             return;
         }
+        if let Some(table) = self.table.as_mut() {
+            if !closing {
+                if let Structure::Skip(kind) = structure::classify(name, false) {
+                    if !self_closing {
+                        let _ = self.skip.push(kind);
+                    }
+                    return;
+                }
+            }
+            match table.tag(name, attrs, closing, self_closing, out) {
+                Ok(true) => {
+                    self.table = None;
+                    self.styles.clear();
+                    self.cur.kind = BlockKind::Paragraph;
+                }
+                Ok(false) => {}
+                Err(_) => self.error = true,
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("table") && !closing {
+            self.flush_block(out);
+            self.styles.clear();
+            let Some(mut table) = crate::book::try_boxed_with(table::Table::new) else {
+                self.error = true;
+                return;
+            };
+            if self_closing {
+                if table.finish(out).is_err() {
+                    self.error = true;
+                }
+            } else {
+                self.table = Some(table);
+            }
+            self.cur.kind = BlockKind::Paragraph;
+            return;
+        }
         match structure::classify(name, closing) {
             // A skip element opens a drop/capture region — but a self-closing one
             // (`<script src=… />`) has no content and no close, so it opens nothing.
@@ -858,6 +938,12 @@ impl BlockEmitter {
     }
 
     fn push_text(&mut self, text: &str, out: &mut Vec<u8>) {
+        if let Some(table) = self.table.as_mut() {
+            if table.push_text(text, out).is_err() {
+                self.error = true;
+            }
+            return;
+        }
         for ch in text.chars() {
             self.push_char(ch, out);
         }
@@ -973,8 +1059,8 @@ impl BlockEmitter {
         if self.style_buf.len() >= MAX_STYLE_TEXT {
             return;
         }
-        if let Err(e) = self.style_buf.try_reserve(text.len()) {
-            self.error = Some(e);
+        if self.style_buf.try_reserve(text.len()).is_err() {
+            self.error = true;
             return;
         }
         self.style_buf.push_str(text);
@@ -1020,9 +1106,9 @@ impl BlockEmitter {
         // cap before `split` drains it, so this reserves a fixed small size.
         if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
             let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
-            if let Err(e) = self.cur.text.try_reserve(want) {
+            if self.cur.text.try_reserve(want).is_err() {
                 crate::book::inflate::mark_sized(31, want);
-                self.error = Some(e);
+                self.error = true;
                 return;
             }
         }
@@ -1052,7 +1138,7 @@ impl BlockEmitter {
             Ok(()) => {
                 self.cur.marks.push((at, style));
             }
-            Err(e) => self.error = Some(e),
+            Err(_) => self.error = true,
         }
     }
 
@@ -1075,9 +1161,12 @@ impl BlockEmitter {
         // heap pressure. On OOM the block stays whole and the error surfaces
         // as a decode error (the retry re-decodes the section).
         let mut tail = String::new();
-        if let Err(e) = tail.try_reserve_exact(self.cur.text.len().saturating_sub(keep)) {
+        if tail
+            .try_reserve_exact(self.cur.text.len().saturating_sub(keep))
+            .is_err()
+        {
             crate::book::inflate::mark_sized(32, self.cur.text.len().saturating_sub(keep));
-            self.error = Some(e);
+            self.error = true;
             return;
         }
         tail.push_str(self.cur.text.get(keep..).unwrap_or(""));
@@ -1125,10 +1214,10 @@ impl BlockEmitter {
     /// [`split`]: Self::split
     fn tail_marks(&mut self, keep: usize) -> Vec<(u32, InlineStyle)> {
         let mut marks = Vec::new();
-        if let Err(e) = marks.try_reserve(MAX_MARKS + 1) {
+        if marks.try_reserve(MAX_MARKS + 1).is_err() {
             // Degrade to unstyled tail rather than panic; `run_bounds` reads empty
             // marks as one PLAIN run.
-            self.error = Some(e);
+            self.error = true;
             return marks;
         }
         marks.push((0, self.style_at(keep)));
@@ -1213,9 +1302,9 @@ impl BlockEmitter {
                 continues,
             ),
         };
-        if let Err(e) = res {
+        if res.is_err() {
             crate::book::inflate::mark(33);
-            self.error = Some(e);
+            self.error = true;
             return;
         }
         // Record a pending inline image at each placeholder slot's id-field, so
@@ -1237,8 +1326,8 @@ impl BlockEmitter {
     }
 
     fn emit_rule(&mut self, out: &mut Vec<u8>) {
-        if let Err(e) = structured::write_rule(out) {
-            self.error = Some(e);
+        if structured::write_rule(out).is_err() {
+            self.error = true;
         }
     }
 }
@@ -1487,6 +1576,19 @@ mod tests {
                     };
                     (k, text.runs.iter().map(|r| r.text).collect())
                 }
+                Block::Caption(text) => ("caption", text.runs.iter().map(|r| r.text).collect()),
+                Block::TableRow(row) => (
+                    "table-row",
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text)
+                        .collect::<std::vec::Vec<_>>()
+                        .join("|"),
+                ),
+                Block::TableCell { text, .. } => {
+                    ("table-cell", text.runs.iter().map(|r| r.text).collect())
+                }
+                Block::TableEnd => ("table-end", String::new()),
                 Block::Rule => ("rule", String::new()),
                 _ => ("other", String::new()),
             };
@@ -1592,6 +1694,44 @@ mod tests {
             blocks("<p>above</p><hr/><p>below</p>"),
             std::vec![blk("p", "above"), blk("rule", ""), blk("p", "below")]
         );
+    }
+
+    #[test]
+    fn tables_keep_grid_caption_colspan_nested_and_stacked_content() {
+        let html = "<table><caption>Useful caption</caption>\
+            <tr><th colspan='2'>Header</th></tr>\
+            <tr><td>A</td><td>Nested <table/><table><tr><td>B</td><td>C</td></tr></table>\
+            <img src='data:image/png;base64,AAAA'/><script>junk</script> tail</td></tr>\
+            </table>\
+            <table><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td>\
+            <td>6</td><td>7</td><td>8</td><td>9</td></tr></table>";
+        assert_eq!(
+            blocks(html),
+            std::vec![
+                blk("caption", "Useful caption"),
+                blk("table-row", "Header"),
+                blk("table-row", "A|Nested B C tail"),
+                blk("table-end", ""),
+                blk("table-cell", "1"),
+                blk("table-cell", "2"),
+                blk("table-cell", "3"),
+                blk("table-cell", "4"),
+                blk("table-cell", "5"),
+                blk("table-cell", "6"),
+                blk("table-cell", "7"),
+                blk("table-cell", "8"),
+                blk("table-cell", "9"),
+                blk("table-end", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_table_state_allocation_surfaces_as_oom() {
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        crate::book::with_refused_next(|| emitter.push("<table>", &mut out));
+        assert!(emitter.out_of_memory());
     }
 
     #[test]
@@ -1932,6 +2072,26 @@ mod tests {
             emitter.parked.iter().all(|s| s.len() <= SEAM_STEP),
             "every parked segment must fit a small heap hole"
         );
+    }
+
+    #[test]
+    fn borrowed_push_leaves_capped_markup_in_the_callers_buffer() {
+        let input = figure_dense();
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let mut images = Vec::new();
+        let mut at = 0;
+        while at < input.len() {
+            let used = emitter.push_borrowed(input.get(at..).unwrap(), &mut out);
+            assert!(used > 0);
+            at += used;
+            images.extend(emitter.take_images());
+            assert!(emitter.parked.is_empty());
+        }
+        finish_all(&mut emitter, &mut out);
+        images.extend(emitter.take_images());
+        assert_eq!(images.len(), 30);
+        assert!(!emitter.out_of_memory());
     }
 
     #[test]

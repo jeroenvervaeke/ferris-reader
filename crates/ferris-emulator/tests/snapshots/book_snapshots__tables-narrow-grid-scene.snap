@@ -1,0 +1,71 @@
+---
+source: crates/ferris-emulator/tests/book_snapshots.rs
+expression: scene
+---
+[SCENE] begin count=65
+[SCENE] 0 Text { text: "Table Layout Torture Test", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
+[SCENE] 1 Text { text: "1. Bug reproducer", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 95, color: Black }
+[SCENE] 2 Text { text: "(6-column stats)", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 141, color: Black }
+[SCENE] 3 Text { text: "The header words below must wrap", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 215, color: Black }
+[SCENE] 4 Text { text: "inside their columns, never overflow", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 249, color: Black }
+[SCENE] 5 Text { text: "into the neighbouring column. Watch", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 283, color: Black }
+[SCENE] 6 Text { text: "Probability", font: Reading(Large), weight: Bold, slant: Regular, align: Left, x: 24, y: 317, color: Black }
+[SCENE] 7 Text { text: " and ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 162, y: 317, color: Black }
+[SCENE] 8 Text { text: "Average", font: Reading(Large), weight: Bold, slant: Regular, align: Left, x: 224, y: 317, color: Black }
+[SCENE] 9 Text { text: ".", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 329, y: 317, color: Black }
+[SCENE] 10 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 368, h: 38, top: true, bottom: false }
+[SCENE] 11 Text { text: "Man", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 58, y: 387, color: Black }
+[SCENE] 12 Text { text: "Probabil", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 148, y: 387, color: Black }
+[SCENE] 13 Text { text: "Ave", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 234, y: 387, color: Black }
+[SCENE] 14 Text { text: "Dai", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 288, y: 387, color: Black }
+[SCENE] 15 Text { text: "Stand", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 355, y: 387, color: Black }
+[SCENE] 16 Text { text: "Conditi", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 450, y: 387, color: Black }
+[SCENE] 17 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 406, h: 38, top: false, bottom: false }
+[SCENE] 18 Text { text: "age", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 58, y: 425, color: Black }
+[SCENE] 19 Text { text: "ity of", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 148, y: 425, color: Black }
+[SCENE] 20 Text { text: "rag", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 234, y: 425, color: Black }
+[SCENE] 21 Text { text: "ly", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 288, y: 425, color: Black }
+[SCENE] 22 Text { text: "ard", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 355, y: 425, color: Black }
+[SCENE] 23 Text { text: "onal", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 450, y: 425, color: Black }
+[SCENE] 24 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 444, h: 38, top: false, bottom: false }
+[SCENE] 25 Text { text: "men", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 58, y: 463, color: Black }
+[SCENE] 26 Text { text: "Profit", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 148, y: 463, color: Black }
+[SCENE] 27 Text { text: "e", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 234, y: 463, color: Black }
+[SCENE] 28 Text { text: "P/L", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 288, y: 463, color: Black }
+[SCENE] 29 Text { text: "Devia", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 355, y: 463, color: Black }
+[SCENE] 30 Text { text: "Value", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 450, y: 463, color: Black }
+[SCENE] 31 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 482, h: 38, top: false, bottom: false }
+[SCENE] 32 Text { text: "t", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 58, y: 501, color: Black }
+[SCENE] 33 Text { text: "(POP)", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 148, y: 501, color: Black }
+[SCENE] 34 Text { text: "P/L", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 234, y: 501, color: Black }
+[SCENE] 35 Text { text: "tion", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 355, y: 501, color: Black }
+[SCENE] 36 Text { text: "at Risk", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 450, y: 501, color: Black }
+[SCENE] 37 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 520, h: 38, top: false, bottom: true }
+[SCENE] 38 Text { text: "DTE", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 58, y: 539, color: Black }
+[SCENE] 39 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 558, h: 38, top: true, bottom: false }
+[SCENE] 40 Text { text: "21", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 577, color: Black }
+[SCENE] 41 Text { text: "84%", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 95, y: 577, color: Black }
+[SCENE] 42 Text { text: "$1,2", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 208, y: 577, color: Black }
+[SCENE] 43 Text { text: "$27", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 266, y: 577, color: Black }
+[SCENE] 44 Text { text: "$310", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 317, y: 577, color: Black }
+[SCENE] 45 Text { text: "-$980", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 399, y: 577, color: Black }
+[SCENE] 46 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 596, h: 38, top: false, bottom: true }
+[SCENE] 47 Text { text: "40", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 208, y: 615, color: Black }
+[SCENE] 48 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 634, h: 38, top: true, bottom: false }
+[SCENE] 49 Text { text: "25", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 653, color: Black }
+[SCENE] 50 Text { text: "86%", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 95, y: 653, color: Black }
+[SCENE] 51 Text { text: "$1,4", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 208, y: 653, color: Black }
+[SCENE] 52 Text { text: "$31", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 266, y: 653, color: Black }
+[SCENE] 53 Text { text: "$298", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 317, y: 653, color: Black }
+[SCENE] 54 Text { text: "-$1,020", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 399, y: 653, color: Black }
+[SCENE] 55 TableBorders { xs: [24, 92, 205, 263, 314, 396, 504, 0, 0], count: 7, y: 672, h: 38, top: false, bottom: true }
+[SCENE] 56 Text { text: "55", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 208, y: 691, color: Black }
+[SCENE] 57 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 58 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 59 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 60 Text { text: "Refresh", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 61 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 62 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 63 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 64 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] end

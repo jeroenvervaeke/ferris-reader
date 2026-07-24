@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use crate::render::{Element, ImageData, Ink};
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
+use crate::{doc::paginate::TABLE_CELL_PADDING, doc::MAX_TABLE_COLUMNS};
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
 /// into. `x`/`y` are signed so an inset can legally reach past a parent edge
@@ -82,6 +83,15 @@ pub enum Widget<'a> {
     Line {
         font: Font,
         fragments: Vec<LineFrag<'a>>,
+    },
+    /// One visual slice of a bordered table row. Cell text stays borrowed from
+    /// the pager; the fixed-capacity metadata adds no render-time allocation.
+    TableLine {
+        cells: heapless::Vec<TableLineCell<'a>, MAX_TABLE_COLUMNS>,
+        font: Font,
+        top: bool,
+        bottom: bool,
+        height: u32,
     },
     /// A full-width horizontal rule of the given thickness, at the top of its
     /// rect (the header underline).
@@ -171,6 +181,15 @@ pub enum LineFrag<'a> {
         h: u32,
         data: ImageData<'a>,
     },
+}
+
+/// One cell fragment in a [`Widget::TableLine`]. `x` and `width` are relative
+/// to the reader content rectangle.
+pub struct TableLineCell<'a> {
+    pub text: &'a str,
+    pub x: u16,
+    pub width: u16,
+    pub header: bool,
 }
 
 /// One styled piece of a [`Widget::Line`]: a run of text and the weight/slant it
@@ -281,6 +300,7 @@ impl<'a> Widget<'a> {
                 .max()
                 .unwrap_or(0)
                 .max(font.line_advance()),
+            Widget::TableLine { height, .. } => *height,
             Widget::Rule { weight } => *weight,
             Widget::Image { w, h, .. } => scaled_image_height(*w, *h, width),
             Widget::Spacer { height } => *height,
@@ -378,6 +398,65 @@ impl<'a> Widget<'a> {
                             });
                             x += draw_w as i32;
                         }
+                    }
+                }
+            }
+            Widget::TableLine {
+                cells,
+                font,
+                top,
+                bottom,
+                ..
+            } => {
+                let Some(first) = cells.first() else {
+                    return;
+                };
+                let table_end = cells
+                    .last()
+                    .map_or(first.x as u32, |cell| cell.x as u32 + cell.width as u32);
+                let mut xs = [0; MAX_TABLE_COLUMNS + 1];
+                for (slot, cell) in xs.iter_mut().zip(&cells) {
+                    *slot = (rect.x + cell.x as i32) as u16;
+                }
+                if let Some(slot) = xs.get_mut(cells.len()) {
+                    *slot = (rect.x + table_end as i32) as u16;
+                }
+                out.push(Element::TableBorders {
+                    xs,
+                    count: (cells.len() + 1) as u8,
+                    y: rect.y,
+                    h: rect.h as u16,
+                    top,
+                    bottom,
+                });
+                for cell in &cells {
+                    let x = rect.x + cell.x as i32;
+                    if !cell.text.is_empty() {
+                        let inner = Rect {
+                            x: x + TABLE_CELL_PADDING as i32,
+                            y: rect.y,
+                            w: (cell.width as u32).saturating_sub(2 * TABLE_CELL_PADDING),
+                            h: rect.h,
+                        };
+                        let align = if cell.header {
+                            Align::Center
+                        } else {
+                            Align::Left
+                        };
+                        out.push(Element::Text {
+                            text: Cow::Borrowed(cell.text),
+                            font,
+                            weight: if cell.header {
+                                Weight::Bold
+                            } else {
+                                Weight::Regular
+                            },
+                            slant: Slant::Regular,
+                            align,
+                            x: anchor_x(inner, align),
+                            y: anchor_y(inner, font),
+                            color: Ink::Black,
+                        });
                     }
                 }
             }

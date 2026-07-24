@@ -18,12 +18,16 @@
 //! Wire format (little-endian), one record:
 //!
 //! ```text
-//! u8  kind      0 Paragraph | 1 Heading | 2 Rule | 3 Image
+//! u8  kind      0 Paragraph | 1 Heading | 2 Rule | 3 Image |
+//!               4 TableRow | 5 TableCell | 6 TableEnd | 7 Caption
 //! u8  flags     bit0 = continues (this block does NOT end its paragraph)
 //! -- kind-specific --
 //!   Heading: u8 level
 //!   Image:   u32 id, u16 width, u16 height
-//! -- text payload (Paragraph, Heading only) --
+//! -- TableRow payload --
+//! u8 columns, columns × u16 sampled_width, u8 cell_count
+//! cell × { u8 flags, u8 colspan, u16 len, [u8; len] utf8 }
+//! -- text payload (Paragraph, Heading, Caption, TableCell) --
 //! u8  run_count
 //! run × { u8 style, u16 len, [u8; len] utf8 }
 //! u8  inline_count
@@ -48,6 +52,10 @@
 //! next record's `kind` byte where v6 expects `inline_count` — so it rides a
 //! `CACHE_FORMAT` bump that regenerates every cached book.
 //!
+//! **v9 (`CACHE_FORMAT` 9):** table rows, stacked cells, captions, and table
+//! boundaries gained their own records. Cached XHTML is regenerated so tables
+//! no longer arrive as flattened paragraphs.
+//!
 //! [`block_at`]: Document::block_at
 
 use alloc::collections::TryReserveError;
@@ -57,8 +65,8 @@ use alloc::vec::Vec;
 use ferris_hal::Storage;
 
 use super::{
-    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, RecordWindow, Run, Text,
-    MAX_INLINE_IMAGES, MAX_RUNS,
+    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, RecordWindow, Run,
+    TableCell, TableRow, Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
 };
 
 /// Largest text payload a single record carries. Sized so a whole record stays
@@ -96,7 +104,15 @@ pub fn write_paragraph(
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_PARAGRAPH, 0, text, marks, inline, continues)
+    write_text_block(
+        out,
+        KIND_PARAGRAPH,
+        0,
+        text,
+        marks,
+        inline,
+        u8::from(continues) * FLAG_CONTINUES,
+    )
 }
 
 /// Append a heading record at `level` (1–6, as in `<h1>`…`<h6>`). `marks` carry
@@ -110,7 +126,87 @@ pub fn write_heading(
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    write_text_block(out, KIND_HEADING, level, text, marks, inline, continues)
+    write_text_block(
+        out,
+        KIND_HEADING,
+        level,
+        text,
+        marks,
+        inline,
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append a centered table-caption record.
+pub fn write_caption(
+    out: &mut Vec<u8>,
+    text: &str,
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    write_text_block(
+        out,
+        KIND_CAPTION,
+        0,
+        text,
+        &[],
+        &[],
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append one bounded grid row. The sampled column widths ride in every row so
+/// records remain independently seekable.
+pub fn write_table_row(
+    out: &mut Vec<u8>,
+    columns: u8,
+    widths: &[u16; MAX_TABLE_COLUMNS],
+    cells: &[TableCell<'_>],
+) -> Result<(), TryReserveError> {
+    debug_assert!((1..=MAX_TABLE_COLUMNS as u8).contains(&columns));
+    debug_assert!(cells.len() <= MAX_TABLE_COLUMNS);
+    let text_bytes: usize = cells.iter().map(|cell| cell.text.len()).sum();
+    let need = 2 + 1 + 2 * columns as usize + 1 + cells.len() * 4 + text_bytes;
+    out.try_reserve(need)?;
+    out.push(KIND_TABLE_ROW);
+    out.push(0);
+    out.push(columns);
+    for width in widths.iter().take(columns as usize) {
+        out.extend_from_slice(&width.to_le_bytes());
+    }
+    out.push(cells.len() as u8);
+    for cell in cells {
+        out.push(u8::from(cell.header) * FLAG_TABLE_HEADER);
+        out.push(cell.colspan);
+        out.extend_from_slice(&(cell.text.len() as u16).to_le_bytes());
+        out.extend_from_slice(cell.text.as_bytes());
+    }
+    Ok(())
+}
+
+/// Append one bounded piece of a full-width stacked table cell.
+pub fn write_table_cell(
+    out: &mut Vec<u8>,
+    text: &str,
+    header: bool,
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    let marks = [(0, InlineStyle::BOLD)];
+    write_text_block(
+        out,
+        KIND_TABLE_CELL,
+        0,
+        text,
+        if header { &marks } else { &[] },
+        &[],
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append the zero-height boundary after a table.
+pub fn write_table_end(out: &mut Vec<u8>) -> Result<(), TryReserveError> {
+    out.try_reserve(2)?;
+    out.extend_from_slice(&[KIND_TABLE_END, 0]);
+    Ok(())
 }
 
 /// Append a horizontal-rule record (no text, never a continuation).
@@ -529,9 +625,11 @@ pub fn translate_flat(
 
 /// Snap a tagged position whose `local` no longer sits on a record boundary (a
 /// cache re-decoded since the place was saved — a `CACHE_FORMAT` bump shifts
-/// every offset within the section) to the **nearest record boundary at or
-/// before it**, by walking the section's records from its start. Bounded by one
-/// section's size. `None` when the section has no readable records at all.
+/// every offset within the section) to a verified record boundary at or before
+/// it. The walk is capped: equation-heavy sections can contain thousands of
+/// tiny records, and every read costs real device time. Past the cap, the last
+/// verified boundary is a safe approximate resume. `None` when the section has
+/// no readable records at all.
 #[must_use]
 pub fn snap_to_record(
     dir: &str,
@@ -544,24 +642,36 @@ pub fn snap_to_record(
     buf.try_reserve(SNAP_BUF).ok()?;
     buf.resize(SNAP_BUF, 0);
     let mut at = 0u64;
-    loop {
+    let mut last_start = None;
+    for _ in 0..SNAP_CHUNK_LIMIT {
         let n = storage.read_at(&path, at, &mut buf).ok()?;
-        let Some((_, len, _)) = buf.get(..n).and_then(decode_block) else {
-            // End of the section (or a corrupt tail): the last good boundary is
-            // the snap — unless we never read a single record.
-            return (at > 0).then(|| section_position(section, at));
-        };
-        let next = at + len as u64;
-        if next > local {
-            return Some(section_position(section, at));
+        let mut used = 0usize;
+        while used < n {
+            let Some((_, len, _)) = buf.get(used..n).and_then(decode_block) else {
+                break; // record crosses the buffer tail, or a corrupt tail
+            };
+            let start = at + used as u64;
+            last_start = Some(start);
+            if start + len as u64 > local {
+                return Some(section_position(section, start));
+            }
+            used += len;
         }
-        at = next;
+        if used == 0 || n < buf.len() {
+            return last_start.map(|start| section_position(section, start));
+        }
+        // Re-read only the partial record at the buffer tail; every complete
+        // record before it was consumed directly from this borrowed chunk.
+        at += used as u64;
     }
+    last_start.map(|start| section_position(section, start))
 }
 
 /// Read granularity for [`snap_to_record`]'s walk — one whole record always
 /// fits (see [`MAX_BLOCK_TEXT`]).
 const SNAP_BUF: usize = 8192;
+/// Hard I/O budget for stale-position repair during open/background restore.
+const SNAP_CHUNK_LIMIT: usize = 4;
 
 // Record kinds (the leading byte of every record).
 const KIND_PARAGRAPH: u8 = 0;
@@ -570,10 +680,20 @@ const KIND_RULE: u8 = 2;
 /// A pre-rendered image: `u32` pixel-file id plus stored width/height (see
 /// [`write_image`]; the pixels live in the cache's `.fim` files).
 const KIND_IMAGE: u8 = 3;
+/// One independently seekable grid row.
+const KIND_TABLE_ROW: u8 = 4;
+/// One full-width cell in the stacked fallback.
+const KIND_TABLE_CELL: u8 = 5;
+/// Zero-height table boundary that restores ordinary paragraph spacing.
+const KIND_TABLE_END: u8 = 6;
+/// Centered caption text.
+const KIND_CAPTION: u8 = 7;
 
 /// `flags` bit 0: this record does not end its paragraph — the next record
 /// continues the same block (a block split because its text outran one record).
 const FLAG_CONTINUES: u8 = 1 << 0;
+/// A TableRow cell's `flags` bit 1: the cell is a header and renders bold.
+const FLAG_TABLE_HEADER: u8 = 1 << 1;
 
 /// Bytes one inline-image table entry occupies: `u32 at, u32 id, u16 w, u16 h`.
 const INLINE_ENTRY_BYTES: usize = 4 + 4 + 2 + 2;
@@ -585,7 +705,7 @@ fn write_text_block(
     text: &str,
     marks: &[(u32, InlineStyle)],
     inline: &[InlineImage],
-    continues: bool,
+    flags: u8,
 ) -> Result<(), TryReserveError> {
     debug_assert!(text.len() <= MAX_BLOCK_TEXT, "record text exceeds the cap");
     debug_assert!(
@@ -602,7 +722,7 @@ fn write_text_block(
     let need = 2 + usize::from(has_level) + 1 + payload + 1 + inline.len() * INLINE_ENTRY_BYTES;
     out.try_reserve(need)?;
     out.push(kind);
-    out.push(if continues { FLAG_CONTINUES } else { 0 });
+    out.push(flags);
     if has_level {
         out.push(level);
     }
@@ -666,12 +786,14 @@ fn run_bounds(
 }
 
 /// Decode the record at the front of `buf`: the block (borrowing `buf`), the
-/// record's byte length, and its `continues` flag. `None` on an unknown kind or
-/// a payload that runs past `buf` (truncated read / stale offset / corruption).
+/// record's byte length, and whether the following block is seamless (no
+/// paragraph gap). `None` on an unknown kind or a payload that runs past `buf`
+/// (truncated read / stale offset / corruption).
 fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
     let kind = *buf.first()?;
     let continues = *buf.get(1)? & FLAG_CONTINUES != 0;
     let mut pos = 2;
+    let mut seamless = continues;
     let block = match kind {
         KIND_PARAGRAPH => {
             let (text, next) = decode_text(buf, pos)?;
@@ -685,6 +807,27 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
             pos = next;
             Block::Heading { level, text }
         }
+        KIND_CAPTION => {
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            Block::Caption(text)
+        }
+        KIND_TABLE_ROW => {
+            let (row, next) = decode_table_row(buf, pos)?;
+            pos = next;
+            seamless = true;
+            Block::TableRow(row)
+        }
+        KIND_TABLE_CELL => {
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            seamless = true;
+            Block::TableCell {
+                text,
+                last: !continues,
+            }
+        }
+        KIND_TABLE_END => Block::TableEnd,
         KIND_RULE => Block::Rule,
         KIND_IMAGE => {
             let id = u32_le(buf, pos)?;
@@ -695,7 +838,58 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
         }
         _ => return None,
     };
-    Some((block, pos, continues))
+    Some((block, pos, seamless))
+}
+
+#[inline(never)]
+fn decode_table_row(buf: &[u8], mut pos: usize) -> Option<(TableRow<'_>, usize)> {
+    let columns = *buf.get(pos)?;
+    pos += 1;
+    if columns == 0 || columns as usize > MAX_TABLE_COLUMNS {
+        return None;
+    }
+    let mut widths = [0; MAX_TABLE_COLUMNS];
+    for width in widths.iter_mut().take(columns as usize) {
+        *width = u16_le(buf, pos)?;
+        pos += 2;
+    }
+    let count = *buf.get(pos)? as usize;
+    pos += 1;
+    if count > MAX_TABLE_COLUMNS {
+        return None;
+    }
+    let mut cells = heapless::Vec::new();
+    let mut used_columns = 0usize;
+    for _ in 0..count {
+        let header = *buf.get(pos)? & FLAG_TABLE_HEADER != 0;
+        let colspan = *buf.get(pos + 1)?;
+        let len = u16_le(buf, pos + 2)? as usize;
+        pos += 4;
+        if colspan == 0 {
+            return None;
+        }
+        used_columns = used_columns.checked_add(colspan as usize)?;
+        if used_columns > columns as usize {
+            return None;
+        }
+        let text = core::str::from_utf8(buf.get(pos..pos + len)?).ok()?;
+        pos += len;
+        cells
+            .push(TableCell {
+                text,
+                colspan,
+                header,
+            })
+            .ok()?;
+    }
+    Some((
+        TableRow {
+            columns,
+            widths,
+            cells,
+        },
+        pos,
+    ))
 }
 
 /// Decode a text payload (`run_count` then that many runs, then `inline_count`
@@ -780,7 +974,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage};
 
     /// A decoded block flattened to `(kind, text, ends_paragraph)` for asserting.
     #[derive(Debug, PartialEq, Eq)]
@@ -1405,6 +1599,22 @@ mod tests {
         assert!(local > second_local, "snapped to the last record");
         // A section with no records: nothing to snap to.
         assert_eq!(snap_to_record("/cache", 7, 10, &mut storage), None);
+    }
+
+    #[test]
+    fn snap_to_record_caps_equation_heavy_stale_resumes() {
+        let paragraph = "x".repeat(MAX_BLOCK_TEXT);
+        let mut bytes = Vec::new();
+        for _ in 0..SNAP_CHUNK_LIMIT * 3 {
+            write_paragraph(&mut bytes, &paragraph, &[], &[], false).unwrap();
+        }
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/cache/0.fbk", &bytes);
+
+        let snapped = snap_to_record("/cache", 0, u64::MAX, &mut storage).unwrap();
+
+        assert_eq!(storage.counts.ops, SNAP_CHUNK_LIMIT as u64);
+        assert_ne!(snapped, section_position(0, 0));
     }
 
     #[test]
