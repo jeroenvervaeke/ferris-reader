@@ -617,6 +617,30 @@ impl ReaderActivity {
         }
         Outcome::Pop
     }
+
+    /// Detach a closing reader until its decode machine has returned every
+    /// borrowed pool buffer. Page-map work owns no pool resources and can stop
+    /// immediately.
+    pub(crate) fn begin_close(&mut self) -> bool {
+        self.page_images = Vec::new();
+        self.pager = None;
+        self.map_build = None;
+        self.map_done = false;
+        self.build.is_some()
+    }
+
+    pub(crate) fn poll_close(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+        let Some(build) = &mut self.build else {
+            return core::task::Poll::Ready(());
+        };
+        match build.poll_cancel(cx) {
+            core::task::Poll::Ready(()) => {
+                self.build = None;
+                core::task::Poll::Ready(())
+            }
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
+    }
 }
 
 impl Activity for ReaderActivity {

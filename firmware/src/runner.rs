@@ -186,9 +186,8 @@ impl TtfrRun {
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
 
 /// The application state, shared between the main loop and the decode task
-/// (#41 phase 3). Lock order everywhere: **ENV before APP** on the main
-/// task; the decode task takes APP alone per machine poll (machines lock
-/// ENV internally and release between ops).
+/// (#41 phase 3). Lock order is **APP before ENV**: decode machines are owned
+/// by the app and lock the env while polled.
 pub type AppMutex = embassy_sync::mutex::Mutex<NoopRawMutex, App>;
 
 /// Wakes the decode task when new background work may exist (a book opened,
@@ -201,22 +200,15 @@ pub type DecodeKick = Signal<CriticalSectionRawMutex, ()>;
 /// poll — a poll spans at most one op-scope, so the main loop's wait for
 /// the app is bounded by roughly one SD op, not one decode slice (#41's
 /// goal). Outcomes are applied (with storage) by the main loop's background
-/// arm; `yield_now` keeps this task strictly below input in priority.
+/// arm before it signals the next slice.
 #[embassy_executor::task]
 pub async fn decode_task(app: &'static AppMutex, kick: &'static DecodeKick) {
     loop {
         kick.wait().await;
-        loop {
-            let more = {
-                let mut app = app.lock().await;
-                core::future::poll_fn(|cx| app.poll_machines(cx)).await
-            };
-            if !more {
-                break;
-            }
-            // Outcomes wait for the main loop's storage slice; input first.
-            yield_now().await;
-        }
+        let mut app = app.lock().await;
+        // One kick advances one bounded slice. A ready outcome must return to
+        // the main loop, which alone owns the storage needed to apply it.
+        let _ = core::future::poll_fn(|cx| app.poll_machines(cx)).await;
     }
 }
 
@@ -376,9 +368,9 @@ pub async fn run_app<'d, P: EinkPanel>(
 
     // Initial boot splash paint.
     {
+        let mut app = app_mutex.lock().await;
         let mut env = env_mutex.lock().await;
         let (storage, _pool) = &mut *env;
-        let mut app = app_mutex.lock().await;
         app.render_if_needed(fb, &mut panel, storage).await?;
     }
     tx.begin();
@@ -442,12 +434,12 @@ pub async fn run_app<'d, P: EinkPanel>(
             Either4::Fourth(()) => LoopAction::Background,
         };
 
-        // Lock order: ENV before APP (see [`AppMutex`]). The env wait is
-        // bounded by one in-flight machine op; the app wait by one machine
-        // poll — together, the one-SD-op input latency #41 targets.
+        let mut app = app_mutex.lock().await;
+        // Match the decode task's APP -> ENV order. Taking these in the
+        // opposite order deadlocks when a machine is awaiting an SD op while
+        // an input or debug command enters the main loop.
         let mut env = env_mutex.lock().await;
         let (storage, pool) = &mut *env;
-        let mut app = app_mutex.lock().await;
         let was_sleeping = app.is_sleeping();
         let wake = match &action {
             LoopAction::Event(_) => Wake::Event,

@@ -74,6 +74,7 @@ impl<Y, R> StepMachine<Y, R> {
         let slot = super::try_boxed(Slot {
             yielded: Cell::new(None),
             notified: Cell::new(false),
+            cancelled: Cell::new(false),
         })?;
         let io = Io {
             slot: NonNull::from(slot.as_ref()),
@@ -129,6 +130,13 @@ impl<Y, R> StepMachine<Y, R> {
     pub fn notify(&self) {
         self.slot.notified.set(true);
     }
+
+    /// Ask the future to stop at its next slice boundary. The owner keeps
+    /// polling until completion so the pipeline can return checked-out buffers
+    /// to its pool before the future is dropped.
+    pub fn cancel(&self) {
+        self.slot.cancelled.set(true);
+    }
 }
 
 /// The future-side handle: end a bounded slice with [`pause`](Io::pause).
@@ -152,6 +160,12 @@ impl<Y> Io<Y> {
         unsafe { self.slot.as_ref() }.notified.get()
     }
 
+    /// Whether the machine owner requested a cooperative stop.
+    pub fn cancelled(self) -> bool {
+        // SAFETY: the owning machine keeps the shared slot alive.
+        unsafe { self.slot.as_ref() }.cancelled.get()
+    }
+
     /// End the current bounded slice: deposit `yielded` as this slice's value
     /// and suspend until the next poll.
     pub async fn pause(self, yielded: Y) {
@@ -169,6 +183,7 @@ impl<Y> Io<Y> {
 struct Slot<Y> {
     yielded: Cell<Option<Y>>,
     notified: Cell<bool>,
+    cancelled: Cell<bool>,
 }
 
 /// Suspends exactly once: `Pending` on the first poll, `Ready` after — the

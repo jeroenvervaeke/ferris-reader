@@ -322,18 +322,27 @@ fn run_ttfr(
     let mut cache_mode: Option<&'static str> = None;
     let mut source: Option<TtfrSource> = None;
     for run_index in 0..runs {
-        if let (Some(fixture), Some(cache)) = (&fixture, expected_cache) {
-            send_line(
-                serial,
-                &format!(
-                    "benchmark {cache} {} {}",
-                    fixture.position, fixture.device_path
-                ),
-            );
-        } else {
-            send_line(serial, "ttfr");
-        }
-        let (result, mode, run_source, profile) = await_ttfr(serial, Duration::from_secs(600), raw);
+        let reopen_deadline = Instant::now() + Duration::from_secs(15);
+        let (result, mode, run_source, profile) = loop {
+            if let (Some(fixture), Some(cache)) = (&fixture, expected_cache) {
+                send_line(
+                    serial,
+                    &format!(
+                        "benchmark {cache} {} {}",
+                        fixture.position, fixture.device_path
+                    ),
+                );
+            } else {
+                send_line(serial, "ttfr");
+            }
+            if let Some(result) = await_ttfr(serial, Duration::from_secs(600), raw) {
+                break result;
+            }
+            if Instant::now() >= reopen_deadline {
+                fail("benchmark reader cleanup exceeded 15 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         if source.as_ref().is_some_and(|source| source != &run_source) {
             fail("firmware source changed during TTFR series");
         }
@@ -459,7 +468,7 @@ fn await_ttfr(
     serial: &mut File,
     hard_limit: Duration,
     raw: bool,
-) -> (TtfrResult, &'static str, TtfrSource, Option<ProfileRun>) {
+) -> Option<(TtfrResult, &'static str, TtfrSource, Option<ProfileRun>)> {
     let deadline = Instant::now() + hard_limit;
     let mut pending = String::new();
     let mut buf = [0u8; 1024];
@@ -531,7 +540,7 @@ fn await_ttfr(
                 let mode = cache_mode.unwrap_or_else(|| fail("TTFR response omitted cache mode"));
                 let source =
                     source.unwrap_or_else(|| fail("TTFR response omitted firmware source"));
-                return (
+                return Some((
                     TtfrResult {
                         readable,
                         complete,
@@ -540,7 +549,9 @@ fn await_ttfr(
                     mode,
                     source,
                     profile,
-                );
+                ));
+            } else if line == "[TTFR] error: benchmark open failed" {
+                return None;
             } else if line.starts_with("[TTFR] error:") {
                 fail(line);
             }

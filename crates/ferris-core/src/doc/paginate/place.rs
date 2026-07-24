@@ -11,7 +11,7 @@ use crate::doc::{
 };
 use crate::typography::{char_width, Align, Font, Slant, Weight};
 
-use super::{items_full, ImageAnchor, Items, Placed, Placement, StyleMark};
+use super::{items_full, ImageAnchor, Items, Placed, Placement, StyleMark, PAGE_MARKS_CAP};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
@@ -269,10 +269,14 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
     if marks.last().map(|m| m.style) == Some(style) {
         return;
     }
-    // Never grow past the open-time reserve (an allocation here panicked the
-    // device mid-decode); a dropped mark loses one style boundary on a
-    // pathologically styled page, nothing more.
-    if marks.len() < marks.capacity() {
+    // Ordinary pages fit the open-time reserve. Grow only for a genuinely
+    // style-dense page, fallibly and up to the hard cap; refusal drops one
+    // boundary rather than panicking mid-page.
+    if marks.len() == marks.capacity() && marks.len() < PAGE_MARKS_CAP {
+        let more = marks.capacity().max(1).min(PAGE_MARKS_CAP - marks.len());
+        let _ = marks.try_reserve_exact(more);
+    }
+    if marks.len() < marks.capacity() && marks.len() < PAGE_MARKS_CAP {
         marks.push(StyleMark { at, style });
     }
 }
@@ -363,4 +367,20 @@ pub(super) fn measure_line(
 /// Attach the line height to a `(visible, consumed)` break.
 fn with_height(break_at: (usize, usize), height: u32) -> (usize, usize, u32) {
     (break_at.0, break_at.1, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_style_dense_page_grows_past_the_initial_mark_reserve() {
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(1).unwrap();
+        push_mark(&mut marks, 0, InlineStyle::PLAIN);
+        push_mark(&mut marks, 1, InlineStyle::BOLD);
+        push_mark(&mut marks, 2, InlineStyle::ITALIC);
+        assert_eq!(marks.len(), 3);
+        assert!(marks.capacity() <= PAGE_MARKS_CAP);
+    }
 }

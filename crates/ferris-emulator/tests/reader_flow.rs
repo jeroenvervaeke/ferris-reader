@@ -908,6 +908,7 @@ fn resumes_background_decode_across_a_reboot() {
     // Reopen the same book: it resumes decoding the remaining sections (the core
     // guarantees it does not re-decode the ones already cached) and finishes.
     emu.press(Button::Confirm);
+    emu.step_background(); // finish the detached close, then honor the queued open
     assert_eq!(emu.activity(), "reader");
     assert!(
         emu.has_background_work(),
@@ -1025,6 +1026,7 @@ fn resumes_at_the_decoded_edge_when_paging_outran_decode() {
 
     emu.press(Button::Back);
     emu.press(Button::Confirm); // reopen; still only section 0 cached
+    emu.step_background(); // finish the detached close, then honor the queued open
     assert_eq!(
         frame(&emu),
         edge,
@@ -1444,8 +1446,11 @@ fn back_during_a_cold_open_cancels_promptly_and_keeps_the_place() {
         "cancelling the open must not touch the saved place"
     );
 
-    // Reopen: the marker resumes the decode and the place restores.
-    let mut emu = open_book(store);
+    // Reopen in the same session: closing returns the decoder's borrowed
+    // buffers before the marker resumes the build.
+    emu.run_background_to_idle();
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
     emu.run_background_to_idle();
     assert_eq!(
         frame(&emu),

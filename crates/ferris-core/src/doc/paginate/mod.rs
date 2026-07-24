@@ -30,7 +30,7 @@ use super::{
 };
 use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
-use table::{place_table_cell, place_table_row};
+use table::{place_table_cell, place_table_row, table_line_cells};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
@@ -148,8 +148,6 @@ pub struct Pager {
     window: RecordWindow,
     /// The current page's laid-out components, reused every page.
     items: Items,
-    /// Cell fragments referenced by table-line items, reused every page.
-    table_cells: Vec<PlacedTableCell>,
 
     /// Start of the current page.
     position: Position,
@@ -190,15 +188,6 @@ fn items_full(items: &Items) -> bool {
     items.len() >= MAX_ITEMS
 }
 
-#[derive(Clone, Copy)]
-struct PlacedTableCell {
-    start: u32,
-    len: u16,
-    x: u16,
-    width: u16,
-    header: bool,
-}
-
 /// Outcome of placing one block (or spacer) onto the page: either it fit and
 /// streaming continues, or the budget is full and the next page begins at the
 /// returned position (mid-block for a partially-placed text run).
@@ -217,8 +206,12 @@ const SCRATCH_BYTES: usize = 8192;
 /// Several times any real page's text (a page is geometry-bounded to ~2-4 KB).
 const PAGE_TEXT_CAP: usize = 16 * 1024;
 
-/// Open-time reserve for the style-mark list; a mark past the cap is dropped
-/// (a lost bold/italic boundary on a hostile page, never an allocation).
+/// Ordinary pages reserve this many style boundaries up front. A page with
+/// unusually dense inline styling may grow fallibly up to [`PAGE_MARKS_CAP`].
+const PAGE_MARKS_INITIAL: usize = 128;
+
+/// Hard style-boundary cap; a mark past it is dropped (a lost bold/italic
+/// boundary on a hostile page, never an unbounded allocation).
 const PAGE_MARKS_CAP: usize = 512;
 
 /// Open-time reserve for the inline-image anchor list; same drop policy.
@@ -250,16 +243,11 @@ impl Pager {
         let mut image_anchors = Vec::new();
         let mut scratch = Vec::new();
         let mut items = Vec::new();
-        let mut table_cells = Vec::new();
         let mut back = VecDeque::new();
-        let table_cell_cap = ((page_height / body_font.line_advance().max(1) + 1) as usize)
-            .saturating_mul(MAX_TABLE_COLUMNS)
-            .min(MAX_ITEMS * MAX_TABLE_COLUMNS);
         let reserved = page.try_reserve_exact(PAGE_TEXT_CAP).is_ok()
-            && marks.try_reserve_exact(PAGE_MARKS_CAP).is_ok()
+            && marks.try_reserve_exact(PAGE_MARKS_INITIAL).is_ok()
             && image_anchors.try_reserve_exact(PAGE_ANCHORS_CAP).is_ok()
             && items.try_reserve_exact(MAX_ITEMS).is_ok()
-            && table_cells.try_reserve_exact(table_cell_cap).is_ok()
             && scratch.try_reserve_exact(SCRATCH_BYTES).is_ok()
             && back.try_reserve(BACK_CAP).is_ok();
         scratch.resize(scratch.capacity().min(SCRATCH_BYTES), 0);
@@ -274,7 +262,6 @@ impl Pager {
             scratch,
             window: RecordWindow::default(),
             items,
-            table_cells,
             position: Position::default(),
             next: None,
             back,
@@ -445,29 +432,13 @@ impl Pager {
                 top,
                 bottom,
                 height,
-            } => {
-                let mut line = heapless::Vec::new();
-                let range = *cells_at as usize..*cells_at as usize + *cells as usize;
-                for cell in self.table_cells.get(range)? {
-                    let bytes = self
-                        .page
-                        .get(cell.start as usize..cell.start as usize + cell.len as usize)?;
-                    line.push(TableLineCell {
-                        text: core::str::from_utf8(bytes).ok()?,
-                        x: cell.x,
-                        width: cell.width,
-                        header: cell.header,
-                    })
-                    .ok()?;
-                }
-                Some(PageItem::TableLine {
-                    cells: line,
-                    font: *font,
-                    top: *top,
-                    bottom: *bottom,
-                    height: *height,
-                })
-            }
+            } => Some(PageItem::TableLine {
+                cells: table_line_cells(&self.page, *cells_at, *cells)?,
+                font: *font,
+                top: *top,
+                bottom: *bottom,
+                height: *height,
+            }),
             Placed::Image(image) => Some(PageItem::Image(*image)),
             Placed::Rule => Some(PageItem::Rule),
         }
@@ -711,7 +682,6 @@ impl Pager {
         self.page.clear();
         self.marks.clear();
         self.image_anchors.clear();
-        self.table_cells.clear();
         self.items.clear();
         self.error = None;
         self.next = None;
@@ -792,7 +762,6 @@ impl Pager {
                     &mut pack,
                     &mut self.page,
                     &mut self.items,
-                    &mut self.table_cells,
                     row,
                     metrics,
                     Position {

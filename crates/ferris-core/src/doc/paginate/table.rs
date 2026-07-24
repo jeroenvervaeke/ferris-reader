@@ -10,12 +10,12 @@ use crate::typography::{char_width, Font, Slant, Weight};
 
 use super::place::{measure_line, place_text, Metrics, Packer};
 use super::{
-    items_full, ImageAnchor, Items, Placed, PlacedTableCell, Placement, StyleMark,
-    TABLE_CELL_PADDING,
+    items_full, ImageAnchor, Items, Placed, Placement, StyleMark, TableLineCell, TABLE_CELL_PADDING,
 };
 
 const CELL_VERTICAL_PADDING: u32 = 2;
 const STACKED_SEPARATOR_HEIGHT: u32 = 6;
+const CELL_META_BYTES: usize = 2 + 2 + 2 + 2 + 1;
 
 #[allow(clippy::too_many_arguments)]
 pub fn place_table_cell(
@@ -62,7 +62,6 @@ pub fn place_table_row(
     pack: &mut Packer,
     page: &mut Vec<u8>,
     items: &mut Items,
-    placed_cells: &mut Vec<PlacedTableCell>,
     row: &TableRow<'_>,
     metrics: Metrics,
     from: Position,
@@ -124,7 +123,7 @@ pub fn place_table_row(
         }
         if !pack.fits(line_height)
             || items_full(items)
-            || placed_cells.len() + cursors.len() > placed_cells.capacity()
+            || page.len() + cursors.len() * CELL_META_BYTES > page.capacity()
         {
             if let Some(Placed::TableLine { bottom, .. }) = items.last_mut() {
                 *bottom = true;
@@ -135,16 +134,14 @@ pub fn place_table_row(
             });
         }
 
-        let cells_at = placed_cells.len() as u16;
+        let cells_at = page.len() as u16;
         for cursor in &mut cursors {
             let (start, len) = cursor.take_line(page, font);
-            placed_cells.push(PlacedTableCell {
-                start: start as u32,
-                len: len as u16,
-                x: cursor.x,
-                width: cursor.width,
-                header: cursor.header,
-            });
+            page.extend_from_slice(&(start as u16).to_le_bytes());
+            page.extend_from_slice(&(len as u16).to_le_bytes());
+            page.extend_from_slice(&cursor.x.to_le_bytes());
+            page.extend_from_slice(&cursor.width.to_le_bytes());
+            page.push(u8::from(cursor.header));
         }
         let bottom = cursors.iter().all(|cursor| cursor.pos >= cursor.end);
         items.push(Placed::TableLine {
@@ -162,6 +159,32 @@ pub fn place_table_row(
             return Placement::Placed;
         }
     }
+}
+
+pub fn table_line_cells(
+    page: &[u8],
+    cells_at: u16,
+    cells: u8,
+) -> Option<heapless::Vec<TableLineCell<'_>, MAX_TABLE_COLUMNS>> {
+    let start = cells_at as usize;
+    let bytes = page.get(start..start + cells as usize * CELL_META_BYTES)?;
+    let mut out = heapless::Vec::new();
+    for cell in bytes.chunks_exact(CELL_META_BYTES) {
+        let &[start_lo, start_hi, len_lo, len_hi, x_lo, x_hi, width_lo, width_hi, header] = cell
+        else {
+            return None;
+        };
+        let text_start = u16::from_le_bytes([start_lo, start_hi]) as usize;
+        let text_len = u16::from_le_bytes([len_lo, len_hi]) as usize;
+        out.push(TableLineCell {
+            text: core::str::from_utf8(page.get(text_start..text_start + text_len)?).ok()?,
+            x: u16::from_le_bytes([x_lo, x_hi]),
+            width: u16::from_le_bytes([width_lo, width_hi]),
+            header: header != 0,
+        })
+        .ok()?;
+    }
+    Some(out)
 }
 
 struct CellCursor {

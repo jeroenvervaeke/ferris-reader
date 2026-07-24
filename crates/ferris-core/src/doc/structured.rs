@@ -625,9 +625,11 @@ pub fn translate_flat(
 
 /// Snap a tagged position whose `local` no longer sits on a record boundary (a
 /// cache re-decoded since the place was saved — a `CACHE_FORMAT` bump shifts
-/// every offset within the section) to the **nearest record boundary at or
-/// before it**, by walking the section's records from its start. Bounded by one
-/// section's size. `None` when the section has no readable records at all.
+/// every offset within the section) to a verified record boundary at or before
+/// it. The walk is capped: equation-heavy sections can contain thousands of
+/// tiny records, and every read costs real device time. Past the cap, the last
+/// verified boundary is a safe approximate resume. `None` when the section has
+/// no readable records at all.
 #[must_use]
 pub fn snap_to_record(
     dir: &str,
@@ -640,24 +642,36 @@ pub fn snap_to_record(
     buf.try_reserve(SNAP_BUF).ok()?;
     buf.resize(SNAP_BUF, 0);
     let mut at = 0u64;
-    loop {
+    let mut last_start = None;
+    for _ in 0..SNAP_CHUNK_LIMIT {
         let n = storage.read_at(&path, at, &mut buf).ok()?;
-        let Some((_, len, _)) = buf.get(..n).and_then(decode_block) else {
-            // End of the section (or a corrupt tail): the last good boundary is
-            // the snap — unless we never read a single record.
-            return (at > 0).then(|| section_position(section, at));
-        };
-        let next = at + len as u64;
-        if next > local {
-            return Some(section_position(section, at));
+        let mut used = 0usize;
+        while used < n {
+            let Some((_, len, _)) = buf.get(used..n).and_then(decode_block) else {
+                break; // record crosses the buffer tail, or a corrupt tail
+            };
+            let start = at + used as u64;
+            last_start = Some(start);
+            if start + len as u64 > local {
+                return Some(section_position(section, start));
+            }
+            used += len;
         }
-        at = next;
+        if used == 0 || n < buf.len() {
+            return last_start.map(|start| section_position(section, start));
+        }
+        // Re-read only the partial record at the buffer tail; every complete
+        // record before it was consumed directly from this borrowed chunk.
+        at += used as u64;
     }
+    last_start.map(|start| section_position(section, start))
 }
 
 /// Read granularity for [`snap_to_record`]'s walk — one whole record always
 /// fits (see [`MAX_BLOCK_TEXT`]).
 const SNAP_BUF: usize = 8192;
+/// Hard I/O budget for stale-position repair during open/background restore.
+const SNAP_CHUNK_LIMIT: usize = 4;
 
 // Record kinds (the leading byte of every record).
 const KIND_PARAGRAPH: u8 = 0;
@@ -960,7 +974,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage};
 
     /// A decoded block flattened to `(kind, text, ends_paragraph)` for asserting.
     #[derive(Debug, PartialEq, Eq)]
@@ -1585,6 +1599,22 @@ mod tests {
         assert!(local > second_local, "snapped to the last record");
         // A section with no records: nothing to snap to.
         assert_eq!(snap_to_record("/cache", 7, 10, &mut storage), None);
+    }
+
+    #[test]
+    fn snap_to_record_caps_equation_heavy_stale_resumes() {
+        let paragraph = "x".repeat(MAX_BLOCK_TEXT);
+        let mut bytes = Vec::new();
+        for _ in 0..SNAP_CHUNK_LIMIT * 3 {
+            write_paragraph(&mut bytes, &paragraph, &[], &[], false).unwrap();
+        }
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/cache/0.fbk", &bytes);
+
+        let snapped = snap_to_record("/cache", 0, u64::MAX, &mut storage).unwrap();
+
+        assert_eq!(storage.counts.ops, SNAP_CHUNK_LIMIT as u64);
+        assert_ne!(snapped, section_position(0, 0));
     }
 
     #[test]

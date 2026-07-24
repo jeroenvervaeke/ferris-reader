@@ -78,6 +78,15 @@ pub struct App {
     /// no-op.
     root: ActivityState,
     overlay: heapless::Vec<ActivityState, OVERLAY_DEPTH>,
+    /// A reader already removed from the visible stack whose decode coroutine
+    /// is cooperatively returning its checked-out pool buffers.
+    closing_reader: Option<alloc::boxed::Box<ReaderActivity>>,
+    /// An immediate reopen pressed before `closing_reader` finished. The env
+    /// clone lets the storage-owning background phase construct it afterward.
+    pending_reader: Option<(
+        alloc::string::String,
+        alloc::boxed::Box<dyn crate::book::EnvFactory>,
+    )>,
     /// Coalesces refresh requests and escalates Fast streaks to a ghost-clearing
     /// Full flash. Independent of the stack — see [`RefreshPolicy`].
     refresh: RefreshPolicy,
@@ -167,6 +176,8 @@ impl App {
                 env,
             ),
             overlay: heapless::Vec::new(),
+            closing_reader: None,
+            pending_reader: None,
             refresh,
             battery: None,
             battery_label: heapless::String::new(),
@@ -329,7 +340,7 @@ impl App {
         env: &dyn crate::book::EnvFactory,
     ) -> bool {
         crate::profile_scope!("app.open_book");
-        if self.sleeping {
+        if self.sleeping || self.closing_reader.is_some() {
             return false;
         }
         let settings = Settings::default();
@@ -374,7 +385,7 @@ impl App {
 
     /// Leave a direct benchmark without invoking reader exit/persistence.
     pub fn close_benchmark(&mut self) {
-        let _ = self.overlay.pop();
+        let _ = self.pop_overlay();
         self.presented_reader_page = None;
         if let Some(rotation) = self.benchmark_rotation_original.take() {
             self.rotation = rotation;
@@ -423,6 +434,26 @@ impl App {
 
     fn top_mut(&mut self) -> &mut ActivityState {
         self.overlay.last_mut().unwrap_or(&mut self.root)
+    }
+
+    /// Remove the top overlay, retaining a mid-decode reader just long enough
+    /// for its coroutine to return borrowed buffers to the session pool.
+    fn pop_overlay(&mut self) -> bool {
+        let Some(state) = self.overlay.pop() else {
+            return false;
+        };
+        if let ActivityState::Reader(mut reader) = state {
+            if reader.begin_close() {
+                // A new reader is not allowed to open until this slot clears,
+                // so two retiring decoders cannot coexist.
+                if self.closing_reader.is_some() {
+                    let _ = self.overlay.push(ActivityState::Reader(reader));
+                    return false;
+                }
+                self.closing_reader = Some(reader);
+            }
+        }
+        true
     }
 
     /// Persist the place of an open reader anywhere on the stack (topmost
@@ -575,6 +606,12 @@ impl App {
                 // quickly. A ready warm page gets the Full white-baseline pass
                 // immediately so the previous Library frame cannot ghost through.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
+                if opening_book && self.closing_reader.is_some() {
+                    if let ActivityKind::Reader { path } = kind {
+                        self.pending_reader = Some((path, env.clone_box()));
+                    }
+                    return;
+                }
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
@@ -612,7 +649,7 @@ impl App {
                 // Popping with no overlay (i.e. at the root) is a no-op and
                 // must not burn a refresh.
                 let closing_reader = matches!(self.top(), ActivityState::Reader(_));
-                if self.overlay.pop().is_some() {
+                if self.pop_overlay() {
                     if closing_reader {
                         self.reader_open_pending = false;
                     }
@@ -693,7 +730,10 @@ impl App {
     /// [`run_background`]: Self::run_background
     #[must_use]
     pub fn has_background_work(&self) -> bool {
-        !self.sleeping && self.top().has_background_work()
+        !self.sleeping
+            && (self.closing_reader.is_some()
+                || self.pending_reader.is_some()
+                || self.top().has_background_work())
     }
 
     /// Advance the top activity's background work by one bounded slice (the shell
@@ -708,6 +748,15 @@ impl App {
         if self.sleeping {
             return core::task::Poll::Ready(false);
         }
+        if let Some(reader) = &mut self.closing_reader {
+            return match reader.poll_close(cx) {
+                core::task::Poll::Ready(()) => {
+                    self.closing_reader = None;
+                    core::task::Poll::Ready(true)
+                }
+                core::task::Poll::Pending => core::task::Poll::Pending,
+            };
+        }
         match self.top_mut().poll_machines(cx) {
             core::task::Poll::Ready(background) => core::task::Poll::Ready(background.more),
             core::task::Poll::Pending => core::task::Poll::Pending,
@@ -719,6 +768,34 @@ impl App {
         storage: &mut dyn Storage,
         pool: &mut crate::book::InflatePool,
     ) {
+        if self.closing_reader.is_none() {
+            if let Some((path, env)) = self.pending_reader.take() {
+                let pushed = self.overlay.push(ActivityState::create(
+                    ActivityKind::Reader { path },
+                    self.model,
+                    &self.settings,
+                    self.clock,
+                    storage,
+                    pool,
+                    env.as_ref(),
+                ));
+                debug_assert!(
+                    pushed.is_ok(),
+                    "activity stack overflow: queued reader dropped"
+                );
+                if pushed.is_ok() {
+                    self.navigated = true;
+                    self.reader_open_pending = true;
+                    if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready())
+                    {
+                        self.reader_open_pending = false;
+                        self.refresh.request(Some(RefreshMode::Full));
+                    } else {
+                        self.refresh.request_quiet();
+                    }
+                }
+            }
+        }
         let background = self.top_mut().run_background(storage, pool);
         if background.repaint {
             let open_ready = self.reader_open_pending

@@ -246,9 +246,15 @@ impl BlockEmitter {
     /// pushing new input, or the backlog would grow past its bound.
     ///
     /// [`take_images`]: Self::take_images
+    #[cfg(test)]
     #[must_use]
     pub fn backlog(&self) -> bool {
         self.capped || !self.parked.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_parked(&self) -> bool {
+        !self.parked.is_empty()
     }
 
     /// Continue consuming the parked backlog (no new input), collecting up to
@@ -258,11 +264,11 @@ impl BlockEmitter {
             let Some(seg) = self.parked.pop_front() else {
                 // No parked segments: the token-seam carry still gets its
                 // own chance to make progress (the pre-segmentation path).
-                self.push_inner("", out);
+                self.push_inner("", out, true);
                 return;
             };
             let before = self.parked.len();
-            self.push_inner(&seg, out);
+            self.push_inner(&seg, out, true);
             // A capped stop inside the segment parked its remainder at the
             // back; rotate it to the front — it precedes the still-queued
             // segments in document order.
@@ -290,6 +296,7 @@ impl BlockEmitter {
 
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
+    #[cfg(test)]
     pub fn push(&mut self, chunk: &str, out: &mut Vec<u8>) {
         crate::profile_scope!("xhtml.push");
         // A capped emitter must not consume new input ahead of the parked
@@ -301,13 +308,23 @@ impl BlockEmitter {
             self.park(chunk);
             return;
         }
-        self.push_inner(chunk, out);
+        self.push_inner(chunk, out, true);
+    }
+
+    /// Feed input whose backing buffer remains alive until the next call.
+    /// Returns the consumed byte prefix, leaving an image-capped suffix in the
+    /// caller's buffer instead of copying it into [`parked`](Self::parked).
+    pub fn push_borrowed(&mut self, chunk: &str, out: &mut Vec<u8>) -> usize {
+        if !self.parked.is_empty() {
+            return 0;
+        }
+        self.push_inner(chunk, out, false)
     }
 
     /// [`push`](Self::push) without the backlog guard — the internal entry
     /// [`resume`](Self::resume) and [`finish`](Self::finish) use to consume
     /// parked segments themselves.
-    fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>) {
+    fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>, park_capped: bool) -> usize {
         self.capped = false;
         self.data_capped = false;
         let mut rest = chunk;
@@ -337,7 +354,7 @@ impl BlockEmitter {
             if self.carry.try_reserve(piece.len()).is_err() {
                 crate::book::inflate::mark_sized(30, piece.len());
                 self.error = true;
-                return;
+                return chunk.len().saturating_sub(rest.len());
             }
             self.carry.push_str(piece);
             rest = rest.get(step..).unwrap_or("");
@@ -356,7 +373,10 @@ impl BlockEmitter {
             if self.capped {
                 // Everything after an image-cap stop is real markup for
                 // `resume` — park it in small segments (see `parked`).
-                self.park(rest);
+                if park_capped {
+                    self.park(rest);
+                    rest = "";
+                }
             } else {
                 // An incomplete token's tail: it must end up contiguous for
                 // the lexer, so it goes to the carry whole. Bounded by
@@ -364,9 +384,10 @@ impl BlockEmitter {
                 if self.carry.try_reserve(rest.len()).is_err() {
                     crate::book::inflate::mark_sized(30, rest.len());
                     self.error = true;
-                    return;
+                    return chunk.len().saturating_sub(rest.len());
                 }
                 self.carry.push_str(rest);
+                rest = "";
             }
         }
         // An unterminated `<`/`&` (never-closing tag, binary junk) must not grow
@@ -379,6 +400,7 @@ impl BlockEmitter {
                 self.push_text(&stuck, out);
             }
         }
+        chunk.len().saturating_sub(rest.len())
     }
 
     /// Flush any buffered input and the final open block at end of document; a
@@ -403,7 +425,7 @@ impl BlockEmitter {
             self.data_capped = false;
             if let Some(seg) = self.parked.pop_front() {
                 let before = self.parked.len();
-                self.push_inner(&seg, out);
+                self.push_inner(&seg, out, true);
                 // A capped stop inside the segment parked its remainder at
                 // the back; rotate it to the front (as `resume` does).
                 let added = self.parked.len().saturating_sub(before);
@@ -2050,6 +2072,26 @@ mod tests {
             emitter.parked.iter().all(|s| s.len() <= SEAM_STEP),
             "every parked segment must fit a small heap hole"
         );
+    }
+
+    #[test]
+    fn borrowed_push_leaves_capped_markup_in_the_callers_buffer() {
+        let input = figure_dense();
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let mut images = Vec::new();
+        let mut at = 0;
+        while at < input.len() {
+            let used = emitter.push_borrowed(input.get(at..).unwrap(), &mut out);
+            assert!(used > 0);
+            at += used;
+            images.extend(emitter.take_images());
+            assert!(emitter.parked.is_empty());
+        }
+        finish_all(&mut emitter, &mut out);
+        images.extend(emitter.take_images());
+        assert_eq!(images.len(), 30);
+        assert!(!emitter.out_of_memory());
     }
 
     #[test]
