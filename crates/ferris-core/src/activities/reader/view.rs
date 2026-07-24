@@ -272,11 +272,12 @@ fn emphasis_slant(style: InlineStyle) -> Slant {
 /// The reader body frame: `children` stacked from the top, inset by the side
 /// margins. The app lays this into the area above the button sheet.
 fn body(children: Vec<Widget<'_>>) -> Widget<'_> {
-    widgets::margin(Widget::Column {
+    Widget::Column {
         spacing: 0,
         main_align: MainAlign::Start,
+        inset: METRICS.margin,
         children,
-    })
+    }
 }
 
 #[cfg(test)]

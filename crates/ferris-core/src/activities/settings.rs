@@ -70,16 +70,23 @@ pub struct SettingsActivity {
     /// and used to seed the picker. A hint: stale by up to a minute is fine.
     clock: Option<Clock>,
     selected: Item,
+    /// Row values, rebuilt only when settings or the clock changes. Keeping
+    /// the inline strings behind one fallibly grown allocation avoids making
+    /// every slot in the app's activity stack carry all six buffers.
+    values: Vec<heapless::String<24>>,
 }
 
 impl SettingsActivity {
     pub fn new(settings: Settings, model: DeviceModel, clock: Option<Clock>) -> Self {
-        Self {
+        let mut activity = Self {
             settings,
             model,
             clock,
             selected: Item::FrontButtons,
-        }
+            values: Vec::new(),
+        };
+        activity.refresh_values();
+        activity
     }
 
     /// The rows that apply to this device, in display order. "Set clock" is
@@ -101,6 +108,7 @@ impl SettingsActivity {
     /// settings, so the summary row shows them when this screen repaints.
     pub fn on_settings_changed(&mut self, settings: Settings) {
         self.settings = settings;
+        self.refresh_values();
     }
 
     /// Called by the app when the clock setter committed a new time, so the
@@ -108,6 +116,7 @@ impl SettingsActivity {
     /// opened) once the setter pops back.
     pub fn on_clock_changed(&mut self, clock: Clock) {
         self.clock = Some(clock);
+        self.refresh_values();
     }
 
     fn value_text(&self, item: Item) -> heapless::String<24> {
@@ -148,6 +157,18 @@ impl SettingsActivity {
             },
         }
         value
+    }
+
+    fn refresh_values(&mut self) {
+        self.values.clear();
+        let items = self.items();
+        if self.values.try_reserve_exact(items.len()).is_err() {
+            return;
+        }
+        for item in items {
+            let value = self.value_text(item);
+            self.values.push(value);
+        }
     }
 
     fn select(&mut self, item: Item) -> Outcome {
@@ -206,18 +227,22 @@ impl Activity for SettingsActivity {
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-        let rows: Vec<Widget<'_>> = self
-            .items()
-            .iter()
-            .map(|item| {
-                widgets::list_row(
-                    Cow::Borrowed(item.label()),
-                    &self.value_text(*item),
-                    *item == self.selected,
-                    content_w,
-                )
-            })
-            .collect();
+        let items = self.items();
+        if self.values.len() != items.len() {
+            return Widget::Skip;
+        }
+        let mut rows = Vec::new();
+        if rows.try_reserve_exact(items.len()).is_err() {
+            return Widget::Skip;
+        }
+        for (item, value) in items.iter().zip(&self.values) {
+            rows.push(widgets::list_row(
+                Cow::Borrowed(item.label()),
+                value,
+                *item == self.selected,
+                content_w,
+            ));
+        }
         widgets::screen("Settings", rows)
     }
 

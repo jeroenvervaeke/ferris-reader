@@ -8,7 +8,6 @@
 //! along the footer.
 
 use alloc::borrow::Cow;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use ferris_hal::{Button, InputEvent, Storage};
@@ -109,22 +108,33 @@ impl Activity for RecentBooksActivity {
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
         if self.recents.paths().is_empty() {
-            return widgets::screen("Recent Books", vec![widgets::note("No recent books")]);
+            let mut body = Vec::new();
+            if body.try_reserve_exact(1).is_err() {
+                return Widget::Skip;
+            }
+            body.push(widgets::note("No recent books"));
+            return widgets::screen("Recent Books", body);
         }
-        let mut body: Vec<Widget<'_>> = self
-            .recents
-            .paths()
-            .iter()
-            .enumerate()
-            .map(|(i, path)| {
-                let meta = self.metas.get(i).and_then(Option::as_ref);
-                let title = meta
-                    .and_then(|m| m.title.as_deref())
-                    .unwrap_or_else(|| display_name(path));
-                let author = meta.and_then(|m| m.author.as_deref()).unwrap_or("");
-                widgets::list_row(Cow::Borrowed(title), author, i == self.selected, content_w)
-            })
-            .collect();
+        let mut body = Vec::new();
+        if body
+            .try_reserve_exact(self.recents.paths().len() + 3)
+            .is_err()
+        {
+            return Widget::Skip;
+        }
+        for (i, path) in self.recents.paths().iter().enumerate() {
+            let meta = self.metas.get(i).and_then(Option::as_ref);
+            let title = meta
+                .and_then(|m| m.title.as_deref())
+                .unwrap_or_else(|| display_name(path));
+            let author = meta.and_then(|m| m.author.as_deref()).unwrap_or("");
+            body.push(widgets::list_row(
+                Cow::Borrowed(title),
+                author,
+                i == self.selected,
+                content_w,
+            ));
+        }
         // The selected entry's full path under the list, like the browser.
         if let Some(path) = self.recents.paths().get(self.selected) {
             body.push(Widget::Spacer { height: 16 });

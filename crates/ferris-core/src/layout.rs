@@ -16,20 +16,20 @@
 //! - [`Widget::Column`] stacks children top-down (the list screens, the centered
 //!   splash), and [`Widget::Stack`] overlays them in one rect (a highlight bar
 //!   behind a row's label + value).
-//! - [`Widget::Padding`] insets a child; [`Widget::Highlight`] is the selection
-//!   bar; the leaves are [`Widget::Text`], [`Widget::Rule`], [`Widget::Image`],
-//!   and [`Widget::Spacer`].
+//! - Columns can apply the standard side inset; [`Widget::Highlight`] is the
+//!   selection bar; the leaves are [`Widget::Text`], [`Widget::Rule`],
+//!   [`Widget::Image`], and [`Widget::Spacer`].
 //!
 //! [`Widget::Absolute`] is the one escape hatch, for a *computed overlay* whose
 //! geometry is derived from list state rather than flow — today only the library
 //! scrollbar. It emits pre-positioned elements and takes no flow height.
 
 use alloc::borrow::Cow;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::render::{Element, ImageData, Ink};
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
+use crate::ui::METRICS;
 
 /// A positioned rectangle in logical pixels — the area a widget lays itself out
 /// into. `x`/`y` are signed so an inset can legally reach past a parent edge
@@ -116,11 +116,20 @@ pub enum Widget<'a> {
     /// no flow height. Prefer the flow widgets above; reach for this only when
     /// the geometry genuinely isn't a stack of measured boxes.
     Absolute(Vec<Element<'a>>),
+    /// Standard list screen: header and margin-inset body. Encoding the fixed
+    /// frame inline avoids allocating a nested header `Vec` and boxed margin
+    /// wrapper on every repaint.
+    Screen {
+        title: &'a str,
+        body: Vec<Widget<'a>>,
+    },
     /// Stack children top-down, separated by `spacing`, distributed by
-    /// `main_align`.
+    /// `main_align`. `inset` applies the standard symmetric side margin
+    /// without a boxed wrapper.
     Column {
         spacing: u32,
         main_align: MainAlign,
+        inset: i32,
         children: Vec<Widget<'a>>,
     },
     /// Overlay every child in the same fixed-height rect (a row: highlight
@@ -129,13 +138,18 @@ pub enum Widget<'a> {
         height: u32,
         children: Vec<Widget<'a>>,
     },
-    /// Inset a single child by fixed margins on each side.
-    Padding {
-        left: i32,
-        right: i32,
-        top: i32,
-        bottom: i32,
-        child: Box<Widget<'a>>,
+    /// A list row lowered directly into its highlight, label, and optional
+    /// value. This replaces the old per-row child `Vec` and boxed text wrappers.
+    ListRow {
+        label: Cow<'a, str>,
+        value: &'a str,
+        selected: bool,
+    },
+    /// A centered home-menu row, with an optional selection highlight.
+    MenuRow {
+        label: &'a str,
+        selected: bool,
+        height: u32,
     },
     /// The activity could not assemble its scene (out of memory at the decode
     /// trough — #53): laying this out marks the sink truncated, which tells
@@ -272,23 +286,23 @@ impl<'a> Widget<'a> {
             Widget::Spacer { height } => *height,
             Widget::Highlight { .. } | Widget::Band { .. } | Widget::Absolute(_) => 0,
             Widget::Skip => 0,
+            Widget::Screen { body, .. } => {
+                let inner = shrink_width(width, METRICS.margin, METRICS.margin);
+                screen_header_height() + body.iter().map(|child| child.measure(inner)).sum::<u32>()
+            }
             Widget::Column {
-                spacing, children, ..
+                spacing,
+                inset,
+                children,
+                ..
             } => {
-                let content: u32 = children.iter().map(|c| c.measure(width)).sum();
+                let inner = shrink_width(width, *inset, *inset);
+                let content: u32 = children.iter().map(|c| c.measure(inner)).sum();
                 content + spacing.saturating_mul(gaps(children.len()))
             }
             Widget::Stack { height, .. } => *height,
-            Widget::Padding {
-                left,
-                right,
-                top,
-                bottom,
-                child,
-            } => {
-                let inner = shrink_width(width, *left, *right);
-                child.measure(inner) + (*top + *bottom).max(0) as u32
-            }
+            Widget::ListRow { .. } => METRICS.row_height as u32,
+            Widget::MenuRow { height, .. } => *height,
         }
     }
 
@@ -296,7 +310,7 @@ impl<'a> Widget<'a> {
     /// into `out` (parents first, so children paint on top). Growth is the
     /// sink's — fallible — so a heap-trough repaint truncates instead of
     /// panicking (#53).
-    pub fn layout(&self, rect: Rect, out: &mut ElementSink<'a>) {
+    pub fn layout(self, rect: Rect, out: &mut ElementSink<'a>) {
         match self {
             Widget::Text {
                 text,
@@ -305,16 +319,16 @@ impl<'a> Widget<'a> {
                 align,
                 color,
             } => out.push(Element::Text {
-                text: text.clone(),
-                font: *font,
-                weight: *weight,
+                text,
+                font,
+                weight,
                 // UI text is upright; italic only reaches the painter through a
                 // reading-line `Segment` (below).
                 slant: Slant::Regular,
-                align: *align,
-                x: anchor_x(rect, *align),
-                y: anchor_y(rect, *font),
-                color: *color,
+                align,
+                x: anchor_x(rect, align),
+                y: anchor_y(rect, font),
+                color,
             }),
             Widget::Line { font, fragments } => {
                 // Flow fragments left-to-right from the rect's left edge, advancing
@@ -322,15 +336,21 @@ impl<'a> Widget<'a> {
                 // sit in reading order. Text draws on the row baseline; an inline
                 // image rests its bottom on that baseline (centre plus the font's
                 // baseline drop), clamped to stay within the row.
-                let y = anchor_y(rect, *font);
+                let y = anchor_y(rect, font);
                 let baseline = rect.y + rect.h as i32 / 2 + font.baseline_drop();
                 let mut x = rect.x;
                 for frag in fragments {
                     match frag {
                         LineFrag::Text(segment) => {
+                            let advance = text_width_styled(
+                                font,
+                                segment.weight,
+                                segment.slant,
+                                &segment.text,
+                            ) as i32;
                             out.push(Element::Text {
-                                text: segment.text.clone(),
-                                font: *font,
+                                text: segment.text,
+                                font,
                                 weight: segment.weight,
                                 slant: segment.slant,
                                 align: Align::Left,
@@ -338,16 +358,11 @@ impl<'a> Widget<'a> {
                                 y,
                                 color: Ink::Black,
                             });
-                            x += text_width_styled(
-                                *font,
-                                segment.weight,
-                                segment.slant,
-                                &segment.text,
-                            ) as i32;
+                            x += advance;
                         }
                         LineFrag::Image { id, w, h, data } => {
-                            let draw_w = (*w).min(rect.w);
-                            let draw_h = *h as i32;
+                            let draw_w = w.min(rect.w);
+                            let draw_h = h as i32;
                             // Sit the image's bottom on the text baseline, but
                             // never let its box escape the row (a tall image stays
                             // put rather than overprinting the line above/below).
@@ -357,9 +372,9 @@ impl<'a> Widget<'a> {
                                 x,
                                 y: iy,
                                 w: draw_w,
-                                h: *h,
-                                id: *id,
-                                data: *data,
+                                h,
+                                id,
+                                data,
                             });
                             x += draw_w as i32;
                         }
@@ -370,7 +385,7 @@ impl<'a> Widget<'a> {
                 x: rect.x,
                 y: rect.y,
                 w: rect.w,
-                h: *weight,
+                h: weight,
                 color: Ink::Black,
             }),
             Widget::Band { color } => out.push(Element::Fill {
@@ -378,17 +393,17 @@ impl<'a> Widget<'a> {
                 y: rect.y,
                 w: rect.w,
                 h: rect.h,
-                color: *color,
+                color,
             }),
             Widget::Image { id, w, h, data } => {
-                let draw_w = (*w).min(rect.w);
+                let draw_w = w.min(rect.w);
                 out.push(Element::Image {
                     x: rect.x,
                     y: rect.y,
                     w: draw_w,
-                    h: scaled_image_height(*w, *h, rect.w),
-                    id: *id,
-                    data: *data,
+                    h: scaled_image_height(w, h, rect.w),
+                    id,
+                    data,
                 });
             }
             Widget::Spacer { .. } => {}
@@ -397,43 +412,67 @@ impl<'a> Widget<'a> {
                 inset_x,
                 inset_y,
             } => out.push(Element::FillRounded {
-                x: rect.x + *inset_x,
-                y: rect.y + *inset_y,
-                w: grow(rect.w, *inset_x),
-                h: grow(rect.h, *inset_y),
-                radius: *radius,
+                x: rect.x + inset_x,
+                y: rect.y + inset_y,
+                w: grow(rect.w, inset_x),
+                h: grow(rect.h, inset_y),
+                radius,
             }),
             Widget::Absolute(elements) => {
                 for element in elements {
-                    out.push(element.clone());
+                    out.push(element);
                 }
             }
+            Widget::Screen { title, body } => layout_screen(title, body, rect, out),
             Widget::Skip => out.mark_truncated(),
             Widget::Column {
                 spacing,
                 main_align,
+                inset,
                 children,
-            } => layout_column(*spacing, *main_align, children, rect, out),
+            } => layout_column(
+                spacing,
+                main_align,
+                children,
+                Rect {
+                    x: rect.x + inset,
+                    w: shrink_width(rect.w, inset, inset),
+                    ..rect
+                },
+                out,
+            ),
             Widget::Stack { children, .. } => {
                 for child in children {
                     child.layout(rect, out);
                 }
             }
-            Widget::Padding {
-                left,
-                right,
-                top,
-                bottom,
-                child,
-            } => child.layout(
-                Rect {
-                    x: rect.x + *left,
-                    y: rect.y + *top,
-                    w: shrink_width(rect.w, *left, *right),
-                    h: shrink_height(rect.h, *top, *bottom),
-                },
-                out,
-            ),
+            Widget::ListRow {
+                label,
+                value,
+                selected,
+            } => layout_list_row(label, value, selected, rect, out),
+            Widget::MenuRow {
+                label, selected, ..
+            } => {
+                if selected {
+                    Widget::Highlight {
+                        radius: METRICS.corner_radius,
+                        inset_x: -4,
+                        inset_y: 3,
+                    }
+                    .layout(rect, out);
+                }
+                out.push(Element::Text {
+                    text: Cow::Borrowed(label),
+                    font: Font::Mono,
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align: Align::Center,
+                    x: anchor_x(rect, Align::Center),
+                    y: anchor_y(rect, Font::Mono),
+                    color: if selected { Ink::White } else { Ink::Black },
+                });
+            }
         }
     }
 }
@@ -441,7 +480,7 @@ impl<'a> Widget<'a> {
 fn layout_column<'a>(
     spacing: u32,
     main_align: MainAlign,
-    children: &[Widget<'a>],
+    children: Vec<Widget<'a>>,
     rect: Rect,
     out: &mut ElementSink<'a>,
 ) {
@@ -466,6 +505,90 @@ fn layout_column<'a>(
             out,
         );
         y += h as i32 + spacing as i32;
+    }
+}
+
+/// Measured height of the fixed title/rule/spacer block on standard screens.
+#[must_use]
+pub fn screen_header_height() -> u32 {
+    Font::Title.line_advance() + 2 * 6 + METRICS.header_rule_weight + 20
+}
+
+fn layout_screen<'a>(title: &'a str, body: Vec<Widget<'a>>, rect: Rect, out: &mut ElementSink<'a>) {
+    let rect = Rect {
+        x: rect.x + METRICS.margin,
+        w: shrink_width(rect.w, METRICS.margin, METRICS.margin),
+        ..rect
+    };
+    let title_h = Font::Title.line_advance();
+    out.push(Element::Text {
+        text: Cow::Borrowed(title),
+        font: Font::Title,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Left,
+        x: rect.x,
+        y: anchor_y(Rect { h: title_h, ..rect }, Font::Title),
+        color: Ink::Black,
+    });
+    out.push(Element::Fill {
+        x: rect.x,
+        y: rect.y + title_h as i32 + 6,
+        w: rect.w,
+        h: METRICS.header_rule_weight,
+        color: Ink::Black,
+    });
+    let header_h = screen_header_height();
+    layout_column(
+        0,
+        MainAlign::Start,
+        body,
+        Rect {
+            y: rect.y + header_h as i32,
+            h: rect.h.saturating_sub(header_h),
+            ..rect
+        },
+        out,
+    );
+}
+
+fn layout_list_row<'a>(
+    label: Cow<'a, str>,
+    value: &'a str,
+    selected: bool,
+    rect: Rect,
+    out: &mut ElementSink<'a>,
+) {
+    let ink = if selected { Ink::White } else { Ink::Black };
+    if selected {
+        Widget::Highlight {
+            radius: METRICS.corner_radius,
+            inset_x: -8,
+            inset_y: 3,
+        }
+        .layout(rect, out);
+    }
+    out.push(Element::Text {
+        text: label,
+        font: Font::Body,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Left,
+        x: rect.x + 4,
+        y: anchor_y(rect, Font::Body),
+        color: ink,
+    });
+    if !value.is_empty() {
+        out.push(Element::Text {
+            text: Cow::Borrowed(value),
+            font: Font::Small,
+            weight: Weight::Regular,
+            slant: Slant::Regular,
+            align: Align::Right,
+            x: rect.x + rect.w as i32 - 4,
+            y: anchor_y(rect, Font::Small),
+            color: ink,
+        });
     }
 }
 
@@ -537,11 +660,6 @@ fn shrink_width(width: u32, left: i32, right: i32) -> u32 {
     (width as i32 - left - right).max(0) as u32
 }
 
-/// `height` reduced by asymmetric top/bottom padding, clamped at 0.
-fn shrink_height(height: u32, top: i32, bottom: i32) -> u32 {
-    (height as i32 - top - bottom).max(0) as u32
-}
-
 /// A span symmetrically inset by `delta` on both sides, clamped at 0. `delta > 0`
 /// shrinks it; `delta < 0` grows it — how a highlight with a negative inset
 /// reaches outside its rect.
@@ -580,6 +698,7 @@ mod tests {
         let col = Widget::Column {
             spacing: 10,
             main_align: MainAlign::Start,
+            inset: 0,
             children: vec![
                 Widget::Spacer { height: 20 },
                 Widget::Spacer { height: 30 },
@@ -595,6 +714,7 @@ mod tests {
         let col = Widget::Column {
             spacing: 8,
             main_align: MainAlign::Start,
+            inset: 0,
             children: vec![text("a", Font::Body), text("b", Font::Body)],
         };
         let mut out = ElementSink::with_reserve(96).expect("test sink");
@@ -610,13 +730,15 @@ mod tests {
         let col = Widget::Column {
             spacing: 0,
             main_align: MainAlign::Center,
+            inset: 0,
             children: vec![Widget::Spacer { height: 40 }],
         };
+        let measured = col.measure(10);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         // A single 40px child centered in a 100px rect starts 30px down.
         col.layout(Rect::new(0, 0, 10, 100), &mut out);
         // Nothing visible from a spacer, but re-measure the offset directly.
-        assert_eq!(col.measure(10), 40);
+        assert_eq!(measured, 40);
     }
 
     #[test]
@@ -640,21 +762,18 @@ mod tests {
     }
 
     #[test]
-    fn padding_insets_the_child_rect() {
-        let w = Widget::Padding {
-            left: 24,
-            right: 24,
-            top: 5,
-            bottom: 5,
-            child: Box::new(text("x", Font::Body)),
+    fn column_insets_its_children() {
+        let w = Widget::Column {
+            spacing: 0,
+            main_align: MainAlign::Start,
+            inset: 24,
+            children: vec![text("x", Font::Body)],
         };
+        let measured = w.measure(480);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 480, 100), &mut out);
-        // Child rect: x=24, y=5, w=432, h=90 -> left-aligned text at x=24,
-        // centered at y = 5 + 45.
-        assert_eq!(text_positions(&out), vec![(24, 50)]);
-        // Height measure adds the vertical padding back.
-        assert_eq!(w.measure(480), Font::Body.line_advance() + 10);
+        assert_eq!(text_positions(&out), vec![(24, 14)]);
+        assert_eq!(measured, Font::Body.line_advance());
     }
 
     #[test]
@@ -664,6 +783,7 @@ mod tests {
             inset_x: -8,
             inset_y: 3,
         };
+        let measured = w.measure(432);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(24, 100, 432, 40), &mut out);
         match out.as_slice() {
@@ -680,7 +800,7 @@ mod tests {
             other => panic!("expected one FillRounded, got {other:?}"),
         }
         // A pure overlay claims no flow height.
-        assert_eq!(w.measure(432), 0);
+        assert_eq!(measured, 0);
     }
 
     #[test]
@@ -696,27 +816,30 @@ mod tests {
                 text("label", Font::Body),
             ],
         };
+        let measured = w.measure(100);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 200, 100, 40), &mut out);
         // Fill first (back), then the label on top, both anchored to y=200 rect.
         assert!(matches!(out[0], Element::FillRounded { y: 200, .. }));
         assert!(matches!(out[1], Element::Text { y: 220, .. }));
-        assert_eq!(w.measure(100), 40, "a stack measures its fixed height");
+        assert_eq!(measured, 40, "a stack measures its fixed height");
     }
 
     #[test]
     fn absolute_emits_its_elements_and_claims_no_height() {
-        let w = Widget::Absolute(vec![Element::Fill {
+        let elements = vec![Element::Fill {
             x: 1,
             y: 2,
             w: 3,
             h: 4,
             color: Ink::Black,
-        }]);
+        }];
+        let w = Widget::Absolute(elements);
+        let measured = w.measure(10);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(0, 0, 10, 10), &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(w.measure(10), 0);
+        assert_eq!(measured, 0);
     }
 
     #[test]
@@ -736,6 +859,7 @@ mod tests {
                 }),
             ],
         };
+        let measured = w.measure(400);
         let mut out = ElementSink::with_reserve(96).expect("test sink");
         w.layout(Rect::new(10, 0, 400, Font::Body.line_advance()), &mut out);
         match out.as_slice() {
@@ -760,7 +884,7 @@ mod tests {
             other => panic!("expected two Text elements, got {other:?}"),
         }
         // The row claims exactly one line of its font's height.
-        assert_eq!(w.measure(400), Font::Body.line_advance());
+        assert_eq!(measured, Font::Body.line_advance());
     }
 
     #[test]

@@ -446,18 +446,36 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             "Highlight radius={radius} inset_x={inset_x} inset_y={inset_y}"
         ),
         Widget::Absolute(elements) => writeln!(w, "Absolute elements={}", elements.len()),
+        Widget::Screen { title, body } => {
+            writeln!(w, "Screen h={h} title={title:?} children={}", body.len())?;
+            for child in body {
+                write_node(
+                    w,
+                    child,
+                    width.saturating_sub(2 * crate::ui::METRICS.margin as u32),
+                    depth + 1,
+                )?;
+            }
+            Ok(())
+        }
         Widget::Column {
             spacing,
             main_align,
+            inset,
             children,
         } => {
             writeln!(
                 w,
-                "Column h={h} spacing={spacing} {main_align:?} children={}",
+                "Column h={h} spacing={spacing} inset={inset} {main_align:?} children={}",
                 children.len()
             )?;
             for child in children {
-                write_node(w, child, width, depth + 1)?;
+                write_node(
+                    w,
+                    child,
+                    (width as i32 - 2 * *inset).max(0) as u32,
+                    depth + 1,
+                )?;
             }
             Ok(())
         }
@@ -468,16 +486,18 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             }
             Ok(())
         }
-        Widget::Padding {
-            left,
-            right,
-            top,
-            bottom,
-            child,
+        Widget::ListRow {
+            label,
+            value,
+            selected,
+        } => writeln!(
+            w,
+            "ListRow h={h} selected={selected} label={label:?} value={value:?}"
+        ),
+        Widget::MenuRow {
+            label, selected, ..
         } => {
-            writeln!(w, "Padding h={h} l={left} r={right} t={top} b={bottom}")?;
-            let inner = (width as i32 - left - right).max(0) as u32;
-            write_node(w, child, inner, depth + 1)
+            writeln!(w, "MenuRow h={h} selected={selected} label={label:?}")
         }
         Widget::Skip => writeln!(w, "Skip (scene assembly out of memory)"),
     }
@@ -906,6 +926,7 @@ mod tests {
         let tree = Widget::Column {
             spacing: 4,
             main_align: MainAlign::Start,
+            inset: 0,
             children: alloc::vec![
                 Widget::Text {
                     text: Cow::Borrowed("Title"),

@@ -17,7 +17,6 @@ mod browser;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::render::Ink;
@@ -130,6 +129,9 @@ impl Activity for LibraryActivity {
         let page_start = (selected / page) * page;
 
         let mut body: Vec<Widget<'_>> = Vec::new();
+        if body.try_reserve_exact(page + 3).is_err() {
+            return Widget::Skip;
+        }
         if entries.is_empty() {
             body.push(widgets::note(self.empty_message()));
         } else {
@@ -147,7 +149,7 @@ impl Activity for LibraryActivity {
 
         // Right-edge scrollbar overlay, aligned to the first row (the header's
         // measured height), only when the list spans multiple pages.
-        let list_top = widgets::header(title).measure(content_w) as i32;
+        let list_top = crate::layout::screen_header_height() as i32;
         if let Some(bar) = scrollbar(entries.len(), page, page_start, w, list_top) {
             body.push(bar);
         }
@@ -239,20 +241,23 @@ fn scrollbar(
     let x = screen_w as i32 - 8;
     let thumb_height = (track_height / pages as u32).max(8);
     let thumb_top = list_top + (current as u32 * track_height / pages as u32) as i32;
-    Some(Widget::Absolute(vec![
-        Element::Fill {
-            x,
-            y: list_top,
-            w: 2,
-            h: track_height,
-            color: Ink::Black,
-        },
-        Element::Fill {
-            x: x - 2,
-            y: thumb_top,
-            w: 6,
-            h: thumb_height,
-            color: Ink::Black,
-        },
-    ]))
+    let mut elements = Vec::new();
+    if elements.try_reserve_exact(2).is_err() {
+        return Some(Widget::Skip);
+    }
+    elements.push(Element::Fill {
+        x,
+        y: list_top,
+        w: 2,
+        h: track_height,
+        color: Ink::Black,
+    });
+    elements.push(Element::Fill {
+        x: x - 2,
+        y: thumb_top,
+        w: 6,
+        h: thumb_height,
+        color: Ink::Black,
+    });
+    Some(Widget::Absolute(elements))
 }

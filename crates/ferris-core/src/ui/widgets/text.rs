@@ -14,22 +14,14 @@ const ELLIPSIS: &str = "...";
 /// A centered helper sentence (medium font) — e.g. an empty-list message or a
 /// wizard prompt. Placed wherever the caller stacks it.
 #[must_use]
-pub fn note(message: &str) -> Widget<'static> {
-    text(
-        Cow::Owned(String::from(message)),
-        Font::Medium,
-        Align::Center,
-    )
+pub fn note(message: &str) -> Widget<'_> {
+    text(Cow::Borrowed(message), Font::Medium, Align::Center)
 }
 
 /// Centered small print, for a hint line above the sheet.
 #[must_use]
-pub fn footer_hint(message: &str) -> Widget<'static> {
-    text(
-        Cow::Owned(String::from(message)),
-        Font::Small,
-        Align::Center,
-    )
+pub fn footer_hint(message: &str) -> Widget<'_> {
+    text(Cow::Borrowed(message), Font::Small, Align::Center)
 }
 
 /// A file path as centered small print, left-truncated with `...` so the deepest
@@ -180,7 +172,7 @@ mod tests {
     #[test]
     fn title_line_borrows_a_fitting_title_unchanged() {
         let widget = title_line("A Short Name", CONTENT_W);
-        let elements = lay(&widget);
+        let elements = lay(widget);
         let (text, _) = &texts(&elements)[0];
         assert_eq!(text, "A Short Name");
     }
@@ -191,7 +183,7 @@ mod tests {
                     Past the Width of Any Reasonable Panel Whatsoever"
             .to_string();
         let widget = title_line(&long, CONTENT_W);
-        let elements = lay(&widget);
+        let elements = lay(widget);
         let (text, _) = &texts(&elements)[0];
         assert!(text.ends_with("..."), "expected an ellipsis, got {text:?}");
         assert!(text.len() < long.len(), "truncated below the original");
@@ -208,7 +200,7 @@ mod tests {
             "L'été très très long à Zürich: édition révisée et augmentée",
         ] {
             let widget = title_line(title, 120);
-            let elements = lay(&widget);
+            let elements = lay(widget);
             let (text, _) = &texts(&elements)[0];
             assert!(text.ends_with(ELLIPSIS), "{text:?}");
             assert!(text.is_char_boundary(text.len()));
@@ -223,7 +215,7 @@ mod tests {
             "/livres/écrivain-très-prolifique/édition-révisée-à-Zürich.epub",
         ] {
             let widget = path_footer(Cow::Borrowed(path), 120);
-            let elements = lay(&widget);
+            let elements = lay(widget);
             let (text, _) = &texts(&elements)[0];
             assert!(text.starts_with(ELLIPSIS), "{text:?}");
             assert!(path.ends_with(text.trim_start_matches(ELLIPSIS)));

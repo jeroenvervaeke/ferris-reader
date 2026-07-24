@@ -126,7 +126,9 @@ impl Activity for SetClockActivity {
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        Widget::Absolute(self.strip(ctx.dimensions))
+        self.strip(ctx.dimensions)
+            .map(Widget::Absolute)
+            .unwrap_or(Widget::Skip)
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -163,7 +165,7 @@ impl SetClockActivity {
     /// screen-centered `HH : MM` (active field filled), and `-`/`+` step buttons
     /// at the left/right edges. AM/PM live in the button sheet, not here. There
     /// is no horizontal-layout widget, so it is composed directly like the chrome.
-    fn strip(&self, dims: Dimensions) -> alloc::vec::Vec<Element<'static>> {
+    fn strip(&self, dims: Dimensions) -> Option<alloc::vec::Vec<Element<'static>>> {
         const DIGIT_W: i32 = 108;
         const DIGIT_H: i32 = 84;
         const COLON_W: i32 = 28;
@@ -173,6 +175,7 @@ impl SetClockActivity {
         let margin = METRICS.margin;
         let top = METRICS.content_top as i32;
         let mut out = alloc::vec::Vec::new();
+        out.try_reserve_exact(7).ok()?;
 
         // Header: title over a rule, matching the standard screen header look.
         let rule_y = top + 40;
@@ -230,7 +233,7 @@ impl SetClockActivity {
             Font::Title,
         );
 
-        out
+        Some(out)
     }
 }
 

@@ -1,8 +1,6 @@
 //! The battery indicator: glyph + percent label pinned to the top-right
 //! corner, with a knocked-out bolt while charging.
 
-use alloc::borrow::Cow;
-
 use crate::render::Ink;
 use ferris_hal::BatteryReading;
 
@@ -17,9 +15,10 @@ use crate::typography::{Align, Font, Slant, Weight};
 /// laid-out body at an absolute screen position, so it emits [`Element`]s
 /// directly rather than flowing through layout. Drawn only on screens that
 /// already carry chrome (the boot splash has none).
-pub fn battery_indicator(
-    elements: &mut crate::layout::ElementSink<'_>,
+pub fn battery_indicator<'a>(
+    elements: &mut crate::layout::ElementSink<'a>,
     reading: BatteryReading,
+    label: &'a str,
     dims: Dimensions,
 ) {
     const BODY_W: u32 = 26;
@@ -85,7 +84,7 @@ pub fn battery_indicator(
     // box center.
     const LABEL_BASELINE_NUDGE: i32 = 3;
     elements.push(Element::Text {
-        text: Cow::Owned(alloc::format!("{pct}%")),
+        text: alloc::borrow::Cow::Borrowed(label),
         font: Font::Small,
         weight: Weight::Regular,
         slant: Slant::Regular,
@@ -186,15 +185,15 @@ mod tests {
 
         // inner width = BODY_W(26) - 2*PAD(2) = 22.
         let mut full = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut full, read(100), dims);
+        battery_indicator(&mut full, read(100), "100%", dims);
         assert_eq!(charge_fill_width(&full), Some(22), "100% fills the outline");
 
         let mut half = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut half, read(50), dims);
+        battery_indicator(&mut half, read(50), "50%", dims);
         assert_eq!(charge_fill_width(&half), Some(11), "50% fills half");
 
         let mut empty = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut empty, read(0), dims);
+        battery_indicator(&mut empty, read(0), "0%", dims);
         assert_eq!(charge_fill_width(&empty), None, "0% draws no fill");
 
         // A discharging reading never knocks out white pixels.
@@ -214,7 +213,7 @@ mod tests {
         };
         assert!(charging.charging(), "positive current past the deadband");
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut out, charging, dims);
+        battery_indicator(&mut out, charging, "55%", dims);
         // Body fills solid black regardless of the 55% level...
         assert_eq!(
             charge_fill_width(&out),
@@ -245,6 +244,7 @@ mod tests {
                 millivolts: 4200,
                 milliamps: -100,
             },
+            "100%",
             dims,
         );
         assert_eq!(

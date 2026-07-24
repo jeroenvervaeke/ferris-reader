@@ -1,10 +1,7 @@
 //! The clock indicator: the wall-clock time as `HH:MM` (24-hour) pinned to the
 //! top-left corner, mirroring the battery indicator opposite it.
 
-use alloc::borrow::Cow;
-
 use crate::render::Ink;
-use ferris_hal::Clock;
 
 use crate::render::{Dimensions, Element};
 use crate::typography::{Align, Font, Slant, Weight};
@@ -17,9 +14,9 @@ use crate::typography::{Align, Font, Slant, Weight};
 /// body at an absolute screen position, so it emits [`Element`]s directly rather
 /// than flowing through layout. Drawn only on screens that already carry chrome
 /// (the boot splash has none).
-pub fn clock_indicator(
-    elements: &mut crate::layout::ElementSink<'_>,
-    clock: Clock,
+pub fn clock_indicator<'a>(
+    elements: &mut crate::layout::ElementSink<'a>,
+    label: &'a str,
     dims: Dimensions,
 ) {
     // Inset and baseline match the battery indicator so the two read as one
@@ -33,7 +30,7 @@ pub fn clock_indicator(
     let _ = dims;
 
     elements.push(Element::Text {
-        text: Cow::Owned(alloc::format!("{:02}:{:02}", clock.hour(), clock.minute())),
+        text: alloc::borrow::Cow::Borrowed(label),
         font: Font::Small,
         weight: Weight::Regular,
         slant: Slant::Regular,
@@ -49,6 +46,7 @@ mod tests {
     use super::*;
     use crate::ui::widgets::test_util::texts;
     use alloc::vec::Vec;
+    use ferris_hal::Clock;
 
     const DIMS: Dimensions = Dimensions {
         width: 480,
@@ -58,7 +56,9 @@ mod tests {
     #[test]
     fn clock_indicator_renders_zero_padded_24h_time() {
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        clock_indicator(&mut out, Clock::new(9, 5).unwrap(), DIMS);
+        let clock = Clock::new(9, 5).unwrap();
+        let label = alloc::format!("{:02}:{:02}", clock.hour(), clock.minute());
+        clock_indicator(&mut out, &label, DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
             ["09:05"],
@@ -69,7 +69,9 @@ mod tests {
     #[test]
     fn clock_indicator_renders_afternoon_as_24h() {
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        clock_indicator(&mut out, Clock::new(23, 59).unwrap(), DIMS);
+        let clock = Clock::new(23, 59).unwrap();
+        let label = alloc::format!("{:02}:{:02}", clock.hour(), clock.minute());
+        clock_indicator(&mut out, &label, DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
             ["23:59"],
@@ -80,7 +82,7 @@ mod tests {
     #[test]
     fn clock_indicator_is_left_anchored() {
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        clock_indicator(&mut out, Clock::new(12, 0).unwrap(), DIMS);
+        clock_indicator(&mut out, "12:00", DIMS);
         let Element::Text { align, x, .. } = out.first().expect("one text element") else {
             panic!("expected a text element");
         };
