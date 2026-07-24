@@ -328,8 +328,9 @@ impl Pager {
     /// map**: a saved position can drift off the map's boundaries — e.g. a page
     /// break forced by the decode frontier while the book was still decoding lands
     /// *between* the fully-decoded book's boundaries — and seeding history from a
-    /// `target` the map doesn't contain desyncs Prev. Any such mismatch (and a
-    /// shrunk/edited cache) falls back to the correct-but-slower [`resume`].
+    /// `target` the map doesn't contain desyncs Prev. A readable mismatch is
+    /// landed on directly; a stale offset that decodes to nothing falls back to
+    /// the nearest earlier mapped page, never an unbounded synchronous replay.
     ///
     /// [`resume`]: Self::resume
     pub fn resume_from_starts(
@@ -340,32 +341,31 @@ impl Pager {
     ) {
         crate::profile_scope!("pager.resume");
         let key = |p: &Position| (p.block, p.within);
-        let Ok(idx) = starts.binary_search_by(|s| key(s).cmp(&key(&target))) else {
-            // `target` is not a page start in this map — a place saved against a
-            // page grid the map doesn't describe (e.g. a break forced by the
-            // decode frontier). It is still a real record boundary, so jump
-            // straight to it: `O(1)`, history rebuilds lazily on the first Prev.
-            // (The previous fallback re-laid every page from the start of the
-            // book to rebuild canonical history — an unbounded synchronous
-            // replay that froze the open for minutes on a large book.) Only a
-            // target that lays out empty (shrunk or rewritten cache) falls back
-            // to the full replay, which snaps to real content and cannot be
-            // wrong.
-            self.seek(storage, target);
-            if self.items.is_empty() && target != Position::default() {
-                self.resume(storage, target);
+        let idx = match starts.binary_search_by(|s| key(s).cmp(&key(&target))) {
+            Ok(idx) => idx,
+            Err(insert) => {
+                // A real off-map boundary can come from the partial-decode page
+                // grid, so try it directly. An old cache-format offset instead
+                // decodes to nothing; the valid map already has the closest
+                // safe page and avoids replaying a whole large book on open.
+                self.seek(storage, target);
+                if !self.items.is_empty() || target == Position::default() {
+                    return;
+                }
+                insert.saturating_sub(1)
             }
-            return;
         };
+        let mapped = starts.get(idx).copied().unwrap_or_default();
         self.back.clear();
         for &start in starts.get(..idx).unwrap_or(&[]) {
             push_bounded(&mut self.back, start);
         }
-        self.layout(storage, target);
+        self.layout(storage, mapped);
         // A cache the header check couldn't tell had shrunk/changed: recover with
-        // the plain resume, which cannot be wrong.
-        if self.error.is_none() && self.items.is_empty() && target != Position::default() {
-            self.resume(storage, target);
+        // one bounded read from the start rather than replaying every page.
+        if self.error.is_none() && self.items.is_empty() && mapped != Position::default() {
+            self.back.clear();
+            self.layout(storage, Position::default());
         }
     }
 
@@ -1157,6 +1157,40 @@ mod tests {
         mapped.next_page(&mut s);
         assert_eq!(mapped.position(), off_map, "Next returns to the place");
         assert_eq!(page(&mapped), landed);
+    }
+
+    #[test]
+    fn resume_from_starts_bounds_a_stale_offset() {
+        let body: String = (0..200)
+            .map(|i| std::format!("Paragraph {i} with enough words to fill several lines.\n\n"))
+            .collect();
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/b.txt", body.as_bytes());
+
+        let mut mapped = Pager::open(
+            Box::new(TextDocument::new("/b.txt".to_string())),
+            200,
+            budget(6),
+            Font::Body,
+            &mut storage,
+        );
+        let mut starts = std::vec![mapped.position()];
+        while mapped.next_page(&mut storage) {
+            starts.push(mapped.position());
+        }
+        assert!(starts.len() > 20, "fixture must expose an expensive replay");
+
+        let stale = Position {
+            block: body.len() as u64 + 1_000,
+            within: 0,
+        };
+        storage.take();
+        mapped.resume_from_starts(&mut storage, stale, &starts);
+        let reads = storage.take().ops;
+
+        assert_eq!(mapped.position(), *starts.last().unwrap());
+        assert!(mapped.item_count() > 0);
+        assert!(reads <= 8, "stale restore performed {reads} storage reads");
     }
 
     #[test]
