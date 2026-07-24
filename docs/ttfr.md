@@ -469,6 +469,37 @@ have identical I/O byte counts within each cache mode. Every sample completed
 with the visible image present and zero Half/Full refreshes, so neither the
 page flow nor device performance regressed.
 
+### Bounded UI text truncation allocations
+
+Issue #68 measures the final UTF-8 prefix or suffix before constructing an
+ellipsis. Borrowed truncated text makes one fallible exact allocation, owned
+labels reuse their existing buffer, and allocation refusal falls back to the
+already-fitting borrowed fragment.
+
+The allocation regression measured one allocation for each borrowed
+truncation helper and zero new allocations for an owned label. Long ASCII and
+multibyte inputs, plus refused allocations, are covered separately.
+
+The clean candidate and exact-master same-device controls each use five
+Fast-only samples:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 2,017 ms | 2,029 ms | +12 ms (+0.6%) |
+| Cold TTFR complete | 4,670 ms | 4,614 ms | −56 ms (−1.2%) |
+| Warm TTFR readable/complete | 1,883 ms | 1,894 ms | +11 ms (+0.6%) |
+| Cold present (cumulative) | 2,301 ms | 2,301 ms | 0 ms |
+
+The
+[cold master](../benchmarks/ttfr/results/2026-07-24T085908Z-xteink-x3-pg30155-images-cache-disabled-issue68-base.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-24T090421Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-24T090302Z-xteink-x3-pg30155-images-cache-enabled-issue68-base.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-24T090727Z-xteink-x3-pg30155-images-cache-enabled.json)
+have identical I/O byte counts within each cache mode. Every sample completed
+with the visible image present and zero Half/Full refreshes; the sub-percent
+timing changes are run noise, with no device-performance regression.
+
 ## Deterministic host benchmark
 
 Run:

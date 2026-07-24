@@ -106,6 +106,13 @@ Issue #77's page-image scratch candidate and exact-master controls are:
 - `results/2026-07-24T081700Z-xteink-x3-pg30155-images-cache-enabled-issue77-base.json`
 - `results/2026-07-24T081144Z-xteink-x3-pg30155-images-cache-enabled.json`
 
+Issue #68's bounded text-truncation candidate and exact-master controls are:
+
+- `results/2026-07-24T085908Z-xteink-x3-pg30155-images-cache-disabled-issue68-base.json`
+- `results/2026-07-24T090421Z-xteink-x3-pg30155-images-cache-disabled.json`
+- `results/2026-07-24T090302Z-xteink-x3-pg30155-images-cache-enabled-issue68-base.json`
+- `results/2026-07-24T090727Z-xteink-x3-pg30155-images-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
