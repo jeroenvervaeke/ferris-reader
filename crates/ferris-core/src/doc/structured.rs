@@ -299,6 +299,7 @@ impl Document for StructuredDocument {
         Ok(Some(Read {
             block,
             next: at + len as u64,
+            page_break_before: None,
             ends_paragraph: !continues,
         }))
     }
@@ -323,6 +324,7 @@ impl Document for StructuredDocument {
         Ok(Some(Read {
             block,
             next: at + len as u64,
+            page_break_before: None,
             ends_paragraph: !continues,
         }))
     }
@@ -499,6 +501,7 @@ impl Document for SectionedDocument {
         Ok(Some(Read {
             block,
             next: section_position(section, local + len as u64),
+            page_break_before: (section > 0 && local == 0).then(|| section_position(section, 0)),
             ends_paragraph: !continues,
         }))
     }
@@ -543,6 +546,7 @@ impl Document for SectionedDocument {
         Ok(Some(Read {
             block,
             next: section_position(section, local + len as u64),
+            page_break_before: (section > 0 && local == 0).then(|| section_position(section, 0)),
             ends_paragraph: !continues,
         }))
     }

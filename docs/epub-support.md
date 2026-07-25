@@ -109,7 +109,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Decoded block cache (instant re-open) | ✅ | One `.fbk` file per spine section under `/ferris/cache/<hash>/` (plus a `.don` marker); the expensive decode runs once, incrementally and resumably. Stamped with a format version, so a format change rebuilds the cache. |
 | Page-map cache (instant resume of a deeply-read book) | ✅ | After a book finishes decoding, a `pages.idx` next to the block cache records every page start (keyed by font size + geometry + the decoded cache's byte length, so a map built from an older decode of the cache is rejected rather than mis-resumed), built in the background. Resuming then seeds the page history from it instead of re-paginating from the start — `O(1)` SD reads instead of `O(pages)`. A saved position that predates the current pagination (e.g. an older text-metric build) falls back to a full re-paginate. |
 | Fallible decode (declines a too-large book instead of crashing) | ✅ | Shows "Book too large to open". |
-| Chapters start on a new page | ❌ | Spine sections are separated by a blank line only. |
+| Chapters start on a new page | ✅ | Each non-empty spine section starts on a fresh screen; empty sections are skipped without adding blank pages. |
 
 ## Summary
 

@@ -943,6 +943,37 @@ fn opens_an_epub_and_pages_its_decoded_text() {
 }
 
 #[test]
+fn epub_spine_sections_start_on_fresh_screens() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[
+            ("first", "<p>FIRST CHAPTER ONLY.</p>"),
+            ("second", "<p>SECOND CHAPTER ONLY.</p>"),
+        ]),
+    );
+    let mut emu = open_book(store);
+    emu.run_background_to_idle();
+
+    let has = |emu: &Emulator, needle: &str| {
+        emu.scene()
+            .iter()
+            .any(|element| matches!(element, Element::Text { text, .. } if text.contains(needle)))
+    };
+    assert!(has(&emu, "FIRST CHAPTER ONLY"));
+    assert!(
+        !has(&emu, "SECOND CHAPTER ONLY"),
+        "a short first chapter must not share its screen with the next"
+    );
+
+    emu.press(Button::Down);
+    assert!(has(&emu, "SECOND CHAPTER ONLY"));
+    assert!(!has(&emu, "FIRST CHAPTER ONLY"));
+    emu.press(Button::Up);
+    assert!(has(&emu, "FIRST CHAPTER ONLY"));
+}
+
+#[test]
 fn epub_page_inks_general_punctuation_and_greek_glyphs() {
     // Em dashes, curly quotes, ellipses and Greek come from the reading
     // faces' supplement font; they used to render blank on the glass. Compare

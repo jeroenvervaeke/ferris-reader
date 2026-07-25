@@ -4,23 +4,23 @@ expression: scene
 ---
 [SCENE] begin count=26
 [SCENE] 0 Text { text: "The Origin of Species by Means of Natural Selection / Or, the Preservation...", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Text { text: "selection is concerned, it is quite", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
-[SCENE] 2 Text { text: "immaterial whether or not Professor", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
-[SCENE] 3 Text { text: "Owen preceded me, for both of us, as", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
-[SCENE] 4 Text { text: "shown in this historical sketch, were", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
-[SCENE] 5 Text { text: "long ago preceded by Dr. Wells and", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
-[SCENE] 6 Text { text: "Mr. Matthews.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
-[SCENE] 7 Text { text: "M. Isidore Geoffroy Saint-Hilaire, in", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
-[SCENE] 8 Text { text: "his lectures delivered in 1850 (of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 361, color: Black }
-[SCENE] 9 Text { text: "which a Résumé appeared in the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 395, color: Black }
-[SCENE] 10 Text { text: "“Revue et Mag. de Zoolog.”, Jan.,", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
-[SCENE] 11 Text { text: "1851), briefly gives his reason for", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 463, color: Black }
-[SCENE] 12 Text { text: "believing that specific characters", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
-[SCENE] 13 Text { text: "“sont fixés, pour chaque espèce, tant", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 531, color: Black }
-[SCENE] 14 Text { text: "qu’elle se perpétue au milieu des", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 565, color: Black }
-[SCENE] 15 Text { text: "mêmes circonstances: ils se", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 599, color: Black }
-[SCENE] 16 Text { text: "modifient, si les circonstances", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 633, color: Black }
-[SCENE] 17 Text { text: "ambiantes viennent à changer. En", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 667, color: Black }
+[SCENE] 1 Text { text: "but as far as it is possible to", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 Text { text: "understand certain recently published", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
+[SCENE] 3 Text { text: "passages (Ibid., vol. iii. page 798) I", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 4 Text { text: "have either partially or wholly again", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
+[SCENE] 5 Text { text: "fallen into error. It is consolatory to", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
+[SCENE] 6 Text { text: "me that others find Professor Owen’s", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
+[SCENE] 7 Text { text: "controversial writings as difficult to", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 293, color: Black }
+[SCENE] 8 Text { text: "understand and to reconcile with each", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
+[SCENE] 9 Text { text: "other, as I do. As far as the mere", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 361, color: Black }
+[SCENE] 10 Text { text: "enunciation of the principle of natural", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 395, color: Black }
+[SCENE] 11 Text { text: "selection is concerned, it is quite", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
+[SCENE] 12 Text { text: "immaterial whether or not Professor", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 463, color: Black }
+[SCENE] 13 Text { text: "Owen preceded me, for both of us, as", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
+[SCENE] 14 Text { text: "shown in this historical sketch, were", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 531, color: Black }
+[SCENE] 15 Text { text: "long ago preceded by Dr. Wells and", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 565, color: Black }
+[SCENE] 16 Text { text: "Mr. Matthews.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 599, color: Black }
+[SCENE] 17 Text { text: "M. Isidore Geoffroy Saint-Hilaire, in", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 667, color: Black }
 [SCENE] 18 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 19 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
 [SCENE] 20 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
