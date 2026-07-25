@@ -2441,12 +2441,14 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// ([`image::bucket_dir`]) so a chart-heavy book's hundreds of images never
 /// pile into one FAT directory — a v6 cache's flat `.fim`s sit at paths the
 /// bucketed lookups never touch and must rebuild; v9 adds table row, stacked
-/// cell, caption, and boundary records, so older flattened XHTML must rebuild.)
+/// cell, caption, and boundary records, so older flattened XHTML must rebuild;
+/// v10 adds list-item markers, nesting, and boundaries, so flattened lists must
+/// rebuild.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 9;
+pub(crate) const CACHE_FORMAT: u8 = 10;
 const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds

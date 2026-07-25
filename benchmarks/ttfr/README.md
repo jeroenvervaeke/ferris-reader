@@ -134,6 +134,13 @@ Issue #44's opt-in text-antialiasing PR-head and exact-master controls are:
 - `results/2026-07-24-issue44-base-cache-disabled.json`
 - `results/2026-07-24-issue44-head-cache-disabled.json`
 
+EPUB list rendering's exact-master controls and candidate are:
+
+- `results/2026-07-25-epub-lists-base-cache-disabled.json`
+- `results/2026-07-25-epub-lists-candidate-cache-disabled.json`
+- `results/2026-07-25-epub-lists-base-cache-enabled.json`
+- `results/2026-07-25-epub-lists-candidate-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`

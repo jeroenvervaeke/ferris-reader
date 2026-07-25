@@ -25,8 +25,8 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{
-    Block, Document, ImageRef, InlineStyle, Position, RecordWindow, MAX_INLINE_IMAGES, MAX_RUNS,
-    MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
+    Block, Document, ImageRef, InlineStyle, ListMarker, Position, RecordWindow, MAX_INLINE_IMAGES,
+    MAX_RUNS, MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
 };
 use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
@@ -52,6 +52,8 @@ pub enum PageItem<'a> {
         text: &'a str,
         font: Font,
         align: Align,
+        inset: u16,
+        marker: Option<ListMarker>,
     },
     /// One visual line of a bordered table row.
     TableLine {
@@ -168,6 +170,8 @@ enum Placed {
         len: u32,
         font: Font,
         align: Align,
+        inset: u16,
+        marker: Option<ListMarker>,
     },
     TableLine {
         cells_at: u16,
@@ -448,7 +452,7 @@ impl Pager {
             let next = read.next;
             if matches!(
                 read.block,
-                Block::Paragraph(_) | Block::Heading { .. } | Block::Rule
+                Block::Paragraph(_) | Block::Heading { .. } | Block::ListItem { .. } | Block::Rule
             ) {
                 visit(
                     ordinal,
@@ -498,12 +502,16 @@ impl Pager {
                 len,
                 font,
                 align,
+                inset,
+                marker,
             } => {
                 let bytes = self.page.get(*start as usize..(*start + *len) as usize)?;
                 Some(PageItem::Line {
                     text: core::str::from_utf8(bytes).ok()?,
                     font: *font,
                     align: *align,
+                    inset: *inset,
+                    marker: *marker,
                 })
             }
             Placed::TableLine {
@@ -1089,6 +1097,59 @@ mod tests {
             "the quick brown fox jumps over the lazy dog"
                 .split_whitespace()
                 .collect::<std::vec::Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn list_items_keep_a_hanging_indent_across_wrapped_lines() {
+        use crate::doc::structured::{
+            write_list_end, write_list_item, write_paragraph, StructuredDocument,
+        };
+
+        let mut bytes = std::vec::Vec::new();
+        write_list_item(
+            &mut bytes,
+            Some(ListMarker::Ordinal(-2)),
+            1,
+            "A deliberately long list item that wraps onto several display lines.",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        write_list_end(&mut bytes).unwrap();
+        write_paragraph(&mut bytes, "After.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &bytes);
+        let pager = Pager::open(
+            Box::new(StructuredDocument::new("/b.fbk".to_string())),
+            150,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
+
+        let lines: std::vec::Vec<_> = (0..pager.item_count())
+            .filter_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text,
+                    inset,
+                    marker,
+                    ..
+                }) if !text.is_empty() && text != "After." => {
+                    Some((text.to_string(), inset, marker))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 1, "fixture must wrap");
+        assert_eq!(lines[0].2, Some(ListMarker::Ordinal(-2)));
+        assert!(lines.iter().skip(1).all(|line| line.2.is_none()));
+        assert!(lines.iter().all(|line| line.1 == lines[0].1 && line.1 > 0));
+        assert!(
+            (0..pager.item_count())
+                .any(|index| matches!(pager.item(index), Some(PageItem::Line { text: "", .. }))),
+            "the outer-list boundary restores paragraph spacing"
         );
     }
 

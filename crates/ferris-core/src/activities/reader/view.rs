@@ -19,7 +19,7 @@ use core::fmt::Write as _;
 use ferris_hal::DeviceModel;
 
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
-use crate::doc::InlineStyle;
+use crate::doc::{InlineStyle, ListMarker};
 use crate::layout::{LineFrag, MainAlign, Segment, TableLineCell, Widget};
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font, Slant, Weight};
@@ -93,8 +93,14 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
                     height: font.line_advance(),
                 });
             }
-            Some(PageItem::Line { text, font, align }) => {
-                children.push(reading_line(pager, i, text, font, align, |id| {
+            Some(PageItem::Line {
+                text: _,
+                font,
+                align,
+                inset,
+                marker,
+            }) => {
+                children.push(reading_line(pager, i, font, align, inset, marker, |id| {
                     reader.page_image(id)
                 })?);
             }
@@ -353,19 +359,31 @@ pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
 fn reading_line<'a>(
     pager: &'a Pager,
     index: usize,
-    text: &'a str,
     font: Font,
     align: Align,
+    inset: u16,
+    marker: Option<ListMarker>,
     image_data: impl Fn(u32) -> crate::render::ImageData<'a>,
 ) -> Option<Widget<'a>> {
+    let text = pager.line(index)?;
     let fragments = pager.line_fragments(index);
     // Fast path: a plain line with no inline images renders as one Text widget.
     let plain_text_only = fragments
         .iter()
         .all(|f| matches!(f, LineFragment::Text(s) if s.style == InlineStyle::PLAIN));
-    if plain_text_only {
+    if plain_text_only && inset == 0 && marker.is_none() {
         return Some(widgets::text(Cow::Borrowed(text), font, align));
     }
+    let marker = match marker {
+        None => None,
+        Some(ListMarker::Bullet) => Some(Cow::Borrowed("•")),
+        Some(ListMarker::Ordinal(value)) => {
+            let mut text = String::new();
+            text.try_reserve_exact(11).ok()?;
+            let _ = write!(text, "{value}.");
+            Some(Cow::Owned(text))
+        }
+    };
     let mut lowered = Vec::new();
     lowered.try_reserve_exact(fragments.len()).ok()?;
     lowered.extend(fragments.iter().map(|frag| match frag {
@@ -383,6 +401,8 @@ fn reading_line<'a>(
     }));
     Some(Widget::Line {
         font,
+        inset,
+        marker,
         fragments: lowered,
     })
 }

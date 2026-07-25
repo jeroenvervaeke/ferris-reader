@@ -143,7 +143,8 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
 
 - **Supported** — OCF ZIP container (`DEFLATE`/`STORE`), `container.xml` → OPF,
   spine reading order across all content documents, XHTML → structured blocks
-  (paragraphs, line breaks), **inline emphasis** (`<b>`/`<i>`/`<em>`/`<strong>`,
+  (paragraphs, line breaks, bulleted/numbered nested lists, reflowed tables),
+  **inline emphasis** (`<b>`/`<i>`/`<em>`/`<strong>`,
   or CSS `font-weight`/`font-style` rules) rendered in the reading face's true
   bold/italic/bold-italic, **General Punctuation and Greek** (em/en dashes,
   curly quotes, ellipsis, α–Ω) from a bundled supplement face, character
@@ -159,17 +160,16 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   whole book. The decode cache reopens instantly, and an over-large book is
   declined instead of crashing.
 - **Degraded** — headings render in a distinct bold face but at one size for all
-  levels; `<code>` renders in the regular reading face (no monospace); lists,
-  blockquotes/`<pre>`, and tables keep their text but lose structure (tables
-  are flattened, not columnar).
+  levels; `<code>` renders in the regular reading face (no monospace);
+  blockquotes/`<pre>` keep their text but lose indentation/preformatting.
 - **Images** — covers and inline figures (baseline JPEG and non-interlaced
   PNG) decode on-device to 4-level grayscale: luminance → ordered dither →
   packed pixel files next to the block cache, rendered through the panel's
   grayscale pipeline. Reading text can opt into 2-bit anti-aliased glyphs
   through Settings; the default keeps text-only pages on the plain BW cadence.
 - **Not supported** — CSS beyond the emphasis properties, GIF/WebP/SVG images,
-  progressive JPEG, embedded fonts, MathML, columnar tables, followable in-book
-  body links, fixed-layout EPUB, audio/video, scripting, and DRM.
+  progressive JPEG, embedded fonts, MathML, followable in-book body links,
+  fixed-layout EPUB, audio/video, scripting, and DRM.
 
 Followable in-book hyperlinks and IMU-driven auto-rotate are next milestones —
 see the [roadmap](docs/ARCHITECTURE.md).

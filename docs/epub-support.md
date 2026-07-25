@@ -61,9 +61,9 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Reading order across all spine documents | ✅ | |
 | Paragraphs, line breaks (`<p>`, `<br>`, `<div>`) | ✅ | Rendered as paragraph / line breaks. |
 | Headings (`<h1>`–`<h6>`) | ◐ | Rendered on their own line in a larger **bold heading face**, distinct from body text. All levels `h1`–`h6` share one size — the heading *level* is not yet distinguished. |
-| Lists (`<ul>`/`<ol>`/`<li>`) | ◐ | Each item on its own line; **no** bullets or numbers. |
+| Lists (`<ul>`/`<ol>`/`<li>`) | ✅ | Bullets and ordered-list numbers render with hanging indentation; nested lists indent further. `<ol start>` and `<li value>` are honoured. |
 | Blockquotes, `<pre>` | ◐ | Kept as text; no indentation / monospacing. |
-| Tables (`<table>`/`<tr>`/`<td>`) | ◐ | **Flattened.** Rows break to new lines, but cells are inline and run together — columns and alignment are lost. |
+| Tables (`<table>`/`<tr>`/`<td>`) | ✅ | Reflowed as content-width grids with borders, bold headers, centered captions and `colspan`; overly wide/large tables fall back to readable full-width stacked cells, and nested-table text is preserved. |
 | Character entities (`&amp;`, `&#8212;`, `&#x2019;`, `&nbsp;`, …) | ✅ | Numeric (dec/hex) + a common named set; unknown named entities pass through literally. |
 | `<head>`, `<style>`, `<script>` contents | ✅ | Correctly dropped (not rendered as text). |
 | UTF-8 / Latin / accented text | ✅ | |
@@ -122,14 +122,15 @@ ellipsis) and Greek, at a user-selectable reading size. An opt-in Settings
 toggle renders those reading faces from packed 2-bit glyphs through the panel's
 grayscale passes. It does **not** do the
 rest of presentation or rich media: no CSS beyond those emphasis properties, no
-custom fonts, no tables (beyond flattening), no MathML, no vector SVG, no
-internal links, no fixed layout, no audio/scripting, and no DRM. Covers and
+custom fonts, no MathML, no vector SVG, no internal links, no fixed layout, no
+audio/scripting, and no DRM. Covers and
 raster figures (JPEG/PNG) render in 4-level grayscale, so a prose novel is
-close to complete and an illustrated title keeps its pictures; tabular and
-mathematical titles (and fixed-layout ones) still lose content.
+close to complete and an illustrated or tabular title keeps its important
+content; mathematical and fixed-layout titles still lose content.
 
-Likely next steps, roughly in value order: followable internal links; table
-column layout; and progressive-JPEG/GIF decode for the rarer image formats.
+Likely next steps, roughly in value order: blockquote / preformatted styling;
+heading hierarchy; followable internal links; and progressive-JPEG/GIF decode
+for the rarer image formats.
 
 ### Sources
 
