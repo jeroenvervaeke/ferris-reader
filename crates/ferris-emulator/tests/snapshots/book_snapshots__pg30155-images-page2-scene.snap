@@ -26,7 +26,7 @@ expression: scene
 [SCENE] 20 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 21 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
 [SCENE] 22 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 23 Text { text: "Refresh", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 23 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
 [SCENE] 24 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 25 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
 [SCENE] 26 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }

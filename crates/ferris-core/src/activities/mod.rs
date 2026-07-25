@@ -165,6 +165,24 @@ impl ActivityState {
         matches!(self, ActivityState::Reader(reader) if reader.benchmark_cache_ready())
     }
 
+    pub(crate) fn reader_contents_state(&self) -> Option<crate::app::ReaderContentsState> {
+        match self {
+            ActivityState::Reader(reader) => Some(reader.contents_state()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn benchmark_decode_active(&self) -> bool {
+        matches!(self, ActivityState::Reader(reader) if reader.decode_active())
+    }
+
+    pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {
+        match self {
+            ActivityState::Reader(reader) => reader.park_contents_for_benchmark(),
+            _ => false,
+        }
+    }
+
     pub fn poll_machines(
         &mut self,
         cx: &mut core::task::Context<'_>,

@@ -223,15 +223,16 @@ impl ReaderActivity {
             .and_then(|pos| structured::split_section_position(pos.block));
         // Give the rebuild its heap back: drop every cached image first (the
         // visible ones reload within the decoding cap over the next slices).
-        self.page_images = alloc::vec::Vec::new();
+        self.page_images.retain(|(_, image)| image.byte_len() == 0);
         self.prefetched_at = None;
         match self.env.open_epub(
             &self.path,
             storage,
-            false,
+            self.disable_cache,
             self.content_width,
             target,
             self.fast_target,
+            false,
             crate::book::RestoreWindow::default(),
             pool,
         ) {
@@ -262,6 +263,55 @@ impl ReaderActivity {
             Err(_) => {
                 self.schedule_decode_retry(stalled_at);
                 false
+            }
+        }
+    }
+
+    /// Reopen a decoder that Contents cooperatively stopped to borrow its
+    /// pooled buffers. The marker resumes at the exact cached frontier.
+    pub(super) fn resume_after_contents(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+    ) -> bool {
+        if self.image_dir.is_none() {
+            return false;
+        }
+        let target = self
+            .pending_resume
+            .and_then(|pos| structured::split_section_position(pos.block));
+        // Contents already bounded visible resident pixels to the decode-safe
+        // cap. Keep them so closing the sheet never regresses to placeholders.
+        self.prefetched_at = None;
+        match self.env.open_epub(
+            &self.path,
+            storage,
+            self.disable_cache,
+            self.content_width,
+            target,
+            self.fast_target,
+            false,
+            crate::book::RestoreWindow::default(),
+            pool,
+        ) {
+            Ok(prepared) => {
+                self.build = prepared.build;
+                self.decode_retry = None;
+                self.last_decode_error = None;
+                if self.build.is_none() {
+                    self.ensure_map_build(storage);
+                }
+                let _ = self.sync_page_images(storage);
+                true
+            }
+            Err(error) => {
+                self.last_decode_error = Some(epub_error_name(&error));
+                self.fail_stamp = (
+                    crate::book::last_big_alloc_site(),
+                    crate::book::last_big_alloc_size(),
+                );
+                self.schedule_decode_retry(0);
+                true
             }
         }
     }

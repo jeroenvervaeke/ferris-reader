@@ -39,7 +39,7 @@ expression: scene
 [SCENE] 33 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 34 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
 [SCENE] 35 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 36 Text { text: "Refresh", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 36 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
 [SCENE] 37 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 38 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
 [SCENE] 39 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }

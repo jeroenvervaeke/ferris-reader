@@ -44,6 +44,7 @@ pub(super) fn lay(widget: Widget<'_>) -> Vec<Element<'static>> {
                 color,
             },
             Element::Fill { x, y, w, h, color } => Element::Fill { x, y, w, h, color },
+            Element::DitherLine { x, y, w } => Element::DitherLine { x, y, w },
             Element::TableBorders {
                 xs,
                 count,

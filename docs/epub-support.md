@@ -48,8 +48,8 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| EPUB 3 navigation document (`nav.xhtml` TOC) | ❌ | If the nav doc is in the spine its text renders as a plain list, but there is **no clickable table of contents or chapter jump**. |
-| EPUB 2 `toc.ncx` | ❌ | Ignored. |
+| EPUB 3 navigation document (`nav.xhtml` TOC) | ✅ | Reader Menu → Contents streams the nav document. If normal decoding is still running, it is cooperatively paused so Contents does not wait for the rest of the book, then resumed when the sheet closes. Multiple fragment targets in one content document are resolved through the real XHTML block emitter to the exact cached paragraph/heading; a content document with one TOC entry lands at its start without a redundant reparse. Nested outlines open at the root and use branch drill-down with a breadcrumb, an explicit level-up row, and an action for opening a branch's own target; hardware Back dismisses the sheet from every depth. |
+| EPUB 2 `toc.ncx` | ✅ | Used as the Contents fallback when an EPUB 3 nav document is absent, with the same target resolution. |
 | Page list / landmarks | ❌ | Ignored. |
 | Internal hyperlinks, cross-references, footnotes | ❌ | `<a>` is stripped; links are not followable. |
 
@@ -105,6 +105,7 @@ Legend: ✅ supported · ◐ partial / degraded · ❌ not supported.
 | Adjustable reading font size | ✅ | Four preset sizes (Settings → "Font size"), serif reading face. A size change re-flows on the next open; the block-anchored reading position is size-independent, so it survives (no cache rebuild). |
 | Reading position persistence + resume | ✅ | Per book, in `/ferris/progress.txt`. |
 | Back-navigation (page history) | ✅ | |
+| Bottom-sheet reader menu | ✅ | The former one-press Refresh action is now Menu → Refresh; EPUBs also expose Menu → Contents. A rounded hairline and 1-bit dithered shade separate the reusable sheet from book text without invoking a grayscale refresh. Contents uses fixed nine-row branch pages so an in-page move only changes the highlight, shows page/total pages and the current chapter, and provides breadcrumbs, a scrollbar, long-press page jumps, nested drill-down with an explicit level-up row, one-press Back dismissal, and a `+` when the bounded 192-entry list was truncated. |
 | Decoded block cache (instant re-open) | ✅ | One `.fbk` file per spine section under `/ferris/cache/<hash>/` (plus a `.don` marker); the expensive decode runs once, incrementally and resumably. Stamped with a format version, so a format change rebuilds the cache. |
 | Page-map cache (instant resume of a deeply-read book) | ✅ | After a book finishes decoding, a `pages.idx` next to the block cache records every page start (keyed by font size + geometry + the decoded cache's byte length, so a map built from an older decode of the cache is rejected rather than mis-resumed), built in the background. Resuming then seeds the page history from it instead of re-paginating from the start — `O(1)` SD reads instead of `O(pages)`. A saved position that predates the current pagination (e.g. an older text-metric build) falls back to a full re-paginate. |
 | Fallible decode (declines a too-large book instead of crashing) | ✅ | Shows "Book too large to open". |
@@ -122,14 +123,13 @@ toggle renders those reading faces from packed 2-bit glyphs through the panel's
 grayscale passes. It does **not** do the
 rest of presentation or rich media: no CSS beyond those emphasis properties, no
 custom fonts, no tables (beyond flattening), no MathML, no vector SVG, no
-navigation/TOC, no fixed layout, no audio/scripting, and no DRM. Covers and
+internal links, no fixed layout, no audio/scripting, and no DRM. Covers and
 raster figures (JPEG/PNG) render in 4-level grayscale, so a prose novel is
 close to complete and an illustrated title keeps its pictures; tabular and
 mathematical titles (and fixed-layout ones) still lose content.
 
-Likely next steps, roughly in value order: a navigable table of contents from
-the nav/NCX document; table column layout; and progressive-JPEG/GIF decode for
-the rarer image formats.
+Likely next steps, roughly in value order: followable internal links; table
+column layout; and progressive-JPEG/GIF decode for the rarer image formats.
 
 ### Sources
 

@@ -129,6 +129,7 @@ pub trait EnvFactory {
         image_width: u32,
         target: Option<(usize, u64)>,
         fast_target: bool,
+        index_images: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError>;
@@ -159,6 +160,7 @@ impl<E: DecodeEnv> EnvFactory for E {
         image_width: u32,
         target: Option<(usize, u64)>,
         fast_target: bool,
+        index_images: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError> {
@@ -169,6 +171,7 @@ impl<E: DecodeEnv> EnvFactory for E {
             image_width,
             target,
             fast_target,
+            index_images,
             window,
             pool,
             self.clone(),
@@ -304,7 +307,17 @@ impl<S: Storage> Storage for SyncEnv<S> {
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
-pub use epub::{backfill_image, Backfill, BookMeta, EpubError, ZipError};
+pub use epub::{backfill_image, Backfill, BookMeta, EpubError, Toc, TocEntry, ZipError};
+
+/// Load an EPUB table of contents on demand. Normal book opening never calls
+/// this, so navigation support adds no archive I/O to TTFR.
+pub fn load_toc(
+    epub_path: &str,
+    storage: &mut dyn Storage,
+    pool: &mut InflatePool,
+) -> Result<Toc, EpubError> {
+    epub::read_toc(epub_path, storage, pool)
+}
 
 /// A prepared EPUB: where its block cache lives, plus the remaining background
 /// decode work. `build` is `None` when the whole book is already cached (a
@@ -371,6 +384,7 @@ pub fn open_epub<E: DecodeEnv>(
         image_width,
         target,
         false,
+        true,
         window,
         pool,
         env,
@@ -385,6 +399,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     image_width: u32,
     target: Option<(usize, u64)>,
     fast_target: bool,
+    index_images: bool,
     window: RestoreWindow,
     pool: &mut inflate::InflatePool,
     env: E,
@@ -453,7 +468,11 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     } else {
         image::Manifest::load(&dir, !image_manifest_valid, storage)
     };
-    let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
+    let epub = if index_images {
+        drive(epub::Epub::open(epub_path, storage, pool))
+    } else {
+        drive(epub::Epub::open_unindexed(epub_path, storage, pool))
+    }?;
     let meta = epub.meta().clone();
     let total = epub.section_count();
     // No page map may survive a cache rebuild: its positions index the cache
@@ -2722,7 +2741,7 @@ fn data_spill_path(dir: &str, counter: u32) -> String {
 
 /// FNV-1a over `bytes` — the cache key's hash, shared with the per-image
 /// `.fim` ids.
-fn fnv32(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5; // offset basis
     for &byte in bytes {
         hash ^= byte as u32;
@@ -5274,6 +5293,7 @@ mod tests {
             false,
             480,
             Some((0, target)),
+            true,
             true,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),

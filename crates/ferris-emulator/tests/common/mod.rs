@@ -37,6 +37,38 @@ pub fn epub_bytes(sections: &[(&str, &str)]) -> Vec<u8> {
     epub_bytes_full("", "", sections, &[])
 }
 
+/// Like [`epub_bytes`], with an EPUB 3 navigation document whose labels come
+/// from each section's first tuple field.
+#[allow(dead_code)]
+pub fn epub_bytes_with_toc(sections: &[(&str, &str)]) -> Vec<u8> {
+    let links: String = sections
+        .iter()
+        .enumerate()
+        .map(|(i, (title, _))| format!("<li><a href=\"s{i}.xhtml\">{title}</a></li>"))
+        .collect();
+    epub_bytes_variant("", "", sections, &[], false, Some(&links))
+}
+
+#[allow(dead_code)]
+pub fn epub_bytes_with_toc_and_images(
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let links: String = sections
+        .iter()
+        .enumerate()
+        .map(|(i, (title, _))| format!("<li><a href=\"s{i}.xhtml\">{title}</a></li>"))
+        .collect();
+    epub_bytes_variant("", "", sections, images, false, Some(&links))
+}
+
+/// Like [`epub_bytes_with_toc`], with caller-supplied markup inside the
+/// navigation document's root `<ol>`.
+#[allow(dead_code)]
+pub fn epub_bytes_with_nav(sections: &[(&str, &str)], links: &str) -> Vec<u8> {
+    epub_bytes_variant("", "", sections, &[], false, Some(links))
+}
+
 /// Standard padded base64, for embedding fixture payloads as `data:` URIs.
 #[allow(dead_code)] // each test binary compiles its own copy of this module
 pub fn base64(bytes: &[u8]) -> String {
@@ -142,7 +174,7 @@ pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -
 /// allocation sizes downstream of the decompressed push size.
 #[allow(dead_code)]
 pub fn epub_bytes_deflated(sections: &[(&str, &str)]) -> Vec<u8> {
-    epub_bytes_variant("", "", sections, &[], true)
+    epub_bytes_variant("", "", sections, &[], true, None)
 }
 
 /// The real-book combination used by the TTFR stress benchmark: DEFLATEd
@@ -152,7 +184,7 @@ pub fn epub_bytes_deflated_with_images(
     sections: &[(&str, &str)],
     images: &[(&str, &[u8])],
 ) -> Vec<u8> {
-    epub_bytes_variant("", "", sections, images, true)
+    epub_bytes_variant("", "", sections, images, true, None)
 }
 
 /// The shared builder behind every fixture variant.
@@ -162,7 +194,7 @@ fn epub_bytes_full(
     sections: &[(&str, &str)],
     images: &[(&str, &[u8])],
 ) -> Vec<u8> {
-    epub_bytes_variant(title, author, sections, images, false)
+    epub_bytes_variant(title, author, sections, images, false, None)
 }
 
 fn epub_bytes_variant(
@@ -171,6 +203,7 @@ fn epub_bytes_variant(
     sections: &[(&str, &str)],
     images: &[(&str, &[u8])],
     deflate_sections: bool,
+    toc_links: Option<&str>,
 ) -> Vec<u8> {
     const LOCAL: u32 = 0x0403_4b50;
     const CDIR: u32 = 0x0201_4b50;
@@ -220,6 +253,20 @@ fn epub_bytes_variant(
             store(plain)
         };
         entries.push((format!("OPS/{href}"), data, method, len));
+    }
+    if let Some(links) = toc_links {
+        manifest.push_str(
+            "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" \
+             properties=\"nav\"/>",
+        );
+        let (data, method, len) = store(
+            format!(
+                "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>\
+                 <nav epub:type=\"toc\"><ol>{links}</ol></nav></body></html>"
+            )
+            .into_bytes(),
+        );
+        entries.push(("OPS/nav.xhtml".into(), data, method, len));
     }
     let (data, method, len) = store(
         format!(

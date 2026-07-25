@@ -51,6 +51,7 @@ What it does on real hardware:
   | `status` | one-line reader internals dump (decode progress, image cache, last error, heap) |
   | `ttfr` | from the Library, inject Confirm and report TTFR-readable/complete only after the relevant panel BUSY waits; includes SD totals and phase timing |
   | `benchmark disabled\|enabled <block.within> <book-path>` | start a self-contained TTFR run from any screen with an explicit resume position, fixed display settings, and Fast-only refresh accounting; completion restores user state without persisting benchmark progress |
+  | `tocbench <block.within> <book-path>` | start a self-contained Contents run while EPUB decoding is active; reports cold TOC load/open, retained-TOC warm reopen, decoder resume, panel, refresh, and SD-I/O timings, then restores user state |
   | `put <path> <bytes>` / `putc <hex>` / `putd` | upload a file to the SD card: `put` truncates/creates and announces the expected size, each `putc` appends one hex chunk (≤96 bytes) and is acked, `putd` verifies the byte count. For pushing fixture books without touching the card — use the host CLI's `put` below, which paces chunks on the acks |
   | `ls <path>` | list a directory: one `[LS]` line per entry (`d`/`f` flag, size, name), streamed from the scan (never buffered whole). Assert what is on the card without pulling it |
   | `get <path>` | stream a file back to the host as base64 `[GET]` lines (a `bytes=` header, body, `end`) — the download counterpart to `put`, for cache/`.fim`/`.src` inspection. Use the host CLI's `get … --out <local>` below, which decodes and length-checks it |
@@ -71,6 +72,7 @@ What it does on real hardware:
   cargo run -p ferris-debug -- --port /dev/ttyACM1 ls /ferris/cache
   cargo run -p ferris-debug -- --port /dev/ttyACM1 stat /test/fixture.epub
   scripts/benchmark-ttfr.sh                    # also writes a versioned JSON record
+  cargo run -p ferris-debug -- --port /dev/ttyACM1 --book "/Author/Book.epub" tocbench
   scripts/profile-ttfr.sh                      # requires bench-profile firmware
   cargo run -p ferris-debug -- --port /dev/ttyACM1 --out got.fbk get /ferris/cache/<hash>/0.fbk
   cargo run -p ferris-debug -- --port /dev/ttyACM1 rm /test/fixture.epub

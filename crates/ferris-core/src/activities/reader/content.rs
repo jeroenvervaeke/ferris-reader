@@ -49,6 +49,7 @@ pub(super) fn resolve_content(
                 image_width,
                 target,
                 fast_target,
+                true,
                 crate::book::RestoreWindow::default(),
                 pool,
             ) {

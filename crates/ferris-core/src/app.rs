@@ -50,6 +50,16 @@ pub struct ReaderPageState {
     pub missing_images: u16,
 }
 
+/// Reader overlay state exposed for the serial device Contents benchmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderContentsState {
+    Closed,
+    Menu,
+    Loading,
+    Open,
+    Resuming,
+}
+
 impl ReaderPageState {
     /// TTFR-readable boundary: restored page text has reached the display.
     #[must_use]
@@ -397,12 +407,37 @@ impl App {
         self.refresh.request_quiet();
     }
 
+    /// Leave a direct benchmark and clean the restored user screen. The Full
+    /// refresh is outside every measured interval and prevents repeated
+    /// Fast-only benchmark transitions from leaving ghosted glass.
+    pub fn close_benchmark_clean(&mut self) {
+        self.close_benchmark();
+        self.refresh.request(Some(RefreshMode::Full));
+    }
+
     /// True only when the open reader had every persistent artifact that can
     /// affect warm-cache TTFR. Post-open neighbour prefetch is intentionally
     /// excluded because the restored visible page is already complete.
     #[must_use]
     pub fn benchmark_cache_ready(&self) -> bool {
         self.top().benchmark_cache_ready()
+    }
+
+    /// Current Contents/menu state for the serial device benchmark.
+    #[must_use]
+    pub fn reader_contents_state(&self) -> Option<ReaderContentsState> {
+        self.top().reader_contents_state()
+    }
+
+    /// Whether the active benchmark reader is still decoding its EPUB.
+    #[must_use]
+    pub fn benchmark_decode_active(&self) -> bool {
+        self.top().benchmark_decode_active()
+    }
+
+    /// Park a loaded Contents sheet for the serial warm-reopen measurement.
+    pub fn park_contents_for_benchmark(&mut self) -> bool {
+        self.top_mut().park_contents_for_benchmark()
     }
 
     /// If settings changed since the last call, hand them over for

@@ -151,8 +151,13 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   title strip and the Recent Books rows, cached next to the book's block
   cache), and correct dropping of `<head>`/`<style>`/`<script>`. Plus reader
   behaviours: reflowable word-wrap, per-book resume, page-history back
-  navigation, an instant-reopen decode cache, and a fallible decode that
-  declines an over-large book instead of crashing.
+  navigation, an EPUB 3 nav / EPUB 2 NCX **table of contents** in the reader's
+  bottom-sheet menu with nested drill-down, explicit level-up rows, breadcrumbs,
+  and one-press Back dismissal, exact shared-document chapter targets, page
+  jumps, position feedback, and a current-chapter marker. Contents can
+  temporarily pause and resume an in-progress decode instead of waiting for the
+  whole book. The decode cache reopens instantly, and an over-large book is
+  declined instead of crashing.
 - **Degraded** — headings render in a distinct bold face but at one size for all
   levels; `<code>` renders in the regular reading face (no monospace); lists,
   blockquotes/`<pre>`, and tables keep their text but lose structure (tables
@@ -163,11 +168,11 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   grayscale pipeline. Reading text can opt into 2-bit anti-aliased glyphs
   through Settings; the default keeps text-only pages on the plain BW cadence.
 - **Not supported** — CSS beyond the emphasis properties, GIF/WebP/SVG images,
-  progressive JPEG, embedded fonts, MathML, columnar tables, TOC/navigation and
-  internal links, fixed-layout EPUB, audio/video, scripting, and DRM.
+  progressive JPEG, embedded fonts, MathML, columnar tables, followable in-book
+  body links, fixed-layout EPUB, audio/video, scripting, and DRM.
 
-Richer EPUB (a navigable TOC) and IMU-driven auto-rotate are the next
-milestones — see the [roadmap](docs/ARCHITECTURE.md).
+Followable in-book hyperlinks and IMU-driven auto-rotate are next milestones —
+see the [roadmap](docs/ARCHITECTURE.md).
 
 ## License
 

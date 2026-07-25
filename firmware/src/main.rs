@@ -375,23 +375,26 @@ async fn main(spawner: Spawner) {
     // Settings live on the SD card (absent/corrupt -> defaults). Hardcoded
     // X3; the buffer takes its geometry from the panel, so the pair cannot
     // disagree.
-    let app = {
+    static APP: static_cell::StaticCell<runner::AppMutex> = static_cell::StaticCell::new();
+    let app_mutex: &'static runner::AppMutex = {
         let mut env = env_mutex.lock().await;
         let (storage, pool) = &mut *env;
         let settings = Settings::load_from(storage).unwrap_or_default();
         println!("[SETTINGS] loaded: {settings:?}");
-        App::new(
-            Ctx {
-                model: DeviceModel::X3,
-                storage,
-                pool,
-                env: &factory,
-            },
-            settings,
-        )
+        // Construct in place: `App` is large enough that moving a temporary
+        // through the main task frame can exhaust/corrupt the embedded stack.
+        APP.init_with(|| {
+            embassy_sync::mutex::Mutex::new(App::new(
+                Ctx {
+                    model: DeviceModel::X3,
+                    storage,
+                    pool,
+                    env: &factory,
+                },
+                settings,
+            ))
+        })
     };
-    static APP: static_cell::StaticCell<runner::AppMutex> = static_cell::StaticCell::new();
-    let app_mutex: &'static runner::AppMutex = APP.init(embassy_sync::mutex::Mutex::new(app));
     static KICK: runner::DecodeKick = runner::DecodeKick::new();
     spawner.spawn(runner::decode_task(app_mutex, &KICK).expect("decode task pool"));
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);

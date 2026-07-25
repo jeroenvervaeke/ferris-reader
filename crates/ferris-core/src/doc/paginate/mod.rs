@@ -277,6 +277,37 @@ impl Pager {
         pager
     }
 
+    /// Lend the current page's reusable workspace to a foreground operation.
+    /// The document, position, and navigation history remain intact.
+    pub(crate) fn release_page_buffers(&mut self) {
+        self.page = Vec::new();
+        self.marks = Vec::new();
+        self.image_anchors = Vec::new();
+        self.scratch = Vec::new();
+        self.items = Vec::new();
+        self.window.clear();
+    }
+
+    /// Recreate workspace released by [`Self::release_page_buffers`] and lay
+    /// out the same visible page again.
+    pub(crate) fn restore_page_buffers(&mut self, storage: &mut dyn Storage) -> bool {
+        let reserved = self.page.try_reserve_exact(PAGE_TEXT_CAP).is_ok()
+            && self.marks.try_reserve_exact(PAGE_MARKS_INITIAL).is_ok()
+            && self
+                .image_anchors
+                .try_reserve_exact(PAGE_ANCHORS_CAP)
+                .is_ok()
+            && self.items.try_reserve_exact(MAX_ITEMS).is_ok()
+            && self.scratch.try_reserve_exact(SCRATCH_BYTES).is_ok();
+        if !reserved {
+            self.error = Some(ferris_hal::StorageError::Io);
+            return false;
+        }
+        self.scratch.resize(SCRATCH_BYTES, 0);
+        self.layout(storage, self.position);
+        true
+    }
+
     /// Resume at a saved page start: rebuild the back-stack by replaying page
     /// boundaries from the beginning up to `target`, then lay `target` out. A
     /// `target` past a shrunk book falls back to the start.
@@ -389,6 +420,56 @@ impl Pager {
     #[must_use]
     pub fn position(&self) -> Position {
         self.position
+    }
+
+    /// Visit the ordinary XHTML records in one cached spine section, reusing
+    /// the pager's existing read window. The on-demand TOC resolver uses the
+    /// ordinal emitted by the XHTML parser, deliberately ignoring image and
+    /// table records on both sides so decoded image success cannot shift a
+    /// fragment target.
+    pub(crate) fn visit_section_records(
+        &mut self,
+        section: usize,
+        storage: &mut dyn Storage,
+        mut visit: impl FnMut(u32, Position),
+    ) {
+        let mut at = crate::doc::structured::section_position(section, 0);
+        let mut ordinal = 0_u32;
+        self.window.clear();
+        loop {
+            let read =
+                match self
+                    .doc
+                    .block_at_windowed(at, storage, &mut self.scratch, &mut self.window)
+                {
+                    Ok(Some(read)) => read,
+                    _ => break,
+                };
+            let next = read.next;
+            if matches!(
+                read.block,
+                Block::Paragraph(_) | Block::Heading { .. } | Block::Rule
+            ) {
+                visit(
+                    ordinal,
+                    Position {
+                        block: at,
+                        within: 0,
+                    },
+                );
+                ordinal = ordinal.saturating_add(1);
+            }
+            if crate::doc::structured::split_section_position(next)
+                .is_some_and(|(next_section, _)| next_section != section)
+            {
+                break; // `SectionedDocument` chained through this section's EOF
+            }
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        self.window.clear();
     }
 
     /// Whether the current page is the last one.
