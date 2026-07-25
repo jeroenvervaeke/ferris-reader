@@ -23,13 +23,15 @@ pub enum Structure {
     NotStructural,
 }
 
-/// The kind of block a boundary starts. Only the variants the paginator renders
-/// distinctly today; list markers and quote depth stay folded into `Paragraph`
-/// until the renderer grows to show them.
+/// The kind of block a boundary starts.
 #[derive(Clone, Copy)]
 pub enum BlockKind {
     Paragraph,
     Heading(u8),
+    ListItem {
+        marker: Option<crate::doc::ListMarker>,
+        depth: u8,
+    },
 }
 
 /// The three elements whose text content is markup/metadata, not prose.

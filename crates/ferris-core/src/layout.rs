@@ -82,6 +82,10 @@ pub enum Widget<'a> {
     /// only for mixed, emphasised, or picture-bearing lines.)
     Line {
         font: Font,
+        /// Text's left inset within the reader content rect.
+        inset: u16,
+        /// Optional list marker, right-aligned immediately before `inset`.
+        marker: Option<Cow<'a, str>>,
         fragments: Vec<LineFrag<'a>>,
     },
     /// One visual slice of a bordered table row. Cell text stays borrowed from
@@ -291,7 +295,9 @@ impl<'a> Widget<'a> {
             // The line height grows to the tallest inline image (its stored
             // height, capped to the line by the paginator), the font's advance
             // otherwise — matching the paginator's own line-height packing.
-            Widget::Line { font, fragments } => fragments
+            Widget::Line {
+                font, fragments, ..
+            } => fragments
                 .iter()
                 .filter_map(|f| match f {
                     LineFrag::Image { h, .. } => Some(*h),
@@ -350,7 +356,12 @@ impl<'a> Widget<'a> {
                 y: anchor_y(rect, font),
                 color,
             }),
-            Widget::Line { font, fragments } => {
+            Widget::Line {
+                font,
+                inset,
+                marker,
+                fragments,
+            } => {
                 // Flow fragments left-to-right from the rect's left edge, advancing
                 // x by each measured width so styling changes and inline images
                 // sit in reading order. Text draws on the row baseline; an inline
@@ -358,7 +369,19 @@ impl<'a> Widget<'a> {
                 // baseline drop), clamped to stay within the row.
                 let y = anchor_y(rect, font);
                 let baseline = rect.y + rect.h as i32 / 2 + font.baseline_drop();
-                let mut x = rect.x;
+                let mut x = rect.x + i32::from(inset);
+                if let Some(text) = marker {
+                    out.push(Element::Text {
+                        text,
+                        font,
+                        weight: Weight::Regular,
+                        slant: Slant::Regular,
+                        align: Align::Right,
+                        x: x - 4,
+                        y,
+                        color: Ink::Black,
+                    });
+                }
                 for frag in fragments {
                     match frag {
                         LineFrag::Text(segment) => {
@@ -381,7 +404,7 @@ impl<'a> Widget<'a> {
                             x += advance;
                         }
                         LineFrag::Image { id, w, h, data } => {
-                            let draw_w = w.min(rect.w);
+                            let draw_w = w.min(rect.w.saturating_sub(u32::from(inset)));
                             let draw_h = h as i32;
                             // Sit the image's bottom on the text baseline, but
                             // never let its box escape the row (a tall image stays
@@ -925,6 +948,8 @@ mod tests {
     fn line_flows_styled_segments_left_to_right() {
         let w = Widget::Line {
             font: Font::Body,
+            inset: 0,
+            marker: None,
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("plain "),
@@ -991,6 +1016,8 @@ mod tests {
         // An image shorter than the line has room to sit on the baseline.
         let w = Widget::Line {
             font,
+            inset: 0,
+            marker: None,
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("x"),
@@ -1032,6 +1059,8 @@ mod tests {
         let tall = 3 * font.line_advance();
         let w = Widget::Line {
             font,
+            inset: 0,
+            marker: None,
             fragments: vec![LineFrag::Image {
                 id: 1,
                 w: 18,

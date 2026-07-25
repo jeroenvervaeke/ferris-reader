@@ -47,7 +47,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
-use crate::doc::{ImageRef, InlineImage, InlineStyle, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT};
+use crate::doc::{
+    ImageRef, InlineImage, InlineStyle, ListMarker, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
+};
 use datauri::{DataKind, Probe, B64};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
@@ -119,9 +121,12 @@ pub struct BlockEmitter {
     /// leaves this empty. A hit records the ordinal of the next ordinary block
     /// record; the reader resolves that ordinal against the finished cache,
     /// where image/table records can differ without shifting the target.
-    anchors: Vec<TrackedAnchor>,
+    /// Fragment targets followed by open list states. They never overlap in
+    /// shape: anchors are a fixed prefix, lists a push/pop suffix.
+    tracked: Vec<Tracked>,
     records: u32,
-    anchor_only: bool,
+    /// Bit 0 = anchor-only pass; upper bits = untracked list nesting.
+    mode: u8,
     /// The `data:` image payload currently streaming through the lexer, if
     /// any (issue #55). While set, input is consumed by [`pump_data`] instead
     /// of the token lexer — the multi-KB payload never enters the carry.
@@ -179,6 +184,11 @@ struct TrackedAnchor {
     hash: u32,
     record: Option<u32>,
     pending: bool,
+}
+
+enum Tracked {
+    Anchor(TrackedAnchor),
+    List(ListState),
 }
 
 impl DataImage {
@@ -245,9 +255,9 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: false,
-            anchors: Vec::new(),
+            tracked: Vec::new(),
             records: 0,
-            anchor_only: false,
+            mode: 0,
             data: None,
             data_out: Vec::new(),
             data_abandoned: false,
@@ -261,29 +271,33 @@ impl BlockEmitter {
         hashes: impl Iterator<Item = u32>,
     ) -> Self {
         let mut emitter = Self::with_css(css);
-        emitter.anchor_only = true;
+        emitter.mode |= 1;
         for hash in hashes {
-            if emitter.anchors.iter().any(|anchor| anchor.hash == hash) {
+            if emitter
+                .tracked
+                .iter()
+                .any(|tracked| matches!(tracked, Tracked::Anchor(anchor) if anchor.hash == hash))
+            {
                 continue;
             }
-            if emitter.anchors.try_reserve(1).is_err() {
+            if emitter.tracked.try_reserve(1).is_err() {
                 emitter.error = true;
                 break;
             }
-            emitter.anchors.push(TrackedAnchor {
+            emitter.tracked.push(Tracked::Anchor(TrackedAnchor {
                 hash,
                 record: None,
                 pending: false,
-            });
+            }));
         }
         emitter
     }
 
     pub(super) fn anchor_record(&self, hash: u32) -> Option<u32> {
-        self.anchors
-            .iter()
-            .find(|anchor| anchor.hash == hash)
-            .and_then(|anchor| anchor.record)
+        self.tracked.iter().find_map(|tracked| match tracked {
+            Tracked::Anchor(anchor) if anchor.hash == hash => anchor.record,
+            _ => None,
+        })
     }
 
     /// Whether the last push stopped at the per-push image cap with
@@ -637,7 +651,8 @@ impl BlockEmitter {
                             // payload still needs the streaming eater: handing
                             // a multi-KB data URI to the tag lexer can overflow
                             // its bounded carry and expose base64 as prose.
-                            data.dropped = self.anchor_only || self.table.is_some() || data.dropped;
+                            data.dropped =
+                                self.anchor_only() || self.table.is_some() || data.dropped;
                             self.data = Some(data);
                             consumed += skip;
                             rest = rest.get(skip..).unwrap_or("");
@@ -792,7 +807,7 @@ impl BlockEmitter {
     /// a tiny synthetic `data:#<id>:<len>` href, and stop at a drain point so
     /// the builder consumes the final bytes and the pending entry together.
     fn finish_data(&mut self, st: DataImage, out: &mut Vec<u8>) {
-        if self.anchor_only {
+        if self.anchor_only() {
             self.note_anchor_image(out);
             return;
         }
@@ -957,6 +972,97 @@ impl BlockEmitter {
             self.cur.kind = BlockKind::Paragraph;
             return;
         }
+        if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
+            self.flush_block(out);
+            self.styles.clear();
+            self.cur.kind = BlockKind::Paragraph;
+            if closing {
+                let closed = if self.take_list_overflow() {
+                    false
+                } else if matches!(self.tracked.last(), Some(Tracked::List(_))) {
+                    self.tracked.pop();
+                    true
+                } else {
+                    false
+                };
+                if closed && self.list_len() == 0 {
+                    if structured::write_list_end(out).is_err() {
+                        self.error = true;
+                    } else {
+                        self.note_record();
+                    }
+                }
+            } else if !self_closing {
+                let ordered = name.eq_ignore_ascii_case("ol");
+                let next = if ordered {
+                    super::attr(attrs, "start")
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
+                if self.list_len() >= MAX_LIST_DEPTH || self.tracked.try_reserve(1).is_err() {
+                    // ponytail: deeper/refused list state flattens to the last
+                    // retained style; raise the cap only for real books.
+                    self.add_list_overflow();
+                } else {
+                    self.tracked.push(Tracked::List(ListState {
+                        ordered,
+                        next,
+                        item_open: false,
+                        marker: None,
+                    }));
+                }
+            }
+            self.cur.kind = self.active_list_kind().unwrap_or(BlockKind::Paragraph);
+            return;
+        }
+        if name.eq_ignore_ascii_case("li") {
+            self.flush_block(out);
+            self.styles.clear();
+            self.cur.kind = if closing {
+                if self.list_overflow() == 0 {
+                    if let Some(list) = self.last_list_mut() {
+                        list.item_open = false;
+                        list.marker = None;
+                    }
+                }
+                BlockKind::Paragraph
+            } else {
+                let depth = self
+                    .list_len()
+                    .saturating_add(usize::from(self.list_overflow()))
+                    .saturating_sub(1)
+                    .min(u8::MAX as usize) as u8;
+                let marker = match self.last_list_mut() {
+                    Some(list) if list.ordered => {
+                        let value = super::attr(attrs, "value")
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(list.next);
+                        list.next = value.saturating_add(1);
+                        ListMarker::Ordinal(value)
+                    }
+                    _ => ListMarker::Bullet,
+                };
+                if self.list_overflow() == 0 {
+                    if let Some(list) = self.last_list_mut() {
+                        list.item_open = true;
+                        list.marker = Some(marker);
+                    }
+                }
+                BlockKind::ListItem {
+                    marker: Some(marker),
+                    depth,
+                }
+            };
+            if !closing {
+                let style = self.element_style(name, attrs);
+                if style != InlineStyle::PLAIN {
+                    self.styles.open(style);
+                }
+            }
+            return;
+        }
         match structure::classify(name, closing) {
             // A skip element opens a drop/capture region — but a self-closing one
             // (`<script src=… />`) has no content and no close, so it opens nothing.
@@ -971,7 +1077,11 @@ impl BlockEmitter {
             Structure::Block(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                self.cur.kind = kind;
+                self.cur.kind = if matches!(kind, BlockKind::Paragraph) {
+                    self.active_list_kind().unwrap_or(kind)
+                } else {
+                    kind
+                };
                 // A block element can itself carry emphasis via a CSS class or
                 // inline style (`<p class="verse">`, `<blockquote
                 // style="font-style:italic">`) — apply it to the whole block by
@@ -1021,21 +1131,93 @@ impl BlockEmitter {
     }
 
     fn register_anchor(&mut self, hash: u32) {
-        for anchor in &mut self.anchors {
-            if anchor.hash == hash && anchor.record.is_none() {
-                anchor.pending = true;
+        for tracked in &mut self.tracked {
+            if let Tracked::Anchor(anchor) = tracked {
+                if anchor.hash == hash && anchor.record.is_none() {
+                    anchor.pending = true;
+                }
             }
         }
     }
 
     fn note_record(&mut self) {
-        for anchor in &mut self.anchors {
-            if anchor.pending {
-                anchor.record = Some(self.records);
-                anchor.pending = false;
+        for tracked in &mut self.tracked {
+            if let Tracked::Anchor(anchor) = tracked {
+                if anchor.pending {
+                    anchor.record = Some(self.records);
+                    anchor.pending = false;
+                }
             }
         }
         self.records = self.records.saturating_add(1);
+    }
+
+    fn anchor_only(&self) -> bool {
+        self.mode & 1 != 0
+    }
+
+    fn list_overflow(&self) -> u8 {
+        self.mode >> 1
+    }
+
+    fn add_list_overflow(&mut self) {
+        let overflow = self.list_overflow().saturating_add(1).min(0x7f);
+        self.mode = (self.mode & 1) | (overflow << 1);
+    }
+
+    fn take_list_overflow(&mut self) -> bool {
+        let overflow = self.list_overflow();
+        if overflow == 0 {
+            return false;
+        }
+        self.mode = (self.mode & 1) | ((overflow - 1) << 1);
+        true
+    }
+
+    fn list_len(&self) -> usize {
+        self.tracked
+            .iter()
+            .filter(|tracked| matches!(tracked, Tracked::List(_)))
+            .count()
+    }
+
+    fn last_list(&self) -> Option<&ListState> {
+        self.tracked.iter().rev().find_map(|tracked| match tracked {
+            Tracked::List(list) => Some(list),
+            Tracked::Anchor(_) => None,
+        })
+    }
+
+    fn last_list_mut(&mut self) -> Option<&mut ListState> {
+        self.tracked
+            .iter_mut()
+            .rev()
+            .find_map(|tracked| match tracked {
+                Tracked::List(list) => Some(list),
+                Tracked::Anchor(_) => None,
+            })
+    }
+
+    fn list_at_mut(&mut self, depth: usize) -> Option<&mut ListState> {
+        self.tracked
+            .iter_mut()
+            .filter_map(|tracked| match tracked {
+                Tracked::List(list) => Some(list),
+                Tracked::Anchor(_) => None,
+            })
+            .nth(depth)
+    }
+
+    fn active_list_kind(&self) -> Option<BlockKind> {
+        let list = self.last_list()?;
+        list.item_open.then_some(BlockKind::ListItem {
+            marker: list.marker,
+            depth: self
+                .list_len()
+                .saturating_add(usize::from(self.list_overflow()))
+                .saturating_sub(1)
+                .min(u8::MAX as usize) as u8,
+        })
     }
 
     fn element_style(&self, name: &str, attrs: &str) -> InlineStyle {
@@ -1078,7 +1260,7 @@ impl BlockEmitter {
         if href.is_empty() {
             return; // dropping the image is the graceful failure
         }
-        if self.anchor_only {
+        if self.anchor_only() {
             self.note_anchor_image(out);
             return;
         }
@@ -1172,6 +1354,12 @@ impl BlockEmitter {
             return;
         }
         self.emit_current(true, out);
+        if let BlockKind::ListItem { depth, .. } = self.cur.kind {
+            self.cur.kind = BlockKind::ListItem {
+                marker: None,
+                depth,
+            };
+        }
         self.cur.text.clear();
         self.cur.marks.clear();
         self.cur.inline.clear();
@@ -1182,7 +1370,7 @@ impl BlockEmitter {
     /// the tail is dropped (a book with a megabyte of inline CSS still decodes;
     /// it just parses the first chunk). A reservation failure surfaces as OOM.
     fn collect_style(&mut self, text: &str) {
-        if self.anchor_only {
+        if self.anchor_only() {
             return; // style changes record bytes, never logical record ordinals
         }
         if self.style_buf.len() >= MAX_STYLE_TEXT {
@@ -1302,6 +1490,12 @@ impl BlockEmitter {
         self.cur.text.truncate(cut);
         self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
         self.emit_current(true, out);
+        if let BlockKind::ListItem { depth, .. } = self.cur.kind {
+            self.cur.kind = BlockKind::ListItem {
+                marker: None,
+                depth,
+            };
+        }
         self.cur.text = tail;
         self.cur.marks = tail_marks;
         self.cur.inline = tail_inline;
@@ -1430,6 +1624,15 @@ impl BlockEmitter {
                 &inline,
                 continues,
             ),
+            BlockKind::ListItem { marker, depth } => structured::write_list_item(
+                out,
+                marker,
+                depth,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
         };
         if res.is_err() {
             crate::book::inflate::mark(33);
@@ -1437,6 +1640,15 @@ impl BlockEmitter {
             return;
         }
         self.note_record();
+        if let BlockKind::ListItem {
+            marker: Some(_),
+            depth,
+        } = self.cur.kind
+        {
+            if let Some(list) = self.list_at_mut(depth as usize) {
+                list.marker = None;
+            }
+        }
         // Record a pending inline image at each placeholder slot's id-field, so
         // the builder patches resolved dimensions in place once decoded. The
         // record was just appended, so `out.len()` is exactly its end.
@@ -1600,6 +1812,15 @@ const MAX_SKIP_DEPTH: usize = 4;
 /// clamped by the writer, not lost here, while still bounding the mark list
 /// against markup that flips emphasis on every character.
 const MAX_MARKS: usize = 2 * crate::doc::MAX_RUNS;
+const MAX_LIST_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ListState {
+    ordered: bool,
+    next: i32,
+    item_open: bool,
+    marker: Option<ListMarker>,
+}
 
 /// The block currently being accumulated: its kind, its collapsed text with the
 /// inline-style boundaries over it, and the pending-whitespace state that
@@ -1662,6 +1883,8 @@ mod tests {
     struct Blk {
         kind: &'static str,
         text: String,
+        marker: Option<ListMarker>,
+        depth: u8,
     }
 
     /// Drive `finish` to completion the way the cache builder does: drain the
@@ -1717,33 +1940,60 @@ mod tests {
         let mut at = 0u64;
         let mut buf = std::vec![0u8; 8192];
         while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
-            let (kind, text): (&'static str, String) = match &read.block {
-                Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect()),
-                Block::Heading { level, text } => {
-                    let k = match level {
-                        1 => "h1",
-                        2 => "h2",
-                        _ => "h",
-                    };
-                    (k, text.runs.iter().map(|r| r.text).collect())
-                }
-                Block::Caption(text) => ("caption", text.runs.iter().map(|r| r.text).collect()),
-                Block::TableRow(row) => (
-                    "table-row",
-                    row.cells
-                        .iter()
-                        .map(|cell| cell.text)
-                        .collect::<std::vec::Vec<_>>()
-                        .join("|"),
-                ),
-                Block::TableCell { text, .. } => {
-                    ("table-cell", text.runs.iter().map(|r| r.text).collect())
-                }
-                Block::TableEnd => ("table-end", String::new()),
-                Block::Rule => ("rule", String::new()),
-                _ => ("other", String::new()),
-            };
-            out.push(Blk { kind, text });
+            let (kind, text, marker, depth): (&'static str, String, Option<ListMarker>, u8) =
+                match &read.block {
+                    Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect(), None, 0),
+                    Block::Heading { level, text } => {
+                        let k = match level {
+                            1 => "h1",
+                            2 => "h2",
+                            _ => "h",
+                        };
+                        (k, text.runs.iter().map(|r| r.text).collect(), None, 0)
+                    }
+                    Block::ListItem {
+                        marker,
+                        depth,
+                        text,
+                    } => (
+                        "li",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        *marker,
+                        *depth,
+                    ),
+                    Block::ListEnd => ("list-end", String::new(), None, 0),
+                    Block::Caption(text) => (
+                        "caption",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        0,
+                    ),
+                    Block::TableRow(row) => (
+                        "table-row",
+                        row.cells
+                            .iter()
+                            .map(|cell| cell.text)
+                            .collect::<std::vec::Vec<_>>()
+                            .join("|"),
+                        None,
+                        0,
+                    ),
+                    Block::TableCell { text, .. } => (
+                        "table-cell",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        0,
+                    ),
+                    Block::TableEnd => ("table-end", String::new(), None, 0),
+                    Block::Rule => ("rule", String::new(), None, 0),
+                    _ => ("other", String::new(), None, 0),
+                };
+            out.push(Blk {
+                kind,
+                text,
+                marker,
+                depth,
+            });
             at = read.next;
         }
         out
@@ -1753,6 +2003,17 @@ mod tests {
         Blk {
             kind,
             text: text.to_string(),
+            marker: None,
+            depth: 0,
+        }
+    }
+
+    fn li(marker: ListMarker, depth: u8, text: &str) -> Blk {
+        Blk {
+            kind: "li",
+            text: text.to_string(),
+            marker: Some(marker),
+            depth,
         }
     }
 
@@ -1824,10 +2085,21 @@ mod tests {
     }
 
     #[test]
-    fn headings_become_heading_blocks_and_list_items_paragraphs() {
+    fn lists_keep_markers_numbering_and_nesting() {
         assert_eq!(
-            blocks("<h1>Title</h1><ul><li>one</li><li>two</li></ul>"),
-            std::vec![blk("h1", "Title"), blk("p", "one"), blk("p", "two")]
+            blocks(
+                "<h1>Title</h1><ol start='-2'><li><p>minus two</p></li>\
+                 <li value='7'><p>seven</p><ul><li><div>nested</div></li></ul></li>\
+                 <li>eight</li></ol>"
+            ),
+            std::vec![
+                blk("h1", "Title"),
+                li(ListMarker::Ordinal(-2), 0, "minus two"),
+                li(ListMarker::Ordinal(7), 0, "seven"),
+                li(ListMarker::Bullet, 1, "nested"),
+                li(ListMarker::Ordinal(8), 0, "eight"),
+                blk("list-end", ""),
+            ]
         );
     }
 

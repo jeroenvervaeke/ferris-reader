@@ -19,11 +19,13 @@
 //!
 //! ```text
 //! u8  kind      0 Paragraph | 1 Heading | 2 Rule | 3 Image |
-//!               4 TableRow | 5 TableCell | 6 TableEnd | 7 Caption
+//!               4 TableRow | 5 TableCell | 6 TableEnd | 7 Caption |
+//!               8 ListItem | 9 ListEnd
 //! u8  flags     bit0 = continues (this block does NOT end its paragraph)
 //! -- kind-specific --
 //!   Heading: u8 level
 //!   Image:   u32 id, u16 width, u16 height
+//!   ListItem: u8 depth, u8 marker (0 none | 1 bullet | 2 ordinal), i32 ordinal
 //! -- TableRow payload --
 //! u8 columns, columns × u16 sampled_width, u8 cell_count
 //! cell × { u8 flags, u8 colspan, u16 len, [u8; len] utf8 }
@@ -56,6 +58,10 @@
 //! boundaries gained their own records. Cached XHTML is regenerated so tables
 //! no longer arrive as flattened paragraphs.
 //!
+//! **v10 (`CACHE_FORMAT` 10):** list items gained their marker, nesting depth,
+//! and an outer-list boundary. Cached XHTML is regenerated so lists no longer
+//! arrive as flattened paragraphs.
+//!
 //! [`block_at`]: Document::block_at
 
 use alloc::collections::TryReserveError;
@@ -65,8 +71,8 @@ use alloc::vec::Vec;
 use ferris_hal::Storage;
 
 use super::{
-    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, Read, RecordWindow, Run,
-    TableCell, TableRow, Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
+    Block, DocError, Document, ImageRef, InlineImage, InlineStyle, ListMarker, Read, RecordWindow,
+    Run, TableCell, TableRow, Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
 };
 
 /// Largest text payload a single record carries. Sized so a whole record stays
@@ -107,7 +113,7 @@ pub fn write_paragraph(
     write_text_block(
         out,
         KIND_PARAGRAPH,
-        0,
+        &[],
         text,
         marks,
         inline,
@@ -129,12 +135,50 @@ pub fn write_heading(
     write_text_block(
         out,
         KIND_HEADING,
-        level,
+        &[level],
         text,
         marks,
         inline,
         u8::from(continues) * FLAG_CONTINUES,
     )
+}
+
+/// Append one list-item record. A split item's later records carry no marker
+/// but retain `depth`, so wrapped/continued text keeps its hanging indent.
+pub fn write_list_item(
+    out: &mut Vec<u8>,
+    marker: Option<ListMarker>,
+    depth: u8,
+    text: &str,
+    marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    let (marker_kind, ordinal) = match marker {
+        None => (0, 0),
+        Some(ListMarker::Bullet) => (1, 0),
+        Some(ListMarker::Ordinal(value)) => (2, value),
+    };
+    let mut header = [0; 6];
+    header[0] = depth;
+    header[1] = marker_kind;
+    header[2..].copy_from_slice(&ordinal.to_le_bytes());
+    write_text_block(
+        out,
+        KIND_LIST_ITEM,
+        &header,
+        text,
+        marks,
+        inline,
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append the zero-height boundary after an outer list.
+pub fn write_list_end(out: &mut Vec<u8>) -> Result<(), TryReserveError> {
+    out.try_reserve(2)?;
+    out.extend_from_slice(&[KIND_LIST_END, 0]);
+    Ok(())
 }
 
 /// Append a centered table-caption record.
@@ -146,7 +190,7 @@ pub fn write_caption(
     write_text_block(
         out,
         KIND_CAPTION,
-        0,
+        &[],
         text,
         &[],
         &[],
@@ -194,7 +238,7 @@ pub fn write_table_cell(
     write_text_block(
         out,
         KIND_TABLE_CELL,
-        0,
+        &[],
         text,
         if header { &marks } else { &[] },
         &[],
@@ -692,6 +736,10 @@ const KIND_TABLE_CELL: u8 = 5;
 const KIND_TABLE_END: u8 = 6;
 /// Centered caption text.
 const KIND_CAPTION: u8 = 7;
+/// One indented list item with an optional marker on its first record.
+const KIND_LIST_ITEM: u8 = 8;
+/// Zero-height boundary restoring normal paragraph spacing after an outer list.
+const KIND_LIST_END: u8 = 9;
 
 /// `flags` bit 0: this record does not end its paragraph — the next record
 /// continues the same block (a block split because its text outran one record).
@@ -705,7 +753,7 @@ const INLINE_ENTRY_BYTES: usize = 4 + 4 + 2 + 2;
 fn write_text_block(
     out: &mut Vec<u8>,
     kind: u8,
-    level: u8,
+    header: &[u8],
     text: &str,
     marks: &[(u32, InlineStyle)],
     inline: &[InlineImage],
@@ -717,19 +765,16 @@ fn write_text_block(
         "more inline images than a record can hold — the emitter must split"
     );
     let runs = run_bounds(text, marks);
-    let has_level = kind == KIND_HEADING;
     let payload: usize = runs
         .iter()
         .map(|&(start, end, _)| 1 + 2 + (end - start))
         .sum();
-    // kind + flags [+ level] + run_count + runs + inline_count + inline table.
-    let need = 2 + usize::from(has_level) + 1 + payload + 1 + inline.len() * INLINE_ENTRY_BYTES;
+    // kind + flags + kind header + run_count + runs + inline_count + inline table.
+    let need = 2 + header.len() + 1 + payload + 1 + inline.len() * INLINE_ENTRY_BYTES;
     out.try_reserve(need)?;
     out.push(kind);
     out.push(flags);
-    if has_level {
-        out.push(level);
-    }
+    out.extend_from_slice(header);
     out.push(runs.len() as u8);
     for &(start, end, style) in &runs {
         out.push(style.bits());
@@ -811,6 +856,26 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
             pos = next;
             Block::Heading { level, text }
         }
+        KIND_LIST_ITEM => {
+            let depth = *buf.get(pos)?;
+            let marker_kind = *buf.get(pos + 1)?;
+            let ordinal = u32_le(buf, pos + 2)? as i32;
+            pos += 6;
+            let marker = match marker_kind {
+                0 => None,
+                1 => Some(ListMarker::Bullet),
+                2 => Some(ListMarker::Ordinal(ordinal)),
+                _ => return None,
+            };
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            seamless = true;
+            Block::ListItem {
+                marker,
+                depth,
+                text,
+            }
+        }
         KIND_CAPTION => {
             let (text, next) = decode_text(buf, pos)?;
             pos = next;
@@ -832,6 +897,7 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
             }
         }
         KIND_TABLE_END => Block::TableEnd,
+        KIND_LIST_END => Block::ListEnd,
         KIND_RULE => Block::Rule,
         KIND_IMAGE => {
             let id = u32_le(buf, pos)?;

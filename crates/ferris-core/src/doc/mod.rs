@@ -148,7 +148,8 @@ pub enum Block<'a> {
         text: Text<'a>,
     },
     ListItem {
-        marker: ListMarker,
+        /// `None` for a later cache record continuing one oversized item.
+        marker: Option<ListMarker>,
         depth: u8,
         text: Text<'a>,
     },
@@ -172,6 +173,8 @@ pub enum Block<'a> {
     /// Zero-height boundary after a table, used to restore normal paragraph
     /// spacing without requiring the streaming decoder to retain its last row.
     TableEnd,
+    /// Zero-height boundary after an outer list, restoring paragraph spacing.
+    ListEnd,
     Image(ImageRef),
     Rule,
     // Reserved for later stages: Pre (preformatted, wraps differently), Math.
@@ -188,7 +191,11 @@ impl<'a> Block<'a> {
             | Block::Quote { text: t, .. }
             | Block::Caption(t)
             | Block::TableCell { text: t, .. } => Some(t),
-            Block::TableRow(_) | Block::TableEnd | Block::Image(_) | Block::Rule => None,
+            Block::TableRow(_)
+            | Block::TableEnd
+            | Block::ListEnd
+            | Block::Image(_)
+            | Block::Rule => None,
         }
     }
 }
@@ -303,7 +310,7 @@ impl InlineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListMarker {
     Bullet,
-    Ordinal(u32),
+    Ordinal(i32),
 }
 
 /// A reference to a pre-rendered 1-bit image in the book cache; the pixels live

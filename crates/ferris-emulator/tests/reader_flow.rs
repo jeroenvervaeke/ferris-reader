@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_core::typography::{Slant, Weight};
+use ferris_core::typography::{Align, Slant, Weight};
 use ferris_emulator::{
     CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
 };
@@ -293,9 +293,14 @@ fn contents_opens_while_the_book_is_still_decoding_and_then_resumes_it() {
         .find(|path| path.ends_with(".don"))
         .expect("forced decoder marker");
     assert!(
-        inspect
-            .file(&marker)
-            .is_some_and(|bytes| bytes.starts_with(b"137 ")),
+        inspect.file(&marker).is_some_and(|bytes| {
+            bytes
+                .split(|byte| *byte == b' ')
+                .next()
+                .and_then(|field| str::from_utf8(field).ok())
+                .and_then(|field| field.parse::<u8>().ok())
+                .is_some_and(|format| format & 0x80 != 0)
+        }),
         "resuming Contents must preserve the forced-cache marker"
     );
 
@@ -940,6 +945,66 @@ fn opens_an_epub_and_pages_its_decoded_text() {
         store.file(PROGRESS_PATH).is_some(),
         "an epub must persist its reading position"
     );
+}
+
+#[test]
+fn epub_lists_render_markers_numbering_and_nested_indentation() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[(
+            "lists",
+            "<p>Before.</p><ul><li><p>Outer one</p></li><li><p>Outer two</p>\
+             <ol start='3'><li><p>Nested three</p></li></ol></li></ul><p>After.</p>",
+        )]),
+    );
+    let emu = open_book(store);
+    let scene = emu.scene();
+    let text = |wanted: &str| {
+        scene.iter().find_map(|element| match element {
+            Element::Text {
+                text, x, y, align, ..
+            } if text == wanted => Some((*x, *y, *align)),
+            _ => None,
+        })
+    };
+
+    let outer = text("Outer one").expect("outer list item");
+    let nested = text("Nested three").expect("nested ordered item");
+    assert!(nested.0 > outer.0, "nested item is indented");
+    let bullets: Vec<_> = scene
+        .iter()
+        .filter_map(|element| match element {
+            Element::Text {
+                text,
+                x,
+                y,
+                align: Align::Right,
+                ..
+            } if text == "•" => Some((*x, *y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bullets.len(), 2);
+    let ordinal = text("3.").expect("ordered-list marker");
+    assert_eq!(ordinal.2, Align::Right);
+    assert!(bullets[0].0 < outer.0 && ordinal.0 < nested.0);
+
+    let marker_points = [bullets[0], bullets[1], (ordinal.0, ordinal.1)];
+    drop(scene);
+    let glass = emu.gray_frame();
+    for (x, y) in marker_points {
+        let inked = ((y - 24).max(0) as u32..(y + 24).max(0) as u32)
+            .flat_map(|py| ((x - 40).max(0) as u32..x.max(0) as u32).map(move |px| (px, py)))
+            .any(|(px, py)| {
+                glass
+                    .pixels
+                    .get((py * glass.width + px) as usize)
+                    .is_some_and(|pixel| *pixel < 255)
+            });
+        assert!(inked, "list marker reaches the visible framebuffer");
+    }
+    snapshot(&emu, "x4-reader-epub-lists");
 }
 
 #[test]
