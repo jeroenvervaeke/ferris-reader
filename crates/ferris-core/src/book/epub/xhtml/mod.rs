@@ -115,6 +115,13 @@ pub struct BlockEmitter {
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: bool,
+    /// Fragment ids requested by the on-demand TOC loader. Normal book decode
+    /// leaves this empty. A hit records the ordinal of the next ordinary block
+    /// record; the reader resolves that ordinal against the finished cache,
+    /// where image/table records can differ without shifting the target.
+    anchors: Vec<TrackedAnchor>,
+    records: u32,
+    anchor_only: bool,
     /// The `data:` image payload currently streaming through the lexer, if
     /// any (issue #55). While set, input is consumed by [`pump_data`] instead
     /// of the token lexer — the multi-KB payload never enters the carry.
@@ -166,6 +173,12 @@ struct DataImage {
     /// The image is being consumed but discarded (unsupported mediatype,
     /// over the size cap, malformed base64, or no buffer memory).
     dropped: bool,
+}
+
+struct TrackedAnchor {
+    hash: u32,
+    record: Option<u32>,
+    pending: bool,
 }
 
 impl DataImage {
@@ -232,12 +245,45 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: false,
+            anchors: Vec::new(),
+            records: 0,
+            anchor_only: false,
             data: None,
             data_out: Vec::new(),
             data_abandoned: false,
             data_capped: false,
             data_completed: None,
         }
+    }
+
+    pub(super) fn with_anchor_hashes(
+        css: Option<SharedEmphasis>,
+        hashes: impl Iterator<Item = u32>,
+    ) -> Self {
+        let mut emitter = Self::with_css(css);
+        emitter.anchor_only = true;
+        for hash in hashes {
+            if emitter.anchors.iter().any(|anchor| anchor.hash == hash) {
+                continue;
+            }
+            if emitter.anchors.try_reserve(1).is_err() {
+                emitter.error = true;
+                break;
+            }
+            emitter.anchors.push(TrackedAnchor {
+                hash,
+                record: None,
+                pending: false,
+            });
+        }
+        emitter
+    }
+
+    pub(super) fn anchor_record(&self, hash: u32) -> Option<u32> {
+        self.anchors
+            .iter()
+            .find(|anchor| anchor.hash == hash)
+            .and_then(|anchor| anchor.record)
     }
 
     /// Whether the last push stopped at the per-push image cap with
@@ -591,7 +637,7 @@ impl BlockEmitter {
                             // payload still needs the streaming eater: handing
                             // a multi-KB data URI to the tag lexer can overflow
                             // its bounded carry and expose base64 as prose.
-                            data.dropped = self.table.is_some() || data.dropped;
+                            data.dropped = self.anchor_only || self.table.is_some() || data.dropped;
                             self.data = Some(data);
                             consumed += skip;
                             rest = rest.get(skip..).unwrap_or("");
@@ -746,6 +792,10 @@ impl BlockEmitter {
     /// a tiny synthetic `data:#<id>:<len>` href, and stop at a drain point so
     /// the builder consumes the final bytes and the pending entry together.
     fn finish_data(&mut self, st: DataImage, out: &mut Vec<u8>) {
+        if self.anchor_only {
+            self.note_anchor_image(out);
+            return;
+        }
         if st.dropped || st.len == 0 {
             return; // dropped payloads already flagged any handed-over bytes
         }
@@ -798,6 +848,47 @@ impl BlockEmitter {
     }
 
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
+        let (anchor, before) = match &tag {
+            RawTag::Element {
+                name,
+                attrs,
+                closing: false,
+                ..
+            } if self.skip.is_empty()
+                && self.table.is_none()
+                && !name.eq_ignore_ascii_case("table")
+                && !matches!(structure::classify(name, false), Structure::Skip(_)) =>
+            {
+                let id = super::attr(attrs, "id")
+                    .or_else(|| super::attr(attrs, "xml:id"))
+                    .or_else(|| {
+                        name.eq_ignore_ascii_case("a")
+                            .then(|| super::attr(attrs, "name"))
+                            .flatten()
+                    })
+                    .filter(|id| !id.is_empty())
+                    .map(|id| crate::book::fnv32(id.as_bytes()));
+                (
+                    id,
+                    matches!(structure::classify(name, false), Structure::Rule),
+                )
+            }
+            _ => (None, false),
+        };
+        if before {
+            if let Some(hash) = anchor {
+                self.register_anchor(hash);
+            }
+        }
+        self.apply_tag_inner(tag, out);
+        if !before {
+            if let Some(hash) = anchor {
+                self.register_anchor(hash);
+            }
+        }
+    }
+
+    fn apply_tag_inner(&mut self, tag: RawTag, out: &mut Vec<u8>) {
         let RawTag::Element {
             name,
             attrs,
@@ -929,6 +1020,24 @@ impl BlockEmitter {
         }
     }
 
+    fn register_anchor(&mut self, hash: u32) {
+        for anchor in &mut self.anchors {
+            if anchor.hash == hash && anchor.record.is_none() {
+                anchor.pending = true;
+            }
+        }
+    }
+
+    fn note_record(&mut self) {
+        for anchor in &mut self.anchors {
+            if anchor.pending {
+                anchor.record = Some(self.records);
+                anchor.pending = false;
+            }
+        }
+        self.records = self.records.saturating_add(1);
+    }
+
     fn element_style(&self, name: &str, attrs: &str) -> InlineStyle {
         match (&self.css, self.local_css.is_empty()) {
             (Some(base), true) => base.for_element(name, attrs),
@@ -969,6 +1078,10 @@ impl BlockEmitter {
         if href.is_empty() {
             return; // dropping the image is the graceful failure
         }
+        if self.anchor_only {
+            self.note_anchor_image(out);
+            return;
+        }
         // A `data:` URI can never resolve against the archive, and its href
         // *is* the base64 payload — an owned copy of one was a multi-KB
         // *infallible* allocation at the decode trough (the 4380-byte panic
@@ -988,6 +1101,19 @@ impl BlockEmitter {
             self.note_inline_image(href, out);
         } else {
             self.note_figure_image(href, out);
+        }
+    }
+
+    /// Preserve the block splitting effect of an image while an on-demand TOC
+    /// scan skips its href allocation and pixel work. Figure records are
+    /// ignored by fragment ordinals; inline images still occupy their invisible
+    /// text sentinel, which can affect a long paragraph's continuation count.
+    fn note_anchor_image(&mut self, out: &mut Vec<u8>) {
+        if self.cur.started {
+            self.flush_pending_separator(out);
+            self.append(OBJECT_REPLACEMENT, self.styles.current(), out);
+        } else {
+            self.flush_block(out);
         }
     }
 
@@ -1056,6 +1182,9 @@ impl BlockEmitter {
     /// the tail is dropped (a book with a megabyte of inline CSS still decodes;
     /// it just parses the first chunk). A reservation failure surfaces as OOM.
     fn collect_style(&mut self, text: &str) {
+        if self.anchor_only {
+            return; // style changes record bytes, never logical record ordinals
+        }
         if self.style_buf.len() >= MAX_STYLE_TEXT {
             return;
         }
@@ -1307,6 +1436,7 @@ impl BlockEmitter {
             self.error = true;
             return;
         }
+        self.note_record();
         // Record a pending inline image at each placeholder slot's id-field, so
         // the builder patches resolved dimensions in place once decoded. The
         // record was just appended, so `out.len()` is exactly its end.
@@ -1328,6 +1458,8 @@ impl BlockEmitter {
     fn emit_rule(&mut self, out: &mut Vec<u8>) {
         if structured::write_rule(out).is_err() {
             self.error = true;
+        } else {
+            self.note_record();
         }
     }
 }
@@ -1555,6 +1687,25 @@ mod tests {
         finish_all(&mut emitter, &mut out);
         assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
         decode(&out)
+    }
+
+    #[test]
+    fn requested_fragment_ids_track_their_block_ordinals() {
+        let first = crate::book::fnv32(b"first");
+        let second = crate::book::fnv32(b"second");
+        let rule = crate::book::fnv32(b"rule");
+        let mut emitter = BlockEmitter::with_anchor_hashes(None, [first, second, rule].into_iter());
+        let mut out = Vec::new();
+        emitter.push(
+            "<p>Before</p><h1 id='first'>First</h1>\
+             <p><span id='second'>Second</span></p><hr id='rule'/>",
+            &mut out,
+        );
+        finish_all(&mut emitter, &mut out);
+
+        assert_eq!(emitter.anchor_record(first), Some(1));
+        assert_eq!(emitter.anchor_record(second), Some(2));
+        assert_eq!(emitter.anchor_record(rule), Some(3));
     }
 
     /// Decode a record buffer via the real [`StructuredDocument`].

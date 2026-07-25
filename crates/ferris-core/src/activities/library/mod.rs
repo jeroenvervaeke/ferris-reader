@@ -19,13 +19,12 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::render::Ink;
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage, StorageError};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::Widget;
 use crate::recents::RecentBooks;
-use crate::render::{Element, RenderCtx};
+use crate::render::RenderCtx;
 use crate::ui::{widgets, METRICS};
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
@@ -150,7 +149,7 @@ impl Activity for LibraryActivity {
         // Right-edge scrollbar overlay, aligned to the first row (the header's
         // measured height), only when the list spans multiple pages.
         let list_top = crate::layout::screen_header_height() as i32;
-        if let Some(bar) = scrollbar(entries.len(), page, page_start, w, list_top) {
+        if let Some(bar) = widgets::scrollbar(entries.len(), page, page_start, w, list_top) {
             body.push(bar);
         }
 
@@ -219,45 +218,4 @@ fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
             .unwrap_or("");
         (Cow::Borrowed(stem), value)
     }
-}
-
-/// Right-edge scrollbar overlay, only when the list spans multiple pages: a thin
-/// track over the list area with a thumb marking the current page. Returns a
-/// [`Widget::Absolute`] (a computed overlay, not flow content) anchored at
-/// `list_top`, or `None` when everything fits one page.
-fn scrollbar(
-    total: usize,
-    page: usize,
-    page_start: usize,
-    screen_w: u32,
-    list_top: i32,
-) -> Option<Widget<'static>> {
-    if total <= page {
-        return None;
-    }
-    let pages = total.div_ceil(page);
-    let current = page_start / page;
-    let track_height = (page * METRICS.row_height as usize) as u32;
-    let x = screen_w as i32 - 8;
-    let thumb_height = (track_height / pages as u32).max(8);
-    let thumb_top = list_top + (current as u32 * track_height / pages as u32) as i32;
-    let mut elements = Vec::new();
-    if elements.try_reserve_exact(2).is_err() {
-        return Some(Widget::Skip);
-    }
-    elements.push(Element::Fill {
-        x,
-        y: list_top,
-        w: 2,
-        h: track_height,
-        color: Ink::Black,
-    });
-    elements.push(Element::Fill {
-        x: x - 2,
-        y: thumb_top,
-        w: 6,
-        h: thumb_height,
-        color: Ink::Black,
-    });
-    Some(Widget::Absolute(elements))
 }

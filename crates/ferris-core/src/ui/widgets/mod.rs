@@ -13,9 +13,11 @@
 
 mod banner;
 mod battery;
+mod bottom_sheet;
 mod clock;
 mod frame;
 mod list_row;
+mod scrollbar;
 mod sheet;
 mod side_buttons;
 mod sleep_badge;
@@ -23,9 +25,11 @@ mod text;
 
 pub use banner::progress_banner;
 pub use battery::battery_indicator;
+pub use bottom_sheet::{bottom_sheet, bottom_sheet_content_top};
 pub use clock::clock_indicator;
 pub use frame::{centered_screen, screen};
 pub use list_row::list_row;
+pub use scrollbar::scrollbar;
 pub use sheet::sheet;
 pub use side_buttons::{side_button_center_y, side_buttons};
 pub use sleep_badge::sleep_badge;

@@ -23,12 +23,13 @@ mod view;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{Builder, InflatePool, Prepared};
+use crate::book::{Builder, InflatePool, Prepared, Toc};
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
@@ -37,7 +38,7 @@ use crate::layout::Widget;
 use crate::progress::Progress;
 use crate::render::RenderCtx;
 use crate::settings::ImageTones;
-use crate::typography::{Font, ReadSize};
+use crate::typography::{text_width, Font, ReadSize, Weight};
 
 use content::{display_name, resolve_content, Content};
 use decode::DecodeRetry;
@@ -47,6 +48,277 @@ use view::geometry;
 /// (the cold-decode session, where the idle-instant save never gets a slot).
 /// The most reading a crash, dead battery, or reflash can lose mid-decode.
 const AUTOSAVE_TURNS: u16 = 20;
+
+enum ReaderOverlay {
+    Closed,
+    Menu {
+        selected: usize,
+        message: Option<&'static str>,
+    },
+    Contents {
+        branch: Option<usize>,
+        selected: usize,
+        current: usize,
+        status: heapless::String<24>,
+        breadcrumb: heapless::String<96>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TocWork {
+    None,
+    Load,
+    ResumeDecode,
+}
+
+fn contents_status(selected: usize, total: usize, truncated: bool) -> heapless::String<24> {
+    let mut status = heapless::String::new();
+    let pages = total.div_ceil(view::CONTENTS_ROWS).max(1);
+    let _ = write!(
+        status,
+        "Contents - Page {}/{}{}",
+        selected / view::CONTENTS_ROWS + 1,
+        pages,
+        if truncated { "+" } else { "" }
+    );
+    status
+}
+
+fn toc_parent(toc: &Toc, index: usize) -> Option<usize> {
+    let depth = toc.entries().get(index)?.depth();
+    toc.entries()
+        .get(..index)?
+        .iter()
+        .rposition(|entry| entry.depth() < depth)
+}
+
+fn toc_has_children(toc: &Toc, index: usize) -> bool {
+    toc.entries()
+        .get(index + 1)
+        .zip(toc.entries().get(index))
+        .is_some_and(|(next, entry)| next.depth() > entry.depth())
+}
+
+fn toc_branch_spec(toc: &Toc, branch: Option<usize>) -> (usize, usize, u8, usize) {
+    let entries = toc.entries();
+    match branch {
+        Some(index) => {
+            let Some(parent) = entries.get(index) else {
+                return (0, 0, 0, 0);
+            };
+            let end = entries
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find_map(|(index, entry)| (entry.depth() <= parent.depth()).then_some(index))
+                .unwrap_or(entries.len());
+            (index + 1, end, parent.depth().saturating_add(1), 2)
+        }
+        None => (
+            0,
+            entries.len(),
+            entries.iter().map(|entry| entry.depth()).min().unwrap_or(0),
+            0,
+        ),
+    }
+}
+
+fn toc_branch_len(toc: &Toc, branch: Option<usize>) -> usize {
+    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
+    own_row
+        + toc
+            .entries()
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|entry| entry.depth() == depth)
+            .count()
+}
+
+fn toc_branch_entry(toc: &Toc, branch: Option<usize>, row: usize) -> Option<usize> {
+    if branch.is_some() && row < 2 {
+        return branch;
+    }
+    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
+    toc.entries()
+        .get(start..end)?
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.depth() == depth)
+        .nth(row.checked_sub(own_row)?)
+        .map(|(offset, _)| start + offset)
+}
+
+fn toc_branch_row(toc: &Toc, branch: Option<usize>, index: usize) -> Option<usize> {
+    if branch == Some(index) {
+        return Some(1);
+    }
+    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
+    toc.entries()
+        .get(start..end)?
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.depth() == depth)
+        .position(|(offset, _)| start + offset == index)
+        .map(|row| row + own_row)
+}
+
+fn selected_for_branch(toc: &Toc, branch: Option<usize>, current: usize) -> usize {
+    if branch == Some(current) {
+        return 1;
+    }
+    let mut child = current;
+    loop {
+        let parent = toc_parent(toc, child);
+        if parent == branch {
+            return toc_branch_row(toc, branch, child).unwrap_or(0);
+        }
+        let Some(parent) = parent else {
+            return 0;
+        };
+        child = parent;
+    }
+}
+
+fn breadcrumb_candidate(
+    toc: &Toc,
+    branch: usize,
+    with_parent: bool,
+    max_width: u32,
+) -> Option<heapless::String<96>> {
+    let mut text = heapless::String::new();
+    let parent = toc_parent(toc, branch);
+    if with_parent {
+        let parent = parent?;
+        text.push_str("... > ").ok()?;
+        text.push_str(toc.entries().get(parent)?.label()).ok()?;
+        text.push_str(" > ").ok()?;
+    } else {
+        text.push_str(if parent.is_some() {
+            "... > "
+        } else {
+            "Book > "
+        })
+        .ok()?;
+    }
+    text.push_str(toc.entries().get(branch)?.label()).ok()?;
+    (text_width(Font::Small, Weight::Regular, text.as_str()) <= max_width).then_some(text)
+}
+
+fn contents_breadcrumb(toc: &Toc, branch: Option<usize>, max_width: u32) -> heapless::String<96> {
+    let Some(branch) = branch else {
+        return heapless::String::try_from("Book").unwrap_or_default();
+    };
+    if let Some(text) = breadcrumb_candidate(toc, branch, true, max_width)
+        .or_else(|| breadcrumb_candidate(toc, branch, false, max_width))
+    {
+        return text;
+    }
+
+    let mut text = heapless::String::new();
+    let _ = text.push_str(if toc_parent(toc, branch).is_some() {
+        "... > "
+    } else {
+        "Book > "
+    });
+    let Some(label) = toc.entries().get(branch).map(|entry| entry.label()) else {
+        return text;
+    };
+    let suffix_width = text_width(Font::Small, Weight::Regular, "...");
+    let mut truncated = false;
+    for character in label.chars() {
+        let old_len = text.len();
+        if text.push(character).is_err()
+            || text_width(Font::Small, Weight::Regular, text.as_str()) + suffix_width > max_width
+        {
+            text.truncate(old_len);
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        let _ = text.push_str("...");
+    }
+    text
+}
+
+fn contents_overlay(
+    toc: &Toc,
+    current: usize,
+    branch: Option<usize>,
+    focus: Option<usize>,
+    content_width: u32,
+) -> ReaderOverlay {
+    let total = toc_branch_len(toc, branch);
+    let selected = focus
+        .and_then(|index| toc_branch_row(toc, branch, index))
+        .unwrap_or_else(|| selected_for_branch(toc, branch, current))
+        .min(total.saturating_sub(1));
+    ReaderOverlay::Contents {
+        branch,
+        selected,
+        current,
+        status: contents_status(selected, total, toc.truncated()),
+        breadcrumb: contents_breadcrumb(toc, branch, content_width),
+    }
+}
+
+fn position_at_or_before(candidate: Position, current: Position) -> bool {
+    match (
+        structured::split_section_position(candidate.block),
+        structured::split_section_position(current.block),
+    ) {
+        (Some((candidate_section, candidate_local)), Some((current_section, current_local))) => {
+            (candidate_section, candidate_local, candidate.within)
+                <= (current_section, current_local, current.within)
+        }
+        _ => (candidate.block, candidate.within) <= (current.block, current.within),
+    }
+}
+
+fn current_toc_entry(toc: &Toc, position: Position) -> usize {
+    let mut current = 0;
+    let mut best = None;
+    for (index, entry) in toc.entries().iter().enumerate() {
+        let target = entry.target();
+        if position_at_or_before(target, position)
+            && best.is_none_or(|best| target != best && position_at_or_before(best, target))
+        {
+            current = index;
+            best = Some(target);
+        }
+    }
+    current
+}
+
+fn resolve_toc_targets(toc: &mut Toc, pager: &mut Pager, storage: &mut dyn Storage) {
+    for index in 0..toc.entries().len() {
+        let Some(section) = toc.entries().get(index).map(|entry| entry.section()) else {
+            continue;
+        };
+        if toc
+            .entries()
+            .get(..index)
+            .unwrap_or(&[])
+            .iter()
+            .any(|entry| entry.section() == section)
+            || !toc
+                .entries()
+                .iter()
+                .any(|entry| entry.section() == section && entry.anchor_record().is_some())
+        {
+            continue;
+        }
+        let entries = toc.entries_mut();
+        pager.visit_section_records(section, storage, |ordinal, target| {
+            for entry in entries.iter_mut().filter(|entry| {
+                entry.section() == section && entry.anchor_record() == Some(ordinal)
+            }) {
+                entry.set_target(target);
+            }
+        });
+    }
+}
 
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
@@ -97,6 +369,17 @@ pub struct ReaderActivity {
     /// place is re-translated against as the rebuild progresses. `None` for a
     /// `.txt` or a notice.
     marker: Option<String>,
+    /// Reader-local menu state. The TOC is parsed only when Contents is
+    /// selected, never during book open. It is retained unless a paused decode
+    /// needs the memory back when the sheet closes.
+    overlay: ReaderOverlay,
+    toc: Option<Toc>,
+    /// Contents may interrupt a still-running decode so it can borrow the
+    /// decoder's pooled buffers instead of waiting for the whole book.
+    toc_work: TocWork,
+    /// The decoder was cooperatively stopped for Contents and must be reopened
+    /// after the sheet closes. While true, no other background work runs.
+    toc_paused: bool,
     /// Decoded pixels for the images on the *visible* page — plus the
     /// neighbouring pages' images kept warm around them, all sharing the
     /// [`MAX_PAGE_IMAGE_BYTES`](images::MAX_PAGE_IMAGE_BYTES) budget. On the
@@ -158,6 +441,9 @@ pub struct ReaderActivity {
     /// never has to re-carve it from a first-fit-shattered heap (the exact
     /// OutOfMemory that exhausted five straight retry attempts on device).
     env: alloc::boxed::Box<dyn crate::book::EnvFactory>,
+    /// Preserve the open's cache policy across decoder rebuilds. A forced
+    /// debug decode must keep writing forced markers after Contents pauses it.
+    disable_cache: bool,
     /// The wrap width images and rebuilt decoders use — the decode retry's
     /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
     /// absent under the disable-cache debug mode, and the retry borrowing it
@@ -412,6 +698,10 @@ impl ReaderActivity {
             have_map,
             image_dir,
             marker: marker_path,
+            overlay: ReaderOverlay::Closed,
+            toc: None,
+            toc_work: TocWork::None,
+            toc_paused: false,
             page_images: Vec::new(),
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
@@ -421,6 +711,7 @@ impl ReaderActivity {
             unsaved_turns: 0,
             save_due: false,
             env: env.clone_box(),
+            disable_cache,
             content_width,
             last_decode_error: None,
             restore_bucket_shown: None,
@@ -558,6 +849,35 @@ impl ReaderActivity {
             && !self.wants_image_backfill()
     }
 
+    pub(crate) fn contents_state(&self) -> crate::app::ReaderContentsState {
+        use crate::app::ReaderContentsState;
+        match (&self.overlay, self.toc_work) {
+            (ReaderOverlay::Contents { .. }, _) => ReaderContentsState::Open,
+            (ReaderOverlay::Menu { .. }, TocWork::Load) => ReaderContentsState::Loading,
+            (ReaderOverlay::Menu { .. }, _) => ReaderContentsState::Menu,
+            (ReaderOverlay::Closed, TocWork::ResumeDecode) => ReaderContentsState::Resuming,
+            (ReaderOverlay::Closed, _) => ReaderContentsState::Closed,
+        }
+    }
+
+    pub(crate) fn decode_active(&self) -> bool {
+        self.build.is_some()
+    }
+
+    /// Close a loaded Contents sheet without dropping its TOC or restarting
+    /// the decoder. The serial benchmark uses this one parked state to measure
+    /// the real retained-TOC reopen path before a normal Back resumes decoding.
+    pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {
+        if !self.toc_paused
+            || self.toc.is_none()
+            || !matches!(self.overlay, ReaderOverlay::Contents { .. })
+        {
+            return false;
+        }
+        self.overlay = ReaderOverlay::Closed;
+        true
+    }
+
     /// Start the background page-map build when it is both possible and needed:
     /// there is a cache directory (EPUB), decoding has finished, and no valid map
     /// is cached yet. A no-op otherwise, so it is safe to call on open and again
@@ -641,6 +961,239 @@ impl ReaderActivity {
             core::task::Poll::Pending => core::task::Poll::Pending,
         }
     }
+
+    fn has_contents(&self) -> bool {
+        self.image_dir.is_some()
+    }
+
+    fn menu_item_count(&self) -> usize {
+        1 + usize::from(self.has_contents())
+    }
+
+    fn show_contents(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut InflatePool,
+    ) -> Result<(), &'static str> {
+        if self.toc.is_none() {
+            let mut toc = crate::book::load_toc(&self.path, storage, pool).map_err(|error| {
+                if matches!(error, crate::book::EpubError::OutOfMemory) {
+                    "Not enough memory for contents"
+                } else {
+                    "Couldn't load contents"
+                }
+            })?;
+            if let Some(pager) = &mut self.pager {
+                resolve_toc_targets(&mut toc, pager, storage);
+            }
+            self.toc = Some(toc);
+        }
+        let toc = self
+            .toc
+            .as_ref()
+            .filter(|toc| !toc.is_empty())
+            .ok_or("No table of contents")?;
+        let position = self
+            .pager
+            .as_ref()
+            .map_or(Position::default(), Pager::position);
+        let current = current_toc_entry(toc, position);
+        self.overlay = contents_overlay(toc, current, None, Some(current), self.content_width);
+        Ok(())
+    }
+
+    fn close_overlay(&mut self) {
+        self.overlay = ReaderOverlay::Closed;
+        if self.toc_work == TocWork::Load || self.toc_paused {
+            self.toc_work = TocWork::ResumeDecode;
+            self.toc = None;
+        }
+    }
+
+    fn handle_overlay(
+        &mut self,
+        event: Event,
+        storage: &mut dyn Storage,
+        pool: &mut InflatePool,
+    ) -> Outcome {
+        let back = matches!(
+            event,
+            Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+        );
+        if back {
+            self.close_overlay();
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+        if matches!(event, Event::Tick) {
+            if self.unsaved_turns > 0 {
+                self.save_due = true;
+            }
+            if let Some(retry) = &mut self.decode_retry {
+                retry.tick();
+            }
+            return Outcome::Stay(RenderRequest::None);
+        }
+
+        let has_contents = self.has_contents();
+        let menu_item_count = self.menu_item_count();
+        match &mut self.overlay {
+            ReaderOverlay::Menu { selected, .. } => match event {
+                Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                    *selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                    *selected = (*selected + 1) % menu_item_count;
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Input(InputEvent::Press(Button::Confirm)) => {
+                    let contents_selected = has_contents && *selected == 0;
+                    if !contents_selected {
+                        self.overlay = ReaderOverlay::Closed;
+                        return Outcome::Stay(RenderRequest::Full);
+                    }
+                    if self.build.is_some() {
+                        self.toc_work = TocWork::Load;
+                        self.overlay = ReaderOverlay::Menu {
+                            selected: 0,
+                            message: Some("Loading contents"),
+                        };
+                        return Outcome::Stay(RenderRequest::Fast);
+                    }
+                    if let Err(message) = self.show_contents(storage, pool) {
+                        self.overlay = ReaderOverlay::Menu {
+                            selected: 0,
+                            message: Some(message),
+                        };
+                        return Outcome::Stay(RenderRequest::Fast);
+                    }
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                _ => Outcome::Stay(RenderRequest::None),
+            },
+            ReaderOverlay::Contents {
+                branch,
+                selected,
+                current,
+                status,
+                ..
+            } => {
+                let Some(toc) = &self.toc else {
+                    self.overlay = ReaderOverlay::Closed;
+                    return Outcome::Stay(RenderRequest::Fast);
+                };
+                let total = toc_branch_len(toc, *branch);
+                let truncated = toc.truncated();
+                match event {
+                    Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                        let before = *selected;
+                        *selected = selected.saturating_sub(1);
+                        if *selected == before {
+                            Outcome::Stay(RenderRequest::None)
+                        } else {
+                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
+                                *status = contents_status(*selected, total, truncated);
+                            }
+                            Outcome::Stay(RenderRequest::Fast)
+                        }
+                    }
+                    Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                        let before = *selected;
+                        *selected = (*selected + 1).min(total - 1);
+                        if *selected == before {
+                            Outcome::Stay(RenderRequest::None)
+                        } else {
+                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
+                                *status = contents_status(*selected, total, truncated);
+                            }
+                            Outcome::Stay(RenderRequest::Fast)
+                        }
+                    }
+                    Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
+                        let before = *selected;
+                        *selected = selected.saturating_sub(view::CONTENTS_ROWS);
+                        if *selected == before {
+                            Outcome::Stay(RenderRequest::None)
+                        } else {
+                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
+                                *status = contents_status(*selected, total, truncated);
+                            }
+                            Outcome::Stay(RenderRequest::Fast)
+                        }
+                    }
+                    Event::Input(InputEvent::LongPress(Button::Down | Button::Right)) => {
+                        let before = *selected;
+                        *selected = selected.saturating_add(view::CONTENTS_ROWS).min(total - 1);
+                        if *selected == before {
+                            Outcome::Stay(RenderRequest::None)
+                        } else {
+                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
+                                *status = contents_status(*selected, total, truncated);
+                            }
+                            Outcome::Stay(RenderRequest::Fast)
+                        }
+                    }
+                    Event::Input(InputEvent::Press(Button::Confirm)) => {
+                        if *selected == 0 {
+                            if let Some(branch_index) = *branch {
+                                self.overlay = contents_overlay(
+                                    toc,
+                                    *current,
+                                    toc_parent(toc, branch_index),
+                                    Some(branch_index),
+                                    self.content_width,
+                                );
+                                return Outcome::Stay(RenderRequest::Fast);
+                            }
+                        }
+                        let Some(index) = toc_branch_entry(toc, *branch, *selected) else {
+                            return Outcome::Stay(RenderRequest::None);
+                        };
+                        let open_branch = *branch == Some(index) && *selected == 1;
+                        if !open_branch && toc_has_children(toc, index) {
+                            self.overlay = contents_overlay(
+                                toc,
+                                *current,
+                                Some(index),
+                                Some(*current),
+                                self.content_width,
+                            );
+                            return Outcome::Stay(RenderRequest::Fast);
+                        }
+                        let Some(entry) = toc.entries().get(index) else {
+                            return Outcome::Stay(RenderRequest::None);
+                        };
+                        let target = entry.target();
+                        let Some(pager) = &mut self.pager else {
+                            return Outcome::Stay(RenderRequest::None);
+                        };
+                        let before = pager.position();
+                        pager.seek(storage, target);
+                        if pager.item_count() == 0 {
+                            pager.seek(storage, before);
+                            self.pending_resume = Some(target);
+                            self.close_overlay();
+                            return Outcome::Stay(RenderRequest::Fast);
+                        }
+                        self.pending_resume = None;
+                        let changed = pager.position() != before;
+                        if changed {
+                            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+                        }
+                        let _ = self.sync_page_images(storage);
+                        self.close_overlay();
+                        Outcome::Stay(if changed {
+                            RenderRequest::Navigate
+                        } else {
+                            RenderRequest::Fast
+                        })
+                    }
+                    _ => Outcome::Stay(RenderRequest::None),
+                }
+            }
+            ReaderOverlay::Closed => Outcome::Stay(RenderRequest::None),
+        }
+    }
 }
 
 impl Activity for ReaderActivity {
@@ -650,12 +1203,20 @@ impl Activity for ReaderActivity {
 
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         let storage = ctx.storage;
+        let pool = ctx.pool;
         let back_pressed = matches!(
             event,
             Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
+        if !matches!(self.overlay, ReaderOverlay::Closed) {
+            return self.handle_overlay(event, storage, pool);
+        }
         if matches!(event, Event::Input(InputEvent::Press(Button::Confirm))) {
-            return Outcome::Stay(RenderRequest::Full);
+            self.overlay = ReaderOverlay::Menu {
+                selected: 0,
+                message: None,
+            };
+            return Outcome::Stay(RenderRequest::Fast);
         }
 
         let decoding = self.build.is_some();
@@ -720,16 +1281,28 @@ impl Activity for ReaderActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        ButtonLabels {
-            back: Some("Back"),
-            confirm: Some("Refresh"),
-            left: Some("Prev"),
-            right: Some("Next"),
+        match &self.overlay {
+            ReaderOverlay::Closed => ButtonLabels {
+                back: Some("Back"),
+                confirm: Some("Menu"),
+                left: Some("Prev"),
+                right: Some("Next"),
+            },
+            ReaderOverlay::Menu { .. } | ReaderOverlay::Contents { .. } => ButtonLabels {
+                back: Some("Back"),
+                confirm: Some("Select"),
+                left: Some("Up"),
+                right: Some("Down"),
+            },
         }
     }
 
     fn has_background_work(&self) -> bool {
-        self.build.is_some()
+        if self.toc_paused && self.toc_work == TocWork::None {
+            return false;
+        }
+        self.toc_work != TocWork::None
+            || self.build.is_some()
             || self.map_build.is_some()
             || self.wants_prefetch()
             || self.owes_save()
@@ -742,6 +1315,25 @@ impl Activity for ReaderActivity {
         // An unapplied outcome parks the machines until `run_background`
         // (which owns storage) consumes it — outcomes are never coalesced.
         if self.pending_step.is_some() || self.map_done {
+            return Poll::Ready(Background {
+                repaint: false,
+                more: true,
+            });
+        }
+        if self.toc_work != TocWork::None {
+            if let Some(builder) = &mut self.build {
+                return match builder.poll_cancel(cx) {
+                    Poll::Ready(()) => {
+                        self.build = None;
+                        self.toc_paused = true;
+                        Poll::Ready(Background {
+                            repaint: false,
+                            more: true,
+                        })
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
             return Poll::Ready(Background {
                 repaint: false,
                 more: true,
@@ -811,6 +1403,39 @@ impl Activity for ReaderActivity {
         // scheduling retries, progress repaints).
         if let Some((result, done_before, done_after)) = self.pending_step.take() {
             return self.apply_decode_step(result, done_before, done_after, storage);
+        }
+
+        // Contents owns the decoder's pooled buffers while visible. Stop the
+        // decoder cooperatively, load the TOC, then rebuild from its on-card
+        // marker after the sheet closes.
+        if self.toc_work != TocWork::None && self.build.is_none() {
+            match core::mem::replace(&mut self.toc_work, TocWork::None) {
+                TocWork::Load => {
+                    if let Err(message) = self.show_contents(storage, pool) {
+                        self.overlay = ReaderOverlay::Menu {
+                            selected: 0,
+                            message: Some(message),
+                        };
+                        if self.toc_paused {
+                            self.toc_work = TocWork::ResumeDecode;
+                        }
+                    }
+                    return Background {
+                        repaint: true,
+                        more: self.has_background_work(),
+                    };
+                }
+                TocWork::ResumeDecode => {
+                    self.toc = None;
+                    self.toc_paused = false;
+                    let repaint = self.resume_after_contents(storage, pool);
+                    return Background {
+                        repaint,
+                        more: self.has_background_work(),
+                    };
+                }
+                TocWork::None => unreachable!(),
+            }
         }
         if self.build.is_some() {
             // Machine mid-flight with nothing to apply yet.

@@ -304,7 +304,17 @@ impl<S: Storage> Storage for SyncEnv<S> {
 
 use crate::state_paths::{CACHE_DIR, FERRIS_DIR};
 
-pub use epub::{backfill_image, Backfill, BookMeta, EpubError, ZipError};
+pub use epub::{backfill_image, Backfill, BookMeta, EpubError, Toc, TocEntry, ZipError};
+
+/// Load an EPUB table of contents on demand. Normal book opening never calls
+/// this, so navigation support adds no archive I/O to TTFR.
+pub fn load_toc(
+    epub_path: &str,
+    storage: &mut dyn Storage,
+    pool: &mut InflatePool,
+) -> Result<Toc, EpubError> {
+    epub::read_toc(epub_path, storage, pool)
+}
 
 /// A prepared EPUB: where its block cache lives, plus the remaining background
 /// decode work. `build` is `None` when the whole book is already cached (a
@@ -2722,7 +2732,7 @@ fn data_spill_path(dir: &str, counter: u32) -> String {
 
 /// FNV-1a over `bytes` — the cache key's hash, shared with the per-image
 /// `.fim` ids.
-fn fnv32(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5; // offset basis
     for &byte in bytes {
         hash ^= byte as u32;

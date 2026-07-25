@@ -26,7 +26,7 @@ use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
 use super::decode::DecodeRetry;
-use super::ReaderActivity;
+use super::{toc_branch_entry, toc_branch_len, toc_has_children, ReaderActivity, ReaderOverlay};
 
 /// Height of the title strip (the centered book name plus the gap under it),
 /// above the page content.
@@ -41,6 +41,11 @@ const END_ROOM: u32 = 28;
 
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
+
+const MENU_HEIGHT: u32 = 200;
+const CONTENTS_HEIGHT: u32 = 480;
+const BREADCRUMB_BOTTOM: u32 = 9;
+pub(super) const CONTENTS_ROWS: usize = 9;
 
 /// The reader's scene: title strip, then the current page's lines and images,
 /// then whichever marker the state deserves (progress banner, retry banner, or
@@ -67,17 +72,17 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
 
     if let Some(message) = reader.notice {
         children.push(widgets::note(message));
-        return Some(body(children));
+        return with_overlay(reader, ctx, body(children));
     }
     let Some(pager) = reader.pager.as_ref() else {
         // `notice.is_none()` implies a pager; fall back to a notice rather
         // than panic if that invariant is ever broken.
         children.push(widgets::note("Can't read book"));
-        return Some(body(children));
+        return with_overlay(reader, ctx, body(children));
     };
     if pager.errored() {
         children.push(widgets::note("Can't read book"));
-        return Some(body(children));
+        return with_overlay(reader, ctx, body(children));
     }
 
     for i in 0..pager.item_count().min(item_count) {
@@ -192,7 +197,117 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
         }
         None => {}
     }
-    Some(body(children))
+    with_overlay(reader, ctx, body(children))
+}
+
+fn with_overlay<'a>(
+    reader: &'a ReaderActivity,
+    ctx: RenderCtx,
+    page: Widget<'a>,
+) -> Option<Widget<'a>> {
+    if matches!(&reader.overlay, ReaderOverlay::Closed) {
+        return Some(page);
+    }
+
+    let (height, title) = match &reader.overlay {
+        ReaderOverlay::Menu { .. } => (MENU_HEIGHT, "Menu"),
+        ReaderOverlay::Contents { status, .. } => (CONTENTS_HEIGHT, status.as_str()),
+        ReaderOverlay::Closed => unreachable!(),
+    };
+    let mut children = Vec::new();
+    children.try_reserve_exact(CONTENTS_ROWS + 10).ok()?;
+
+    let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+    match &reader.overlay {
+        ReaderOverlay::Menu { selected, message } => {
+            if reader.has_contents() {
+                children.push(widgets::list_row(
+                    Cow::Borrowed("Contents"),
+                    if reader.build.is_some() {
+                        "Decoding"
+                    } else {
+                        ""
+                    },
+                    *selected == 0,
+                    content_w,
+                ));
+            }
+            let refresh_index = usize::from(reader.has_contents());
+            children.push(widgets::list_row(
+                Cow::Borrowed("Refresh"),
+                "",
+                *selected == refresh_index,
+                content_w,
+            ));
+            if let Some(message) = message {
+                children.push(widgets::text(
+                    Cow::Borrowed(message),
+                    Font::Small,
+                    Align::Center,
+                ));
+            }
+        }
+        ReaderOverlay::Contents {
+            branch,
+            selected,
+            current,
+            breadcrumb,
+            ..
+        } => {
+            let toc = reader.toc.as_ref()?;
+            let entries = toc.entries();
+            let total = toc_branch_len(toc, *branch);
+            children.push(widgets::text(
+                Cow::Borrowed(breadcrumb.as_str()),
+                Font::Small,
+                Align::Left,
+            ));
+            children.push(Widget::Spacer { height: 4 });
+            children.push(Widget::Rule { weight: 1 });
+            children.push(Widget::Spacer { height: 4 });
+            let first = selected / CONTENTS_ROWS * CONTENTS_ROWS;
+            for row in first..(first + CONTENTS_ROWS).min(total) {
+                let index = toc_branch_entry(toc, *branch, row)?;
+                let entry = entries.get(index)?;
+                let goes_up = branch.is_some() && row == 0;
+                let opens_current_branch = *branch == Some(index) && row == 1;
+                let has_children =
+                    !goes_up && !opens_current_branch && toc_has_children(toc, index);
+                children.push(widgets::list_row(
+                    if goes_up {
+                        Cow::Borrowed("Up one level")
+                    } else if opens_current_branch {
+                        Cow::Borrowed("Open this section")
+                    } else {
+                        Cow::Borrowed(entry.label())
+                    },
+                    if goes_up {
+                        ""
+                    } else {
+                        match (index == *current, has_children) {
+                            (true, true) => "Here >",
+                            (true, false) => "Here",
+                            (false, true) => ">",
+                            (false, false) => "",
+                        }
+                    },
+                    row == *selected,
+                    content_w,
+                ));
+            }
+            let list_top = widgets::bottom_sheet_content_top(ctx.dimensions, height)
+                + Font::Small.line_advance() as i32
+                + BREADCRUMB_BOTTOM as i32;
+            if let Some(bar) =
+                widgets::scrollbar(total, CONTENTS_ROWS, first, ctx.dimensions.width, list_top)
+            {
+                children.push(bar);
+            }
+        }
+        ReaderOverlay::Closed => {}
+    }
+
+    widgets::bottom_sheet(page, Cow::Borrowed(title), height, children, ctx.dimensions)
 }
 
 /// Longest banner message the reader composes, with headroom ("Decoding

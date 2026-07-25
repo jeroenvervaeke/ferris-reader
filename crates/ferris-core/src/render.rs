@@ -338,6 +338,9 @@ pub enum Element<'a> {
         h: u32,
         color: Ink,
     },
+    /// One-pixel 50% black dither. It reads as a gray hairline without
+    /// triggering the panel's expensive grayscale refresh.
+    DitherLine { x: i32, y: i32, w: u32 },
     /// All borders for one visual table line. Grouping them keeps dense tables
     /// inside the fixed scene-element budget without changing their pixels.
     TableBorders {
@@ -516,9 +519,10 @@ pub(crate) fn uses_gray_with_text_aa(elements: &[Element<'_>], text_antialias: b
                     }))
         }
         Element::Image { data, .. } => data.has_gray(),
-        Element::FillRounded { .. } | Element::TableBorders { .. } | Element::TabOutline { .. } => {
-            false
-        }
+        Element::DitherLine { .. }
+        | Element::FillRounded { .. }
+        | Element::TableBorders { .. }
+        | Element::TabOutline { .. } => false,
     })
 }
 
@@ -553,6 +557,14 @@ pub(crate) fn execute_pass_with_text_aa(
                 let _ = Rectangle::new(Point::new(*x, *y), Size::new(*w, *h))
                     .into_styled(PrimitiveStyle::with_fill(color.for_pass(pass)))
                     .draw(fb);
+            }
+            Element::DitherLine { x, y, w } => {
+                if pass == RenderPass::Bw {
+                    let _ =
+                        fb.draw_iter((0..*w).step_by(2).map(|offset| {
+                            Pixel(Point::new(*x + offset as i32, *y), BinaryColor::On)
+                        }));
+                }
             }
             Element::TableBorders {
                 xs,

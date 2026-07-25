@@ -31,7 +31,7 @@ use ferris_core::activity::Event;
 use ferris_core::debug::{self, DebugCommand};
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
 use ferris_core::render::Dimensions;
-use ferris_core::{App, FrameBuffer};
+use ferris_core::{App, FrameBuffer, ReaderContentsState};
 use ferris_hal::{
     Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage, StorageError,
 };
@@ -53,7 +53,7 @@ const GIT_COMMIT: &str = env!("FERRIS_GIT_COMMIT");
 const GIT_DIRTY: &str = env!("FERRIS_GIT_DIRTY");
 const TREE_FINGERPRINT: &str = env!("FERRIS_TREE_FINGERPRINT");
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TtfrSd {
     read_us: u64,
     read_bytes: u64,
@@ -69,6 +69,162 @@ impl TtfrSd {
         self.write_us = self.write_us.saturating_add(u64::from(stats.2));
         self.write_bytes = self.write_bytes.saturating_add(u64::from(stats.3));
         self.metadata_us = self.metadata_us.saturating_add(u64::from(stats.4));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TocBenchPhase {
+    Page,
+    Menu,
+    Contents,
+    WarmSetup,
+    WarmMenu,
+    WarmContents,
+    Resume,
+}
+
+#[derive(Clone, Copy)]
+struct TocBenchMetric {
+    elapsed_ms: u64,
+    present_ms: u64,
+    refresh_fast: u32,
+    refresh_half: u32,
+    refresh_full: u32,
+    sd: TtfrSd,
+}
+
+struct TocBenchResult {
+    load_ms: u64,
+    open: TocBenchMetric,
+    warm_load_us: u64,
+    warm: TocBenchMetric,
+    resume: TocBenchMetric,
+    decoding_at_open: bool,
+    decode_resumed: bool,
+}
+
+impl TocBenchResult {
+    fn write(&self, tx: &mut DebugTx<'_>) {
+        let _ = writeln!(
+            tx,
+            "[TOCBENCH] result load_ms={} open_ms={} warm_load_us={} warm_open_ms={} resume_ms={} present_ms={} warm_present_ms={} refresh_fast={} refresh_half={} refresh_full={} warm_refresh_fast={} warm_refresh_half={} warm_refresh_full={} decoding_at_open={} decode_resumed={} open_sd_r_ms={} open_sd_r_bytes={} open_sd_w_ms={} open_sd_w_bytes={} open_sd_m_ms={} warm_sd_r_ms={} warm_sd_r_bytes={} warm_sd_w_ms={} warm_sd_w_bytes={} warm_sd_m_ms={} resume_sd_r_ms={} resume_sd_r_bytes={} resume_sd_w_ms={} resume_sd_w_bytes={} resume_sd_m_ms={}",
+            self.load_ms,
+            self.open.elapsed_ms,
+            self.warm_load_us,
+            self.warm.elapsed_ms,
+            self.resume.elapsed_ms,
+            self.open.present_ms,
+            self.warm.present_ms,
+            self.open.refresh_fast,
+            self.open.refresh_half,
+            self.open.refresh_full,
+            self.warm.refresh_fast,
+            self.warm.refresh_half,
+            self.warm.refresh_full,
+            self.decoding_at_open,
+            self.decode_resumed,
+            self.open.sd.read_us / 1_000,
+            self.open.sd.read_bytes,
+            self.open.sd.write_us / 1_000,
+            self.open.sd.write_bytes,
+            self.open.sd.metadata_us / 1_000,
+            self.warm.sd.read_us / 1_000,
+            self.warm.sd.read_bytes,
+            self.warm.sd.write_us / 1_000,
+            self.warm.sd.write_bytes,
+            self.warm.sd.metadata_us / 1_000,
+            self.resume.sd.read_us / 1_000,
+            self.resume.sd.read_bytes,
+            self.resume.sd.write_us / 1_000,
+            self.resume.sd.write_bytes,
+            self.resume.sd.metadata_us / 1_000,
+        );
+    }
+}
+
+/// One forced-cold Contents run. Setup is deliberately unmeasured: timing
+/// starts only after the target page and its Menu are already on glass.
+struct TocBenchRun {
+    phase: TocBenchPhase,
+    started: Option<Instant>,
+    present_us: u64,
+    refresh_fast: u32,
+    refresh_half: u32,
+    refresh_full: u32,
+    sd: TtfrSd,
+    load_ms: Option<u64>,
+    open: Option<TocBenchMetric>,
+    warm_load_us: Option<u64>,
+    warm: Option<TocBenchMetric>,
+    decoding_at_open: bool,
+}
+
+impl TocBenchRun {
+    fn new() -> Self {
+        Self {
+            phase: TocBenchPhase::Page,
+            started: None,
+            present_us: 0,
+            refresh_fast: 0,
+            refresh_half: 0,
+            refresh_full: 0,
+            sd: TtfrSd::default(),
+            load_ms: None,
+            open: None,
+            warm_load_us: None,
+            warm: None,
+            decoding_at_open: false,
+        }
+    }
+
+    fn begin_interval(&mut self) {
+        self.started = Some(Instant::now());
+        self.present_us = 0;
+        self.refresh_fast = 0;
+        self.refresh_half = 0;
+        self.refresh_full = 0;
+        self.sd = TtfrSd::default();
+    }
+
+    fn add_sd(&mut self, stats: (u32, u32, u32, u32, u32)) {
+        if self.started.is_some() {
+            self.sd.add(stats);
+        }
+    }
+
+    fn add_present(&mut self, elapsed: Duration) {
+        if self.started.is_some() {
+            self.present_us = self.present_us.saturating_add(elapsed.as_micros());
+        }
+    }
+
+    fn add_refresh(&mut self, mode: RefreshMode) {
+        if self.started.is_none() {
+            return;
+        }
+        match mode {
+            RefreshMode::Fast => self.refresh_fast = self.refresh_fast.saturating_add(1),
+            RefreshMode::Half => self.refresh_half = self.refresh_half.saturating_add(1),
+            RefreshMode::Full => self.refresh_full = self.refresh_full.saturating_add(1),
+        }
+    }
+
+    fn finish_interval(&self) -> Option<TocBenchMetric> {
+        Some(TocBenchMetric {
+            elapsed_ms: self.started?.elapsed().as_millis(),
+            present_ms: self.present_us / 1_000,
+            refresh_fast: self.refresh_fast,
+            refresh_half: self.refresh_half,
+            refresh_full: self.refresh_full,
+            sd: self.sd,
+        })
+    }
+
+    fn needs_step(&self) -> bool {
+        matches!(
+            self.phase,
+            TocBenchPhase::WarmSetup | TocBenchPhase::WarmContents
+        )
     }
 }
 
@@ -316,6 +472,7 @@ enum LoopAction {
     Event(Event),
     Command(Result<DebugCommand, &'static str>),
     Background,
+    Benchmark,
     Render,
 }
 
@@ -364,6 +521,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut trace = false;
     let mut upload: Option<Upload> = None;
     let mut ttfr: Option<TtfrRun> = None;
+    let mut tocbench: Option<TocBenchRun> = None;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
@@ -376,7 +534,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     tx.begin();
     let _ = writeln!(
         tx,
-        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ttfr, benchmark <cache> <position> <path>, ls|get|rm|mkdir|stat <path>"
+        "[DBG] serial debug ready: press|long <btn>, rotate <pose>, time HH:MM, gray, scene, tree, shot, trace on|off, ttfr, benchmark <cache> <position> <path>, tocbench <position> <path>, ls|get|rm|mkdir|stat <path>"
     );
     tx.flush();
     let mut slot = PanelSlot::Awake(panel);
@@ -420,18 +578,22 @@ pub async fn run_app<'d, P: EinkPanel>(
                 core::future::pending::<()>().await
             }
         };
-        let action = match select4(
-            events.receive(),
-            next_command(&mut rx, &mut line),
-            render_due,
-            background,
-        )
-        .await
-        {
-            Either4::First(event) => LoopAction::Event(event),
-            Either4::Second(command) => LoopAction::Command(command),
-            Either4::Third(()) => LoopAction::Render,
-            Either4::Fourth(()) => LoopAction::Background,
+        let action = if tocbench.as_ref().is_some_and(TocBenchRun::needs_step) {
+            LoopAction::Benchmark
+        } else {
+            match select4(
+                events.receive(),
+                next_command(&mut rx, &mut line),
+                render_due,
+                background,
+            )
+            .await
+            {
+                Either4::First(event) => LoopAction::Event(event),
+                Either4::Second(command) => LoopAction::Command(command),
+                Either4::Third(()) => LoopAction::Render,
+                Either4::Fourth(()) => LoopAction::Background,
+            }
         };
 
         let mut app = app_mutex.lock().await;
@@ -445,6 +607,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Event(_) => Wake::Event,
             LoopAction::Command(_) => Wake::Command,
             LoopAction::Background => Wake::Background,
+            LoopAction::Benchmark => Wake::Command,
             LoopAction::Render => Wake::Deadline,
         };
         // A screen query (scene/tree/shot) answers *after* the pending frame
@@ -455,8 +618,10 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Event(_) => "event",
             LoopAction::Command(_) => "command",
             LoopAction::Background => "bg",
+            LoopAction::Benchmark => "tocbench",
             LoopAction::Render => "render",
         };
+        let was_background = matches!(&action, LoopAction::Background);
         // Fold in work the decode task completed between main-loop actions
         // before resetting the per-action counters. In particular, SD work
         // continues while the panel BUSY future is awaited; discarding this
@@ -465,7 +630,11 @@ pub async fn run_app<'d, P: EinkPanel>(
         if let Some(run) = &mut ttfr {
             run.add_sd(pending_sd);
         }
+        if let Some(run) = &mut tocbench {
+            run.add_sd(pending_sd);
+        }
         let perf_t0 = Instant::now();
+        let mut toc_setup_failed = false;
         match action {
             LoopAction::Event(event) => {
                 app.handle_event(event, storage, pool, &factory);
@@ -489,7 +658,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                     path,
                 }) => {
                     tx.begin();
-                    if ttfr.is_some() {
+                    if ttfr.is_some() || tocbench.is_some() {
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
                     } else {
                         let _ = writeln!(
@@ -522,9 +691,42 @@ pub async fn run_app<'d, P: EinkPanel>(
                     }
                     tx.flush();
                 }
+                Ok(DebugCommand::TocBenchmark { position, path }) => {
+                    tx.begin();
+                    if ttfr.is_some() || tocbench.is_some() {
+                        let _ = writeln!(tx, "[TOCBENCH] error: benchmark already running");
+                    } else {
+                        let _ = writeln!(
+                            tx,
+                            "[TOCBENCH] start cache=disabled book={} position={}.{} commit={} dirty={} fingerprint={}",
+                            path.as_str(),
+                            position.block,
+                            position.within,
+                            GIT_COMMIT,
+                            GIT_DIRTY,
+                            TREE_FINGERPRINT,
+                        );
+                        tx.flush();
+                        tocbench = Some(TocBenchRun::new());
+                        if !app.open_book_for_benchmark(
+                            path.as_str(),
+                            position,
+                            true,
+                            storage,
+                            pool,
+                            &factory,
+                        ) {
+                            tocbench = None;
+                            let _ = writeln!(tx, "[TOCBENCH] error: benchmark open failed");
+                        }
+                    }
+                    tx.flush();
+                }
                 Ok(DebugCommand::Ttfr) => {
                     tx.begin();
-                    if app.current_activity() != "library" {
+                    if tocbench.is_some() || ttfr.is_some() {
+                        let _ = writeln!(tx, "[TTFR] error: benchmark already running");
+                    } else if app.current_activity() != "library" {
                         let _ = writeln!(tx, "[TTFR] error: open the Library first");
                     } else {
                         // Ack before starting: a slow or absent host cannot add
@@ -571,6 +773,26 @@ pub async fn run_app<'d, P: EinkPanel>(
                     tx.flush();
                 }
             },
+            LoopAction::Benchmark => {
+                if tocbench
+                    .as_ref()
+                    .is_some_and(|run| run.phase == TocBenchPhase::WarmSetup)
+                {
+                    if app.park_contents_for_benchmark() {
+                        if let Some(run) = &mut tocbench {
+                            run.phase = TocBenchPhase::WarmMenu;
+                        }
+                        app.handle_event(
+                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            storage,
+                            pool,
+                            &factory,
+                        );
+                    } else {
+                        toc_setup_failed = true;
+                    }
+                }
+            }
             LoopAction::Background => app.run_background(storage, pool),
             LoopAction::Render => {}
         }
@@ -578,6 +800,67 @@ pub async fn run_app<'d, P: EinkPanel>(
         let action_sd = crate::sdstats::take_stats();
         if let Some(run) = &mut ttfr {
             run.add_sd(action_sd);
+        }
+        if let Some(run) = &mut tocbench {
+            run.add_sd(action_sd);
+            if was_background
+                && run.phase == TocBenchPhase::Contents
+                && run.load_ms.is_none()
+                && app.reader_contents_state() == Some(ReaderContentsState::Open)
+            {
+                run.load_ms = Some(perf_ms);
+            }
+        }
+        let toc_failed = toc_setup_failed
+            || (tocbench.as_ref().is_some_and(|run| {
+                matches!(
+                    run.phase,
+                    TocBenchPhase::Contents | TocBenchPhase::WarmContents
+                )
+            }) && matches!(
+                app.reader_contents_state(),
+                Some(ReaderContentsState::Closed | ReaderContentsState::Menu)
+            ));
+        if toc_failed {
+            tocbench = None;
+            app.close_benchmark_clean();
+            tx.begin();
+            let _ = writeln!(tx, "[TOCBENCH] error: contents unavailable");
+            tx.flush();
+        }
+        let mut toc_result = None;
+        if was_background
+            && app.reader_contents_state() == Some(ReaderContentsState::Closed)
+            && tocbench
+                .as_ref()
+                .is_some_and(|run| run.phase == TocBenchPhase::Resume)
+        {
+            if let Some(run) = &tocbench {
+                if let (Some(load_ms), Some(open), Some(warm_load_us), Some(warm), Some(resume)) = (
+                    run.load_ms,
+                    run.open,
+                    run.warm_load_us,
+                    run.warm,
+                    run.finish_interval(),
+                ) {
+                    toc_result = Some(TocBenchResult {
+                        load_ms,
+                        open,
+                        warm_load_us,
+                        warm,
+                        resume,
+                        decoding_at_open: run.decoding_at_open,
+                        decode_resumed: app.benchmark_decode_active(),
+                    });
+                }
+            }
+            tocbench = None;
+            app.close_benchmark_clean();
+        }
+        if let Some(result) = toc_result {
+            tx.begin();
+            result.write(&mut tx);
+            tx.flush();
         }
         if perf_ms > 40 {
             // The SD split attributes the action's wall time to blocking I/O
@@ -674,6 +957,76 @@ pub async fn run_app<'d, P: EinkPanel>(
                                 }
                             }
                             tx.flush();
+                        }
+                    }
+                    let mut toc_input = None;
+                    if let Some(run) = &mut tocbench {
+                        run.add_sd(render_sd);
+                        run.add_present(present_elapsed);
+                        if let Some(mode) = rendered {
+                            run.add_refresh(mode);
+                            match run.phase {
+                                TocBenchPhase::Page
+                                    if app
+                                        .reader_page_state()
+                                        .is_some_and(|page| page.restored) =>
+                                {
+                                    run.decoding_at_open = app.benchmark_decode_active();
+                                    run.phase = TocBenchPhase::Menu;
+                                    toc_input = Some(Button::Confirm);
+                                }
+                                TocBenchPhase::Menu
+                                    if app.reader_contents_state()
+                                        == Some(ReaderContentsState::Menu) =>
+                                {
+                                    run.begin_interval();
+                                    run.phase = TocBenchPhase::Contents;
+                                    toc_input = Some(Button::Confirm);
+                                }
+                                TocBenchPhase::Contents
+                                    if app.reader_contents_state()
+                                        == Some(ReaderContentsState::Open) =>
+                                {
+                                    run.load_ms.get_or_insert(0);
+                                    run.open = run.finish_interval();
+                                    run.phase = TocBenchPhase::WarmSetup;
+                                }
+                                TocBenchPhase::WarmMenu
+                                    if app.reader_contents_state()
+                                        == Some(ReaderContentsState::Menu) =>
+                                {
+                                    run.begin_interval();
+                                    run.phase = TocBenchPhase::WarmContents;
+                                    toc_input = Some(Button::Confirm);
+                                }
+                                TocBenchPhase::WarmContents
+                                    if app.reader_contents_state()
+                                        == Some(ReaderContentsState::Open) =>
+                                {
+                                    run.warm = run.finish_interval();
+                                    run.begin_interval();
+                                    run.phase = TocBenchPhase::Resume;
+                                    toc_input = Some(Button::Back);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(button) = toc_input {
+                        let measure_warm = tocbench
+                            .as_ref()
+                            .is_some_and(|run| run.phase == TocBenchPhase::WarmContents);
+                        let input_t0 = Instant::now();
+                        app.handle_event(
+                            Event::Input(InputEvent::Press(button)),
+                            storage,
+                            pool,
+                            &factory,
+                        );
+                        if measure_warm {
+                            if let Some(run) = &mut tocbench {
+                                run.warm_load_us = Some(input_t0.elapsed().as_micros());
+                            }
                         }
                     }
                 }
@@ -899,7 +1252,7 @@ fn handle_command(
                 esp_alloc::HEAP.free()
             );
         }
-        DebugCommand::Ttfr | DebugCommand::Benchmark { .. } => {
+        DebugCommand::Ttfr | DebugCommand::Benchmark { .. } | DebugCommand::TocBenchmark { .. } => {
             // Intercepted in `run_app`, where the timer and cross-iteration SD
             // totals live. Keeping the arm here makes the exhaustive match
             // robust if a future caller bypasses that dispatch.

@@ -147,7 +147,7 @@ pub mod doc;
 mod test_support;
 
 pub use activity::{Ctx, Event};
-pub use app::{App, ReaderPageState};
+pub use app::{App, ReaderContentsState, ReaderPageState};
 pub use framebuffer::{FrameBuffer, Rotation};
 pub use settings::Settings;
 

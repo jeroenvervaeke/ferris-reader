@@ -76,6 +76,9 @@ pub enum DebugCommand {
         position: Position,
         path: SdPath,
     },
+    /// Benchmark opening Contents while a forced-cold EPUB decode is active
+    /// (`tocbench <block.within> <book-path>`).
+    TocBenchmark { position: Position, path: SdPath },
     /// Begin a file upload to the SD card (`put <path> <bytes>`): truncate/
     /// create the file, then expect exactly `<bytes>` bytes via
     /// [`PutChunk`](Self::PutChunk) lines. Lets a host push fixture books onto
@@ -206,6 +209,16 @@ fn hex_nibble(c: u8) -> Result<u8, &'static str> {
     }
 }
 
+fn parse_position(text: &str) -> Result<Position, &'static str> {
+    let (block, within) = text
+        .split_once('.')
+        .ok_or("position must be block.within")?;
+    Ok(Position {
+        block: block.parse().map_err(|_| "block must be a number")?,
+        within: within.parse().map_err(|_| "within must be a number")?,
+    })
+}
+
 impl DebugCommand {
     /// Parse one command line (already stripped of its trailing newline).
     /// Case-insensitive; the `Err` is a human-readable reason echoed back to
@@ -272,20 +285,24 @@ impl DebugCommand {
             } else {
                 return Err("benchmark cache mode must be disabled or enabled");
             };
-            let (block, within) = position
-                .split_once('.')
-                .ok_or("benchmark position must be block.within")?;
-            let position = Position {
-                block: block
-                    .parse()
-                    .map_err(|_| "benchmark block must be a number")?,
-                within: within
-                    .parse()
-                    .map_err(|_| "benchmark within must be a number")?,
-            };
             return Ok(DebugCommand::Benchmark {
                 disable_cache,
-                position,
+                position: parse_position(position)?,
+                path: SdPath::parse(path)?,
+            });
+        }
+        if verb.eq_ignore_ascii_case("tocbench") {
+            let tail = trimmed.get(verb.len()..).unwrap_or("").trim();
+            let mut benchmark = tail.splitn(2, char::is_whitespace);
+            let position = benchmark
+                .next()
+                .ok_or("tocbench needs <block.within> <book-path>")?;
+            let path = benchmark
+                .next()
+                .ok_or("tocbench needs <block.within> <book-path>")?
+                .trim();
+            return Ok(DebugCommand::TocBenchmark {
+                position: parse_position(position)?,
                 path: SdPath::parse(path)?,
             });
         }
@@ -857,6 +874,17 @@ mod tests {
         );
         assert!(DebugCommand::parse("benchmark warm /book.epub").is_err());
         assert!(DebugCommand::parse("benchmark disabled 0.0 relative.epub").is_err());
+        assert_eq!(
+            DebugCommand::parse("tocbench 42.7 /Books/Albert Einstein.epub"),
+            Ok(DebugCommand::TocBenchmark {
+                position: Position {
+                    block: 42,
+                    within: 7
+                },
+                path,
+            })
+        );
+        assert!(DebugCommand::parse("tocbench 0.0 relative.epub").is_err());
     }
 
     #[test]

@@ -42,9 +42,18 @@ const STANDARD_POSITION: &str = "9223372127049092105.0";
 
 /// Response line prefixes the firmware uses; everything else on the wire is a
 /// plain `esp-println` log line and is passed through untouched.
-const PREFIXES: [&str; 10] = [
-    "[DBG]", "[SCENE]", "[TREE]", "[SHOT]", "[TRACE]", "[TTFR]", "[PROF]", "[LS]", "[GET]",
+const PREFIXES: [&str; 11] = [
+    "[DBG]",
+    "[SCENE]",
+    "[TREE]",
+    "[SHOT]",
+    "[TRACE]",
+    "[TTFR]",
+    "[PROF]",
+    "[LS]",
+    "[GET]",
     "[STAT]",
+    "[TOCBENCH]",
 ];
 
 fn main() {
@@ -95,6 +104,7 @@ fn main() {
                     "usage: ferris-debug [--port DEV] [--out FILE] [--raw] [--expect-cache MODE] [--book PATH --position BLOCK.WITHIN] [--record FILE] [--profile-record FILE] [command...]\n\
                      commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
                      \x20         ttfr [runs]   (five or more TTFR runs; --book PATH makes them self-contained),\n\
+                     \x20         tocbench [runs]   (forced-cold Contents benchmark; needs --book, optional --position),\n\
                      \x20         ls <device-path>, rm <device-path>, mkdir <device-path>, stat <device-path>,\n\
                      \x20         put <local-file> <device-path>   (upload a file to the SD card),\n\
                      \x20         get <device-path> --out <local-file>   (download a file from the SD card)"
@@ -174,6 +184,28 @@ fn main() {
         );
         return;
     }
+    if command_words.first().map(String::as_str) == Some("tocbench") {
+        let runs = match command_words.as_slice() {
+            [_] => 5,
+            [_, runs] => runs
+                .parse::<usize>()
+                .unwrap_or_else(|_| fail("tocbench runs must be a number")),
+            _ => fail("tocbench takes at most one run count"),
+        };
+        if runs < 5 {
+            fail("tocbench requires at least five runs");
+        }
+        let book = book
+            .as_deref()
+            .unwrap_or_else(|| fail("tocbench needs --book <device-path>"));
+        let position = position.as_deref().unwrap_or("0.0");
+        parse_position(position).unwrap_or_else(|| fail("--position must be block.within"));
+        if expected_cache.is_some() || record.is_some() || profile_record.is_some() {
+            fail("tocbench only accepts --book, --position, --port, and --raw");
+        }
+        run_tocbench(&mut serial, runs, raw, book, position);
+        return;
+    }
     if expected_cache.is_some() {
         fail("--expect-cache is only valid with ttfr");
     }
@@ -221,6 +253,40 @@ struct TtfrResult {
     readable: TtfrMetric,
     complete: TtfrMetric,
     phases: TtfrPhases,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TocBenchResult {
+    load_ms: u64,
+    open_ms: u64,
+    warm_load_us: u64,
+    warm_open_ms: u64,
+    resume_ms: u64,
+    present_ms: u64,
+    warm_present_ms: u64,
+    refresh_fast: u64,
+    refresh_half: u64,
+    refresh_full: u64,
+    warm_refresh_fast: u64,
+    warm_refresh_half: u64,
+    warm_refresh_full: u64,
+    decoding_at_open: bool,
+    decode_resumed: bool,
+    open_sd_read_ms: u64,
+    open_sd_read_bytes: u64,
+    open_sd_write_ms: u64,
+    open_sd_write_bytes: u64,
+    open_sd_metadata_ms: u64,
+    warm_sd_read_ms: u64,
+    warm_sd_read_bytes: u64,
+    warm_sd_write_ms: u64,
+    warm_sd_write_bytes: u64,
+    warm_sd_metadata_ms: u64,
+    resume_sd_read_ms: u64,
+    resume_sd_read_bytes: u64,
+    resume_sd_write_ms: u64,
+    resume_sd_write_bytes: u64,
+    resume_sd_metadata_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,6 +522,172 @@ fn run_ttfr(
         );
         eprintln!("profile benchmark record: {path}");
     }
+}
+
+fn run_tocbench(serial: &mut File, runs: usize, raw: bool, book: &str, position: &str) {
+    let size = device_file_size(serial, book);
+    let mut results = Vec::with_capacity(runs);
+    for run in 1..=runs {
+        send_line(serial, &format!("tocbench {position} {book}"));
+        let result = await_tocbench(serial, Duration::from_secs(600), raw);
+        if !result.decoding_at_open || !result.decode_resumed {
+            fail("Contents benchmark did not pause and resume an active decoder");
+        }
+        if result.refresh_half != 0
+            || result.refresh_full != 0
+            || result.warm_refresh_half != 0
+            || result.warm_refresh_full != 0
+        {
+            fail("Contents benchmark used a slow panel refresh");
+        }
+        if raw {
+            println!(
+                "[TOCBENCH] run={run} load={}ms open={}ms warm={}us/{}ms resume={}ms",
+                result.load_ms,
+                result.open_ms,
+                result.warm_load_us,
+                result.warm_open_ms,
+                result.resume_ms
+            );
+        }
+        results.push(result);
+    }
+
+    println!("# Contents benchmark");
+    println!("runs={runs} book={book} bytes={size} position={position} cache=disabled");
+    write_tocbench_phase("TOC load", results.iter().map(|result| result.load_ms));
+    write_tocbench_phase(
+        "Contents on glass",
+        results.iter().map(|result| result.open_ms),
+    );
+    write_tocbench_micros(
+        "Warm TOC work",
+        results.iter().map(|result| result.warm_load_us),
+    );
+    write_tocbench_phase(
+        "Warm Contents on glass",
+        results.iter().map(|result| result.warm_open_ms),
+    );
+    write_tocbench_phase(
+        "Decoder resume",
+        results.iter().map(|result| result.resume_ms),
+    );
+    write_tocbench_phase("Panel time", results.iter().map(|result| result.present_ms));
+    write_tocbench_phase(
+        "Warm panel time",
+        results.iter().map(|result| result.warm_present_ms),
+    );
+    write_tocbench_io(
+        "Open SD read",
+        results
+            .iter()
+            .map(|result| (result.open_sd_read_ms, result.open_sd_read_bytes)),
+    );
+    write_tocbench_io(
+        "Warm SD read",
+        results
+            .iter()
+            .map(|result| (result.warm_sd_read_ms, result.warm_sd_read_bytes)),
+    );
+    write_tocbench_io(
+        "Resume SD read",
+        results
+            .iter()
+            .map(|result| (result.resume_sd_read_ms, result.resume_sd_read_bytes)),
+    );
+}
+
+fn await_tocbench(serial: &mut File, hard_limit: Duration, raw: bool) -> TocBenchResult {
+    let deadline = Instant::now() + hard_limit;
+    let mut pending = String::new();
+    let mut buf = [0u8; 1024];
+    while Instant::now() < deadline {
+        let n = match serial.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => fail(&format!("read failed: {e}")),
+        };
+        if n == 0 {
+            continue;
+        }
+        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+        while let Some(nl) = pending.find('\n') {
+            let line: String = pending.drain(..=nl).collect();
+            let line = line.trim_end();
+            if raw && line.starts_with("[TOCBENCH]") {
+                println!("{line}");
+            }
+            if line.starts_with("[TOCBENCH] result ") {
+                return parse_tocbench_result(line)
+                    .unwrap_or_else(|| fail("garbled Contents benchmark response"));
+            }
+            if line.starts_with("[TOCBENCH] error:") {
+                fail(line);
+            }
+        }
+    }
+    fail("Contents benchmark exceeded the 10-minute hard limit")
+}
+
+fn parse_tocbench_result(line: &str) -> Option<TocBenchResult> {
+    Some(TocBenchResult {
+        load_ms: value_count(line, "load_ms=")?,
+        open_ms: value_count(line, "open_ms=")?,
+        warm_load_us: value_count(line, "warm_load_us=")?,
+        warm_open_ms: value_count(line, "warm_open_ms=")?,
+        resume_ms: value_count(line, "resume_ms=")?,
+        present_ms: value_count(line, "present_ms=")?,
+        warm_present_ms: value_count(line, "warm_present_ms=")?,
+        refresh_fast: value_count(line, "refresh_fast=")?,
+        refresh_half: value_count(line, "refresh_half=")?,
+        refresh_full: value_count(line, "refresh_full=")?,
+        warm_refresh_fast: value_count(line, "warm_refresh_fast=")?,
+        warm_refresh_half: value_count(line, "warm_refresh_half=")?,
+        warm_refresh_full: value_count(line, "warm_refresh_full=")?,
+        decoding_at_open: parse_bool(value_text(line, "decoding_at_open=")?)?,
+        decode_resumed: parse_bool(value_text(line, "decode_resumed=")?)?,
+        open_sd_read_ms: value_count(line, "open_sd_r_ms=")?,
+        open_sd_read_bytes: value_count(line, "open_sd_r_bytes=")?,
+        open_sd_write_ms: value_count(line, "open_sd_w_ms=")?,
+        open_sd_write_bytes: value_count(line, "open_sd_w_bytes=")?,
+        open_sd_metadata_ms: value_count(line, "open_sd_m_ms=")?,
+        warm_sd_read_ms: value_count(line, "warm_sd_r_ms=")?,
+        warm_sd_read_bytes: value_count(line, "warm_sd_r_bytes=")?,
+        warm_sd_write_ms: value_count(line, "warm_sd_w_ms=")?,
+        warm_sd_write_bytes: value_count(line, "warm_sd_w_bytes=")?,
+        warm_sd_metadata_ms: value_count(line, "warm_sd_m_ms=")?,
+        resume_sd_read_ms: value_count(line, "resume_sd_r_ms=")?,
+        resume_sd_read_bytes: value_count(line, "resume_sd_r_bytes=")?,
+        resume_sd_write_ms: value_count(line, "resume_sd_w_ms=")?,
+        resume_sd_write_bytes: value_count(line, "resume_sd_w_bytes=")?,
+        resume_sd_metadata_ms: value_count(line, "resume_sd_m_ms=")?,
+    })
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn write_tocbench_phase(label: &str, values: impl Iterator<Item = u64>) {
+    let (median, min, max) = summary(values);
+    println!("{label}: median={}ms range={min}..{max}ms", median);
+}
+
+fn write_tocbench_micros(label: &str, values: impl Iterator<Item = u64>) {
+    let (median, min, max) = summary(values);
+    println!("{label}: median={median}us range={min}..{max}us");
+}
+
+fn write_tocbench_io(label: &str, values: impl Iterator<Item = (u64, u64)>) {
+    let values: Vec<_> = values.collect();
+    let (ms, ms_min, ms_max) = summary(values.iter().map(|value| value.0));
+    let (bytes, bytes_min, bytes_max) = summary(values.iter().map(|value| value.1));
+    println!(
+        "{label}: median={ms}ms/{bytes}B range={ms_min}..{ms_max}ms/{bytes_min}..{bytes_max}B"
+    );
 }
 
 fn send_line(serial: &mut File, line: &str) {
@@ -1703,6 +1935,29 @@ mod tests {
                 cache_ready_at_start: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_contents_benchmark_result() {
+        let result = parse_tocbench_result(
+            "[TOCBENCH] result load_ms=2459 open_ms=2991 warm_load_us=873 \
+             warm_open_ms=708 resume_ms=1298 present_ms=415 warm_present_ms=706 \
+             refresh_fast=1 refresh_half=0 refresh_full=0 warm_refresh_fast=1 \
+             warm_refresh_half=0 warm_refresh_full=0 decoding_at_open=true \
+             decode_resumed=true open_sd_r_ms=731 open_sd_r_bytes=239052 \
+             open_sd_w_ms=0 open_sd_w_bytes=0 open_sd_m_ms=44 warm_sd_r_ms=0 \
+             warm_sd_r_bytes=0 warm_sd_w_ms=0 warm_sd_w_bytes=0 warm_sd_m_ms=0 \
+             resume_sd_r_ms=468 resume_sd_r_bytes=57722 resume_sd_w_ms=0 \
+             resume_sd_w_bytes=0 resume_sd_m_ms=12",
+        )
+        .unwrap();
+        assert_eq!(result.load_ms, 2_459);
+        assert_eq!(result.open_ms, 2_991);
+        assert_eq!(result.warm_load_us, 873);
+        assert_eq!(result.warm_open_ms, 708);
+        assert_eq!(result.resume_ms, 1_298);
+        assert_eq!(result.open_sd_read_bytes, 239_052);
+        assert!(result.decoding_at_open && result.decode_resumed);
     }
 
     #[test]

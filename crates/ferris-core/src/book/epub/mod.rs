@@ -17,6 +17,7 @@
 //! pumped one bounded block at a time so a 140 KB chapter costs fixed scratch.
 
 mod css;
+mod navigation;
 mod xhtml;
 mod zip;
 
@@ -26,6 +27,7 @@ use alloc::vec::Vec;
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
 use self::css::{Emphasis, SharedEmphasis};
+pub use self::navigation::{Toc, TocEntry};
 use self::xhtml::{entity_span, BlockEmitter};
 pub use self::zip::ZipError;
 use self::zip::{Archive, EntryReader, RawEntry, RawEntryLocation};
@@ -155,25 +157,14 @@ impl Epub {
             idrefs,
             css_hrefs,
             meta,
+            ..
         } = parser.finish().ok_or_else(|| {
             crate::book::inflate::mark(20);
             EpubError::OutOfMemory
         })?;
 
         let base = parent_dir(opf_path);
-        let mut spine: Vec<usize> = Vec::new();
-        for idref in &idrefs {
-            if let Some(item) = items.iter().find(|item| item.id == *idref) {
-                let name = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
-                if let Some(index) = archive.entry_index(&name) {
-                    spine.try_reserve(1).map_err(|_| {
-                        crate::book::inflate::mark(21);
-                        EpubError::OutOfMemory
-                    })?;
-                    spine.push(index);
-                }
-            }
-        }
+        let spine = resolve_spine(&archive, base, &items, &idrefs)?;
         if spine.is_empty() {
             return Err(EpubError::Malformed);
         }
@@ -430,6 +421,10 @@ impl SectionText {
         self.emitter.take_images()
     }
 
+    fn anchor_record(&self, hash: u32) -> Option<u32> {
+        self.emitter.anchor_record(hash)
+    }
+
     /// Decoded `data:` image payload bytes awaiting the cache builder's spill
     /// (see [`BlockEmitter::data_bytes`]).
     #[must_use]
@@ -593,6 +588,178 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
         .finish()
         .map(|doc| doc.meta)
         .ok_or(EpubError::OutOfMemory)
+}
+
+/// Read the EPUB 3 navigation document (or EPUB 2 NCX fallback) on demand.
+/// A still-running normal decode is paused first so this can reuse its pooled
+/// buffers; keeping the read behind Contents leaves book-open TTFR unchanged.
+pub(crate) fn read_toc(
+    path: &str,
+    storage: &mut dyn Storage,
+    pool: &mut crate::book::inflate::InflatePool,
+) -> Result<Toc, EpubError> {
+    use self::navigation::{Kind, Parser};
+
+    let archive = crate::book::drive(Archive::open(path, storage))?;
+    let container = crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, pool))?;
+    let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
+    if !archive.has(opf_path) {
+        return Err(EpubError::Malformed);
+    }
+
+    let mut opf = OpfParser::new();
+    let mut utf8 = Utf8Reassembler::new();
+    crate::book::drive(archive.stream(opf_path, storage, pool, &mut |bytes| {
+        if !utf8.feed(bytes, &mut |text| opf.push(text)) {
+            opf.out_of_memory = true;
+            return false;
+        }
+        true
+    }))?;
+    utf8.finish();
+    let doc = opf.finish().ok_or(EpubError::OutOfMemory)?;
+    let base = parent_dir(opf_path);
+    let spine = resolve_spine(&archive, base, &doc.items, &doc.idrefs)?;
+    let (href, kind) = if let Some(href) = doc.nav_href {
+        (href, Kind::Epub3)
+    } else if let Some(href) = doc.ncx_href {
+        (href, Kind::Ncx)
+    } else {
+        return Ok(Toc::default());
+    };
+    let nav_path = resolve(base, &href).ok_or(EpubError::OutOfMemory)?;
+    if !archive.has(&nav_path) {
+        return Ok(Toc::default());
+    }
+
+    let nav_base = parent_dir(&nav_path);
+    let mut toc = Toc::default();
+    let mut parser = Parser::new(kind);
+    let mut nav_utf8 = Utf8Reassembler::new();
+    let mut nav_oom = false;
+    crate::book::drive(archive.stream(&nav_path, storage, pool, &mut |bytes| {
+        if !nav_utf8.feed(bytes, &mut |text| {
+            parser.push(text, &mut |link| {
+                let Some(name) = resolve(nav_base, &link.href) else {
+                    nav_oom = true;
+                    return;
+                };
+                let Some(entry) = archive.entry_index(&name) else {
+                    return;
+                };
+                let Some(section) = spine.iter().position(|&candidate| candidate == entry) else {
+                    return;
+                };
+                let anchor_hash = fragment_hash(&link.href);
+                if !navigation::push_entry(&mut toc, link, section, anchor_hash) {
+                    nav_oom = true;
+                }
+            });
+        }) {
+            parser.out_of_memory = true;
+            return false;
+        }
+        !parser.out_of_memory && !nav_oom
+    }))?;
+    nav_utf8.finish();
+    if parser.out_of_memory || nav_oom {
+        return Err(EpubError::OutOfMemory);
+    }
+    resolve_toc_anchors(&archive, &spine, &mut toc, storage, pool);
+    Ok(toc)
+}
+
+/// Hash a percent-decoded URL fragment without allocating its decoded copy.
+fn fragment_hash(href: &str) -> Option<u32> {
+    let fragment = href.split_once('#')?.1;
+    if fragment.is_empty() {
+        return None;
+    }
+    let mut hash = 0x811c_9dc5_u32;
+    let bytes = fragment.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let (byte, consumed) = if byte == b'%' {
+            match (
+                bytes.get(at + 1).and_then(|&byte| hex(byte)),
+                bytes.get(at + 2).and_then(|&byte| hex(byte)),
+            ) {
+                (Some(hi), Some(lo)) => (hi << 4 | lo, 3),
+                _ => (byte, 1),
+            }
+        } else {
+            (byte, 1)
+        };
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+        at += consumed;
+    }
+    Some(hash)
+}
+
+/// Resolve fragments only for sections that contain more than one TOC target.
+/// A one-entry section already lands at its document start; reparsing every
+/// chapter in a 100-section textbook would make opening Contents needlessly
+/// slow. Shared-document outlines are the case where discarding fragments
+/// makes distinct entries incorrect, so those sections get one bounded pass
+/// through the real XHTML emitter.
+fn resolve_toc_anchors(
+    archive: &Archive,
+    spine: &[usize],
+    toc: &mut Toc,
+    storage: &mut dyn Storage,
+    pool: &mut crate::book::inflate::InflatePool,
+) {
+    let Some(mut records) = pool.take_records(super::RECORD_CAPACITY) else {
+        return;
+    };
+    for index in 0..toc.entries().len() {
+        let Some(section) = toc.entries().get(index).map(|entry| entry.section()) else {
+            continue;
+        };
+        if toc
+            .entries()
+            .get(..index)
+            .unwrap_or(&[])
+            .iter()
+            .any(|entry| entry.section() == section)
+            || toc.anchor_hashes(section).take(2).count() < 2
+        {
+            continue;
+        }
+        let Some(&entry_index) = spine.get(section) else {
+            continue;
+        };
+        let Ok(reader) = crate::book::drive(archive.open_entry_at(entry_index, storage, pool))
+        else {
+            continue;
+        };
+        let mut text = SectionText {
+            reader: Some(reader),
+            emitter: BlockEmitter::with_anchor_hashes(None, toc.anchor_hashes(section)),
+            utf8: Utf8Reassembler::new(),
+            base: String::new(),
+            text_drained: false,
+            finished: false,
+        };
+        loop {
+            let more = crate::book::drive(text.pump(storage, pool, &mut records));
+            drop(text.take_images());
+            text.clear_data();
+            let _ = text.take_data_abandoned();
+            let _ = text.take_data_completed();
+            records.clear();
+            let all_found = toc
+                .anchor_hashes(section)
+                .all(|hash| text.anchor_record(hash).is_some());
+            if all_found || !matches!(more, Ok(true)) {
+                break;
+            }
+        }
+        toc.set_anchor_records(section, |hash| text.anchor_record(hash));
+        text.reclaim(pool);
+    }
+    pool.give_records(records);
 }
 
 /// Fixed path of the EPUB container manifest.
@@ -763,6 +930,28 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
+fn resolve_spine(
+    archive: &Archive,
+    base: &str,
+    items: &[Item],
+    idrefs: &[String],
+) -> Result<Vec<usize>, EpubError> {
+    let mut spine = Vec::new();
+    for idref in idrefs {
+        if let Some(item) = items.iter().find(|item| item.id == *idref) {
+            let name = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
+            if let Some(index) = archive.entry_index(&name) {
+                spine.try_reserve(1).map_err(|_| {
+                    crate::book::inflate::mark(21);
+                    EpubError::OutOfMemory
+                })?;
+                spine.push(index);
+            }
+        }
+    }
+    Ok(spine)
+}
+
 /// Resolve a manifest `href` (relative to the OPF directory `base`) to a ZIP
 /// entry name: percent-decoded, fragment-stripped, and path-normalised. The
 /// one fallible allocation becomes the returned `String`; decoding and
@@ -895,6 +1084,8 @@ struct OpfDoc {
     items: Vec<Item>,
     idrefs: Vec<String>,
     css_hrefs: Vec<String>,
+    nav_href: Option<String>,
+    ncx_href: Option<String>,
     meta: BookMeta,
 }
 
@@ -906,6 +1097,8 @@ struct OpfParser {
     idrefs: Vec<String>,
     /// Hrefs of stylesheet manifest items, parsed for class/element emphasis.
     css_hrefs: Vec<String>,
+    nav_href: Option<String>,
+    ncx_href: Option<String>,
     meta: BookMeta,
     /// The dc element text being collected, while one is open.
     capture: Option<Capture>,
@@ -923,6 +1116,8 @@ impl OpfParser {
             items: Vec::new(),
             idrefs: Vec::new(),
             css_hrefs: Vec::new(),
+            nav_href: None,
+            ncx_href: None,
             meta: BookMeta::default(),
             capture: None,
             meta_done: false,
@@ -991,6 +1186,28 @@ impl OpfParser {
         match body.get(..name_end).unwrap_or("") {
             "item" => {
                 if let Some(href) = attr(body, "href") {
+                    if self.nav_href.is_none()
+                        && attr(body, "properties").is_some_and(|v| {
+                            v.split_ascii_whitespace()
+                                .any(|token| token.eq_ignore_ascii_case("nav"))
+                        })
+                    {
+                        self.nav_href = try_string(href);
+                        if self.nav_href.is_none() {
+                            self.out_of_memory = true;
+                            return;
+                        }
+                    }
+                    if self.ncx_href.is_none()
+                        && attr(body, "media-type")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("application/x-dtbncx+xml"))
+                    {
+                        self.ncx_href = try_string(href);
+                        if self.ncx_href.is_none() {
+                            self.out_of_memory = true;
+                            return;
+                        }
+                    }
                     if is_content_href(href) {
                         if let Some(id) = attr(body, "id") {
                             let Some(id) = try_string(id) else {
@@ -1094,6 +1311,8 @@ impl OpfParser {
             items: self.items,
             idrefs: self.idrefs,
             css_hrefs: self.css_hrefs,
+            nav_href: self.nav_href,
+            ncx_href: self.ncx_href,
             meta: self.meta,
         })
     }
@@ -1787,6 +2006,16 @@ pub(crate) mod tests {
         );
         assert_eq!(resolve("OPS", "%FF.png").as_deref(), Some("OPS/%FF.png"));
         assert_eq!(resolve("OPS", "a%2Fb/%FF/..").as_deref(), Some("OPS/a%2Fb"));
+    }
+
+    #[test]
+    fn navigation_fragment_hashes_percent_decoded_ids() {
+        assert_eq!(
+            fragment_hash("chapter.xhtml#part%2Dtwo"),
+            Some(crate::book::fnv32(b"part-two"))
+        );
+        assert_eq!(fragment_hash("chapter.xhtml"), None);
+        assert_eq!(fragment_hash("chapter.xhtml#"), None);
     }
 
     #[test]
