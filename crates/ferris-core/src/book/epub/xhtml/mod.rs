@@ -4,7 +4,7 @@
 //! This is deliberately *not* a DOM or an XML parser — the reader needs readable
 //! prose with the little structure it renders, so this is a single streaming
 //! pass that keeps text, turns block-level elements into [`Block`] boundaries
-//! (paragraphs, headings, a rule for `<hr>`), turns inline emphasis
+//! (paragraphs, headings, nested quotes, a rule for `<hr>`), turns inline emphasis
 //! (`<b>`/`<i>`/`<em>`/`<code>`) into styled runs, drops every other inline tag
 //! and the whole contents of `<head>`/`<script>`/`<style>`, and decodes
 //! character entities. Pure: text in, block-record bytes out — no storage, no
@@ -127,6 +127,9 @@ pub struct BlockEmitter {
     records: u32,
     /// Bit 0 = anchor-only pass; upper bits = untracked list nesting.
     mode: u8,
+    /// Open `<blockquote>` nesting. Wider than the cache byte so malformed
+    /// markup can saturate each emitted depth without losing close-tag balance.
+    quote_depth: u16,
     /// The `data:` image payload currently streaming through the lexer, if
     /// any (issue #55). While set, input is consumed by [`pump_data`] instead
     /// of the token lexer — the multi-KB payload never enters the carry.
@@ -258,6 +261,7 @@ impl BlockEmitter {
             tracked: Vec::new(),
             records: 0,
             mode: 0,
+            quote_depth: 0,
             data: None,
             data_out: Vec::new(),
             data_abandoned: false,
@@ -948,7 +952,7 @@ impl BlockEmitter {
                 Ok(true) => {
                     self.table = None;
                     self.styles.clear();
-                    self.cur.kind = BlockKind::Paragraph;
+                    self.cur.kind = self.active_block_kind();
                 }
                 Ok(false) => {}
                 Err(_) => self.error = true,
@@ -969,13 +973,12 @@ impl BlockEmitter {
             } else {
                 self.table = Some(table);
             }
-            self.cur.kind = BlockKind::Paragraph;
+            self.cur.kind = self.active_block_kind();
             return;
         }
         if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
             self.flush_block(out);
             self.styles.clear();
-            self.cur.kind = BlockKind::Paragraph;
             if closing {
                 let closed = if self.take_list_overflow() {
                     false
@@ -1014,7 +1017,7 @@ impl BlockEmitter {
                     }));
                 }
             }
-            self.cur.kind = self.active_list_kind().unwrap_or(BlockKind::Paragraph);
+            self.cur.kind = self.active_block_kind();
             return;
         }
         if name.eq_ignore_ascii_case("li") {
@@ -1027,7 +1030,7 @@ impl BlockEmitter {
                         list.marker = None;
                     }
                 }
-                BlockKind::Paragraph
+                self.active_block_kind()
             } else {
                 let depth = self
                     .list_len()
@@ -1071,6 +1074,22 @@ impl BlockEmitter {
                     let _ = self.skip.push(kind);
                 }
             }
+            Structure::Quote(closing) => {
+                self.flush_block(out);
+                self.styles.clear();
+                if closing {
+                    self.quote_depth = self.quote_depth.saturating_sub(1);
+                } else if !self_closing {
+                    self.quote_depth = self.quote_depth.saturating_add(1);
+                }
+                self.cur.kind = self.active_block_kind();
+                if !closing && !self_closing {
+                    let style = self.element_style(name, attrs);
+                    if style != InlineStyle::PLAIN {
+                        self.styles.open(style);
+                    }
+                }
+            }
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
@@ -1078,7 +1097,7 @@ impl BlockEmitter {
                 self.flush_block(out);
                 self.styles.clear();
                 self.cur.kind = if matches!(kind, BlockKind::Paragraph) {
-                    self.active_list_kind().unwrap_or(kind)
+                    self.active_block_kind()
                 } else {
                     kind
                 };
@@ -1099,7 +1118,7 @@ impl BlockEmitter {
                 self.flush_block(out);
                 self.styles.clear();
                 self.emit_rule(out);
-                self.cur.kind = BlockKind::Paragraph;
+                self.cur.kind = self.active_block_kind();
             }
             Structure::LineBreak => {
                 self.cur.newline = true;
@@ -1217,6 +1236,19 @@ impl BlockEmitter {
                 .saturating_add(usize::from(self.list_overflow()))
                 .saturating_sub(1)
                 .min(u8::MAX as usize) as u8,
+        })
+    }
+
+    fn active_block_kind(&self) -> BlockKind {
+        // ponytail: a quote nested inside an open list item keeps the list's
+        // hanging indent instead of combining two decorations. Add orthogonal
+        // block decorations only if real books need both at once.
+        self.active_list_kind().unwrap_or_else(|| {
+            if self.quote_depth == 0 {
+                BlockKind::Paragraph
+            } else {
+                BlockKind::Quote(self.quote_depth.min(u8::MAX as u16) as u8)
+            }
         })
     }
 
@@ -1624,6 +1656,14 @@ impl BlockEmitter {
                 &inline,
                 continues,
             ),
+            BlockKind::Quote(depth) => structured::write_quote(
+                out,
+                depth,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
             BlockKind::ListItem { marker, depth } => structured::write_list_item(
                 out,
                 marker,
@@ -1961,6 +2001,12 @@ mod tests {
                         *marker,
                         *depth,
                     ),
+                    Block::Quote { depth, text } => (
+                        "quote",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        *depth,
+                    ),
                     Block::ListEnd => ("list-end", String::new(), None, 0),
                     Block::Caption(text) => (
                         "caption",
@@ -2013,6 +2059,15 @@ mod tests {
             kind: "li",
             text: text.to_string(),
             marker: Some(marker),
+            depth,
+        }
+    }
+
+    fn quote(depth: u8, text: &str) -> Blk {
+        Blk {
+            kind: "quote",
+            text: text.to_string(),
+            marker: None,
             depth,
         }
     }
@@ -2100,6 +2155,33 @@ mod tests {
                 li(ListMarker::Ordinal(8), 0, "eight"),
                 blk("list-end", ""),
             ]
+        );
+    }
+
+    #[test]
+    fn blockquotes_keep_paragraphs_nesting_and_inline_styles() {
+        use crate::doc::InlineStyle;
+
+        assert_eq!(
+            blocks(
+                "<p>Before.</p><blockquote><p>One.</p>\
+                 <blockquote><p><em>Nested.</em></p></blockquote>\
+                 <p>Two.</p></blockquote><p>After.</p>"
+            ),
+            std::vec![
+                blk("p", "Before."),
+                quote(1, "One."),
+                quote(2, "Nested."),
+                quote(1, "Two."),
+                blk("p", "After."),
+            ]
+        );
+        assert_eq!(
+            styled("<blockquote><p>plain <em>slanted</em></p></blockquote>"),
+            std::vec![std::vec![
+                run("plain ", InlineStyle::PLAIN),
+                run("slanted", InlineStyle::ITALIC),
+            ]]
         );
     }
 

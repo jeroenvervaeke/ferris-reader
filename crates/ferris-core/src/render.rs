@@ -341,6 +341,15 @@ pub enum Element<'a> {
     /// One-pixel 50% black dither. It reads as a gray hairline without
     /// triggering the panel's expensive grayscale refresh.
     DitherLine { x: i32, y: i32, w: u32 },
+    /// One or more vertically-stippled blockquote bars. Grouped so nested
+    /// quotes still consume one fixed scene element.
+    QuoteBars {
+        x: i32,
+        y: i32,
+        h: u32,
+        count: u8,
+        step: u16,
+    },
     /// All borders for one visual table line. Grouping them keeps dense tables
     /// inside the fixed scene-element budget without changing their pixels.
     TableBorders {
@@ -520,6 +529,7 @@ pub(crate) fn uses_gray_with_text_aa(elements: &[Element<'_>], text_antialias: b
         }
         Element::Image { data, .. } => data.has_gray(),
         Element::DitherLine { .. }
+        | Element::QuoteBars { .. }
         | Element::FillRounded { .. }
         | Element::TableBorders { .. }
         | Element::TabOutline { .. } => false,
@@ -564,6 +574,25 @@ pub(crate) fn execute_pass_with_text_aa(
                         fb.draw_iter((0..*w).step_by(2).map(|offset| {
                             Pixel(Point::new(*x + offset as i32, *y), BinaryColor::On)
                         }));
+                }
+            }
+            Element::QuoteBars {
+                x,
+                y,
+                h,
+                count,
+                step,
+            } => {
+                if pass == RenderPass::Bw {
+                    for bar in 0..*count {
+                        let bx = *x + i32::from(bar) * i32::from(*step);
+                        let _ = fb.draw_iter((0..*h).filter_map(|offset| {
+                            ((*y + offset as i32) & 1 == 0).then_some(Pixel(
+                                Point::new(bx, *y + offset as i32),
+                                BinaryColor::On,
+                            ))
+                        }));
+                    }
                 }
             }
             Element::TableBorders {

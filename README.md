@@ -143,7 +143,8 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
 
 - **Supported** — OCF ZIP container (`DEFLATE`/`STORE`), `container.xml` → OPF,
   spine reading order across all content documents, XHTML → structured blocks
-  (paragraphs, line breaks, bulleted/numbered nested lists, reflowed tables),
+  (paragraphs, line breaks, indented nested blockquotes, bulleted/numbered
+  nested lists, reflowed tables),
   **inline emphasis** (`<b>`/`<i>`/`<em>`/`<strong>`,
   or CSS `font-weight`/`font-style` rules) rendered in the reading face's true
   bold/italic/bold-italic, **General Punctuation and Greek** (em/en dashes,
@@ -161,7 +162,7 @@ for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
   declined instead of crashing.
 - **Degraded** — headings render in a distinct bold face but at one size for all
   levels; `<code>` renders in the regular reading face (no monospace);
-  blockquotes/`<pre>` keep their text but lose indentation/preformatting.
+  `<pre>` keeps its text but loses whitespace and monospacing.
 - **Images** — covers and inline figures (baseline JPEG and non-interlaced
   PNG) decode on-device to 4-level grayscale: luminance → ordered dither →
   packed pixel files next to the block cache, rendered through the panel's

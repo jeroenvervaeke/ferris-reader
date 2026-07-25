@@ -74,6 +74,14 @@ pub enum Widget<'a> {
         align: Align,
         color: Ink,
     },
+    /// A plain borrowed blockquote line. Keeping the common case separate from
+    /// [`Widget::Line`] avoids allocating a fragment vector just to add the
+    /// quote inset and bars.
+    QuoteLine {
+        text: Cow<'a, str>,
+        font: Font,
+        depth: u8,
+    },
     /// A single reading line of horizontally-flowed fragments — styled text runs
     /// and any inline images — within body/heading text. Every fragment shares
     /// the row's `font` and baseline; text carries its own weight, an inline
@@ -86,6 +94,8 @@ pub enum Widget<'a> {
         inset: u16,
         /// Optional list marker, right-aligned immediately before `inset`.
         marker: Option<Cow<'a, str>>,
+        /// Blockquote nesting for a styled or image-bearing quote line.
+        quote_depth: u8,
         fragments: Vec<LineFrag<'a>>,
     },
     /// One visual slice of a bordered table row. Cell text stays borrowed from
@@ -291,7 +301,7 @@ impl<'a> Widget<'a> {
     #[must_use]
     pub fn measure(&self, width: u32) -> u32 {
         match self {
-            Widget::Text { font, .. } => font.line_advance(),
+            Widget::Text { font, .. } | Widget::QuoteLine { font, .. } => font.line_advance(),
             // The line height grows to the tallest inline image (its stored
             // height, capped to the line by the paginator), the font's advance
             // otherwise — matching the paginator's own line-height packing.
@@ -356,10 +366,24 @@ impl<'a> Widget<'a> {
                 y: anchor_y(rect, font),
                 color,
             }),
+            Widget::QuoteLine { text, font, depth } => {
+                let inset = layout_quote_bars(rect, font, depth, out);
+                out.push(Element::Text {
+                    text,
+                    font,
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align: Align::Left,
+                    x: rect.x + i32::from(inset),
+                    y: anchor_y(rect, font),
+                    color: Ink::Black,
+                });
+            }
             Widget::Line {
                 font,
                 inset,
                 marker,
+                quote_depth,
                 fragments,
             } => {
                 // Flow fragments left-to-right from the rect's left edge, advancing
@@ -367,6 +391,7 @@ impl<'a> Widget<'a> {
                 // sit in reading order. Text draws on the row baseline; an inline
                 // image rests its bottom on that baseline (centre plus the font's
                 // baseline drop), clamped to stay within the row.
+                layout_quote_bars(rect, font, quote_depth, out);
                 let y = anchor_y(rect, font);
                 let baseline = rect.y + rect.h as i32 / 2 + font.baseline_drop();
                 let mut x = rect.x + i32::from(inset);
@@ -577,6 +602,45 @@ impl<'a> Widget<'a> {
             }
         }
     }
+}
+
+/// Shared blockquote geometry. The paginator uses `inset` for wrapping and the
+/// quote-line widgets use the same result for drawing, so text cannot overrun
+/// the bars. Pathological nesting is capped at half the content width.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QuoteLayout {
+    pub inset: u16,
+    pub bars: u8,
+    pub step: u16,
+}
+
+pub(crate) fn quote_layout(font: Font, depth: u8, width: u32) -> QuoteLayout {
+    if depth == 0 {
+        return QuoteLayout::default();
+    }
+    let step = font.line_advance().div_ceil(2).max(8);
+    let bars = u32::from(depth)
+        .min((width / 2 / step).max(1))
+        .min(u32::from(u8::MAX)) as u8;
+    QuoteLayout {
+        inset: (u32::from(bars) * step).min(u32::from(u16::MAX)) as u16,
+        bars,
+        step: step.min(u32::from(u16::MAX)) as u16,
+    }
+}
+
+fn layout_quote_bars(rect: Rect, font: Font, depth: u8, out: &mut ElementSink<'_>) -> u16 {
+    let quote = quote_layout(font, depth, rect.w);
+    if quote.bars > 0 {
+        out.push(Element::QuoteBars {
+            x: rect.x + i32::from(quote.step / 4),
+            y: rect.y,
+            h: rect.h,
+            count: quote.bars,
+            step: quote.step,
+        });
+    }
+    quote.inset
 }
 
 fn layout_column<'a>(
@@ -950,6 +1014,7 @@ mod tests {
             font: Font::Body,
             inset: 0,
             marker: None,
+            quote_depth: 0,
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("plain "),
@@ -1018,6 +1083,7 @@ mod tests {
             font,
             inset: 0,
             marker: None,
+            quote_depth: 0,
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("x"),
@@ -1061,6 +1127,7 @@ mod tests {
             font,
             inset: 0,
             marker: None,
+            quote_depth: 0,
             fragments: vec![LineFrag::Image {
                 id: 1,
                 w: 18,
