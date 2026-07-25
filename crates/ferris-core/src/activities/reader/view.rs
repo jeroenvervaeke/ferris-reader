@@ -99,10 +99,18 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
                 align,
                 inset,
                 marker,
+                quote_depth,
             }) => {
-                children.push(reading_line(pager, i, font, align, inset, marker, |id| {
-                    reader.page_image(id)
-                })?);
+                children.push(reading_line(
+                    pager,
+                    i,
+                    font,
+                    align,
+                    inset,
+                    marker,
+                    quote_depth,
+                    |id| reader.page_image(id),
+                )?);
             }
             Some(PageItem::TableLine {
                 cells,
@@ -356,6 +364,7 @@ pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
 /// becomes a [`Widget::Line`] of styled segments and pictures. `image_data`
 /// resolves each inline image's preloaded pixels (a placeholder box otherwise).
 /// `None` when the heap refuses the fragment list (the caller skips the frame).
+#[allow(clippy::too_many_arguments)]
 fn reading_line<'a>(
     pager: &'a Pager,
     index: usize,
@@ -363,6 +372,7 @@ fn reading_line<'a>(
     align: Align,
     inset: u16,
     marker: Option<ListMarker>,
+    quote_depth: u8,
     image_data: impl Fn(u32) -> crate::render::ImageData<'a>,
 ) -> Option<Widget<'a>> {
     let text = pager.line(index)?;
@@ -371,6 +381,9 @@ fn reading_line<'a>(
     let plain_text_only = fragments
         .iter()
         .all(|f| matches!(f, LineFragment::Text(s) if s.style == InlineStyle::PLAIN));
+    if plain_text_only && quote_depth > 0 {
+        return Some(widgets::quote_line(Cow::Borrowed(text), font, quote_depth));
+    }
     if plain_text_only && inset == 0 && marker.is_none() {
         return Some(widgets::text(Cow::Borrowed(text), font, align));
     }
@@ -403,6 +416,7 @@ fn reading_line<'a>(
         font,
         inset,
         marker,
+        quote_depth,
         fragments: lowered,
     })
 }

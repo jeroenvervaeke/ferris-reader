@@ -54,6 +54,7 @@ pub enum PageItem<'a> {
         align: Align,
         inset: u16,
         marker: Option<ListMarker>,
+        quote_depth: u8,
     },
     /// One visual line of a bordered table row.
     TableLine {
@@ -170,7 +171,7 @@ enum Placed {
         len: u32,
         font: Font,
         align: Align,
-        inset: u16,
+        inset: PlacedInset,
         marker: Option<ListMarker>,
     },
     TableLine {
@@ -183,6 +184,37 @@ enum Placed {
     },
     Image(ImageRef),
     Rule,
+}
+
+/// Pixel inset plus one internal quote bit. Device content is under 800 px
+/// wide, so the high bit is otherwise unused; keeping it here preserves the
+/// original placed-line size and avoids another write on every ordinary line.
+#[derive(Clone, Copy)]
+struct PlacedInset(u16);
+
+impl PlacedInset {
+    const QUOTE: u16 = 1 << 15;
+    const PIXELS: u16 = Self::QUOTE - 1;
+
+    fn plain(pixels: u16) -> Self {
+        Self(pixels.min(Self::PIXELS))
+    }
+
+    fn quote(pixels: u16) -> Self {
+        Self(Self::plain(pixels).0 | Self::QUOTE)
+    }
+
+    fn pixels(self) -> u16 {
+        self.0 & Self::PIXELS
+    }
+
+    fn quote_depth(self, font: Font) -> u8 {
+        if self.0 & Self::QUOTE == 0 {
+            return 0;
+        }
+        let step = crate::layout::quote_layout(font, 1, u32::MAX).step.max(1);
+        self.pixels().div_ceil(step).clamp(1, u16::from(u8::MAX)) as u8
+    }
 }
 
 /// The current page's laid-out components, reserved once and reused every page.
@@ -452,7 +484,11 @@ impl Pager {
             let next = read.next;
             if matches!(
                 read.block,
-                Block::Paragraph(_) | Block::Heading { .. } | Block::ListItem { .. } | Block::Rule
+                Block::Paragraph(_)
+                    | Block::Heading { .. }
+                    | Block::ListItem { .. }
+                    | Block::Quote { .. }
+                    | Block::Rule
             ) {
                 visit(
                     ordinal,
@@ -510,8 +546,9 @@ impl Pager {
                     text: core::str::from_utf8(bytes).ok()?,
                     font: *font,
                     align: *align,
-                    inset: *inset,
+                    inset: inset.pixels(),
                     marker: *marker,
+                    quote_depth: inset.quote_depth(*font),
                 })
             }
             Placed::TableLine {
@@ -1151,6 +1188,62 @@ mod tests {
                 .any(|index| matches!(pager.item(index), Some(PageItem::Line { text: "", .. }))),
             "the outer-list boundary restores paragraph spacing"
         );
+    }
+
+    #[test]
+    fn blockquotes_keep_depth_and_indent_across_wrapped_lines() {
+        use crate::doc::structured::{write_paragraph, write_quote, StructuredDocument};
+
+        let mut bytes = std::vec::Vec::new();
+        write_quote(
+            &mut bytes,
+            2,
+            "A deliberately long nested quotation that wraps onto several display lines.",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        write_paragraph(&mut bytes, "After.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &bytes);
+        let pager = Pager::open(
+            Box::new(StructuredDocument::new("/b.fbk".to_string())),
+            150,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
+
+        let quoted: std::vec::Vec<_> = (0..pager.item_count())
+            .filter_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text,
+                    inset,
+                    quote_depth,
+                    ..
+                }) if !text.is_empty() && text != "After." => {
+                    Some((text.to_string(), inset, quote_depth))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(quoted.len() > 1, "fixture must wrap");
+        assert!(quoted
+            .iter()
+            .all(|(_, inset, depth)| *inset > 0 && *depth == 2));
+        assert!(matches!(
+            (0..pager.item_count()).find_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text: "After.",
+                    inset,
+                    quote_depth,
+                    ..
+                }) => Some((inset, quote_depth)),
+                _ => None,
+            }),
+            Some((0, 0))
+        ));
     }
 
     #[test]

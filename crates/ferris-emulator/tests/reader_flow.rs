@@ -1008,6 +1008,64 @@ fn epub_lists_render_markers_numbering_and_nested_indentation() {
 }
 
 #[test]
+fn epub_blockquotes_render_nested_indentation_and_bars_on_glass() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[(
+            "quotes",
+            "<p>Before.</p><blockquote><p>Outer quotation.</p>\
+             <blockquote><p>Nested quotation.</p></blockquote></blockquote>\
+             <p>After.</p>",
+        )]),
+    );
+    let emu = open_book(store);
+    let scene = emu.scene();
+    let text_x = |wanted: &str| {
+        scene.iter().find_map(|element| match element {
+            Element::Text { text, x, .. } if text == wanted => Some(*x),
+            _ => None,
+        })
+    };
+    let before = text_x("Before.").expect("ordinary paragraph");
+    let outer = text_x("Outer quotation.").expect("outer quote");
+    let nested = text_x("Nested quotation.").expect("nested quote");
+    assert!(outer > before, "a quote is indented");
+    assert!(nested > outer, "a nested quote is indented further");
+
+    let bars: Vec<_> = scene
+        .iter()
+        .filter_map(|element| match element {
+            Element::QuoteBars {
+                x,
+                y,
+                h,
+                count,
+                step,
+            } => Some((*x, *y, *h, *count, *step)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bars.iter().map(|bar| bar.3).collect::<Vec<_>>(), [1, 2]);
+    drop(scene);
+
+    let glass = emu.gray_frame();
+    for (x, y, h, count, step) in bars {
+        for bar in 0..count {
+            let px = x + i32::from(bar) * i32::from(step);
+            let inked = (y.max(0) as u32..(y + h as i32).max(0) as u32).any(|py| {
+                glass
+                    .pixels
+                    .get((py * glass.width + px.max(0) as u32) as usize)
+                    .is_some_and(|pixel| *pixel < 255)
+            });
+            assert!(inked, "every quote bar reaches the visible framebuffer");
+        }
+    }
+    snapshot(&emu, "x4-reader-epub-blockquotes");
+}
+
+#[test]
 fn epub_spine_sections_start_on_fresh_screens() {
     let store = MemoryStorage::new();
     store.seed(

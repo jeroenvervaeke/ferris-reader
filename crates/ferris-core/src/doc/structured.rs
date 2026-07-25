@@ -20,12 +20,13 @@
 //! ```text
 //! u8  kind      0 Paragraph | 1 Heading | 2 Rule | 3 Image |
 //!               4 TableRow | 5 TableCell | 6 TableEnd | 7 Caption |
-//!               8 ListItem | 9 ListEnd
+//!               8 ListItem | 9 ListEnd | 10 Quote
 //! u8  flags     bit0 = continues (this block does NOT end its paragraph)
 //! -- kind-specific --
 //!   Heading: u8 level
 //!   Image:   u32 id, u16 width, u16 height
 //!   ListItem: u8 depth, u8 marker (0 none | 1 bullet | 2 ordinal), i32 ordinal
+//!   Quote: u8 depth
 //! -- TableRow payload --
 //! u8 columns, columns × u16 sampled_width, u8 cell_count
 //! cell × { u8 flags, u8 colspan, u16 len, [u8; len] utf8 }
@@ -61,6 +62,9 @@
 //! **v10 (`CACHE_FORMAT` 10):** list items gained their marker, nesting depth,
 //! and an outer-list boundary. Cached XHTML is regenerated so lists no longer
 //! arrive as flattened paragraphs.
+//!
+//! **v11 (`CACHE_FORMAT` 11):** blockquotes gained their nesting depth. Cached
+//! XHTML is regenerated so quotes no longer arrive as flattened paragraphs.
 //!
 //! [`block_at`]: Document::block_at
 
@@ -136,6 +140,27 @@ pub fn write_heading(
         out,
         KIND_HEADING,
         &[level],
+        text,
+        marks,
+        inline,
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append one blockquote record. `depth` starts at one and survives record
+/// splits so every wrapped line keeps the same quote decoration.
+pub fn write_quote(
+    out: &mut Vec<u8>,
+    depth: u8,
+    text: &str,
+    marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    write_text_block(
+        out,
+        KIND_QUOTE,
+        &[depth],
         text,
         marks,
         inline,
@@ -740,6 +765,8 @@ const KIND_CAPTION: u8 = 7;
 const KIND_LIST_ITEM: u8 = 8;
 /// Zero-height boundary restoring normal paragraph spacing after an outer list.
 const KIND_LIST_END: u8 = 9;
+/// Indented blockquote text with its nesting depth.
+const KIND_QUOTE: u8 = 10;
 
 /// `flags` bit 0: this record does not end its paragraph — the next record
 /// continues the same block (a block split because its text outran one record).
@@ -875,6 +902,13 @@ fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
                 depth,
                 text,
             }
+        }
+        KIND_QUOTE => {
+            let depth = *buf.get(pos)?;
+            pos += 1;
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            Block::Quote { depth, text }
         }
         KIND_CAPTION => {
             let (text, next) = decode_text(buf, pos)?;
@@ -1069,6 +1103,13 @@ mod tests {
                     heading_kind(*level),
                     text.runs.iter().map(|r| r.text).collect(),
                 ),
+                Block::Quote { depth, text } => (
+                    match depth {
+                        1 => "quote1",
+                        _ => "quote",
+                    },
+                    text.runs.iter().map(|r| r.text).collect(),
+                ),
                 Block::Rule => ("rule", std::string::String::new()),
                 Block::Image(_) => ("image", std::string::String::new()),
                 _ => ("other", std::string::String::new()),
@@ -1141,6 +1182,25 @@ mod tests {
             "the split piece does not end the paragraph"
         );
         assert!(got[1].ends_paragraph, "the final piece ends it");
+    }
+
+    #[test]
+    fn quote_depth_and_borrowed_text_round_trip() {
+        let mut out = Vec::new();
+        write_quote(&mut out, 2, "Nested quotation.", &[], &[], false).unwrap();
+
+        let (block, consumed, continues) = decode_block(&out).unwrap();
+        let Block::Quote { depth, text } = block else {
+            panic!("quote record must decode as a quote");
+        };
+        assert_eq!(depth, 2);
+        assert_eq!(text.runs[0].text, "Nested quotation.");
+        assert!(!continues);
+        assert_eq!(consumed, out.len());
+        let borrowed = text.runs[0].text.as_ptr() as usize;
+        let record = out.as_ptr() as usize..out.as_ptr() as usize + out.len();
+        assert!(record.contains(&borrowed));
+        assert!(record.contains(&(borrowed + text.runs[0].text.len() - 1)));
     }
 
     #[test]

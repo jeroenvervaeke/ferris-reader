@@ -2448,7 +2448,7 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 10;
+pub(crate) const CACHE_FORMAT: u8 = 11;
 const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds

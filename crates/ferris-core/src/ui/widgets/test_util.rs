@@ -45,6 +45,19 @@ pub(super) fn lay(widget: Widget<'_>) -> Vec<Element<'static>> {
             },
             Element::Fill { x, y, w, h, color } => Element::Fill { x, y, w, h, color },
             Element::DitherLine { x, y, w } => Element::DitherLine { x, y, w },
+            Element::QuoteBars {
+                x,
+                y,
+                h,
+                count,
+                step,
+            } => Element::QuoteBars {
+                x,
+                y,
+                h,
+                count,
+                step,
+            },
             Element::TableBorders {
                 xs,
                 count,

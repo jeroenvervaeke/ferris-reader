@@ -190,8 +190,8 @@ scope, not a checklist to replicate one-to-one.
    notice rather than OOM-panics.
 
    The reader is **layered** so it can grow past plain text (`ferris-core::doc`):
-   a **content IR** — a borrowed stream of styled `Block`s (`Paragraph` today,
-   with `Heading`/`ListItem`/`Quote`/`Image`/`Rule` reserved) of `Run`s whose
+   a **content IR** — a borrowed stream of styled `Block`s (`Paragraph`,
+   `Heading`, `ListItem`, `Quote`, `Image`, `Rule`, and table blocks) of `Run`s whose
    text is a `&str` into the read buffer, never an owned `String`; a `Document`
    trait each format implements (`TextDocument` now, an EPUB adapter later); and
    a format-agnostic `Pager` that streams blocks into one reused page buffer and

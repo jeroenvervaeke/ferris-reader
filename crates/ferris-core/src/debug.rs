@@ -410,15 +410,19 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             w,
             "Text h={h} {font:?} {weight:?} {align:?} {color:?} {text:?}"
         ),
+        Widget::QuoteLine { text, font, depth } => {
+            writeln!(w, "QuoteLine h={h} {font:?} depth={depth} {text:?}")
+        }
         Widget::Line {
             font,
             inset,
             marker,
+            quote_depth,
             fragments,
         } => {
             write!(
                 w,
-                "Line h={h} {font:?} inset={inset} marker={marker:?} fragments={}",
+                "Line h={h} {font:?} inset={inset} marker={marker:?} quote={quote_depth} fragments={}",
                 fragments.len()
             )?;
             for frag in fragments {
