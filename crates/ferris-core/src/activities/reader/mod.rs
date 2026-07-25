@@ -68,7 +68,14 @@ enum ReaderOverlay {
 enum TocWork {
     None,
     Load,
-    ResumeDecode,
+    Resume,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TocPaused {
+    None,
+    Decode,
+    Map,
 }
 
 fn contents_status(selected: usize, total: usize, truncated: bool) -> heapless::String<24> {
@@ -374,12 +381,11 @@ pub struct ReaderActivity {
     /// needs the memory back when the sheet closes.
     overlay: ReaderOverlay,
     toc: Option<Toc>,
-    /// Contents may interrupt a still-running decode so it can borrow the
-    /// decoder's pooled buffers instead of waiting for the whole book.
+    /// Contents may interrupt background caching so the visible UI gets the
+    /// heap first.
     toc_work: TocWork,
-    /// The decoder was cooperatively stopped for Contents and must be reopened
-    /// after the sheet closes. While true, no other background work runs.
-    toc_paused: bool,
+    /// Background work stopped for Contents and restarted after it closes.
+    toc_paused: TocPaused,
     /// Decoded pixels for the images on the *visible* page — plus the
     /// neighbouring pages' images kept warm around them, all sharing the
     /// [`MAX_PAGE_IMAGE_BYTES`](images::MAX_PAGE_IMAGE_BYTES) budget. On the
@@ -701,7 +707,7 @@ impl ReaderActivity {
             overlay: ReaderOverlay::Closed,
             toc: None,
             toc_work: TocWork::None,
-            toc_paused: false,
+            toc_paused: TocPaused::None,
             page_images: Vec::new(),
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
@@ -855,7 +861,7 @@ impl ReaderActivity {
             (ReaderOverlay::Contents { .. }, _) => ReaderContentsState::Open,
             (ReaderOverlay::Menu { .. }, TocWork::Load) => ReaderContentsState::Loading,
             (ReaderOverlay::Menu { .. }, _) => ReaderContentsState::Menu,
-            (ReaderOverlay::Closed, TocWork::ResumeDecode) => ReaderContentsState::Resuming,
+            (ReaderOverlay::Closed, TocWork::Resume) => ReaderContentsState::Resuming,
             (ReaderOverlay::Closed, _) => ReaderContentsState::Closed,
         }
     }
@@ -868,7 +874,7 @@ impl ReaderActivity {
     /// the decoder. The serial benchmark uses this one parked state to measure
     /// the real retained-TOC reopen path before a normal Back resumes decoding.
     pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {
-        if !self.toc_paused
+        if self.toc_paused != TocPaused::Decode
             || self.toc.is_none()
             || !matches!(self.overlay, ReaderOverlay::Contents { .. })
         {
@@ -976,7 +982,24 @@ impl ReaderActivity {
         pool: &mut InflatePool,
     ) -> Result<(), &'static str> {
         if self.toc.is_none() {
-            let mut toc = crate::book::load_toc(&self.path, storage, pool).map_err(|error| {
+            let pager_released = self.toc_paused == TocPaused::Decode && self.pager.is_some();
+            if let Some(pager) = self.pager.as_mut().filter(|_| pager_released) {
+                pager.release_page_buffers();
+            }
+            let loaded = crate::book::load_toc(&self.path, storage, pool);
+            if pager_released
+                && !self
+                    .pager
+                    .as_mut()
+                    .is_some_and(|pager| pager.restore_page_buffers(storage))
+            {
+                drop(loaded);
+                if let Some(pager) = &mut self.pager {
+                    let _ = pager.restore_page_buffers(storage);
+                }
+                return Err("Not enough memory for contents");
+            }
+            let mut toc = loaded.map_err(|error| {
                 if matches!(error, crate::book::EpubError::OutOfMemory) {
                     "Not enough memory for contents"
                 } else {
@@ -1004,8 +1027,8 @@ impl ReaderActivity {
 
     fn close_overlay(&mut self) {
         self.overlay = ReaderOverlay::Closed;
-        if self.toc_work == TocWork::Load || self.toc_paused {
-            self.toc_work = TocWork::ResumeDecode;
+        if self.toc_work == TocWork::Load || self.toc_paused != TocPaused::None {
+            self.toc_work = TocWork::Resume;
             self.toc = None;
         }
     }
@@ -1052,13 +1075,23 @@ impl ReaderActivity {
                         self.overlay = ReaderOverlay::Closed;
                         return Outcome::Stay(RenderRequest::Full);
                     }
-                    if self.build.is_some() {
-                        self.toc_work = TocWork::Load;
-                        self.overlay = ReaderOverlay::Menu {
-                            selected: 0,
-                            message: Some("Loading contents"),
-                        };
-                        return Outcome::Stay(RenderRequest::Fast);
+                    if self.toc.is_none() {
+                        // A page-map is only a future-open accelerator; restart
+                        // it after the sheet closes instead of making the UI
+                        // fight it.
+                        if self.map_build.take().is_some() {
+                            self.map_done = false;
+                            self.toc_paused = TocPaused::Map;
+                        }
+                        if self.build.is_some() || self.toc_paused != TocPaused::None {
+                            self.toc_work = TocWork::Load;
+                            self.overlay = ReaderOverlay::Menu {
+                                selected: 0,
+                                message: Some("Loading contents"),
+                            };
+                            return Outcome::Stay(RenderRequest::Fast);
+                        }
+                        self.park_page_images(storage);
                     }
                     if let Err(message) = self.show_contents(storage, pool) {
                         self.overlay = ReaderOverlay::Menu {
@@ -1298,7 +1331,10 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        if self.toc_paused && self.toc_work == TocWork::None {
+        if (matches!(self.overlay, ReaderOverlay::Contents { .. })
+            || self.toc_paused != TocPaused::None)
+            && self.toc_work == TocWork::None
+        {
             return false;
         }
         self.toc_work != TocWork::None
@@ -1320,12 +1356,17 @@ impl Activity for ReaderActivity {
                 more: true,
             });
         }
-        if self.toc_work != TocWork::None {
+        let finish_visible_image = self.toc_work == TocWork::Load
+            && self
+                .page_image_ids
+                .iter()
+                .any(|&id| !self.has_page_image(id));
+        if self.toc_work != TocWork::None && !finish_visible_image {
             if let Some(builder) = &mut self.build {
                 return match builder.poll_cancel(cx) {
                     Poll::Ready(()) => {
                         self.build = None;
-                        self.toc_paused = true;
+                        self.toc_paused = TocPaused::Decode;
                         Poll::Ready(Background {
                             repaint: false,
                             more: true,
@@ -1352,6 +1393,12 @@ impl Activity for ReaderActivity {
                 }
                 Poll::Pending => Poll::Pending,
             };
+        }
+        if self.toc_work != TocWork::None {
+            return Poll::Ready(Background {
+                repaint: false,
+                more: true,
+            });
         }
         if let Some(map) = &mut self.map_build {
             return match map.poll_step(cx) {
@@ -1411,13 +1458,14 @@ impl Activity for ReaderActivity {
         if self.toc_work != TocWork::None && self.build.is_none() {
             match core::mem::replace(&mut self.toc_work, TocWork::None) {
                 TocWork::Load => {
+                    self.park_page_images(storage);
                     if let Err(message) = self.show_contents(storage, pool) {
                         self.overlay = ReaderOverlay::Menu {
                             selected: 0,
                             message: Some(message),
                         };
-                        if self.toc_paused {
-                            self.toc_work = TocWork::ResumeDecode;
+                        if self.toc_paused != TocPaused::None {
+                            self.toc_work = TocWork::Resume;
                         }
                     }
                     return Background {
@@ -1425,10 +1473,16 @@ impl Activity for ReaderActivity {
                         more: self.has_background_work(),
                     };
                 }
-                TocWork::ResumeDecode => {
+                TocWork::Resume => {
                     self.toc = None;
-                    self.toc_paused = false;
-                    let repaint = self.resume_after_contents(storage, pool);
+                    let repaint = match core::mem::replace(&mut self.toc_paused, TocPaused::None) {
+                        TocPaused::Decode => self.resume_after_contents(storage, pool),
+                        TocPaused::Map => {
+                            self.ensure_map_build(storage);
+                            false
+                        }
+                        TocPaused::None => false,
+                    };
                     return Background {
                         repaint,
                         more: self.has_background_work(),

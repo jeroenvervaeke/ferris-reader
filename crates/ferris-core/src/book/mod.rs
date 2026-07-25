@@ -129,6 +129,7 @@ pub trait EnvFactory {
         image_width: u32,
         target: Option<(usize, u64)>,
         fast_target: bool,
+        index_images: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError>;
@@ -159,6 +160,7 @@ impl<E: DecodeEnv> EnvFactory for E {
         image_width: u32,
         target: Option<(usize, u64)>,
         fast_target: bool,
+        index_images: bool,
         window: RestoreWindow,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError> {
@@ -169,6 +171,7 @@ impl<E: DecodeEnv> EnvFactory for E {
             image_width,
             target,
             fast_target,
+            index_images,
             window,
             pool,
             self.clone(),
@@ -381,6 +384,7 @@ pub fn open_epub<E: DecodeEnv>(
         image_width,
         target,
         false,
+        true,
         window,
         pool,
         env,
@@ -395,6 +399,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     image_width: u32,
     target: Option<(usize, u64)>,
     fast_target: bool,
+    index_images: bool,
     window: RestoreWindow,
     pool: &mut inflate::InflatePool,
     env: E,
@@ -463,7 +468,11 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     } else {
         image::Manifest::load(&dir, !image_manifest_valid, storage)
     };
-    let epub = drive(epub::Epub::open(epub_path, storage, pool))?;
+    let epub = if index_images {
+        drive(epub::Epub::open(epub_path, storage, pool))
+    } else {
+        drive(epub::Epub::open_unindexed(epub_path, storage, pool))
+    }?;
     let meta = epub.meta().clone();
     let total = epub.section_count();
     // No page map may survive a cache rebuild: its positions index the cache
@@ -5284,6 +5293,7 @@ mod tests {
             false,
             480,
             Some((0, target)),
+            true,
             true,
             RestoreWindow::default(),
             &mut inflate::InflatePool::new(),

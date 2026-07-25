@@ -49,6 +49,19 @@ pub fn epub_bytes_with_toc(sections: &[(&str, &str)]) -> Vec<u8> {
     epub_bytes_variant("", "", sections, &[], false, Some(&links))
 }
 
+#[allow(dead_code)]
+pub fn epub_bytes_with_toc_and_images(
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let links: String = sections
+        .iter()
+        .enumerate()
+        .map(|(i, (title, _))| format!("<li><a href=\"s{i}.xhtml\">{title}</a></li>"))
+        .collect();
+    epub_bytes_variant("", "", sections, images, false, Some(&links))
+}
+
 /// Like [`epub_bytes_with_toc`], with caller-supplied markup inside the
 /// navigation document's root `<ol>`.
 #[allow(dead_code)]

@@ -311,6 +311,58 @@ fn contents_opens_while_the_book_is_still_decoding_and_then_resumes_it() {
 }
 
 #[test]
+fn contents_preempts_page_map_until_the_sheet_closes() {
+    let store = MemoryStorage::new();
+    let inspect = store.clone();
+    let filler = "Enough prose to make the page map take several slices. ".repeat(100);
+    store.seed(
+        "/book.epub",
+        &epub_bytes_with_toc(&[
+            ("Opening", &filler),
+            ("Middle", &filler),
+            ("Finale", &filler),
+        ]),
+    );
+    let mut emu = open_book(store);
+
+    while !inspect.paths().iter().any(|path| {
+        path.ends_with(".don")
+            && inspect.file(path).is_some_and(|marker| {
+                let fields: Vec<_> = marker.split(|byte| *byte == b' ').collect();
+                fields.get(1) == fields.get(2)
+            })
+    }) {
+        assert!(emu.step_background(), "decode must reach its marker");
+    }
+    assert!(
+        emu.has_background_work(),
+        "the completed decode must leave a page-map build"
+    );
+
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    assert!(emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, .. } if text == "Loading contents")
+    ));
+    emu.run_background_to_idle();
+    assert!(!emu.has_background_work(), "Contents owns the heap");
+
+    emu.press(Button::Back);
+    assert!(
+        emu.has_background_work(),
+        "closing Contents must restart the page map"
+    );
+    emu.run_background_to_idle();
+    assert!(
+        inspect
+            .paths()
+            .iter()
+            .any(|path| path.ends_with("/pages.idx")),
+        "the resumed page map must persist"
+    );
+}
+
+#[test]
 fn large_nested_contents_pages_and_follows_same_section_fragments() {
     let mut body = String::new();
     let filler =

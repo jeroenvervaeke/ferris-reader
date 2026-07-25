@@ -66,6 +66,41 @@ impl PageImage {
 }
 
 impl ReaderActivity {
+    /// Keep visible pictures drawable while bounding their resident pixels for
+    /// Contents. Small images stay in RAM; only pages above the decode-safe
+    /// budget are converted to tiny banded handles.
+    pub(super) fn park_page_images(&mut self, storage: &mut dyn Storage) {
+        let Some(pager) = &self.pager else {
+            return;
+        };
+        collect_page_image_ids(pager, &mut self.page_image_ids);
+        self.page_images
+            .retain(|(id, _)| self.page_image_ids.contains(id));
+        let Some(dir) = self.image_dir.as_deref() else {
+            return;
+        };
+        let mut resident: usize = self
+            .page_images
+            .iter()
+            .map(|(_, image)| image.byte_len())
+            .sum();
+        if resident <= MAX_PAGE_IMAGE_BYTES_DECODING {
+            self.prefetched_at = None;
+            return;
+        }
+        let tones = self.image_tones;
+        for (id, image) in &mut self.page_images {
+            let bytes = image.byte_len();
+            if resident > MAX_PAGE_IMAGE_BYTES_DECODING && bytes > 0 {
+                if let Some(banded) = load_page_image(dir, *id, tones, 0, storage) {
+                    *image = banded;
+                    resident = resident.saturating_sub(bytes);
+                }
+            }
+        }
+        self.prefetched_at = None;
+    }
+
     /// The pixels for image `id` on the visible page — resident, banded, or
     /// missing (see [`ImageData`]).
     pub(super) fn page_image(&self, id: u32) -> ImageData<'_> {

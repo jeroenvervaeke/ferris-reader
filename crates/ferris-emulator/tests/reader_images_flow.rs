@@ -257,7 +257,7 @@ fn a_missing_image_is_skipped_and_the_text_still_reads() {
 }
 
 #[test]
-fn a_pages_picture_fills_in_when_its_background_decode_finishes() {
+fn contents_finishes_the_visible_picture_before_pausing_decode() {
     // A large image's pixel decode now runs as bounded background slices and
     // outlives the open: the page shows a correctly-sized placeholder first,
     // then repaints to the real picture once the pixels land — without any
@@ -265,11 +265,17 @@ fn a_pages_picture_fills_in_when_its_background_decode_finishes() {
     let store = MemoryStorage::new();
     store.seed(
         "/pictures.epub",
-        &common::epub_bytes_with_images(
-            &[(
-                "s",
-                "<img src=\"chart.png\"/><p>Caption below the chart.</p>",
-            )],
+        &common::epub_bytes_with_toc_and_images(
+            &[
+                (
+                    "Chart",
+                    "<img src=\"chart.png\"/><p>Caption below the chart.</p>",
+                ),
+                (
+                    "Later",
+                    "<p>Enough later prose to leave decoding active after the chart.</p>",
+                ),
+            ],
             &[("chart.png", &common::noise_png(1200, 1600))],
         ),
     );
@@ -286,9 +292,24 @@ fn a_pages_picture_fills_in_when_its_background_decode_finishes() {
         !has_data,
         "right after the open settles the pixels are still decoding: placeholder"
     );
+
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    while !image_box(&emu).4 {
+        assert!(emu.scene().iter().any(
+            |element| matches!(element, Element::Text { text, .. } if text == "Loading contents")
+        ));
+        assert!(emu.step_background(), "visible image decode must progress");
+    }
     emu.run_background_to_idle();
     let (.., has_data) = image_box(&emu);
-    assert!(has_data, "the finished decode filled the picture in");
+    assert!(has_data, "Contents keeps the finished picture visible");
+    assert!(!emu.has_background_work(), "the loaded sheet pauses decode");
+
+    emu.press(Button::Back);
+    assert!(emu.has_background_work(), "closing Contents resumes decode");
+    emu.run_background_to_idle();
+    assert!(image_box(&emu).4, "the resumed page keeps its picture");
     assert!(
         emu.gray_refreshes() >= 1,
         "the repaint presented the noise chart's gray tones"

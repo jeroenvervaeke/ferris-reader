@@ -188,9 +188,27 @@ impl Archive {
         path: &str,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<Self, ZipError> {
+        Self::open_with_binary_index(path, storage, true).await
+    }
+
+    /// Open only the named content entries. Image lookups fall back to the
+    /// existing on-demand directory scan, avoiding the large index allocation
+    /// when a fragmented reader heap is resuming background work.
+    pub(super) async fn open_unindexed(
+        path: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<Self, ZipError> {
+        Self::open_with_binary_index(path, storage, false).await
+    }
+
+    async fn open_with_binary_index(
+        path: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+        index_binaries: bool,
+    ) -> Result<Self, ZipError> {
         let size = storage.len(path).await?;
         let eocd = find_eocd(path, size, storage).await?;
-        let (entries, binary_index) = read_directory(path, &eocd, storage).await?;
+        let (entries, binary_index) = read_directory(path, &eocd, storage, index_binaries).await?;
         Ok(Self {
             path: String::from(path),
             entries,
@@ -784,6 +802,7 @@ async fn read_directory(
     path: &str,
     eocd: &Eocd,
     storage: &mut (impl AsyncStorage + ?Sized),
+    index_binaries: bool,
 ) -> Result<(Vec<Entry>, Vec<BinEntry>), ZipError> {
     let mut entries = Vec::new();
     let mut index = Vec::new();
@@ -791,7 +810,9 @@ async fn read_directory(
     // Vec's 2,048 -> 4,096 growth peak (24 KiB + 48 KiB live together),
     // which can truncate a large index when a low-heap image backfill reopens
     // the archive. Failure remains best-effort through the per-entry reserves.
-    let _ = index.try_reserve_exact(usize::from(eocd.entry_count).min(MAX_BINARY_INDEX));
+    if index_binaries {
+        let _ = index.try_reserve_exact(usize::from(eocd.entry_count).min(MAX_BINARY_INDEX));
+    }
     let mut failure = None;
     scan_directory(path, eocd, storage, &mut |name, entry| {
         if is_content(name) {
@@ -803,7 +824,7 @@ async fn read_directory(
                 name: String::from(name),
                 ..entry
             });
-        } else if is_decodable_image(name) && index.len() < MAX_BINARY_INDEX {
+        } else if index_binaries && is_decodable_image(name) && index.len() < MAX_BINARY_INDEX {
             // Index growth is best-effort: past the cap (or on OOM) lookups
             // fall back to the directory re-scan.
             if let Some(entry) = binary_entry(name, &entry) {
@@ -1246,7 +1267,8 @@ pub(crate) mod tests {
             ]),
         );
         let mut archive =
-            crate::book::drive(Archive::open("/book.epub", &mut storage)).expect("open");
+            crate::book::drive(Archive::open_unindexed("/book.epub", &mut storage)).expect("open");
+        assert!(archive.binary_index.is_empty());
         assert!(archive.has("OPS/ch1.xhtml"));
         assert!(
             archive.has("OPS/style.css"),

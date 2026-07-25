@@ -124,7 +124,28 @@ impl Epub {
         storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, EpubError> {
-        let archive = Archive::open(path, storage).await?;
+        Self::open_with_image_index(path, storage, pool, true).await
+    }
+
+    pub(crate) async fn open_unindexed(
+        path: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<Self, EpubError> {
+        Self::open_with_image_index(path, storage, pool, false).await
+    }
+
+    async fn open_with_image_index(
+        path: &str,
+        storage: &mut (impl AsyncStorage + ?Sized),
+        pool: &mut crate::book::inflate::InflatePool,
+        index_images: bool,
+    ) -> Result<Self, EpubError> {
+        let archive = if index_images {
+            Archive::open(path, storage).await?
+        } else {
+            Archive::open_unindexed(path, storage).await?
+        };
 
         // The container is tiny; read it whole. It names the OPF file.
         let container = archive
@@ -600,7 +621,7 @@ pub(crate) fn read_toc(
 ) -> Result<Toc, EpubError> {
     use self::navigation::{Kind, Parser};
 
-    let archive = crate::book::drive(Archive::open(path, storage))?;
+    let archive = crate::book::drive(Archive::open_unindexed(path, storage))?;
     let container = crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, pool))?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
     if !archive.has(opf_path) {
@@ -617,12 +638,19 @@ pub(crate) fn read_toc(
         true
     }))?;
     utf8.finish();
-    let doc = opf.finish().ok_or(EpubError::OutOfMemory)?;
+    let OpfDoc {
+        items,
+        idrefs,
+        nav_href,
+        ncx_href,
+        ..
+    } = opf.finish().ok_or(EpubError::OutOfMemory)?;
     let base = parent_dir(opf_path);
-    let spine = resolve_spine(&archive, base, &doc.items, &doc.idrefs)?;
-    let (href, kind) = if let Some(href) = doc.nav_href {
+    let spine = resolve_spine(&archive, base, &items, &idrefs)?;
+    drop((items, idrefs));
+    let (href, kind) = if let Some(href) = nav_href {
         (href, Kind::Epub3)
-    } else if let Some(href) = doc.ncx_href {
+    } else if let Some(href) = ncx_href {
         (href, Kind::Ncx)
     } else {
         return Ok(Toc::default());

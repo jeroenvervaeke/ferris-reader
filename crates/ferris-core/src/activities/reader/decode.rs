@@ -223,7 +223,7 @@ impl ReaderActivity {
             .and_then(|pos| structured::split_section_position(pos.block));
         // Give the rebuild its heap back: drop every cached image first (the
         // visible ones reload within the decoding cap over the next slices).
-        self.page_images = alloc::vec::Vec::new();
+        self.page_images.retain(|(_, image)| image.byte_len() == 0);
         self.prefetched_at = None;
         match self.env.open_epub(
             &self.path,
@@ -232,6 +232,7 @@ impl ReaderActivity {
             self.content_width,
             target,
             self.fast_target,
+            false,
             crate::book::RestoreWindow::default(),
             pool,
         ) {
@@ -279,7 +280,8 @@ impl ReaderActivity {
         let target = self
             .pending_resume
             .and_then(|pos| structured::split_section_position(pos.block));
-        self.page_images = alloc::vec::Vec::new();
+        // Contents already bounded visible resident pixels to the decode-safe
+        // cap. Keep them so closing the sheet never regresses to placeholders.
         self.prefetched_at = None;
         match self.env.open_epub(
             &self.path,
@@ -288,6 +290,7 @@ impl ReaderActivity {
             self.content_width,
             target,
             self.fast_target,
+            false,
             crate::book::RestoreWindow::default(),
             pool,
         ) {

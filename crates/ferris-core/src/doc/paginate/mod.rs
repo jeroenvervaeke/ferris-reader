@@ -277,6 +277,37 @@ impl Pager {
         pager
     }
 
+    /// Lend the current page's reusable workspace to a foreground operation.
+    /// The document, position, and navigation history remain intact.
+    pub(crate) fn release_page_buffers(&mut self) {
+        self.page = Vec::new();
+        self.marks = Vec::new();
+        self.image_anchors = Vec::new();
+        self.scratch = Vec::new();
+        self.items = Vec::new();
+        self.window.clear();
+    }
+
+    /// Recreate workspace released by [`Self::release_page_buffers`] and lay
+    /// out the same visible page again.
+    pub(crate) fn restore_page_buffers(&mut self, storage: &mut dyn Storage) -> bool {
+        let reserved = self.page.try_reserve_exact(PAGE_TEXT_CAP).is_ok()
+            && self.marks.try_reserve_exact(PAGE_MARKS_INITIAL).is_ok()
+            && self
+                .image_anchors
+                .try_reserve_exact(PAGE_ANCHORS_CAP)
+                .is_ok()
+            && self.items.try_reserve_exact(MAX_ITEMS).is_ok()
+            && self.scratch.try_reserve_exact(SCRATCH_BYTES).is_ok();
+        if !reserved {
+            self.error = Some(ferris_hal::StorageError::Io);
+            return false;
+        }
+        self.scratch.resize(SCRATCH_BYTES, 0);
+        self.layout(storage, self.position);
+        true
+    }
+
     /// Resume at a saved page start: rebuild the back-stack by replaying page
     /// boundaries from the beginning up to `target`, then lay `target` out. A
     /// `target` past a shrunk book falls back to the start.
