@@ -64,6 +64,7 @@ impl Document for TextDocument {
         Ok(Some(Read {
             block: Block::Paragraph(Text::plain(para)),
             next: at + consumed as u64,
+            page_break_before: None,
             ends_paragraph,
         }))
     }

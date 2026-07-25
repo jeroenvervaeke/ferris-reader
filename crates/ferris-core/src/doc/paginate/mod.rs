@@ -823,6 +823,14 @@ impl Pager {
             let next = read.next;
             let ends_paragraph = read.ends_paragraph;
 
+            // EPUB spine sections are separate content documents and normally
+            // chapters. Keep the first block of each on a fresh screen, unless
+            // this page already starts there.
+            if let Some(block) = read.page_break_before.filter(|_| !self.items.is_empty()) {
+                self.next = Some(Position { block, within: 0 });
+                return;
+            }
+
             // A blank spacer separating this block from the previous paragraph.
             if leading_blank {
                 if let Placement::Full(pos) = place_spacer(
@@ -988,6 +996,85 @@ mod tests {
         assert!(pager.prev_page(&mut storage));
         let prev = storage.take();
         assert_eq!((prev.ops, prev.bytes), (1, SCRATCH_BYTES as u64));
+    }
+
+    #[test]
+    fn spine_sections_start_on_fresh_pages_and_skip_empty_sections() {
+        use crate::doc::structured::{section_position, write_paragraph, SectionedDocument};
+
+        let mut first = std::vec::Vec::new();
+        write_paragraph(&mut first, "Chapter one.", &[], &[], false).unwrap();
+        let mut third = std::vec::Vec::new();
+        write_paragraph(&mut third, "Chapter three.", &[], &[], false).unwrap();
+
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 3 3", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage.seed(&crate::book::section_file("/cache", 0), &first);
+        storage.seed(&crate::book::section_file("/cache", 1), &[]);
+        storage.seed(&crate::book::section_file("/cache", 2), &third);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, budget(10), Font::Body, &mut storage);
+
+        assert_eq!(page(&pager), "Chapter one.");
+        assert_eq!(
+            pager.next,
+            Some(Position {
+                block: section_position(2, 0),
+                within: 0,
+            }),
+            "the next page uses the non-empty section's canonical start"
+        );
+        assert!(pager.next_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter three.");
+        assert!(pager.at_end());
+        assert!(pager.prev_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter one.");
+    }
+
+    #[test]
+    fn a_newly_decoded_section_appears_as_a_new_page() {
+        use crate::doc::structured::{write_paragraph, SectionedDocument};
+
+        let mut first = std::vec::Vec::new();
+        write_paragraph(&mut first, "Chapter one.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 1 2", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage.seed(&crate::book::section_file("/cache", 0), &first);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, budget(10), Font::Body, &mut storage);
+        assert_eq!(page(&pager), "Chapter one.");
+        assert!(pager.at_end());
+
+        let mut second = std::vec::Vec::new();
+        write_paragraph(&mut second, "Chapter two.", &[], &[], false).unwrap();
+        storage.seed(&crate::book::section_file("/cache", 1), &second);
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 2 2", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+
+        assert!(pager.refresh_tail(&mut storage));
+        assert_eq!(
+            page(&pager),
+            "Chapter one.",
+            "new content does not fill the preceding chapter's page"
+        );
+        assert!(pager.next_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter two.");
     }
 
     #[test]
@@ -1330,6 +1417,7 @@ mod tests {
                 Some(Read {
                     block,
                     next,
+                    page_break_before: None,
                     ends_paragraph: false, // no blank spacers, so kinds are adjacent
                 })
             };
@@ -1416,6 +1504,7 @@ mod tests {
                     height: 0,
                 }),
                 next: 1,
+                page_break_before: None,
                 ends_paragraph: false,
             }))
         }

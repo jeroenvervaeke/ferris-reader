@@ -105,6 +105,9 @@ pub struct Read<'a> {
     pub block: Block<'a>,
     /// Byte offset where the next block starts.
     pub next: u64,
+    /// Canonical position where this block starts when it must begin a fresh
+    /// page. `None` for ordinary flowing blocks.
+    pub page_break_before: Option<u64>,
     /// Whether this block ends its paragraph (a blank line separates it from the
     /// next block). `false` means the next block continues the same paragraph —
     /// a long paragraph split at a read boundary — so no blank line between

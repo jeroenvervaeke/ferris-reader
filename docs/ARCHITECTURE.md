@@ -239,9 +239,9 @@ scope, not a checklist to replicate one-to-one.
    without render-time allocation; enabled text pages pay one gray refresh
    and the next base refresh uses the existing Half residue scrub.
 
-   Still remaining for EPUB: tables, navigation/TOC, markdown styling,
-   and per-chapter page breaks; [`epub-support.md`](epub-support.md) is the full
-   supported/unsupported feature matrix.
+   Still remaining for EPUB: markdown styling and followable internal links;
+   [`epub-support.md`](epub-support.md) is the full supported/unsupported
+   feature matrix.
 6. ✅ **E-ink driver** — UC8253 driver landed (OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors), including 4-level
    grayscale: screens declare `Ink` tones (white/light/dark/black), the
