@@ -89,7 +89,8 @@ pub struct App {
     root: ActivityState,
     overlay: heapless::Vec<ActivityState, OVERLAY_DEPTH>,
     /// A reader already removed from the visible stack whose decode coroutine
-    /// is cooperatively returning its checked-out pool buffers.
+    /// is returning its checked-out buffers or whose failed exit save is
+    /// waiting for a retry.
     closing_reader: Option<alloc::boxed::Box<ReaderActivity>>,
     /// An immediate reopen pressed before `closing_reader` finished. The env
     /// clone lets the storage-owning background phase construct it afterward.
@@ -603,6 +604,11 @@ impl App {
             self.refresh.request_quiet();
             return;
         }
+        if event == Event::Tick {
+            if let Some(reader) = &mut self.closing_reader {
+                reader.rearm_close_save();
+            }
+        }
         // Physical→logical front-button remap, applied once here so every
         // activity only ever sees logical roles — except for screens that
         // opt into raw physical input (the remap wizard must
@@ -649,11 +655,14 @@ impl App {
                 // quickly. A ready warm page gets the Full white-baseline pass
                 // immediately so the previous Library frame cannot ghost through.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
-                if opening_book && self.closing_reader.is_some() {
-                    if let ActivityKind::Reader { path } = kind {
-                        self.pending_reader = Some((path, env.clone_box()));
+                if opening_book {
+                    if let Some(reader) = &mut self.closing_reader {
+                        reader.rearm_close_save();
+                        if let ActivityKind::Reader { path } = kind {
+                            self.pending_reader = Some((path, env.clone_box()));
+                        }
+                        return;
                     }
-                    return;
                 }
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
@@ -773,10 +782,13 @@ impl App {
     /// [`run_background`]: Self::run_background
     #[must_use]
     pub fn has_background_work(&self) -> bool {
-        !self.sleeping
-            && (self.closing_reader.is_some()
-                || self.pending_reader.is_some()
-                || self.top().has_background_work())
+        if self.sleeping {
+            return false;
+        }
+        if let Some(reader) = &self.closing_reader {
+            return reader.close_has_background_work();
+        }
+        self.pending_reader.is_some() || self.top().has_background_work()
     }
 
     /// Advance the top activity's background work by one bounded slice (the shell
@@ -792,13 +804,7 @@ impl App {
             return core::task::Poll::Ready(false);
         }
         if let Some(reader) = &mut self.closing_reader {
-            return match reader.poll_close(cx) {
-                core::task::Poll::Ready(()) => {
-                    self.closing_reader = None;
-                    core::task::Poll::Ready(true)
-                }
-                core::task::Poll::Pending => core::task::Poll::Pending,
-            };
+            return reader.poll_close(cx).map(|()| true);
         }
         match self.top_mut().poll_machines(cx) {
             core::task::Poll::Ready(background) => core::task::Poll::Ready(background.more),
@@ -811,31 +817,35 @@ impl App {
         storage: &mut dyn Storage,
         pool: &mut crate::book::InflatePool,
     ) {
-        if self.closing_reader.is_none() {
-            if let Some((path, env)) = self.pending_reader.take() {
-                let pushed = self.overlay.push(ActivityState::create(
-                    ActivityKind::Reader { path },
-                    self.model,
-                    &self.settings,
-                    self.clock,
-                    storage,
-                    pool,
-                    env.as_ref(),
-                ));
-                debug_assert!(
-                    pushed.is_ok(),
-                    "activity stack overflow: queued reader dropped"
-                );
-                if pushed.is_ok() {
-                    self.navigated = true;
-                    self.reader_open_pending = true;
-                    if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready())
-                    {
-                        self.reader_open_pending = false;
-                        self.refresh.request(Some(RefreshMode::Full));
-                    } else {
-                        self.refresh.request_quiet();
-                    }
+        if let Some(reader) = &mut self.closing_reader {
+            if reader.run_close(storage) {
+                self.closing_reader = None;
+            } else {
+                return;
+            }
+        }
+        if let Some((path, env)) = self.pending_reader.take() {
+            let pushed = self.overlay.push(ActivityState::create(
+                ActivityKind::Reader { path },
+                self.model,
+                &self.settings,
+                self.clock,
+                storage,
+                pool,
+                env.as_ref(),
+            ));
+            debug_assert!(
+                pushed.is_ok(),
+                "activity stack overflow: queued reader dropped"
+            );
+            if pushed.is_ok() {
+                self.navigated = true;
+                self.reader_open_pending = true;
+                if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready()) {
+                    self.reader_open_pending = false;
+                    self.refresh.request(Some(RefreshMode::Full));
+                } else {
+                    self.refresh.request_quiet();
                 }
             }
         }
@@ -1279,6 +1289,71 @@ mod tests {
         pending.save_to(&mut storage).expect("retry");
         app.ack_settings_saved(pending);
         assert_eq!(app.pending_settings(), None);
+    }
+
+    #[test]
+    fn failed_back_exit_retries_without_another_page_turn() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.txt", b"one page");
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let mut app = app(&mut storage);
+        handle(&mut app, Event::Tick, &mut storage);
+
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let settings = app.settings();
+        let reader = ReaderActivity::open(
+            String::from("/book.txt"),
+            app.model,
+            settings.disable_cache,
+            settings.font_size,
+            settings.image_tones,
+            None,
+            &mut storage,
+            &mut pool,
+            &env,
+        );
+        assert!(app
+            .overlay
+            .push(ActivityState::Reader(alloc::boxed::Box::new(reader)))
+            .is_ok());
+        storage.with_sync(|memory, _| {
+            memory.fail_next_write = Some(StorageError::Io);
+        });
+
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Back).into(),
+            &mut storage,
+        );
+
+        assert_eq!(app.current_activity(), "home", "Back still exits at once");
+        assert!(app.closing_reader.is_some());
+        assert!(
+            !app.has_background_work(),
+            "the failed write waits instead of spinning"
+        );
+        storage.with_sync(|memory, _| {
+            assert!(!memory.files.contains_key(crate::state_paths::PROGRESS_PATH));
+        });
+
+        handle(&mut app, Event::Tick, &mut storage);
+        assert!(app.has_background_work(), "the heartbeat rearms one retry");
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        assert_eq!(app.poll_machines(&mut cx), core::task::Poll::Ready(true));
+        app.run_background(&mut storage, &mut pool);
+
+        assert!(app.closing_reader.is_none());
+        assert!(
+            !app.has_background_work(),
+            "success acknowledges the exit save"
+        );
+        assert_eq!(
+            crate::progress::Progress::load(&mut storage)
+                .expect("saved progress")
+                .position_for("/book.txt"),
+            Some(Position::default())
+        );
     }
 
     #[test]

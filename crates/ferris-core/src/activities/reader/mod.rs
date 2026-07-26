@@ -935,9 +935,16 @@ impl ReaderActivity {
             self.save_due = false;
             self.save_retry_wait = false;
         } else {
+            // `exit` persists even without a page turn. Keep that failed intent
+            // dirty too, so closing the reader cannot forget it.
+            self.unsaved_turns = self.unsaved_turns.max(1);
             self.save_due = false;
             self.save_retry_wait = true;
         }
+    }
+
+    fn close_save_pending(&self) -> bool {
+        self.unsaved_turns > 0 && self.progress.is_some() && self.pending_resume.is_none()
     }
 
     /// The background loop owes a place-save: turns are unsaved and either a
@@ -966,14 +973,44 @@ impl ReaderActivity {
     }
 
     /// Detach a closing reader until its decode machine has returned every
-    /// borrowed pool buffer. Page-map work owns no pool resources and can stop
-    /// immediately.
+    /// borrowed pool buffer and a failed exit save has succeeded. Page-map
+    /// work owns no pool resources and can stop immediately.
     pub(crate) fn begin_close(&mut self) -> bool {
+        let save_pending = self.close_save_pending();
         self.page_images = Vec::new();
-        self.pager = None;
+        if !save_pending {
+            self.pager = None;
+        }
         self.map_build = None;
         self.map_done = false;
-        self.build.is_some()
+        self.build.is_some() || save_pending
+    }
+
+    pub(crate) fn close_has_background_work(&self) -> bool {
+        self.build.is_some() || (self.close_save_pending() && !self.save_retry_wait)
+    }
+
+    pub(crate) fn rearm_close_save(&mut self) {
+        if self.close_save_pending() {
+            self.save_retry_wait = false;
+            self.save_due = true;
+        }
+    }
+
+    /// Retry a failed exit save after decode cancellation. Returns whether the
+    /// detached reader can now be dropped.
+    pub(crate) fn run_close(&mut self, storage: &mut dyn Storage) -> bool {
+        if self.build.is_some() {
+            return false;
+        }
+        if self.close_save_pending() && !self.save_retry_wait {
+            self.persist_place(storage);
+        }
+        let complete = !self.close_save_pending();
+        if complete {
+            self.pager = None;
+        }
+        complete
     }
 
     pub(crate) fn poll_close(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
