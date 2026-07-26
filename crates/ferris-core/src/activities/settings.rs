@@ -227,14 +227,14 @@ impl Activity for SettingsActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 self.select(cycle(&self.items(), self.selected, true))
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                 self.select(cycle(&self.items(), self.selected, false))
             }
-            Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(),
-            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(),
+            Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
         }
     }

@@ -722,7 +722,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         tx.flush();
                         ttfr = Some(TtfrRun::new(false));
                         app.handle_event(
-                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            Event::Action(InputEvent::Press(Button::Confirm)),
                             storage,
                             pool,
                             &factory,
@@ -759,7 +759,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                             run.phase = TocBenchPhase::WarmMenu;
                         }
                         app.handle_event(
-                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            Event::Action(InputEvent::Press(Button::Confirm)),
                             storage,
                             pool,
                             &factory,
@@ -999,7 +999,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                             .is_some_and(|run| run.phase == TocBenchPhase::WarmContents);
                         let input_t0 = Instant::now();
                         app.handle_event(
-                            Event::Input(InputEvent::Press(button)),
+                            Event::Action(InputEvent::Press(button)),
                             storage,
                             pool,
                             &factory,
@@ -1088,7 +1088,7 @@ fn handle_command(
         // Injected as a physical press, so the app's front-button remap runs
         // exactly as it would for the real ADC-ladder input.
         DebugCommand::Inject(input) => {
-            app.handle_event(Event::Input(input), storage, pool, factory);
+            app.handle_event(Event::PhysicalInput(input), storage, pool, factory);
             let _ = writeln!(tx, "[DBG] injected {input:?}");
         }
         DebugCommand::Scene => {

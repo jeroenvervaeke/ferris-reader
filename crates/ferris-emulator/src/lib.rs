@@ -220,6 +220,12 @@ impl Emulator {
         self.dispatch(InputEvent::Press(button).into());
     }
 
+    /// Dispatch an already-logical action, matching firmware benchmark
+    /// choreography. Unlike [`Self::press`], user button mappings do not apply.
+    pub fn action(&mut self, button: Button) {
+        self.dispatch(Event::Action(InputEvent::Press(button)));
+    }
+
     /// Press-and-release a run of buttons delivered as ONE buffered burst — the
     /// presses arrive while the panel is mid-repaint, so the firmware drains
     /// them all from the input channel and handles them before a single render

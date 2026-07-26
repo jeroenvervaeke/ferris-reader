@@ -582,7 +582,7 @@ impl App {
             // but the wake press is swallowed — including Tick, so no timer-
             // driven behaviour (auto page turn later) can advance a sleeping
             // device.
-            if event == Event::Input(InputEvent::Press(Button::Power)) {
+            if event == Event::PhysicalInput(InputEvent::Press(Button::Power)) {
                 self.sleeping = false;
                 // The shell deep-slept the panel, whose RAM does not survive:
                 // a differential is impossible, and a Full flash also clears
@@ -591,7 +591,7 @@ impl App {
             }
             return;
         }
-        if event == Event::Input(InputEvent::Press(Button::Power)) && !self.is_booting() {
+        if event == Event::PhysicalInput(InputEvent::Press(Button::Power)) && !self.is_booting() {
             // Sleeping is "I put the book down": persist the reader's place
             // first, so a battery that dies (or a reflash) while asleep can't
             // roll the book back to its last Back-exit.
@@ -609,13 +609,12 @@ impl App {
                 reader.rearm_close_save();
             }
         }
-        // Physical→logical front-button remap, applied once here so every
-        // activity only ever sees logical roles — except for screens that
-        // opt into raw physical input (the remap wizard must
-        // never be steered by the mapping it is editing).
+        // Physical→logical front-button remap, applied exactly once here.
+        // The remap wizard is the sole physical-input activity; internal
+        // benchmark actions arrive as `Action` and bypass user mappings.
         let event = match event {
-            Event::Input(input) if !self.top().uses_physical_buttons() => {
-                Event::Input(self.settings.map_input(input))
+            Event::PhysicalInput(input) if !matches!(self.top(), ActivityState::ButtonRemap(_)) => {
+                Event::Action(self.settings.map_input(input))
             }
             other => other,
         };
@@ -1129,7 +1128,7 @@ impl App {
             (ferris_hal::Button::Left, labels.left),
             (ferris_hal::Button::Right, labels.right),
         ];
-        let physical_mode = self.top().uses_physical_buttons();
+        let physical_mode = matches!(self.top(), ActivityState::ButtonRemap(_));
         for (role, label) in roles {
             let Some(label) = label else { continue };
             let position = if physical_mode {
