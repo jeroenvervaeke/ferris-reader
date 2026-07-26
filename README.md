@@ -1,180 +1,194 @@
-# ferris-reader
+<div align="center">
 
-Open-source Rust firmware for the ESP32-C3-based Xteink **X4** and **X3**
-e-readers, built on [Embassy](https://embassy.dev/), with a first-class
-emulator so the entire UI can be exercised in tests without hardware.
-Inspired by [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader),
-and built on the hardware knowledge of the stock
+# 🦀 ferris-reader
+
+**Fast, open-source Rust firmware for the Xteink X3 and X4 e-readers.**
+
+Read TXT and EPUB books, keep your library on an SD card, and test the real
+reader UI in a desktop emulator—no hardware required.
+
+[![CI](https://github.com/jeroenvervaeke/ferris-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/jeroenvervaeke/ferris-reader/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[Features](#-features) · [Try it](#-try-it) · [Devices](#-devices) ·
+[Architecture](#-architecture) · [Documentation](#-documentation)
+
+</div>
+
+Built on [Embassy](https://embassy.dev/), inspired by
+[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader),
+and informed by the stock
 [freeink-sdk](https://github.com/Free-Ink/freeink-sdk) firmware.
 
-## The one architectural rule
+## ✨ Features
 
-**`ferris-core` never touches hardware or time.** The application (activities,
-rendering, book engine) is a deterministic state machine behind the
-`ferris-hal` traits: input events go in, framebuffer refreshes come out.
+**Legend:** ✅ Implemented · 🟡 Partially implemented · 🧭 Planned
+(linked issue) · 🚫 Not planned
 
-Two shells drive that same core:
+> **Hardware status:** All implemented and partially implemented features below
+> are tested in the emulator and on a physical X3. The X4 profile is
+> emulator-tested, but physical X4 validation is still pending—the device is on
+> its way. Coming soon.
 
-| Shell | Where | Time & IO |
+### Reading and library
+
+| Status | Feature |
+|---|---|
+| ✅ | **TXT and reflowable EPUB reading** with word wrapping, four font sizes, page history, and per-book progress |
+| ✅ | **Fast EPUB open and resume** using a bounded, resumable SD-card cache; deeply-read books restore from the saved section instead of decoding the whole prefix |
+| ✅ | **Table of contents** for EPUB 3 navigation documents and EPUB 2 NCX, including nested chapters, breadcrumbs, page jumps, and exact fragment targets |
+| ✅ | **Illustrated books** with four-level grayscale covers, figures, inline images, and optional anti-aliased reading text |
+| ✅ | **Readable tables** with captions, bold headers, `colspan`, wrapped cells, bordered grids, and a stacked fallback for wide tables |
+| ✅ | **Library browser** with directory prefetch, directories-first sorting, wrap-around selection, and held-button page jumps |
+| ✅ | **Recent books** with missing-file cleanup and long-press removal |
+| ✅ | **Reader settings** for font size, image tones, text anti-aliasing, refresh frequency, and front-button remapping |
+| 🟡 | **Markdown** files appear in the library, but opening one still shows “coming soon” |
+| 🧭 | **IMU-driven auto-rotate** is tracked in [#17](https://github.com/jeroenvervaeke/ferris-reader/issues/17) |
+| 🚫 | PDF, MOBI/AZW, CBZ/CBR, and other document formats |
+
+### Device and display
+
+| Status | Feature |
+|---|---|
+| ✅ | Responsive async input, rendering, storage, battery, and RTC tasks |
+| ✅ | E-ink refresh policy that uses fast updates while reading and periodic scrubs to control ghosting |
+| ✅ | X3 battery gauge, RTC clock, sleep/wake, and boot-time orientation detection |
+| ✅ | Browser-based emulator with the real application core, keyboard/clickable controls, PNG snapshots, and deterministic UI-flow tests |
+| 🧭 | X4 grayscale driver and emulator timing calibration are tracked in [#45](https://github.com/jeroenvervaeke/ferris-reader/issues/45) |
+
+### EPUB support
+
+The reader turns each EPUB into a compact structured cache and pages that
+cache. This keeps memory bounded on the ESP32-C3 while preserving the parts of
+an ebook that matter most on a small monochrome screen.
+
+| Status | Capability | Details |
 |---|---|---|
-| `firmware/` | ESP32-C3 device | Embassy tasks, esp-hal drivers |
-| `crates/ferris-emulator` | your desktop / CI | emulated panel + injected events |
+| ✅ | Container and reading order | ZIP `DEFLATE`/`STORE`, UTF-8 entry names, `container.xml` → OPF, manifest, and spine order across content documents |
+| ✅ | Reflowable structure | Paragraphs, line breaks, headings, horizontal rules, nested bulleted and numbered lists, indented nested blockquotes, and fresh-page chapter starts |
+| ✅ | Tables | Centered bordered grids, captions, header emphasis, `colspan`, cell wrapping, multi-page rows, and stacked wide-table fallback; nested tables keep their text |
+| ✅ | Text and emphasis | UTF-8, Latin accents, General Punctuation, Greek, character entities, and true bold/italic/bold-italic from semantic tags or CSS emphasis rules |
+| ✅ | Navigation | EPUB 3 `nav.xhtml` and EPUB 2 NCX contents with nested drill-down, exact targets, current-chapter feedback, and cooperative loading during decode |
+| ✅ | Book metadata | First OPF title and creator shown in the reader and Recent Books |
+| ✅ | Images | Baseline/extended-sequential JPEG and non-interlaced PNG covers and figures, including base64 `data:` images, scaled and dithered to four gray levels |
+| ✅ | Reader behavior | Reflowable pagination, adjustable font size, resume, page-history Back, fallible oversized-book handling, instant cache reopen, and page-map resume |
+| 🟡 | Heading and code styling | Heading levels are preserved but share one visual size; preformatted and code blocks keep their text but collapse whitespace and use the regular reading face. Completion is tracked in [#149](https://github.com/jeroenvervaeke/ferris-reader/issues/149) |
+| 🟡 | Package edge cases | The first rendition is opened; `mimetype`, non-linear spine items, and manifest fallbacks are not fully honored. Completion is tracked in [#152](https://github.com/jeroenvervaeke/ferris-reader/issues/152) |
+| 🟡 | CSS | `font-weight` and `font-style` emphasis work; colors, margins, sizing, alignment, and layout rules are ignored |
+| 🧭 | In-book links, cross-references, and footnotes | [#148](https://github.com/jeroenvervaeke/ferris-reader/issues/148) |
+| 🧭 | Progressive JPEG, interlaced PNG, first-frame GIF, and image `alt` fallback | [#151](https://github.com/jeroenvervaeke/ferris-reader/issues/151) |
+| 🧭 | EPUB page-list, landmarks, and EPUB 2 guide navigation | [#153](https://github.com/jeroenvervaeke/ferris-reader/issues/153) |
+| 🚫 | Advanced typography | Embedded fonts, complex-script shaping, kerning, bidirectional/vertical text, ruby annotations, and drop caps |
+| 🚫 | Other graphics and layouts | WebP, vector SVG, animated images, MathML, and fixed-layout EPUB |
+| 🚫 | Interactive or protected content | Audio/video, media overlays, scripting, remote resources, ZIP encryption/DRM, and font obfuscation |
+| 🚫 | Unneeded container extremes | Multiple renditions and ZIP64 archives |
 
-Because the emulator runs the *real* application, a UI-flow test is just:
+[Browse all open EPUB issues →](https://github.com/jeroenvervaeke/ferris-reader/issues?q=is%3Aissue%20state%3Aopen%20label%3Aepub)
+
+## 🚀 Try it
+
+Run the complete UI-flow suite:
+
+```bash
+cargo test --workspace
+```
+
+Launch the reader in your browser:
+
+```bash
+cargo run -p ferris-emulator -- --device x3
+# Open http://127.0.0.1:3456/
+```
+
+Mount a host folder as the emulated SD card:
+
+```bash
+cargo run -p ferris-emulator -- --device x3 --sd ./my-library
+```
+
+Build the X3 firmware:
+
+```bash
+cd firmware
+cargo build --release
+```
+
+See [firmware/README.md](firmware/README.md) for flashing, serial control, screen
+captures, and on-device file management.
+
+## 📟 Devices
+
+Both devices use an ESP32-C3 with no PSRAM and share the same board pinout.
+Their differences live in `DeviceProfile`, rather than being scattered through
+the application.
+
+| | X4 | X3 |
+|---|---|---|
+| Panel | SSD1677, 800×480 | UC8253, 792×528 |
+| Framebuffer | 48,000 bytes | 52,272 bytes |
+| Tilt sensor | — | QMI8658 |
+| Fuel gauge | ADC estimate | BQ27220 |
+| External RTC | — | DS3231 |
+
+The emulator models both profiles. Current real-hardware validation and
+benchmarking target the X3.
+
+## 🧠 Architecture
+
+The one hard rule is simple:
+
+> **`ferris-core` never touches hardware or time.**
+
+Input events go into a deterministic state machine; framebuffer refreshes come
+out. The device firmware and desktop emulator drive that same core:
+
+| Component | Role |
+|---|---|
+| `crates/ferris-hal` | `no_std` device capabilities, input, display, and storage contracts |
+| `crates/ferris-core` | `no_std` application state machine, activities, book engine, pagination, and rendering |
+| `crates/ferris-emulator` | Host storage, emulated panel, browser UI, snapshots, and flow-test harness |
+| `crates/ferris-debug` | Host CLI for the device serial debug channel |
+| `firmware/` | ESP32-C3 Embassy shell and hardware drivers; a separate Cargo workspace |
+
+This makes a screen flow ordinary deterministic test code:
 
 ```rust
 let mut emu = Emulator::new(DeviceProfile::x3());
 emu.finish_boot();
-for _ in 0..3 {
-    emu.tilt(TiltDirection::Forward)?; // X3-only input — rejected on an X4 profile
-}
-emu.press(Button::Confirm);            // Library -> ... -> About, then enter it
-assert_eq!(emu.activity(), "about");
-assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
+emu.press(Button::Confirm);
+assert_eq!(emu.activity(), "library");
 ```
 
-No display, no clock, no flakiness — and every step can dump a PNG of the
-screen exactly as a reader would see it.
+## 🧪 Development
 
-## Crate map
-
-```
-crates/
-  ferris-hal        no_std   the core<->platform contract: device models +
-                             derived capabilities/geometry, buttons, tilt,
-                             refresh modes, PackedFrame, the EinkPanel and
-                             Storage traits
-  ferris-core       no_std   framebuffer (1bpp, orientation-aware), activities
-                             (home, library browser, recent books, settings),
-                             App state machine (no executors, channels, or time)
-  ferris-emulator   std      X3/X4 device profiles, recording panel, host-FS +
-                             in-memory Storage, UI-flow test harness, PNG
-                             snapshots, interactive web front-end
-firmware/           no_std   ESP32-C3 shell: esp-hal + esp-rtos (Embassy executor),
-                             UC8253 driver, input task, event loop; separate cargo
-                             workspace (riscv32imc target) — see firmware/README.md
-```
-
-## Quickstart
+Host workspace:
 
 ```bash
-# run all UI-flow tests headless (writes screen PNGs to target/tmp/ui-snapshots/)
-cargo test --workspace
-
-# drive the emulated device interactively in your browser
-cargo run -p ferris-emulator -- --device x3   # or x4
-# then open http://127.0.0.1:3456/  (arrows/Enter/Backspace; T/G = tilt on X3)
-# mount a host directory as the SD card (books + persisted state live in it):
-cargo run -p ferris-emulator -- --device x3 --sd ./my-library
-
-# build the ESP32-C3 firmware (needs: rustup target add riscv32imc-unknown-none-elf)
-cd firmware && cargo build --release
-# flash with espflash: cargo run --release
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
-## Devices
+Firmware workspace:
 
-Both targets are ESP32-C3 (single-core RISC-V, ~380KB usable RAM, no PSRAM)
-with the same board pinout and a single 1bpp framebuffer. Differences are
-modeled in `DeviceProfile` (facts from the freeink-sdk `BoardConfig.h`):
+```bash
+cd firmware
+cargo clippy -- -D warnings
+cargo build --release
+```
 
-| | X4 | X3 |
-|---|---|---|
-| Panel | SSD1677, 800x480 (48,000B frame) | UC8253, 792x528 (52,272B frame) |
-| IMU (tilt page turn) | – | ✓ QMI8658 |
-| Fuel gauge | – (ADC estimate) | ✓ BQ27220 |
-| External RTC | – | ✓ DS3231 |
-| Panel quirks | baseline | dual-plane DTM bookkeeping, ~770ms full syncs |
+Changes to `ferris-core` behavior must also be exercised on real hardware. See
+[`CLAUDE.md`](CLAUDE.md) for the required X3, serial-device, memory, and
+time-to-first-restored-page workflows.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, the
-feature roadmap, and the emulator fidelity roadmap. The reproducible
-time-to-first-restored-page benchmark and X3 workflow are in
-[docs/ttfr.md](docs/ttfr.md); versioned hardware records and their schema live
-under [benchmarks/ttfr](benchmarks/ttfr/README.md).
+## 📚 Documentation
 
-## Features
-
-Working today on **both the X3 and X4** — every UI flow is covered by emulator
-tests and exercised on real hardware:
-
-- **Reading** — TXT and EPUB, streamed page-by-page so a book never sits in
-  RAM whole, word-wrapped one page per screen with a visited-offset back
-  stack. Reading position is saved per book and restored on open. EPUB opens
-  fast: the first page shows at once while the rest of the book keeps decoding
-  in the background as you read, into a bounded, resumable on-card cache — so
-  reopening is instant. Restoring a deeply-read book on a cold cache decodes
-  the saved place's *section* first, out of order (its pictures
-  saved-page-first), then a few pages around the place — the very next Next
-  or Prev always hits decoded content — then the rest; even a full rebuild
-  restores in one section's decode time, not the whole prefix's.
-- **Concurrent & responsive** — an [Embassy](https://embassy.dev/) async
-  runtime runs input, the battery/RTC sensor poll, and the render loop as
-  independent tasks. Input keeps registering during the multi-second e-ink
-  refreshes, and EPUB decoding runs as bounded background slices between
-  events, so the UI never blocks on I/O or a slow panel.
-- **Library** — file browser with one-level-ahead directory prefetch (so
-  descending is instant), wrap-around selection, held-button page jumps, and a
-  directories-first, case-insensitive sort. Markdown is browsable with a
-  "coming soon" notice.
-- **Recent books** — bounded most-recent-first list, pruned of files that
-  vanished; long-press to drop an entry.
-- **Settings** — compact list UI with an in-place front-button remap wizard,
-  reading size, opt-in anti-aliased text, image tones, and a configurable
-  refresh-frequency policy.
-- **E-ink** — a real UC8253 driver (OEM init, LUT banks, DTM plane discipline)
-  with a refresh policy that flashes on navigation and stays fast within a
-  screen ([firmware/README.md](firmware/README.md) has the driver file map and
-  expected serial output).
-- **Device services (X3)** — battery indicator (BQ27220), a top-left `HH:MM`
-  clock backed by the DS3231 RTC and settable from Settings, and sleep/wake on
-  a Power short-press that holds the last frame at zero power. The QMI8658 IMU
-  is read at boot and decoded into a device orientation.
-- **Emulator** — runs the *real* application on your desktop: browser
-  front-end (live screen, clickable buttons, keyboard + tilt), PNG screen
-  snapshots, and headless UI-flow tests that assert refresh economics, not just
-  final screens.
-
-### EPUB support
-
-The reader decodes an EPUB once into a structured block cache — paragraphs,
-headings, rules, and styled inline runs — and pages it, so the structural core
-every ebook shares works well while the rest of presentation stays out of scope
-for now. Full matrix: [docs/epub-support.md](docs/epub-support.md).
-
-- **Supported** — OCF ZIP container (`DEFLATE`/`STORE`), `container.xml` → OPF,
-  spine reading order across all content documents, XHTML → structured blocks
-  (paragraphs, line breaks, indented nested blockquotes, bulleted/numbered
-  nested lists, reflowed tables),
-  **inline emphasis** (`<b>`/`<i>`/`<em>`/`<strong>`,
-  or CSS `font-weight`/`font-style` rules) rendered in the reading face's true
-  bold/italic/bold-italic, **General Punctuation and Greek** (em/en dashes,
-  curly quotes, ellipsis, α–Ω) from a bundled supplement face, character
-  entities, **title and author** from the OPF metadata (shown in the reader's
-  title strip and the Recent Books rows, cached next to the book's block
-  cache), and correct dropping of `<head>`/`<style>`/`<script>`. Plus reader
-  behaviours: reflowable word-wrap, per-book resume, page-history back
-  navigation, an EPUB 3 nav / EPUB 2 NCX **table of contents** in the reader's
-  bottom-sheet menu with nested drill-down, explicit level-up rows, breadcrumbs,
-  and one-press Back dismissal, exact shared-document chapter targets, page
-  jumps, position feedback, and a current-chapter marker. Contents can
-  temporarily pause and resume an in-progress decode instead of waiting for the
-  whole book. The decode cache reopens instantly, and an over-large book is
-  declined instead of crashing.
-- **Degraded** — headings render in a distinct bold face but at one size for all
-  levels; `<code>` renders in the regular reading face (no monospace);
-  `<pre>` keeps its text but loses whitespace and monospacing.
-- **Images** — covers and inline figures (baseline JPEG and non-interlaced
-  PNG) decode on-device to 4-level grayscale: luminance → ordered dither →
-  packed pixel files next to the block cache, rendered through the panel's
-  grayscale pipeline. Reading text can opt into 2-bit anti-aliased glyphs
-  through Settings; the default keeps text-only pages on the plain BW cadence.
-- **Not supported** — CSS beyond the emphasis properties, GIF/WebP/SVG images,
-  progressive JPEG, embedded fonts, MathML, followable in-book body links,
-  fixed-layout EPUB, audio/video, scripting, and DRM.
-
-Followable in-book hyperlinks and IMU-driven auto-rotate are next milestones —
-see the [roadmap](docs/ARCHITECTURE.md).
+- [Architecture and roadmap](docs/ARCHITECTURE.md)
+- [Firmware, flashing, and serial debug channel](firmware/README.md)
+- [Time-to-first-restored-page benchmarking](docs/ttfr.md)
+- [Benchmark schemas and recorded runs](benchmarks/ttfr/README.md)
+- [Open EPUB roadmap issues](https://github.com/jeroenvervaeke/ferris-reader/issues?q=is%3Aissue%20state%3Aopen%20label%3Aepub)
 
 ## License
 
-MIT.
+MIT

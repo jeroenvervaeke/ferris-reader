@@ -190,8 +190,8 @@ scope, not a checklist to replicate one-to-one.
    notice rather than OOM-panics.
 
    The reader is **layered** so it can grow past plain text (`ferris-core::doc`):
-   a **content IR** — a borrowed stream of styled `Block`s (`Paragraph`,
-   `Heading`, `ListItem`, `Quote`, `Image`, `Rule`, and table blocks) of `Run`s whose
+   a **content IR** — a borrowed stream of styled `Block`s (`Paragraph` today,
+   with `Heading`/`ListItem`/`Quote`/`Image`/`Rule` reserved) of `Run`s whose
    text is a `&str` into the read buffer, never an owned `String`; a `Document`
    trait each format implements (`TextDocument` now, an EPUB adapter later); and
    a format-agnostic `Pager` that streams blocks into one reused page buffer and
@@ -239,9 +239,10 @@ scope, not a checklist to replicate one-to-one.
    without render-time allocation; enabled text pages pay one gray refresh
    and the next base refresh uses the existing Half residue scrub.
 
-   Still remaining for EPUB: markdown styling and followable internal links;
-   [`epub-support.md`](epub-support.md) is the full supported/unsupported
-   feature matrix.
+   Lists, blockquotes, tables, navigation/TOC, and per-chapter page breaks are
+   implemented. Remaining EPUB work is summarized in the
+   [README](../README.md#epub-support) and tracked in GitHub issues with the
+   [`epub` label](https://github.com/jeroenvervaeke/ferris-reader/issues?q=is%3Aissue%20state%3Aopen%20label%3Aepub).
 6. ✅ **E-ink driver** — UC8253 driver landed (OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors), including 4-level
    grayscale: screens declare `Ink` tones (white/light/dark/black), the
@@ -294,11 +295,9 @@ scope, not a checklist to replicate one-to-one.
    too: Settings → "Set clock" (RTC models only) opens a boxed `HH:MM` + AM/PM
    picker (side Up/Down adjust the field, Confirm steps hour→minute→commit,
    Left/Right pick AM/PM); the committed 24h time flows core→shell via
-   `App::pending_clock_write`, and the sensor task (sole I2C owner, woken by an
+   `App::take_clock_write`, and the sensor task (sole I2C owner, woken by an
    embassy `Signal`) writes the DS3231 — zeroing seconds, clearing EOSC/OSF so a
-   chip frozen after power loss restarts. The pending value is acknowledged
-   only after a successful write; failed writes retry and a newer setting
-   supersedes the old one. An unset chip reads `00:00` until set.
+   chip frozen after power loss restarts. An unset chip reads `00:00` until set.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate deliberately: reading experience first.
 
