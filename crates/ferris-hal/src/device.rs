@@ -28,14 +28,8 @@ impl DeviceModel {
     #[must_use]
     pub const fn geometry(self) -> PanelGeometry {
         match self {
-            DeviceModel::X3 => PanelGeometry {
-                width: 792,
-                height: 528,
-            },
-            DeviceModel::X4 => PanelGeometry {
-                width: 800,
-                height: 480,
-            },
+            DeviceModel::X3 => PanelGeometry::new(792, 528).unwrap(),
+            DeviceModel::X4 => PanelGeometry::new(800, 480).unwrap(),
         }
     }
 
@@ -65,11 +59,36 @@ impl DeviceModel {
 /// of 8 on these panels, so rows pack evenly into bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelGeometry {
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
 }
 
 impl PanelGeometry {
+    /// Checked native panel geometry. Packed 1bpp rows require a non-zero
+    /// byte-aligned width, and the complete frame must fit 32-bit targets.
+    #[must_use]
+    pub const fn new(width: u32, height: u32) -> Option<Self> {
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(8)
+            || (width / 8).checked_mul(height).is_none()
+        {
+            None
+        } else {
+            Some(Self { width, height })
+        }
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
     /// Bytes per packed 1bpp row.
     #[must_use]
     pub const fn stride(self) -> usize {
@@ -80,6 +99,30 @@ impl PanelGeometry {
     #[must_use]
     pub const fn frame_bytes(self) -> usize {
         self.stride() * self.height as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const X3: PanelGeometry = DeviceModel::X3.geometry();
+    const X4: PanelGeometry = DeviceModel::X4.geometry();
+
+    #[test]
+    fn geometry_construction_enforces_packed_frame_invariants() {
+        assert_eq!(
+            (X3.width(), X3.height(), X3.frame_bytes()),
+            (792, 528, 52_272)
+        );
+        assert_eq!(
+            (X4.width(), X4.height(), X4.frame_bytes()),
+            (800, 480, 48_000)
+        );
+        assert_eq!(PanelGeometry::new(0, 8), None);
+        assert_eq!(PanelGeometry::new(8, 0), None);
+        assert_eq!(PanelGeometry::new(9, 8), None);
+        assert_eq!(PanelGeometry::new(0x8000_0000, 16), None);
     }
 }
 

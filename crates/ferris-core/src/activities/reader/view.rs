@@ -346,8 +346,8 @@ fn banner_text(args: core::fmt::Arguments<'_>) -> Option<String> {
 /// the page is measured against, so the budget floor tracks the chosen size.
 pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
     let g = model.geometry();
-    let screen_w = g.height; // portrait width
-    let screen_h = g.width; // portrait height
+    let screen_w = g.height(); // portrait width
+    let screen_h = g.width(); // portrait height
     let content_width = screen_w - 2 * METRICS.margin as u32;
     // The app insets the body by content_top and the sheet; the title strip,
     // bottom gap and end-marker room live inside what's left.
@@ -470,7 +470,7 @@ mod tests {
             let rows = page_height / body_font.line_advance();
             assert!((10..40).contains(&rows), "unexpected rows-per-page: {rows}");
             assert!(
-                page_height < model.geometry().width,
+                page_height < model.geometry().width(),
                 "budget leaves no chrome room"
             );
         }

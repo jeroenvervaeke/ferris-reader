@@ -193,7 +193,7 @@ fn stay_if(changed: bool) -> Outcome {
 /// List rows that fit between the header and the path footer. The app is
 /// portrait-only, so the logical height is the panel's native width.
 fn rows_per_page(model: DeviceModel) -> usize {
-    let h = model.geometry().width as i32;
+    let h = model.geometry().width() as i32;
     let list_space = h - METRICS.list_top - METRICS.sheet_height as i32 - PATH_FOOTER_RESERVED;
     ((list_space / METRICS.row_height) as usize).max(1)
 }
