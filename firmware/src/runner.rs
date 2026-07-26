@@ -1231,8 +1231,8 @@ fn handle_command(
                 let _ = debug::write_shot(
                     tx,
                     frame.bits(),
-                    geometry.width,
-                    geometry.height,
+                    geometry.width(),
+                    geometry.height(),
                     geometry.stride(),
                 );
             }

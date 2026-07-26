@@ -124,7 +124,8 @@ impl<'d> Uc8253X3Panel<'d> {
         let panel = Self::bring_up(EpdBus::new(bus, cs, dc, rst, busy)).await?;
         println!(
             "[PANEL] UC8253 initialized ({}x{})",
-            GEOMETRY.width, GEOMETRY.height
+            GEOMETRY.width(),
+            GEOMETRY.height()
         );
         Ok(panel)
     }
@@ -227,8 +228,8 @@ impl<'d> Uc8253X3Panel<'d> {
     /// initial full syncs gets one full-screen windowed NORMAL-bank settle
     /// pass.
     async fn boot_conditioning_pass(&mut self, frame: &[u8]) -> PanelResult {
-        let x_end = (GEOMETRY.width - 1) as u16;
-        let y_end = (GEOMETRY.height - 1) as u16;
+        let x_end = (GEOMETRY.width() - 1) as u16;
+        let y_end = (GEOMETRY.height() - 1) as u16;
         let win = [
             0x00,
             0x00,

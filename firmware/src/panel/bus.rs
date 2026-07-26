@@ -57,7 +57,7 @@ pub type PanelResult = Result<(), PanelError>;
 
 /// This driver is the X3's panel; its geometry is a compile-time fact.
 pub const GEOMETRY: PanelGeometry = DeviceModel::X3.geometry();
-const HEIGHT: usize = GEOMETRY.height as usize;
+const HEIGHT: usize = GEOMETRY.height() as usize;
 const STRIDE: usize = GEOMETRY.stride();
 
 /// The panel's bus rate: the UC8253 driver default (freeink-sdk
