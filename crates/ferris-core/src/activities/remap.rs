@@ -6,8 +6,8 @@
 //! fourth assignment the mapping saves and the wizard exits. Side Up
 //! resets to the default mapping and exits; side Down cancels.
 //!
-//! Raw capture (`uses_physical_buttons`) is the load-bearing part: the
-//! wizard must never be steered by the mapping it is editing.
+//! Raw [`Event::PhysicalInput`] capture is the load-bearing part: the wizard
+//! must never be steered by the mapping it is editing.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -115,18 +115,18 @@ impl Activity for ButtonRemapActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(
+            Event::PhysicalInput(InputEvent::Press(
                 physical @ (Button::Back | Button::Confirm | Button::Left | Button::Right),
             )) => self.capture(physical),
             // Side Up: reset mapping to defaults and exit (quick recovery,
             // as in the C++ wizard).
-            Event::Input(InputEvent::Press(Button::Up)) => {
+            Event::PhysicalInput(InputEvent::Press(Button::Up)) => {
                 let mut settings = self.settings;
                 settings.front_buttons = FrontButtonMap::default();
                 Outcome::UpdateSettingsAndPop(settings)
             }
             // Side Down: cancel without changing anything.
-            Event::Input(InputEvent::Press(Button::Down)) => Outcome::Pop,
+            Event::PhysicalInput(InputEvent::Press(Button::Down)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
         }
     }
@@ -184,9 +184,5 @@ impl Activity for ButtonRemapActivity {
             left: label(Button::Left),
             right: label(Button::Right),
         }
-    }
-
-    fn uses_physical_buttons(&self) -> bool {
-        true
     }
 }

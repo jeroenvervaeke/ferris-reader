@@ -14,7 +14,7 @@
 //! The command grammar and the scene/framebuffer serializers are the pure,
 //! host-tested `ferris_core::debug` half; this module only owns the wire I/O.
 
-use core::fmt::{self, Write};
+use core::fmt::Write;
 
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_futures::yield_now;
@@ -28,14 +28,13 @@ use esp_hal::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Blocking;
 use esp_println::println;
 use ferris_core::activity::Event;
-use ferris_core::debug::{self, DebugCommand};
+use ferris_core::app::{BenchmarkConfig, PreparedPresent};
+use ferris_core::debug::DebugCommand;
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
-use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer, ReaderContentsState};
-use ferris_hal::{
-    Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage, StorageError,
-};
+use ferris_hal::{Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage};
 
+use crate::debug_wire::{self, CommandBuffer, DebugTx, Upload};
 use crate::sdfs::{EnvMutex, FwEnv};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
@@ -348,7 +347,11 @@ pub type AppMutex = embassy_sync::mutex::Mutex<NoopRawMutex, App>;
 
 /// Wakes the decode task when new background work may exist (a book opened,
 /// an event handled). Coalescing — only "look again" matters.
-pub type DecodeKick = Signal<CriticalSectionRawMutex, ()>;
+pub type DecodeKick = Signal<CriticalSectionRawMutex, u32>;
+
+/// Completion side of [`DecodeKick`]. Request IDs make a panel BUSY window
+/// wait for its own decode slice rather than accepting a stale completion.
+pub type DecodeDone = Signal<CriticalSectionRawMutex, u32>;
 
 /// The decode task: advances the reader's build/page-map machines with a
 /// real waker, so a machine suspended inside an SD transfer parks *here*
@@ -358,13 +361,23 @@ pub type DecodeKick = Signal<CriticalSectionRawMutex, ()>;
 /// goal). Outcomes are applied (with storage) by the main loop's background
 /// arm before it signals the next slice.
 #[embassy_executor::task]
-pub async fn decode_task(app: &'static AppMutex, kick: &'static DecodeKick) {
+pub async fn decode_task(
+    app: &'static AppMutex,
+    kick: &'static DecodeKick,
+    done: &'static DecodeDone,
+) {
     loop {
-        kick.wait().await;
-        let mut app = app.lock().await;
-        // One kick advances one bounded slice. A ready outcome must return to
-        // the main loop, which alone owns the storage needed to apply it.
-        let _ = core::future::poll_fn(|cx| app.poll_machines(cx)).await;
+        let request = kick.wait().await;
+        if let Ok(mut app) = app.try_lock() {
+            // One kick advances one bounded slice. A ready outcome must return
+            // to the main loop, which alone owns the storage needed to apply it.
+            let _ = core::future::poll_fn(|cx| app.poll_machines(cx)).await;
+        }
+        // Never queue behind the main loop's APP guard: that guard may be
+        // preparing panel transport, where an SD-backed slice is unsafe. A
+        // skipped request is acknowledged so a BUSY-window waiter cannot
+        // mistake it for work still in flight.
+        done.signal(request);
     }
 }
 
@@ -428,39 +441,6 @@ pub async fn sensor_task(
     }
 }
 
-/// How often the loop drains the serial RX FIFO while waiting. Debug commands
-/// are typed by a human or a script, never latency-critical, so a lazy poll
-/// keeps the loop mostly parked on the input channel.
-const SERIAL_POLL: Duration = Duration::from_millis(20);
-
-/// Longest command line accepted — the larger of a full `putc` upload chunk
-/// (`"putc " + 2 * PUT_CHUNK_MAX` hex chars) and the longest path command
-/// (`"put " + SD_PATH_MAX + " " + <u32>`). A longer line is truncated and
-/// simply fails to parse.
-const CMD_MAX: usize = {
-    let putc = 5 + 2 * ferris_core::debug::PUT_CHUNK_MAX;
-    let path_cmd = 4 + ferris_core::debug::SD_PATH_MAX + 1 + 10;
-    if putc > path_cmd {
-        putc
-    } else {
-        path_cmd
-    }
-};
-
-/// Bytes read from the card per `get` iteration before base64-encoding. A
-/// multiple of 57 (= 3×19), so every emitted `[GET]` line but the file's last
-/// is exactly 57 bytes → 76 padding-free base64 chars the host concatenates.
-const GET_CHUNK: usize = 570;
-
-/// A `put` upload in progress: where the bytes go and how many have landed.
-/// Lives across loop iterations (one `putc` per command line), cleared by
-/// `putd` or a failed append.
-struct Upload {
-    path: heapless::String<{ ferris_core::debug::SD_PATH_MAX }>,
-    expected: u32,
-    written: u32,
-}
-
 /// How long input must go quiet before the loop presents the coalesced frame
 /// — the [`Presenter`]'s debounce interval, in embassy time. The reset-on-
 /// each-press semantics, and why bursts coalesce, are documented on
@@ -478,6 +458,111 @@ enum LoopAction {
     Background,
     Benchmark,
     Render,
+}
+
+#[derive(Clone, Copy)]
+struct PresentResult {
+    mode: RefreshMode,
+    decode_progressed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DecodeWindow {
+    kick: &'static DecodeKick,
+    done: &'static DecodeDone,
+    request: Option<u32>,
+}
+
+impl DecodeWindow {
+    /// Start exactly one requested decode slice inside a panel driver's
+    /// declared BUSY window, then wait for that exact slice to release APP/ENV
+    /// before the driver resumes post-refresh SPI traffic.
+    async fn run(self) {
+        let Some(request) = self.request else {
+            return;
+        };
+        self.kick.signal(request);
+        wait_for_decode(self.done, request).await;
+    }
+}
+
+async fn wait_for_decode(done: &'static DecodeDone, request: u32) {
+    loop {
+        if done.wait().await == request {
+            return;
+        }
+    }
+}
+
+/// Drive one prepared single-buffer presentation without holding App or ENV
+/// across a panel future. Short render phases reacquire APP then ENV; typed
+/// gray jobs expose only the next legal base/LSB/MSB/refresh/rebase step.
+async fn run_present_job<P: EinkPanel>(
+    app_mutex: &'static AppMutex,
+    env_mutex: &'static EnvMutex,
+    fb: &mut FrameBuffer,
+    panel: &mut P,
+    job: PreparedPresent,
+    progress_before: u64,
+    decode: DecodeWindow,
+) -> Result<Option<PresentResult>, P::Error> {
+    let mode = job.mode();
+    match job {
+        PreparedPresent::Bw(job) => {
+            let commit = job.push_overlapping(fb, panel, decode.run()).await?;
+            let mut app = app_mutex.lock().await;
+            let decode_progressed = app.background_progress_token() != progress_before;
+            let mode = app.commit_present(commit);
+            Ok(Some(PresentResult {
+                mode,
+                decode_progressed,
+            }))
+        }
+        PreparedPresent::Gray(job) => {
+            let job = job.push_base_overlapping(fb, panel, decode.run()).await?;
+            let (job, decode_progressed) = {
+                let mut app = app_mutex.lock().await;
+                let decode_progressed = app.background_progress_token() != progress_before;
+                let mut env = env_mutex.lock().await;
+                let (storage, _pool) = &mut *env;
+                let Ok(job) = app.render_gray_lsb(job, fb, storage) else {
+                    app.cancel_present(mode);
+                    return Ok(None);
+                };
+                (job, decode_progressed)
+            };
+            let job = job.push_lsb(fb, panel).await?;
+            let job = {
+                let mut app = app_mutex.lock().await;
+                let mut env = env_mutex.lock().await;
+                let (storage, _pool) = &mut *env;
+                let Ok(job) = app.render_gray_msb(job, fb, storage) else {
+                    app.cancel_present(mode);
+                    return Ok(None);
+                };
+                job
+            };
+            let job = job.push_msb(fb, panel).await?;
+            let job = job.refresh(panel).await?;
+            let job = {
+                let mut app = app_mutex.lock().await;
+                let mut env = env_mutex.lock().await;
+                let (storage, _pool) = &mut *env;
+                let Ok(job) = app.render_gray_rebase(job, fb, storage) else {
+                    app.cancel_present(mode);
+                    return Ok(None);
+                };
+                job
+            };
+            let commit = job.rebase(fb, panel).await?;
+            let mut app = app_mutex.lock().await;
+            let mode = app.commit_present(commit);
+            Ok(Some(PresentResult {
+                mode,
+                decode_progressed,
+            }))
+        }
+    }
 }
 
 /// Main application loop: receive events (buttons *or* serial commands),
@@ -513,6 +598,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     app_mutex: &'static AppMutex,
     env_mutex: &'static EnvMutex,
     kick: &'static DecodeKick,
+    done: &'static DecodeDone,
     events: &'static EventChannel,
     clock_set: &'static ClockSetSignal,
     fb: &mut FrameBuffer,
@@ -520,21 +606,39 @@ pub async fn run_app<'d, P: EinkPanel>(
     mut rx: UsbSerialJtagRx<'d, Blocking>,
     tx: UsbSerialJtagTx<'d, Blocking>,
 ) -> Result<core::convert::Infallible, P::Error> {
-    let mut tx = DebugTx { tx, give_up: false };
-    let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
+    let mut tx = DebugTx::new(tx);
+    let mut line = CommandBuffer::new();
     let mut trace = false;
     let mut upload: Option<Upload> = None;
     let mut ttfr: Option<TtfrRun> = None;
     let mut tocbench: Option<TocBenchRun> = None;
     let mut clock_sent = None;
+    let mut decode_request = 0u32;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
-    {
+    let initial = {
         let mut app = app_mutex.lock().await;
         let mut env = env_mutex.lock().await;
         let (storage, _pool) = &mut *env;
-        app.render_if_needed(fb, &mut panel, storage).await?;
+        let progress = app.background_progress_token();
+        app.prepare_present(fb, storage).map(|job| (job, progress))
+    };
+    if let Some((job, progress)) = initial {
+        let _ = run_present_job(
+            app_mutex,
+            env_mutex,
+            fb,
+            &mut panel,
+            job,
+            progress,
+            DecodeWindow {
+                kick,
+                done,
+                request: None,
+            },
+        )
+        .await?;
     }
     tx.begin();
     let _ = writeln!(
@@ -554,10 +658,14 @@ pub async fn run_app<'d, P: EinkPanel>(
             .pending_since()
             .map(|since| since + RENDER_DEBOUNCE);
         let has_background = app_mutex.lock().await.has_background_work();
-        if has_background {
+        let background_request = if has_background {
             // Keep the decode task chewing while the loop parks on input.
-            kick.signal(());
-        }
+            decode_request = decode_request.wrapping_add(1);
+            kick.signal(decode_request);
+            Some(decode_request)
+        } else {
+            None
+        };
         // Four racing wake sources, highest priority first:
         //  1. an input event (button or sensor sample) off the channel,
         //  2. a typed serial debug command,
@@ -588,7 +696,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         } else {
             match select4(
                 events.receive(),
-                next_command(&mut rx, &mut line),
+                debug_wire::next_command(&mut rx, &mut line),
                 render_due,
                 background,
             )
@@ -600,7 +708,16 @@ pub async fn run_app<'d, P: EinkPanel>(
                 Either4::Fourth(()) => LoopAction::Background,
             }
         };
-
+        if matches!(&action, LoopAction::Background) {
+            // Give the low-priority slice the APP lock before this task takes
+            // it to apply the outcome. Other actions may preempt the slice;
+            // `decode_task` then acknowledges and skips it instead.
+            wait_for_decode(
+                done,
+                background_request.expect("background action has a decode request"),
+            )
+            .await;
+        }
         let mut app = app_mutex.lock().await;
         // Match the decode task's APP -> ENV order. Taking these in the
         // opposite order deadlocks when a machine is awaiting an SD op while
@@ -686,7 +803,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         if !app.open_book_for_benchmark(
                             path.as_str(),
                             position,
-                            disable_cache,
+                            BenchmarkConfig::Ttfr { disable_cache },
                             storage,
                             pool,
                             &factory,
@@ -720,7 +837,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         if !app.open_book_for_benchmark(
                             path.as_str(),
                             position,
-                            true,
+                            BenchmarkConfig::Contents,
                             storage,
                             pool,
                             &factory,
@@ -755,7 +872,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         tx.flush();
                         ttfr = Some(TtfrRun::new(false));
                         app.handle_event(
-                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            Event::Action(InputEvent::Press(Button::Confirm)),
                             storage,
                             pool,
                             &factory,
@@ -792,7 +909,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                             run.phase = TocBenchPhase::WarmMenu;
                         }
                         app.handle_event(
-                            Event::Input(InputEvent::Press(Button::Confirm)),
+                            Event::Action(InputEvent::Press(Button::Confirm)),
                             storage,
                             pool,
                             &factory,
@@ -908,164 +1025,203 @@ pub async fn run_app<'d, P: EinkPanel>(
             needs_render: app.needs_render(),
             sleep_changed: app.is_sleeping() != was_sleeping,
         };
-        let presented = match presenter.decide(wake, observed, Instant::now()) {
-            Decision::Present => {
-                // Mirror the app's sleep flag onto the panel typestate *around*
-                // the render: wake before it (the queued Full flash lands on a
-                // woken panel), deep-sleep after it (the sleep badge is on
-                // glass before the controller sleeps — the e-ink then holds
-                // that frame at zero power). The [POWER] lines go through
-                // DebugTx, not esp-println: fired right after a command
-                // response, a raw esp-println here races DebugTx on the shared
-                // TX FIFO and gets dropped (observed on hardware) — the DebugTx
-                // sink serializes them.
-                if slot.is_asleep() && !app.is_sleeping() {
-                    tx.begin();
-                    let _ = writeln!(tx, "[POWER] waking the panel");
-                    tx.flush();
-                    slot = slot.sync(false).await?;
-                }
-                if let Some(panel) = slot.awake_mut() {
-                    let present_t0 = Instant::now();
-                    let rendered = app.render_if_needed(fb, panel, storage).await?;
-                    // Capture the metric boundary immediately after panel BUSY
-                    // completes, before serial output or scene inspection.
-                    let present_elapsed = present_t0.elapsed();
-                    let elapsed_ms = ttfr.as_ref().map(TtfrRun::elapsed_ms);
-                    if trace {
-                        if let Some(mode) = rendered {
-                            // `fb=` fingerprints the exact frame pushed to the
-                            // glass (compare with a `scene` dump's header to
-                            // prove the dump matches what is displayed).
-                            tx.begin();
-                            let _ = writeln!(
-                                tx,
-                                "[TRACE] rendered mode={mode:?} activity={} fb=0x{:08x}",
-                                app.current_activity(),
-                                fb.content_hash()
-                            );
-                            tx.flush();
-                        }
-                    }
-                    // Rendering can stream banded image pixels from SD. Fold
-                    // those reads in before sampling: `render_if_needed` has
-                    // returned, so the relevant pixels and panel BUSY wait are
-                    // both complete at this exact boundary.
-                    let render_sd = crate::sdstats::take_stats();
-                    if let Some(run) = &mut ttfr {
-                        run.add_sd(render_sd);
-                        run.add_present(present_elapsed);
-                        if let Some(mode) = rendered {
-                            run.add_refresh(mode);
-                            tx.begin();
-                            let complete = run.sample(
-                                &app,
-                                elapsed_ms.unwrap_or_else(|| run.elapsed_ms()),
-                                &mut tx,
-                            );
-                            let direct = run.direct;
-                            if complete {
-                                ttfr = None;
-                                if direct {
-                                    app.close_benchmark();
-                                }
-                            }
-                            tx.flush();
-                        }
-                    }
-                    let mut toc_input = None;
-                    if let Some(run) = &mut tocbench {
-                        run.add_sd(render_sd);
-                        run.add_present(present_elapsed);
-                        if let Some(mode) = rendered {
-                            run.add_refresh(mode);
-                            match run.phase {
-                                TocBenchPhase::Page
-                                    if app
-                                        .reader_page_state()
-                                        .is_some_and(|page| page.restored) =>
-                                {
-                                    run.decoding_at_open = app.benchmark_decode_active();
-                                    run.phase = TocBenchPhase::Menu;
-                                    toc_input = Some(Button::Confirm);
-                                }
-                                TocBenchPhase::Menu
-                                    if app.reader_contents_state()
-                                        == Some(ReaderContentsState::Menu) =>
-                                {
-                                    run.begin_interval();
-                                    run.phase = TocBenchPhase::Contents;
-                                    toc_input = Some(Button::Confirm);
-                                }
-                                TocBenchPhase::Contents
-                                    if app.reader_contents_state()
-                                        == Some(ReaderContentsState::Open) =>
-                                {
-                                    run.load_ms.get_or_insert(0);
-                                    run.open = run.finish_interval();
-                                    run.phase = TocBenchPhase::WarmSetup;
-                                }
-                                TocBenchPhase::WarmMenu
-                                    if app.reader_contents_state()
-                                        == Some(ReaderContentsState::Menu) =>
-                                {
-                                    run.begin_interval();
-                                    run.phase = TocBenchPhase::WarmContents;
-                                    toc_input = Some(Button::Confirm);
-                                }
-                                TocBenchPhase::WarmContents
-                                    if app.reader_contents_state()
-                                        == Some(ReaderContentsState::Open) =>
-                                {
-                                    run.warm = run.finish_interval();
-                                    run.begin_interval();
-                                    run.phase = TocBenchPhase::Resume;
-                                    toc_input = Some(Button::Back);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(button) = toc_input {
-                        let measure_warm = tocbench
-                            .as_ref()
-                            .is_some_and(|run| run.phase == TocBenchPhase::WarmContents);
-                        let input_t0 = Instant::now();
-                        app.handle_event(
-                            Event::Input(InputEvent::Press(button)),
-                            storage,
-                            pool,
-                            &factory,
-                        );
-                        if measure_warm {
-                            if let Some(run) = &mut tocbench {
-                                run.warm_load_us = Some(input_t0.elapsed().as_micros());
-                            }
-                        }
-                    }
-                }
-                if !slot.is_asleep() && app.is_sleeping() {
-                    tx.begin();
-                    let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
-                    tx.flush();
-                    slot = slot.sync(true).await?;
-                }
-                true
-            }
-            Decision::Dirty => {
-                if trace {
-                    // The app has a new frame the glass does not show yet; a
-                    // `rendered` line follows when it presents. The gap between
-                    // the two is exactly the window where a state dump would
-                    // disagree with the screen.
-                    tx.begin();
-                    let _ = writeln!(tx, "[TRACE] dirty activity={}", app.current_activity());
-                    tx.flush();
-                }
-                false
-            }
-            Decision::Hold => false,
+        let decision = presenter.decide(wake, observed, Instant::now());
+        if decision == Decision::Dirty && trace {
+            // The app has a new frame the glass does not show yet; a
+            // `rendered` line follows when it presents. The gap between the two
+            // is exactly the window where a state dump would disagree with the
+            // screen.
+            tx.begin();
+            let _ = writeln!(tx, "[TRACE] dirty activity={}", app.current_activity());
+            tx.flush();
+        }
+        let presented = decision == Decision::Present;
+        let sleeping = app.is_sleeping();
+        let progress_before = app.background_progress_token();
+        let prepared = if presented {
+            app.prepare_present(fb, storage)
+        } else {
+            None
         };
+        let present_decode_request = if prepared.is_some() && app.has_background_work() {
+            // Owning APP proves no decode slice is running. Remove a kick that
+            // has not started yet, then reserve a fresh ID whose future is
+            // polled only at the panel driver's bus-free BUSY boundary.
+            kick.reset();
+            decode_request = decode_request.wrapping_add(1);
+            Some(decode_request)
+        } else {
+            None
+        };
+
+        // Panel typestate transitions and frame pushes must never retain either
+        // shared guard. Gray render phases reacquire APP -> ENV briefly inside
+        // `run_present_job`, then release both before their next panel await.
+        drop(env);
+        drop(app);
+
+        // Mirror the app's sleep flag onto the panel typestate *around* the
+        // render: wake before it (the queued Full flash lands on a woken panel),
+        // deep-sleep after it (the sleep badge is on glass before the controller
+        // sleeps — the e-ink then holds that frame at zero power). The [POWER]
+        // lines go through DebugTx so they serialize with command responses.
+        if presented && slot.is_asleep() && !sleeping {
+            tx.begin();
+            let _ = writeln!(tx, "[POWER] waking the panel");
+            tx.flush();
+            slot = slot.sync(false).await?;
+        }
+
+        let mut present_result = None;
+        let mut present_elapsed = None;
+        let mut render_sd = None;
+        let mut elapsed_ms = None;
+        if presented {
+            if let (Some(panel), Some(job)) = (slot.awake_mut(), prepared) {
+                let present_t0 = Instant::now();
+                present_result = run_present_job(
+                    app_mutex,
+                    env_mutex,
+                    fb,
+                    panel,
+                    job,
+                    progress_before,
+                    DecodeWindow {
+                        kick,
+                        done,
+                        request: present_decode_request,
+                    },
+                )
+                .await?;
+                // Capture the metric boundary immediately after panel BUSY
+                // completes, before serial output or scene inspection.
+                present_elapsed = Some(present_t0.elapsed());
+                elapsed_ms = ttfr.as_ref().map(TtfrRun::elapsed_ms);
+                // Rendering can stream banded image pixels from SD. Fold those
+                // reads in at the same exact boundary as before this split.
+                render_sd = Some(crate::sdstats::take_stats());
+            }
+        }
+
+        if presented && !slot.is_asleep() && sleeping {
+            tx.begin();
+            let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
+            tx.flush();
+            slot = slot.sync(true).await?;
+        }
+
+        let mut app = app_mutex.lock().await;
+        let mut env = env_mutex.lock().await;
+        let (storage, pool) = &mut *env;
+        let rendered = present_result.map(|result| result.mode);
+        if trace {
+            if let Some(result) = present_result {
+                // `fb=` fingerprints the exact frame pushed to the glass
+                // (compare with a `scene` dump's header to prove the dump
+                // matches what is displayed).
+                tx.begin();
+                let _ = writeln!(
+                    tx,
+                    "[TRACE] rendered mode={:?} activity={} fb=0x{:08x}",
+                    result.mode,
+                    app.current_activity(),
+                    fb.content_hash()
+                );
+                let _ = writeln!(
+                    tx,
+                    "[TRACE] panel-wait decode_progressed={}",
+                    result.decode_progressed
+                );
+                tx.flush();
+            }
+        }
+        if let (Some(present_elapsed), Some(render_sd)) = (present_elapsed, render_sd) {
+            if let Some(run) = &mut ttfr {
+                run.add_sd(render_sd);
+                run.add_present(present_elapsed);
+                if let Some(mode) = rendered {
+                    run.add_refresh(mode);
+                    tx.begin();
+                    let complete = run.sample(
+                        &app,
+                        elapsed_ms.unwrap_or_else(|| run.elapsed_ms()),
+                        &mut tx,
+                    );
+                    let direct = run.direct;
+                    if complete {
+                        ttfr = None;
+                        if direct {
+                            app.close_benchmark();
+                        }
+                    }
+                    tx.flush();
+                }
+            }
+            let mut toc_input = None;
+            if let Some(run) = &mut tocbench {
+                run.add_sd(render_sd);
+                run.add_present(present_elapsed);
+                if let Some(mode) = rendered {
+                    run.add_refresh(mode);
+                    match run.phase {
+                        TocBenchPhase::Page
+                            if app.reader_page_state().is_some_and(|page| page.restored) =>
+                        {
+                            run.decoding_at_open = app.benchmark_decode_active();
+                            run.phase = TocBenchPhase::Menu;
+                            toc_input = Some(Button::Confirm);
+                        }
+                        TocBenchPhase::Menu
+                            if app.reader_contents_state() == Some(ReaderContentsState::Menu) =>
+                        {
+                            run.begin_interval();
+                            run.phase = TocBenchPhase::Contents;
+                            toc_input = Some(Button::Confirm);
+                        }
+                        TocBenchPhase::Contents
+                            if app.reader_contents_state() == Some(ReaderContentsState::Open) =>
+                        {
+                            run.load_ms.get_or_insert(0);
+                            run.open = run.finish_interval();
+                            run.phase = TocBenchPhase::WarmSetup;
+                        }
+                        TocBenchPhase::WarmMenu
+                            if app.reader_contents_state() == Some(ReaderContentsState::Menu) =>
+                        {
+                            run.begin_interval();
+                            run.phase = TocBenchPhase::WarmContents;
+                            toc_input = Some(Button::Confirm);
+                        }
+                        TocBenchPhase::WarmContents
+                            if app.reader_contents_state() == Some(ReaderContentsState::Open) =>
+                        {
+                            run.warm = run.finish_interval();
+                            run.begin_interval();
+                            run.phase = TocBenchPhase::Resume;
+                            toc_input = Some(Button::Back);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(button) = toc_input {
+                let measure_warm = tocbench
+                    .as_ref()
+                    .is_some_and(|run| run.phase == TocBenchPhase::WarmContents);
+                let input_t0 = Instant::now();
+                app.handle_event(
+                    Event::Action(InputEvent::Press(button)),
+                    storage,
+                    pool,
+                    &factory,
+                );
+                if measure_warm {
+                    if let Some(run) = &mut tocbench {
+                        run.warm_load_us = Some(input_t0.elapsed().as_micros());
+                    }
+                }
+            }
+        }
         // First attempt after the repaint; if it fails, the next dwell tick
         // retries without requiring another edit or repaint.
         if presented || retry_settings {
@@ -1098,97 +1254,6 @@ pub async fn run_app<'d, P: EinkPanel>(
     }
 }
 
-/// Longest we block on a full TX FIFO before concluding no host is draining it.
-/// The FIFO auto-flushes every 64 bytes and a connected host clears it within
-/// a USB frame (~1ms), so a present host never trips this; an absent one trips
-/// it once and the rest of the response is dropped cheaply (see `give_up`).
-const TX_STALL_LIMIT: Duration = Duration::from_millis(50);
-
-/// A blocking `fmt::Write` sink over the USB-Serial-JTAG TX half, for the debug
-/// channel's responses. Streaming (no buffering of the whole 52KB frame): each
-/// byte waits for FIFO space, so a `shot` (~78KB) flows out over ~1s while a
-/// host drains it. If the FIFO stalls past [`TX_STALL_LIMIT`] the host has gone
-/// away mid-response, so `give_up` short-circuits the remaining writes instead
-/// of freezing the app loop per byte. [`begin`](Self::begin) re-arms it before
-/// each response. esp-println shares this TX FIFO (it pokes the registers
-/// directly); the two interleave at line granularity and the `[...]` prefixes
-/// let a host tool demux.
-struct DebugTx<'d> {
-    tx: UsbSerialJtagTx<'d, Blocking>,
-    give_up: bool,
-}
-
-impl DebugTx<'_> {
-    /// Re-arm before a response so a previous host-gone-away doesn't suppress
-    /// this one.
-    fn begin(&mut self) {
-        self.give_up = false;
-    }
-
-    /// True once a write hit [`TX_STALL_LIMIT`] with no host draining the FIFO.
-    /// A long streaming response (`get`) polls this to stop early instead of
-    /// grinding the whole file to a sink no one is reading.
-    fn gave_up(&self) -> bool {
-        self.give_up
-    }
-
-    /// Push the FIFO's trailing partial packet (autoflush only fires at 64-byte
-    /// boundaries); non-blocking, so a departed host can't wedge here either.
-    fn flush(&mut self) {
-        let _ = self.tx.flush_tx_nb();
-    }
-}
-
-impl fmt::Write for DebugTx<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.give_up {
-            return Ok(());
-        }
-        for &byte in s.as_bytes() {
-            let start = Instant::now();
-            while self.tx.write_byte_nb(byte).is_err() {
-                if start.elapsed() > TX_STALL_LIMIT {
-                    self.give_up = true;
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Await the next complete command line from the serial RX. Drains whatever is
-/// in the FIFO on each poll, appending to `line` until a newline completes it.
-/// `line` is owned by the caller so a half-typed command survives this future
-/// being dropped when an input event wins the [`select`].
-async fn next_command(
-    rx: &mut UsbSerialJtagRx<'_, Blocking>,
-    line: &mut heapless::Vec<u8, CMD_MAX>,
-) -> Result<DebugCommand, &'static str> {
-    loop {
-        loop {
-            match rx.read_byte() {
-                Ok(b'\n') => {
-                    let result = core::str::from_utf8(&line[..])
-                        .map_err(|_| "invalid utf-8")
-                        .and_then(DebugCommand::parse);
-                    line.clear();
-                    return result;
-                }
-                Ok(b'\r') => {}
-                // A byte past CMD_MAX is dropped; the over-long line then fails
-                // to parse, which is the right answer for junk input.
-                Ok(byte) => {
-                    let _ = line.push(byte);
-                }
-                // Empty FIFO or a transport hiccup: stop draining and park.
-                Err(_) => break,
-            }
-        }
-        Timer::after(SERIAL_POLL).await;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     command: Result<DebugCommand, &'static str>,
@@ -1212,30 +1277,17 @@ fn handle_command(
         // Injected as a physical press, so the app's front-button remap runs
         // exactly as it would for the real ADC-ladder input.
         DebugCommand::Inject(input) => {
-            app.handle_event(Event::Input(input), storage, pool, factory);
+            app.handle_event(Event::PhysicalInput(input), storage, pool, factory);
             let _ = writeln!(tx, "[DBG] injected {input:?}");
         }
         DebugCommand::Scene => {
-            let (width, height) = fb.size();
-            let elements = app.scene(Dimensions { width, height });
-            let _ = debug::write_scene(tx, &elements, fb.content_hash());
+            debug_wire::write_scene(app, fb, tx);
         }
         DebugCommand::Tree => {
-            let (width, height) = fb.size();
-            let tree = app.widget_tree(Dimensions { width, height });
-            let _ = debug::write_tree(tx, &tree, width);
+            debug_wire::write_tree(app, fb, tx);
         }
         DebugCommand::Shot => {
-            if let Some(frame) = fb.packed() {
-                let geometry = frame.geometry();
-                let _ = debug::write_shot(
-                    tx,
-                    frame.bits(),
-                    geometry.width,
-                    geometry.height,
-                    geometry.stride(),
-                );
-            }
+            debug_wire::write_shot(fb, tx);
         }
         DebugCommand::Trace(on) => {
             *trace = on;
@@ -1283,129 +1335,23 @@ fn handle_command(
         // serves. Chunks are acked so the host paces itself against SD write
         // latency; the RX FIFO never has to absorb more than one line.
         DebugCommand::PutBegin { path, len } => {
-            *upload = None;
-            let mut owned: heapless::String<{ ferris_core::debug::SD_PATH_MAX }> =
-                heapless::String::new();
-            if owned.push_str(path.as_str()).is_err() {
-                let _ = writeln!(tx, "[DBG] error: put path too long");
-                return;
-            }
-            // Truncate/create now, so a re-run of a failed upload never
-            // appends onto stale bytes.
-            match storage.write_file(&owned, &[]) {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[DBG] put ready {owned} {len}");
-                    *upload = Some(Upload {
-                        path: owned,
-                        expected: len,
-                        written: 0,
-                    });
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: put create failed: {e:?}");
-                }
-            }
+            debug_wire::put_begin(upload, storage, path.as_str(), len, tx);
         }
-        DebugCommand::PutChunk(chunk) => match upload {
-            Some(up) => match storage.append_file(&up.path, chunk.bytes()) {
-                Ok(()) => {
-                    up.written += chunk.bytes().len() as u32;
-                    let _ = writeln!(tx, "[DBG] putc {}", up.written);
-                }
-                Err(e) => {
-                    *upload = None;
-                    let _ = writeln!(tx, "[DBG] error: put append failed: {e:?}");
-                }
-            },
-            None => {
-                let _ = writeln!(tx, "[DBG] error: no upload in progress");
-            }
-        },
-        DebugCommand::PutEnd => match upload.take() {
-            Some(up) if up.written == up.expected => {
-                let _ = writeln!(tx, "[DBG] put done {} {}", up.path, up.written);
-            }
-            Some(up) => {
-                let _ = writeln!(
-                    tx,
-                    "[DBG] error: put size mismatch: got {} expected {}",
-                    up.written, up.expected
-                );
-            }
-            None => {
-                let _ = writeln!(tx, "[DBG] error: no upload in progress");
-            }
-        },
+        DebugCommand::PutChunk(chunk) => {
+            debug_wire::put_chunk(upload, storage, chunk.bytes(), tx);
+        }
+        DebugCommand::PutEnd => debug_wire::put_end(upload, tx),
         // List a directory: one framed `[LS]` line per entry (`d`/`f`, size,
         // name), streamed straight from the scan so a big directory never
         // buffers whole.
         DebugCommand::Ls(path) => {
-            let p = path.as_str();
-            let _ = writeln!(tx, "[LS] begin {p}");
-            let result = storage.read_dir(p, &mut |entry| {
-                let _ = writeln!(
-                    tx,
-                    "[LS] {} {} {}",
-                    if entry.is_dir { 'd' } else { 'f' },
-                    entry.size,
-                    entry.name
-                );
-            });
-            match result {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[LS] end");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: ls {p}: {e:?}");
-                }
-            }
+            debug_wire::write_ls(storage, path.as_str(), tx);
         }
         // Stream a file back to the host as base64 `[GET]` lines, read from the
         // card a bounded `GET_CHUNK` at a time so nothing sits in RAM whole
         // (the sticky read handle keeps the repeated `read_at`s O(1)).
         DebugCommand::Get(path) => {
-            let p = path.as_str();
-            match storage.len(p) {
-                Ok(len) => {
-                    let _ = writeln!(tx, "[GET] begin bytes={len}");
-                    let mut buf = [0u8; GET_CHUNK];
-                    let mut offset = 0u64;
-                    loop {
-                        match storage.read_at(p, offset, &mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                for slice in buf.get(..n).unwrap_or(&[]).chunks(57) {
-                                    let _ = tx.write_str("[GET] ");
-                                    let _ = debug::write_base64(tx, slice);
-                                    let _ = tx.write_str("\n");
-                                }
-                                offset += n as u64;
-                                // `read_at` fills until EOF, so a short read is
-                                // the last one.
-                                if n < buf.len() {
-                                    break;
-                                }
-                                // Host stopped draining (departed mid-stream):
-                                // stop now instead of reading the rest of a
-                                // multi-MB file to a give-up'd TX — that grind
-                                // parks the loop for the whole file (a 20MB
-                                // book looked like a freeze).
-                                if tx.gave_up() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = writeln!(tx, "[DBG] error: get {p}: {e:?}");
-                                return;
-                            }
-                        }
-                    }
-                    let _ = writeln!(tx, "[GET] end");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: get {p}: {e:?}");
-                }
-            }
+            debug_wire::write_get(storage, path.as_str(), tx);
         }
         // Delete a file (refuses directories — see `Storage::remove_file`).
         DebugCommand::Rm(path) => {
@@ -1432,18 +1378,7 @@ fn handle_command(
         }
         // Size/existence probe — verify an upload without a full `get`.
         DebugCommand::Stat(path) => {
-            let p = path.as_str();
-            match storage.len(p) {
-                Ok(size) => {
-                    let _ = writeln!(tx, "[STAT] {p} size={size}");
-                }
-                Err(StorageError::NotFound) => {
-                    let _ = writeln!(tx, "[STAT] {p} missing");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: stat {p}: {e:?}");
-                }
-            }
+            debug_wire::write_stat(storage, path.as_str(), tx);
         }
     }
 }
