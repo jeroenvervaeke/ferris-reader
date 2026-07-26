@@ -1833,6 +1833,7 @@ mod tests {
         storage.seed("/table.fbk", &records);
         storage.seed(PROGRESS_PATH, progress.as_bytes());
         let target = crate::progress::Progress::load(&mut storage)
+            .expect("progress loads")
             .position_for("/table.fbk")
             .expect("hostile position parses");
         let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
@@ -1868,6 +1869,7 @@ mod tests {
         progress.set("/text.fbk", resume);
         progress.save(&mut storage).unwrap();
         let saved = crate::progress::Progress::load(&mut storage)
+            .expect("progress loads")
             .position_for("/text.fbk")
             .unwrap();
 
