@@ -77,10 +77,10 @@ impl FrameBuffer {
     pub fn size(&self) -> (u32, u32) {
         match self.rotation {
             Rotation::Portrait | Rotation::PortraitInverted => {
-                (self.geometry.height, self.geometry.width)
+                (self.geometry.height(), self.geometry.width())
             }
             Rotation::LandscapeCcw | Rotation::LandscapeCw => {
-                (self.geometry.width, self.geometry.height)
+                (self.geometry.width(), self.geometry.height())
             }
         }
     }
@@ -116,7 +116,7 @@ impl FrameBuffer {
 
     /// Map logical coordinates to native panel coordinates.
     fn to_native(&self, x: u32, y: u32) -> (u32, u32) {
-        let (w, h) = (self.geometry.width, self.geometry.height);
+        let (w, h) = (self.geometry.width(), self.geometry.height());
         match self.rotation {
             Rotation::LandscapeCcw => (x, y),
             Rotation::LandscapeCw => (w - 1 - x, h - 1 - y),
