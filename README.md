@@ -23,7 +23,7 @@ and informed by the stock
 ## ✨ Features
 
 **Legend:** ✅ Implemented · 🟡 Partially implemented · 🧭 Planned
-(linked issue) · 🚫 Not supported
+(linked issue) · 🚫 Not planned
 
 ### Reading and library
 
