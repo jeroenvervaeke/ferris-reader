@@ -1736,10 +1736,7 @@ fn parse_geometry(rest: &str) -> Option<PanelGeometry> {
             _ => {}
         }
     }
-    Some(PanelGeometry {
-        width: width?,
-        height: height?,
-    })
+    PanelGeometry::new(width?, height?)
 }
 
 fn finish_shot(shot: &mut ShotCollector, out_path: Option<&str>) {
@@ -1843,8 +1840,11 @@ mod tests {
     #[test]
     fn parse_geometry_reads_native_dims() {
         let g = parse_geometry(" w=792 h=528 stride=99 bytes=52272").unwrap();
-        assert_eq!((g.width, g.height), (792, 528));
+        assert_eq!((g.width(), g.height()), (792, 528));
         assert!(parse_geometry(" stride=99").is_none());
+        assert!(parse_geometry(" w=0 h=528 stride=0 bytes=0").is_none());
+        assert!(parse_geometry(" w=793 h=528 stride=99 bytes=52338").is_none());
+        assert!(parse_geometry(" w=2147483648 h=16 stride=268435456 bytes=4294967296").is_none());
     }
 
     #[test]
