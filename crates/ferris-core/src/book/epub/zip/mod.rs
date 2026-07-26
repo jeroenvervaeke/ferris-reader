@@ -868,6 +868,11 @@ async fn scan_for(
     Ok(hit)
 }
 
+#[cfg(test)]
+type ScanStats = usize;
+#[cfg(not(test))]
+type ScanStats = ();
+
 /// Stream every central-directory record to `visit` (name + located entry, the
 /// name only valid for the call) in a rolling buffer — one chunk plus one
 /// header resident at a time. `visit` returns `false` to stop early. Records
@@ -877,51 +882,71 @@ async fn scan_directory(
     eocd: &Eocd,
     storage: &mut (impl AsyncStorage + ?Sized),
     visit: &mut dyn FnMut(&str, Entry) -> bool,
-) -> Result<(), ZipError> {
+) -> Result<ScanStats, ZipError> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut dir_read = 0u64; // bytes of the directory pulled from storage
+    // The directory cap keeps both rolling offsets well within u32.
+    let mut head = 0u32;
+    let mut dir_read = 0u32; // bytes of the directory pulled from storage
     let mut chunk = alloc_bytes(IN_CHUNK)?;
+    #[cfg(test)]
+    let mut compactions = 0;
 
-    for _ in 0..eocd.entry_count {
+    'directory: for _ in 0..eocd.entry_count {
         // Ensure the fixed header is present.
-        fill(
+        if fill(
             path,
             eocd,
             &mut buf,
+            &mut head,
             &mut dir_read,
             &mut chunk,
             CDIR_HEADER_LEN,
             storage,
         )
-        .await?;
-        if buf.len() < CDIR_HEADER_LEN || u32_le(&buf, 0) != Some(SIG_CDIR) {
+        .await?
+        {
+            #[cfg(test)]
+            {
+                compactions += 1;
+            }
+        }
+        let record = buf.get(head as usize..).unwrap_or(&[]);
+        if record.len() < CDIR_HEADER_LEN || u32_le(record, 0) != Some(SIG_CDIR) {
             return Err(ZipError::Corrupt);
         }
-        let flags = u16_le(&buf, 8).ok_or(ZipError::Corrupt)?;
-        let method = u16_le(&buf, 10).ok_or(ZipError::Corrupt)?;
-        let comp_size = u32_le(&buf, 20).ok_or(ZipError::Corrupt)?;
-        let uncomp_size = u32_le(&buf, 24).ok_or(ZipError::Corrupt)?;
-        let name_len = u16_le(&buf, 28).ok_or(ZipError::Corrupt)? as usize;
-        let extra_len = u16_le(&buf, 30).ok_or(ZipError::Corrupt)? as usize;
-        let comment_len = u16_le(&buf, 32).ok_or(ZipError::Corrupt)? as usize;
-        let local_offset = u32_le(&buf, 42).ok_or(ZipError::Corrupt)?;
+        let flags = u16_le(record, 8).ok_or(ZipError::Corrupt)?;
+        let method = u16_le(record, 10).ok_or(ZipError::Corrupt)?;
+        let comp_size = u32_le(record, 20).ok_or(ZipError::Corrupt)?;
+        let uncomp_size = u32_le(record, 24).ok_or(ZipError::Corrupt)?;
+        let name_len = u16_le(record, 28).ok_or(ZipError::Corrupt)? as usize;
+        let extra_len = u16_le(record, 30).ok_or(ZipError::Corrupt)? as usize;
+        let comment_len = u16_le(record, 32).ok_or(ZipError::Corrupt)? as usize;
+        let local_offset = u32_le(record, 42).ok_or(ZipError::Corrupt)?;
         let total = CDIR_HEADER_LEN + name_len + extra_len + comment_len;
 
         // Ensure the variable-length remainder (mainly the name) is present.
-        fill(
+        if fill(
             path,
             eocd,
             &mut buf,
+            &mut head,
             &mut dir_read,
             &mut chunk,
             total,
             storage,
         )
-        .await?;
-        if buf.len() < total {
+        .await?
+        {
+            #[cfg(test)]
+            {
+                compactions += 1;
+            }
+        }
+        let record = buf.get(head as usize..).unwrap_or(&[]);
+        if record.len() < total {
             return Err(ZipError::Corrupt);
         }
-        let name_bytes = buf.get(CDIR_HEADER_LEN..CDIR_HEADER_LEN + name_len);
+        let name_bytes = record.get(CDIR_HEADER_LEN..CDIR_HEADER_LEN + name_len);
         if let Some(name) = name_bytes.and_then(|b| core::str::from_utf8(b).ok()) {
             if comp_size != ZIP64_SENTINEL
                 && uncomp_size != ZIP64_SENTINEL
@@ -938,45 +963,65 @@ async fn scan_directory(
                     },
                 );
                 if !keep_going {
-                    return Ok(());
+                    break 'directory;
                 }
             }
         }
-        buf.drain(..total);
+        head += total as u32;
     }
-    Ok(())
+    #[cfg(test)]
+    {
+        Ok(compactions)
+    }
+    #[cfg(not(test))]
+    {
+        Ok(())
+    }
 }
 
-/// Grow `buf` to at least `need` bytes by pulling more of the central directory
-/// from storage (bounded by its declared size). A short read before `need` is
-/// left for the caller to detect.
+/// Make at least `need` unread bytes available at `head`, compacting consumed
+/// bytes only when a storage refill is required. Returns whether it compacted.
+/// A short read before `need` is left for the caller to detect.
+#[allow(clippy::too_many_arguments)] // explicit rolling state is clearer than a one-use wrapper
 async fn fill(
     path: &str,
     eocd: &Eocd,
     buf: &mut Vec<u8>,
-    dir_read: &mut u64,
+    head: &mut u32,
+    dir_read: &mut u32,
     chunk: &mut [u8],
     need: usize,
     storage: &mut (impl AsyncStorage + ?Sized),
-) -> Result<(), ZipError> {
-    while buf.len() < need && *dir_read < eocd.directory_size {
-        let want = (eocd.directory_size - *dir_read).min(chunk.len() as u64) as usize;
+) -> Result<bool, ZipError> {
+    let mut compacted = false;
+    if buf.len().saturating_sub(*head as usize) < need
+        && *head > 0
+        && u64::from(*dir_read) < eocd.directory_size
+    {
+        buf.drain(..*head as usize);
+        *head = 0;
+        compacted = true;
+    }
+    while buf.len().saturating_sub(*head as usize) < need
+        && u64::from(*dir_read) < eocd.directory_size
+    {
+        let want = (eocd.directory_size - u64::from(*dir_read)).min(chunk.len() as u64) as usize;
         // `want <= chunk.len()`, so this borrows the whole prefix; `.get_mut`
         // keeps it panic-free.
         let Some(dst) = chunk.get_mut(..want) else {
             break;
         };
         let n = storage
-            .read_at(path, eocd.directory_offset + *dir_read, dst)
+            .read_at(path, eocd.directory_offset + u64::from(*dir_read), dst)
             .await?;
         if n == 0 {
             break;
         }
         reserve(buf, n)?;
         buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
-        *dir_read += n as u64;
+        *dir_read += n as u32;
     }
-    Ok(())
+    Ok(compacted)
 }
 
 /// Entries kept *resident*: the markup and manifest documents plus the
@@ -1123,6 +1168,37 @@ pub(crate) mod tests {
         assert_eq!(
             MAX_BINARY_INDEX * core::mem::size_of::<BinEntry>(),
             48 * 1024
+        );
+    }
+
+    #[test]
+    fn central_scan_compacts_per_chunk_not_entry() {
+        let (names, zip) = image_zip(512);
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &zip);
+        let eocd = crate::book::drive(find_eocd("/book.epub", zip.len() as u64, &mut storage))
+            .expect("end of central directory");
+        let mut visited = 0;
+        let compactions = crate::book::drive(scan_directory(
+            "/book.epub",
+            &eocd,
+            &mut storage,
+            &mut |_, _| {
+                visited += 1;
+                true
+            },
+        ))
+        .expect("central directory");
+        let chunks = eocd.directory_size.div_ceil(IN_CHUNK as u64) as usize;
+
+        assert_eq!(visited, names.len());
+        assert!(
+            chunks < visited,
+            "fixture must pack entries into each chunk"
+        );
+        assert!(
+            compactions <= chunks.saturating_sub(1),
+            "{compactions} compactions for {chunks} chunks and {visited} entries"
         );
     }
 
