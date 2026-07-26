@@ -31,7 +31,7 @@ impl Activity for GrayCardActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
         }
     }

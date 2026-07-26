@@ -1417,9 +1417,9 @@ mod tests {
                 &mut alloc::vec::Vec::new(),
             );
             let geometry = DeviceModel::X4.geometry();
-            let rightmost = (0..geometry.width)
+            let rightmost = (0..geometry.width())
                 .rev()
-                .find(|&x| (0..geometry.height).any(|y| fb.pixel(x, y)));
+                .find(|&x| (0..geometry.height()).any(|y| fb.pixel(x, y)));
             (black_pixels(&fb), rightmost)
         };
         let (plain_ink, plain_right) = draw("ab");

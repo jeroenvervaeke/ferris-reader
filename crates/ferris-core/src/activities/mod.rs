@@ -153,10 +153,6 @@ impl ActivityState {
         self.as_dyn().side_buttons()
     }
 
-    pub fn uses_physical_buttons(&self) -> bool {
-        self.as_dyn().uses_physical_buttons()
-    }
-
     pub fn has_background_work(&self) -> bool {
         self.as_dyn().has_background_work()
     }

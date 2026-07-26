@@ -1,6 +1,8 @@
 //! The e-ink display boundary: refresh strategies, the packed-frame type, and
 //! the [`EinkPanel`] trait the application core presents through.
 
+use core::future::Future;
+
 use crate::PanelGeometry;
 
 /// E-ink refresh strategies, using the freeink-sdk waveform names
@@ -96,10 +98,48 @@ pub trait EinkPanel: Sized {
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
 
+    /// Present a frame while running one bounded unit of independent work in
+    /// a controller-BUSY window.
+    ///
+    /// Implementations that override this must not poll `overlap` until every
+    /// pre-refresh transport operation has released its shared resources, and
+    /// must await it before starting any post-refresh transport. The safe
+    /// default runs the work after the whole panel operation.
+    async fn push_frame_overlapping<F>(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+        overlap: F,
+    ) -> Result<(), Self::Error>
+    where
+        F: Future<Output = ()>,
+    {
+        let result = self.push_frame(frame, mode).await;
+        overlap.await;
+        result
+    }
+
     /// Clear retained charge before presenting `frame`. Panels without a
     /// dedicated cleaning sequence fall back to an ordinary Full refresh.
     async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
         self.push_frame(frame, RefreshMode::Full).await
+    }
+
+    /// Cleaning variant of [`EinkPanel::push_frame_overlapping`]. The default
+    /// preserves correctness by completing the clean before polling
+    /// `overlap`; drivers with a bus-free cleaning refresh window can override
+    /// it to overlap the work.
+    async fn clean_frame_overlapping<F>(
+        &mut self,
+        frame: PackedFrame<'_>,
+        overlap: F,
+    ) -> Result<(), Self::Error>
+    where
+        F: Future<Output = ()>,
+    {
+        let result = self.clean_frame(frame).await;
+        overlap.await;
+        result
     }
 
     /// Write one grayscale nudge plane into controller RAM (no refresh).

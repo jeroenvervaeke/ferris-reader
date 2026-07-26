@@ -13,6 +13,8 @@ use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 
+mod common;
+
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("ui-snapshots")
@@ -53,6 +55,60 @@ fn boot_with(settings: Settings) -> Emulator {
 fn reversed() -> FrontButtonMap {
     use Button::{Back, Confirm, Left, Right};
     FrontButtonMap::new([Right, Left, Confirm, Back]).expect("permutation")
+}
+
+#[test]
+fn benchmark_actions_bypass_swapped_back_confirm_through_contents() {
+    let store = MemoryStorage::new();
+    let swapped = FrontButtonMap::new([Button::Confirm, Button::Back, Button::Left, Button::Right])
+        .expect("permutation");
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            front_buttons: swapped,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    store.seed(
+        "/book.epub",
+        &common::epub_bytes_with_toc(&[
+            ("Opening", "<h1>Opening</h1><p>First section.</p>"),
+            ("Finale", "<h1>Finale</h1><p>Second section.</p>"),
+        ]),
+    );
+    let mut emu = boot_on(store);
+    emu.finish_boot();
+
+    // TTFR's logical Confirm must open Library and its selected book even
+    // though physical Confirm currently means Back.
+    emu.action(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    emu.action(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    emu.run_background_to_idle();
+
+    // TOC benchmark actions keep their logical meaning through Menu,
+    // Contents, and Back-to-page transitions.
+    emu.action(Button::Confirm);
+    assert!(emu
+        .scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text == "Contents")));
+    emu.action(Button::Confirm);
+    assert!(emu
+        .scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text == "Opening")));
+    emu.action(Button::Back);
+    assert_eq!(emu.activity(), "reader");
+
+    // Physical Back still follows the configured map (logical Confirm).
+    emu.press(Button::Back);
+    assert!(emu
+        .scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text == "Contents")));
 }
 
 #[test]
