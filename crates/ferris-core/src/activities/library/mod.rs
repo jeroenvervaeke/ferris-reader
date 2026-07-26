@@ -83,26 +83,26 @@ impl Activity for LibraryActivity {
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         let Ctx { model, storage, .. } = ctx;
         match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 stay_if(self.browser.move_selection(true))
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                 stay_if(self.browser.move_selection(false))
             }
-            Event::Input(InputEvent::LongPress(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
                 stay_if(self.browser.page(rows_per_page(model), true))
             }
-            Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
+            Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
                 stay_if(self.browser.page(rows_per_page(model), false))
             }
-            Event::Input(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
-            Event::Input(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
+            Event::Action(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
+            Event::Action(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
                 // Ascending swaps the whole list like a descent — a Navigate
                 // (counts); leaving the root pops out of the Library entirely.
                 Ascend::Moved => Outcome::Stay(RenderRequest::Navigate),
                 Ascend::LeftRoot => Outcome::Pop,
             },
-            Event::Input(InputEvent::LongPress(Button::Back)) => {
+            Event::Action(InputEvent::LongPress(Button::Back)) => {
                 stay_if(self.browser.jump_to_root(storage))
             }
             _ => Outcome::Stay(RenderRequest::None),

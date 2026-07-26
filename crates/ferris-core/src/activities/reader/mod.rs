@@ -355,6 +355,10 @@ pub struct ReaderActivity {
     /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
     /// when the reader is popped, which stops decoding.
     build: Option<Builder>,
+    /// Decode percentages frozen for one split presentation. The decode
+    /// machine may advance while the panel is BUSY, but every grayscale pass
+    /// must rebuild the exact same scene as the already-pushed BW base.
+    present_progress: Option<(u8, u8)>,
     /// The page-map build, run in the background after decode finishes when no
     /// valid map is cached yet. It records every page start and persists them, so
     /// the next open resumes a deeply-read book at once (see [`crate::book::pagemap`]).
@@ -710,6 +714,7 @@ impl ReaderActivity {
             notice,
             pager,
             build,
+            present_progress: None,
             map_build: None,
             map_ctx,
             have_map,
@@ -758,6 +763,63 @@ impl ReaderActivity {
             return;
         }
         self.persist_place(storage);
+    }
+
+    pub(crate) fn begin_present(&mut self) {
+        self.present_progress = self.build.as_ref().map(|build| {
+            let (done, total) = build.progress();
+            let overall = (done.saturating_mul(100))
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
+            let (consumed, size) = build.section_progress();
+            let section = (consumed.saturating_mul(100))
+                .checked_div(size)
+                .unwrap_or(0)
+                .min(100) as u8;
+            (overall, section)
+        });
+    }
+
+    pub(crate) fn end_present(&mut self) {
+        self.present_progress = None;
+    }
+
+    pub(crate) fn machine_progress_token(&self) -> u64 {
+        let (done, total, consumed, size) = self.build.as_ref().map_or((0, 0, 0, 0), |build| {
+            let (done, total) = build.progress();
+            let (consumed, size) = build.section_progress();
+            (done as u64, total as u64, consumed, size)
+        });
+        done ^ total.rotate_left(11)
+            ^ consumed.rotate_left(23)
+            ^ size.rotate_left(37)
+            ^ u64::from(self.pending_step.is_some()).rotate_left(53)
+            ^ u64::from(self.map_done).rotate_left(59)
+    }
+
+    fn present_percent(&self, section: bool) -> usize {
+        self.present_progress.map_or_else(
+            || {
+                let Some(build) = &self.build else {
+                    return 0;
+                };
+                if section {
+                    let (done, total) = build.section_progress();
+                    done.saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100) as usize
+                } else {
+                    let (done, total) = build.progress();
+                    done.saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100)
+                }
+            },
+            |(overall, section_pct)| usize::from(if section { section_pct } else { overall }),
+        )
     }
 
     /// One-line internal state dump for the `status` debug command.
@@ -987,7 +1049,10 @@ impl ReaderActivity {
     }
 
     pub(crate) fn close_has_background_work(&self) -> bool {
-        self.build.is_some() || (self.close_save_pending() && !self.save_retry_wait)
+        // Once cancellation clears `build`, `run_close` still owes the final
+        // drop from App's detached slot. Only a failed pending save backs off
+        // until the next heartbeat.
+        self.build.is_some() || !self.close_save_pending() || !self.save_retry_wait
     }
 
     pub(crate) fn rearm_close_save(&mut self) {
@@ -1099,7 +1164,7 @@ impl ReaderActivity {
     ) -> Outcome {
         let back = matches!(
             event,
-            Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
         if back {
             self.close_overlay();
@@ -1120,15 +1185,15 @@ impl ReaderActivity {
         let menu_item_count = self.menu_item_count();
         match &mut self.overlay {
             ReaderOverlay::Menu { selected, .. } => match event {
-                Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                     *selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                     *selected = (*selected + 1) % menu_item_count;
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                Event::Input(InputEvent::Press(Button::Confirm)) => {
+                Event::Action(InputEvent::Press(Button::Confirm)) => {
                     let contents_selected = has_contents && *selected == 0;
                     if !contents_selected {
                         self.overlay = ReaderOverlay::Closed;
@@ -1177,7 +1242,7 @@ impl ReaderActivity {
                 let total = toc_branch_len(toc, *branch);
                 let truncated = toc.truncated();
                 match event {
-                    Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                    Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                         let before = *selected;
                         *selected = selected.saturating_sub(1);
                         if *selected == before {
@@ -1189,7 +1254,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                    Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                         let before = *selected;
                         *selected = (*selected + 1).min(total - 1);
                         if *selected == before {
@@ -1201,7 +1266,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
+                    Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
                         let before = *selected;
                         *selected = selected.saturating_sub(view::CONTENTS_ROWS);
                         if *selected == before {
@@ -1213,7 +1278,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::LongPress(Button::Down | Button::Right)) => {
+                    Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
                         let before = *selected;
                         *selected = selected.saturating_add(view::CONTENTS_ROWS).min(total - 1);
                         if *selected == before {
@@ -1225,7 +1290,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::Press(Button::Confirm)) => {
+                    Event::Action(InputEvent::Press(Button::Confirm)) => {
                         if *selected == 0 {
                             if let Some(branch_index) = *branch {
                                 self.overlay = contents_overlay(
@@ -1299,12 +1364,12 @@ impl Activity for ReaderActivity {
         let pool = ctx.pool;
         let back_pressed = matches!(
             event,
-            Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
         if !matches!(self.overlay, ReaderOverlay::Closed) {
             return self.handle_overlay(event, storage, pool);
         }
-        if matches!(event, Event::Input(InputEvent::Press(Button::Confirm))) {
+        if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
             self.overlay = ReaderOverlay::Menu {
                 selected: 0,
                 message: None,
@@ -1323,7 +1388,7 @@ impl Activity for ReaderActivity {
         };
 
         let turned = match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
@@ -1331,7 +1396,7 @@ impl Activity for ReaderActivity {
                 }
                 pager.advance_if_complete(storage, decoding)
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
             // The shell's dwell heartbeat: the user has settled on this page —
             // let the next background slice persist it even while storage is
             // busy with the decode.
@@ -1718,7 +1783,7 @@ mod tests {
                 pool: &mut pool,
                 env: &env,
             },
-            Event::Input(InputEvent::Press(Button::Back)),
+            Event::Action(InputEvent::Press(Button::Back)),
         );
 
         assert_eq!(outcome, Outcome::Pop);

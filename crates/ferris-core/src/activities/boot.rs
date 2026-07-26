@@ -22,7 +22,8 @@ impl Activity for BootActivity {
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             // First tick or any key skips straight to Home.
-            Event::Tick | Event::Input(_) => Outcome::Replace(ActivityKind::Home),
+            Event::Tick | Event::Action(_) => Outcome::Replace(ActivityKind::Home),
+            Event::PhysicalInput(_) => Outcome::Stay(RenderRequest::None),
             // The app intercepts battery and clock samples before any activity,
             // so these are unreachable in practice — but a background poll must
             // never dismiss the splash, so it stays put rather than falling

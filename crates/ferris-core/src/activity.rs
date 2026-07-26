@@ -34,15 +34,19 @@ pub struct Ctx<'a> {
     pub env: &'a dyn crate::book::EnvFactory,
 }
 
-/// Events the shell delivers to the app. Most flow on to the active activity
-/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`], [`Event::Clock`],
-/// and [`Event::ClockWritten`] are ambient shell state handled by
-/// [`crate::App`] and never reach an activity. A Power short-press is likewise
-/// app-owned (the sleep/wake toggle) — activities never see it, except the boot
-/// splash where it acts as a plain "skip" press.
+/// Events the shell delivers to the app. Physical input is remapped exactly
+/// once at the app boundary into an [`Event::Action`]; internal automation
+/// emits `Action` directly and therefore cannot be changed by user mappings.
+/// [`Event::Battery`], [`Event::Clock`], and [`Event::ClockWritten`] are
+/// ambient shell state handled by [`crate::App`] and never reach an activity.
+/// A physical Power short-press is likewise app-owned (the sleep/wake toggle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    Input(InputEvent),
+    /// A hardware-position event from a driver, emulator, or serial injection.
+    PhysicalInput(InputEvent),
+    /// An already-logical action, either mapped by the app or emitted by
+    /// internal benchmark choreography.
+    Action(InputEvent),
     /// Coarse heartbeat from the shell (e.g. boot splash timeout). The shell
     /// decides *when* ticks happen; activities only decide what they mean.
     /// This keeps time out of the core so tests stay deterministic.
@@ -63,7 +67,7 @@ pub enum Event {
 
 impl From<InputEvent> for Event {
     fn from(event: InputEvent) -> Self {
-        Event::Input(event)
+        Event::PhysicalInput(event)
     }
 }
 
@@ -231,13 +235,6 @@ pub trait Activity {
     /// (the clock setter).
     fn side_buttons(&self) -> SideButtons {
         SideButtons::NONE
-    }
-
-    /// True for screens that must see *raw physical* buttons (the remap
-    /// wizard). The app then skips the front-button remap for input, and
-    /// treats [`Activity::button_labels`] as physical positions directly.
-    fn uses_physical_buttons(&self) -> bool {
-        false
     }
 
     /// Whether this activity has resumable background work pending — the shell
