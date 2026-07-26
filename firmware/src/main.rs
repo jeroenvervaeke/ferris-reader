@@ -24,6 +24,7 @@ extern crate alloc;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 mod board;
+mod debug_wire;
 mod hw;
 mod imu;
 mod input;

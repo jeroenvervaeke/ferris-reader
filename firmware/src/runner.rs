@@ -12,9 +12,10 @@
 //! as structured data, dump the pre-layout widget tree, capture the framebuffer,
 //! and toggle a per-render trace.
 //! The command grammar and the scene/framebuffer serializers are the pure,
-//! host-tested `ferris_core::debug` half; this module only owns the wire I/O.
+//! host-tested `ferris_core::debug` half; [`crate::debug_wire`] owns the wire
+//! I/O while this module owns app actions and presentation.
 
-use core::fmt::{self, Write};
+use core::fmt::Write;
 
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_futures::yield_now;
@@ -32,10 +33,9 @@ use ferris_core::debug::{self, DebugCommand};
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer, ReaderContentsState};
-use ferris_hal::{
-    Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage, StorageError,
-};
+use ferris_hal::{Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage};
 
+use crate::debug_wire::{self, CommandLine, DebugTx, Upload};
 use crate::sdfs::{EnvMutex, FwEnv};
 
 /// Depth of the input event queue. Button events are tiny; 16 is generous
@@ -428,39 +428,6 @@ pub async fn sensor_task(
     }
 }
 
-/// How often the loop drains the serial RX FIFO while waiting. Debug commands
-/// are typed by a human or a script, never latency-critical, so a lazy poll
-/// keeps the loop mostly parked on the input channel.
-const SERIAL_POLL: Duration = Duration::from_millis(20);
-
-/// Longest command line accepted — the larger of a full `putc` upload chunk
-/// (`"putc " + 2 * PUT_CHUNK_MAX` hex chars) and the longest path command
-/// (`"put " + SD_PATH_MAX + " " + <u32>`). A longer line is truncated and
-/// simply fails to parse.
-const CMD_MAX: usize = {
-    let putc = 5 + 2 * ferris_core::debug::PUT_CHUNK_MAX;
-    let path_cmd = 4 + ferris_core::debug::SD_PATH_MAX + 1 + 10;
-    if putc > path_cmd {
-        putc
-    } else {
-        path_cmd
-    }
-};
-
-/// Bytes read from the card per `get` iteration before base64-encoding. A
-/// multiple of 57 (= 3×19), so every emitted `[GET]` line but the file's last
-/// is exactly 57 bytes → 76 padding-free base64 chars the host concatenates.
-const GET_CHUNK: usize = 570;
-
-/// A `put` upload in progress: where the bytes go and how many have landed.
-/// Lives across loop iterations (one `putc` per command line), cleared by
-/// `putd` or a failed append.
-struct Upload {
-    path: heapless::String<{ ferris_core::debug::SD_PATH_MAX }>,
-    expected: u32,
-    written: u32,
-}
-
 /// How long input must go quiet before the loop presents the coalesced frame
 /// — the [`Presenter`]'s debounce interval, in embassy time. The reset-on-
 /// each-press semantics, and why bursts coalesce, are documented on
@@ -520,8 +487,8 @@ pub async fn run_app<'d, P: EinkPanel>(
     mut rx: UsbSerialJtagRx<'d, Blocking>,
     tx: UsbSerialJtagTx<'d, Blocking>,
 ) -> Result<core::convert::Infallible, P::Error> {
-    let mut tx = DebugTx { tx, give_up: false };
-    let mut line: heapless::Vec<u8, CMD_MAX> = heapless::Vec::new();
+    let mut tx = DebugTx::new(tx);
+    let mut line = CommandLine::new();
     let mut trace = false;
     let mut upload: Option<Upload> = None;
     let mut ttfr: Option<TtfrRun> = None;
@@ -588,7 +555,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         } else {
             match select4(
                 events.receive(),
-                next_command(&mut rx, &mut line),
+                debug_wire::next_command(&mut rx, &mut line),
                 render_due,
                 background,
             )
@@ -1098,97 +1065,6 @@ pub async fn run_app<'d, P: EinkPanel>(
     }
 }
 
-/// Longest we block on a full TX FIFO before concluding no host is draining it.
-/// The FIFO auto-flushes every 64 bytes and a connected host clears it within
-/// a USB frame (~1ms), so a present host never trips this; an absent one trips
-/// it once and the rest of the response is dropped cheaply (see `give_up`).
-const TX_STALL_LIMIT: Duration = Duration::from_millis(50);
-
-/// A blocking `fmt::Write` sink over the USB-Serial-JTAG TX half, for the debug
-/// channel's responses. Streaming (no buffering of the whole 52KB frame): each
-/// byte waits for FIFO space, so a `shot` (~78KB) flows out over ~1s while a
-/// host drains it. If the FIFO stalls past [`TX_STALL_LIMIT`] the host has gone
-/// away mid-response, so `give_up` short-circuits the remaining writes instead
-/// of freezing the app loop per byte. [`begin`](Self::begin) re-arms it before
-/// each response. esp-println shares this TX FIFO (it pokes the registers
-/// directly); the two interleave at line granularity and the `[...]` prefixes
-/// let a host tool demux.
-struct DebugTx<'d> {
-    tx: UsbSerialJtagTx<'d, Blocking>,
-    give_up: bool,
-}
-
-impl DebugTx<'_> {
-    /// Re-arm before a response so a previous host-gone-away doesn't suppress
-    /// this one.
-    fn begin(&mut self) {
-        self.give_up = false;
-    }
-
-    /// True once a write hit [`TX_STALL_LIMIT`] with no host draining the FIFO.
-    /// A long streaming response (`get`) polls this to stop early instead of
-    /// grinding the whole file to a sink no one is reading.
-    fn gave_up(&self) -> bool {
-        self.give_up
-    }
-
-    /// Push the FIFO's trailing partial packet (autoflush only fires at 64-byte
-    /// boundaries); non-blocking, so a departed host can't wedge here either.
-    fn flush(&mut self) {
-        let _ = self.tx.flush_tx_nb();
-    }
-}
-
-impl fmt::Write for DebugTx<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.give_up {
-            return Ok(());
-        }
-        for &byte in s.as_bytes() {
-            let start = Instant::now();
-            while self.tx.write_byte_nb(byte).is_err() {
-                if start.elapsed() > TX_STALL_LIMIT {
-                    self.give_up = true;
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Await the next complete command line from the serial RX. Drains whatever is
-/// in the FIFO on each poll, appending to `line` until a newline completes it.
-/// `line` is owned by the caller so a half-typed command survives this future
-/// being dropped when an input event wins the [`select`].
-async fn next_command(
-    rx: &mut UsbSerialJtagRx<'_, Blocking>,
-    line: &mut heapless::Vec<u8, CMD_MAX>,
-) -> Result<DebugCommand, &'static str> {
-    loop {
-        loop {
-            match rx.read_byte() {
-                Ok(b'\n') => {
-                    let result = core::str::from_utf8(&line[..])
-                        .map_err(|_| "invalid utf-8")
-                        .and_then(DebugCommand::parse);
-                    line.clear();
-                    return result;
-                }
-                Ok(b'\r') => {}
-                // A byte past CMD_MAX is dropped; the over-long line then fails
-                // to parse, which is the right answer for junk input.
-                Ok(byte) => {
-                    let _ = line.push(byte);
-                }
-                // Empty FIFO or a transport hiccup: stop draining and park.
-                Err(_) => break,
-            }
-        }
-        Timer::after(SERIAL_POLL).await;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     command: Result<DebugCommand, &'static str>,
@@ -1225,18 +1101,7 @@ fn handle_command(
             let tree = app.widget_tree(Dimensions { width, height });
             let _ = debug::write_tree(tx, &tree, width);
         }
-        DebugCommand::Shot => {
-            if let Some(frame) = fb.packed() {
-                let geometry = frame.geometry();
-                let _ = debug::write_shot(
-                    tx,
-                    frame.bits(),
-                    geometry.width(),
-                    geometry.height(),
-                    geometry.stride(),
-                );
-            }
-        }
+        DebugCommand::Shot => debug_wire::write_shot(tx, fb),
         DebugCommand::Trace(on) => {
             *trace = on;
             // The allocator's OOM tracer rides the same toggle: on to diagnose
@@ -1278,172 +1143,15 @@ fn handle_command(
             // robust if a future caller bypasses that dispatch.
             let _ = writeln!(tx, "[TTFR] error: measurement unavailable");
         }
-        // File upload (`put`/`putc`/`putd`): push a fixture book onto the SD
-        // card over serial — the same hands-off channel everything else here
-        // serves. Chunks are acked so the host paces itself against SD write
-        // latency; the RX FIFO never has to absorb more than one line.
-        DebugCommand::PutBegin { path, len } => {
-            *upload = None;
-            let mut owned: heapless::String<{ ferris_core::debug::SD_PATH_MAX }> =
-                heapless::String::new();
-            if owned.push_str(path.as_str()).is_err() {
-                let _ = writeln!(tx, "[DBG] error: put path too long");
-                return;
-            }
-            // Truncate/create now, so a re-run of a failed upload never
-            // appends onto stale bytes.
-            match storage.write_file(&owned, &[]) {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[DBG] put ready {owned} {len}");
-                    *upload = Some(Upload {
-                        path: owned,
-                        expected: len,
-                        written: 0,
-                    });
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: put create failed: {e:?}");
-                }
-            }
-        }
-        DebugCommand::PutChunk(chunk) => match upload {
-            Some(up) => match storage.append_file(&up.path, chunk.bytes()) {
-                Ok(()) => {
-                    up.written += chunk.bytes().len() as u32;
-                    let _ = writeln!(tx, "[DBG] putc {}", up.written);
-                }
-                Err(e) => {
-                    *upload = None;
-                    let _ = writeln!(tx, "[DBG] error: put append failed: {e:?}");
-                }
-            },
-            None => {
-                let _ = writeln!(tx, "[DBG] error: no upload in progress");
-            }
-        },
-        DebugCommand::PutEnd => match upload.take() {
-            Some(up) if up.written == up.expected => {
-                let _ = writeln!(tx, "[DBG] put done {} {}", up.path, up.written);
-            }
-            Some(up) => {
-                let _ = writeln!(
-                    tx,
-                    "[DBG] error: put size mismatch: got {} expected {}",
-                    up.written, up.expected
-                );
-            }
-            None => {
-                let _ = writeln!(tx, "[DBG] error: no upload in progress");
-            }
-        },
-        // List a directory: one framed `[LS]` line per entry (`d`/`f`, size,
-        // name), streamed straight from the scan so a big directory never
-        // buffers whole.
-        DebugCommand::Ls(path) => {
-            let p = path.as_str();
-            let _ = writeln!(tx, "[LS] begin {p}");
-            let result = storage.read_dir(p, &mut |entry| {
-                let _ = writeln!(
-                    tx,
-                    "[LS] {} {} {}",
-                    if entry.is_dir { 'd' } else { 'f' },
-                    entry.size,
-                    entry.name
-                );
-            });
-            match result {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[LS] end");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: ls {p}: {e:?}");
-                }
-            }
-        }
-        // Stream a file back to the host as base64 `[GET]` lines, read from the
-        // card a bounded `GET_CHUNK` at a time so nothing sits in RAM whole
-        // (the sticky read handle keeps the repeated `read_at`s O(1)).
-        DebugCommand::Get(path) => {
-            let p = path.as_str();
-            match storage.len(p) {
-                Ok(len) => {
-                    let _ = writeln!(tx, "[GET] begin bytes={len}");
-                    let mut buf = [0u8; GET_CHUNK];
-                    let mut offset = 0u64;
-                    loop {
-                        match storage.read_at(p, offset, &mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                for slice in buf.get(..n).unwrap_or(&[]).chunks(57) {
-                                    let _ = tx.write_str("[GET] ");
-                                    let _ = debug::write_base64(tx, slice);
-                                    let _ = tx.write_str("\n");
-                                }
-                                offset += n as u64;
-                                // `read_at` fills until EOF, so a short read is
-                                // the last one.
-                                if n < buf.len() {
-                                    break;
-                                }
-                                // Host stopped draining (departed mid-stream):
-                                // stop now instead of reading the rest of a
-                                // multi-MB file to a give-up'd TX — that grind
-                                // parks the loop for the whole file (a 20MB
-                                // book looked like a freeze).
-                                if tx.gave_up() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = writeln!(tx, "[DBG] error: get {p}: {e:?}");
-                                return;
-                            }
-                        }
-                    }
-                    let _ = writeln!(tx, "[GET] end");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: get {p}: {e:?}");
-                }
-            }
-        }
-        // Delete a file (refuses directories — see `Storage::remove_file`).
-        DebugCommand::Rm(path) => {
-            let p = path.as_str();
-            match storage.remove_file(p) {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[DBG] rm {p}");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: rm {p}: {e:?}");
-                }
-            }
-        }
-        DebugCommand::Mkdir(path) => {
-            let p = path.as_str();
-            match storage.create_dir(p) {
-                Ok(()) => {
-                    let _ = writeln!(tx, "[DBG] mkdir {p}");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: mkdir {p}: {e:?}");
-                }
-            }
-        }
-        // Size/existence probe — verify an upload without a full `get`.
-        DebugCommand::Stat(path) => {
-            let p = path.as_str();
-            match storage.len(p) {
-                Ok(size) => {
-                    let _ = writeln!(tx, "[STAT] {p} size={size}");
-                }
-                Err(StorageError::NotFound) => {
-                    let _ = writeln!(tx, "[STAT] {p} missing");
-                }
-                Err(e) => {
-                    let _ = writeln!(tx, "[DBG] error: stat {p}: {e:?}");
-                }
-            }
+        command @ (DebugCommand::PutBegin { .. }
+        | DebugCommand::PutChunk(_)
+        | DebugCommand::PutEnd
+        | DebugCommand::Ls(_)
+        | DebugCommand::Get(_)
+        | DebugCommand::Rm(_)
+        | DebugCommand::Mkdir(_)
+        | DebugCommand::Stat(_)) => {
+            debug_wire::handle_transfer(command, tx, storage, upload);
         }
     }
 }
