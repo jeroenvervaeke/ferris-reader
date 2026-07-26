@@ -108,13 +108,13 @@ impl Activity for HomeActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 self.select(self.selected.next())
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                 self.select(self.selected.prev())
             }
-            Event::Input(InputEvent::Press(Button::Confirm)) => self.confirm(),
+            Event::Action(InputEvent::Press(Button::Confirm)) => self.confirm(),
             _ => Outcome::Stay(RenderRequest::None),
         }
     }

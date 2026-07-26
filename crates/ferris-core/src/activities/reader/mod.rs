@@ -1107,7 +1107,7 @@ impl ReaderActivity {
     ) -> Outcome {
         let back = matches!(
             event,
-            Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
         if back {
             self.close_overlay();
@@ -1128,15 +1128,15 @@ impl ReaderActivity {
         let menu_item_count = self.menu_item_count();
         match &mut self.overlay {
             ReaderOverlay::Menu { selected, .. } => match event {
-                Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                     *selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                     *selected = (*selected + 1) % menu_item_count;
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                Event::Input(InputEvent::Press(Button::Confirm)) => {
+                Event::Action(InputEvent::Press(Button::Confirm)) => {
                     let contents_selected = has_contents && *selected == 0;
                     if !contents_selected {
                         self.overlay = ReaderOverlay::Closed;
@@ -1185,7 +1185,7 @@ impl ReaderActivity {
                 let total = toc_branch_len(toc, *branch);
                 let truncated = toc.truncated();
                 match event {
-                    Event::Input(InputEvent::Press(Button::Up | Button::Left)) => {
+                    Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
                         let before = *selected;
                         *selected = selected.saturating_sub(1);
                         if *selected == before {
@@ -1197,7 +1197,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+                    Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                         let before = *selected;
                         *selected = (*selected + 1).min(total - 1);
                         if *selected == before {
@@ -1209,7 +1209,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::LongPress(Button::Up | Button::Left)) => {
+                    Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
                         let before = *selected;
                         *selected = selected.saturating_sub(view::CONTENTS_ROWS);
                         if *selected == before {
@@ -1221,7 +1221,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::LongPress(Button::Down | Button::Right)) => {
+                    Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
                         let before = *selected;
                         *selected = selected.saturating_add(view::CONTENTS_ROWS).min(total - 1);
                         if *selected == before {
@@ -1233,7 +1233,7 @@ impl ReaderActivity {
                             Outcome::Stay(RenderRequest::Fast)
                         }
                     }
-                    Event::Input(InputEvent::Press(Button::Confirm)) => {
+                    Event::Action(InputEvent::Press(Button::Confirm)) => {
                         if *selected == 0 {
                             if let Some(branch_index) = *branch {
                                 self.overlay = contents_overlay(
@@ -1307,12 +1307,12 @@ impl Activity for ReaderActivity {
         let pool = ctx.pool;
         let back_pressed = matches!(
             event,
-            Event::Input(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
         if !matches!(self.overlay, ReaderOverlay::Closed) {
             return self.handle_overlay(event, storage, pool);
         }
-        if matches!(event, Event::Input(InputEvent::Press(Button::Confirm))) {
+        if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
             self.overlay = ReaderOverlay::Menu {
                 selected: 0,
                 message: None,
@@ -1331,7 +1331,7 @@ impl Activity for ReaderActivity {
         };
 
         let turned = match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
@@ -1339,7 +1339,7 @@ impl Activity for ReaderActivity {
                 }
                 pager.advance_if_complete(storage, decoding)
             }
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
             // The shell's dwell heartbeat: the user has settled on this page —
             // let the next background slice persist it even while storage is
             // busy with the decode.
@@ -1726,7 +1726,7 @@ mod tests {
                 pool: &mut pool,
                 env: &env,
             },
-            Event::Input(InputEvent::Press(Button::Back)),
+            Event::Action(InputEvent::Press(Button::Back)),
         );
 
         assert_eq!(outcome, Outcome::Pop);

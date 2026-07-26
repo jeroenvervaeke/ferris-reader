@@ -101,11 +101,11 @@ impl Activity for RecentBooksActivity {
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         let storage = ctx.storage;
         match event {
-            Event::Input(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
-            Event::Input(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
-            Event::Input(InputEvent::Press(Button::Confirm)) => self.activate(storage),
-            Event::Input(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
-            Event::Input(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
+            Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(storage),
+            Event::Action(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
+            Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
         }
     }
