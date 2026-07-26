@@ -548,6 +548,8 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
 /// geometry) and `end`. Bit set = black ink, MSB-first, row-major — i.e. the
 /// raster is already a valid PBM (`P4`) bitmap, which the host tool exploits to
 /// rebuild an image with no dependencies.
+// Inlining this cold serializer added 27 ms to warm X3 TTFR in #129.
+#[inline(never)]
 pub fn write_shot<W: Write>(
     w: &mut W,
     bits: &[u8],
