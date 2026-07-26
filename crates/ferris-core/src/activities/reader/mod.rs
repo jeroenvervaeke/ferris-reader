@@ -661,7 +661,7 @@ impl ReaderActivity {
                                 })
                                 .and_then(|(section, local)| {
                                     structured::snap_to_record(
-                                        &image_dir.clone()?,
+                                        image_dir.as_deref()?,
                                         section,
                                         local,
                                         storage,
