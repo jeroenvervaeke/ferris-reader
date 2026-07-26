@@ -228,12 +228,18 @@ impl ReaderActivity {
         match self.env.open_epub(
             &self.path,
             storage,
-            self.disable_cache,
-            self.content_width,
-            target,
-            self.fast_target,
-            false,
-            crate::book::RestoreWindow::default(),
+            crate::book::OpenOptions {
+                cache: if self.disable_cache {
+                    crate::book::CachePolicy::Rebuild
+                } else {
+                    crate::book::CachePolicy::Reuse
+                },
+                image_width: self.content_width,
+                target,
+                fast_target: self.fast_target,
+                index_images: false,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             pool,
         ) {
             Ok(prepared) => {
@@ -286,12 +292,18 @@ impl ReaderActivity {
         match self.env.open_epub(
             &self.path,
             storage,
-            self.disable_cache,
-            self.content_width,
-            target,
-            self.fast_target,
-            false,
-            crate::book::RestoreWindow::default(),
+            crate::book::OpenOptions {
+                cache: if self.disable_cache {
+                    crate::book::CachePolicy::Rebuild
+                } else {
+                    crate::book::CachePolicy::Reuse
+                },
+                image_width: self.content_width,
+                target,
+                fast_target: self.fast_target,
+                index_images: false,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             pool,
         ) {
             Ok(prepared) => {

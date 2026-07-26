@@ -123,17 +123,11 @@ pub trait DecodeGuard {
 /// holds the env guard (the shell's normal state during a sync core call).
 pub trait EnvFactory {
     /// [`open_epub`] with the factory's env captured into the build machine.
-    #[allow(clippy::too_many_arguments)]
     fn open_epub(
         &self,
         epub_path: &str,
         storage: &mut dyn Storage,
-        force: bool,
-        image_width: u32,
-        target: Option<(usize, u64)>,
-        fast_target: bool,
-        index_images: bool,
-        window: RestoreWindow,
+        options: OpenOptions,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError>;
 
@@ -159,26 +153,10 @@ impl<E: DecodeEnv> EnvFactory for E {
         &self,
         epub_path: &str,
         storage: &mut dyn Storage,
-        force: bool,
-        image_width: u32,
-        target: Option<(usize, u64)>,
-        fast_target: bool,
-        index_images: bool,
-        window: RestoreWindow,
+        options: OpenOptions,
         pool: &mut InflatePool,
     ) -> Result<Prepared, EpubError> {
-        open_epub_with_fast_target(
-            epub_path,
-            storage,
-            force,
-            image_width,
-            target,
-            fast_target,
-            index_images,
-            window,
-            pool,
-            self.clone(),
-        )
+        open_epub(epub_path, storage, options, pool, self.clone())
     }
 
     fn map_builder(
@@ -350,64 +328,62 @@ pub(crate) struct TargetFragment {
     pub path: String,
 }
 
+/// Whether an EPUB open may reuse its existing cache.
+#[derive(Clone, Copy)]
+pub enum CachePolicy {
+    /// Reuse a valid cache or resume its in-progress build.
+    Reuse,
+    /// Ignore any cache and rebuild from the beginning.
+    Rebuild,
+}
+
+/// Policies that steer one EPUB open.
+pub struct OpenOptions {
+    /// Whether to reuse or rebuild the decoded cache.
+    pub cache: CachePolicy,
+    /// Widest image pixels stored by the build.
+    pub image_width: u32,
+    /// Saved `(section, local byte offset)` the build should reveal first.
+    pub target: Option<(usize, u64)>,
+    /// Whether the target is trusted for a temporary section fragment.
+    pub fast_target: bool,
+    /// Whether opening the archive must index its images.
+    pub index_images: bool,
+    /// Content to decode around the target before continuing through the book.
+    pub restore_window: RestoreWindow,
+}
+
 /// Prepare the EPUB at `epub_path` for reading: reuse a complete cache, resume a
 /// partial one, or start a fresh build. The open itself decodes nothing — the
 /// returned [`Builder`] is stepped in the caller's background slices, and its
-/// first slices reveal the first page (#48). `force` (the "disable cache" debug
-/// setting) ignores any existing cache and re-decodes from the start.
-/// `image_width` is the widest the build stores an image's pixels (the reader's
-/// content width — wider sources are downscaled at decode time, not on every
-/// render).
+/// first slices reveal the first page (#48). [`CachePolicy::Rebuild`] (the
+/// "disable cache" debug setting) ignores any existing cache and re-decodes from
+/// the start. [`OpenOptions::image_width`] is the widest the build stores an
+/// image's pixels (the reader's content width — wider sources are downscaled at
+/// decode time, not on every render).
 ///
-/// `target` is the saved reading place as `(section, local byte offset)`, if
-/// one exists past the decoded set: the build then decodes **that section
-/// first, out of order** (recorded in the marker as an extra run), covers
-/// `window` — roughly that many pages after and before the place, so the
-/// reader's immediate Next and Prev both hit decoded content — then continues
-/// forward to the end of the book and backfills the remaining earlier sections
-/// last. A deeply-read book restores in one section's decode time instead of
-/// the whole prefix's. The local offset anchors the window and orders the
-/// target section's image decodes (the saved page's pictures first); it never
-/// changes what is decoded.
-#[allow(clippy::too_many_arguments)] // mirrors the erased EnvFactory signature
+/// [`OpenOptions::target`] is the saved reading place as `(section, local byte
+/// offset)`, if one exists past the decoded set: the build then decodes **that
+/// section first, out of order** (recorded in the marker as an extra run),
+/// covers [`OpenOptions::restore_window`] — roughly that many pages after and
+/// before the place, so the reader's immediate Next and Prev both hit decoded
+/// content — then continues forward to the end of the book and backfills the
+/// remaining earlier sections last. A deeply-read book restores in one
+/// section's decode time instead of the whole prefix's. The local offset
+/// anchors the window and orders the target section's image decodes (the saved
+/// page's pictures first); it never changes what is decoded.
+// Keep this large routine out of the erased factory shim: inlining added
+// 34 ms to warm X3 TTFR in #125's paired device runs.
+#[inline(never)]
 pub fn open_epub<E: DecodeEnv>(
     epub_path: &str,
     storage: &mut dyn Storage,
-    force: bool,
-    image_width: u32,
-    target: Option<(usize, u64)>,
-    window: RestoreWindow,
-    pool: &mut inflate::InflatePool,
-    env: E,
-) -> Result<Prepared, EpubError> {
-    open_epub_with_fast_target(
-        epub_path,
-        storage,
-        force,
-        image_width,
-        target,
-        false,
-        true,
-        window,
-        pool,
-        env,
-    )
-}
-
-#[allow(clippy::too_many_arguments)] // mirrors the erased EnvFactory signature
-fn open_epub_with_fast_target<E: DecodeEnv>(
-    epub_path: &str,
-    storage: &mut dyn Storage,
-    force: bool,
-    image_width: u32,
-    target: Option<(usize, u64)>,
-    fast_target: bool,
-    index_images: bool,
-    window: RestoreWindow,
+    options: OpenOptions,
     pool: &mut inflate::InflatePool,
     env: E,
 ) -> Result<Prepared, EpubError> {
     crate::profile_scope!("book.open_epub");
+    let force = matches!(options.cache, CachePolicy::Rebuild);
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
     let dir = cache_dir(&key);
@@ -415,8 +391,8 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     let met = cache_file(&key, "met");
 
     let (read_state, fragment_allowed, image_manifest_valid) = if force {
-        (None, fast_target, false)
-    } else if fast_target {
+        (None, options.fast_target, false)
+    } else if options.fast_target {
         read_marker_for_target(&marker, storage)
     } else {
         let (state, images_valid) = read_marker_for_open(&marker, storage);
@@ -426,7 +402,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     // A current progress stamp is sufficient when the cache was deleted, but
     // an on-card marker explicitly stamped by another format wins: its local
     // offsets must take the safe full-section rebuild/snap path.
-    let fast_target = fast_target && fragment_allowed;
+    let fast_target = options.fast_target && fragment_allowed;
     // Fully-cached fast path: reuse without decoding anything. The metadata
     // sidecar normally already exists (written when the cache was built); a
     // cache from firmware that predates it is backfilled here with a
@@ -471,7 +447,7 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
     } else {
         image::Manifest::load(&dir, !image_manifest_valid, storage)
     };
-    let epub = if index_images {
+    let epub = if options.index_images {
         drive(epub::Epub::open(epub_path, storage, pool))
     } else {
         drive(epub::Epub::open_unindexed(epub_path, storage, pool))
@@ -516,12 +492,12 @@ fn open_epub_with_fast_target<E: DecodeEnv>(
         total,
         BuildPlan {
             resume,
-            target,
+            target: options.target,
             fast_target,
-            window,
+            window: options.restore_window,
         },
         !force,
-        image_width,
+        options.image_width,
         image_manifest,
         storage,
         records,
@@ -1114,10 +1090,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1154,10 +1134,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1169,10 +1153,14 @@ pub(super) mod tests {
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1194,10 +1182,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1217,10 +1209,14 @@ pub(super) mod tests {
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1245,10 +1241,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1260,10 +1260,14 @@ pub(super) mod tests {
         let mut forced = open_epub(
             "/book.epub",
             &mut storage,
-            true,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Rebuild,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1286,10 +1290,14 @@ pub(super) mod tests {
         let mut first = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1320,10 +1328,14 @@ pub(super) mod tests {
         let forced = open_epub(
             "/book.epub",
             &mut storage,
-            true,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Rebuild,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1360,10 +1372,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1397,10 +1413,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1443,10 +1463,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1483,10 +1507,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1516,10 +1544,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1603,10 +1635,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1655,10 +1691,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1680,10 +1720,14 @@ pub(super) mod tests {
         let mut forced = open_epub(
             "/book.epub",
             &mut storage,
-            true,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Rebuild,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1752,10 +1796,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1848,10 +1896,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1891,10 +1943,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -1932,10 +1988,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2023,10 +2083,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2069,10 +2133,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2106,10 +2174,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2159,10 +2231,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2252,10 +2328,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2333,10 +2413,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2404,10 +2488,14 @@ pub(super) mod tests {
         let _prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2440,10 +2528,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2477,10 +2569,14 @@ pub(super) mod tests {
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2518,10 +2614,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2542,10 +2642,14 @@ pub(super) mod tests {
         let mut reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2716,10 +2820,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            Some((0, 1_000)),
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: Some((0, 1_000)),
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2804,10 +2912,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut baseline,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2836,10 +2948,14 @@ pub(super) mod tests {
         let mut restored = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            Some((0, boundary)),
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: Some((0, boundary)),
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -2948,15 +3064,17 @@ pub(super) mod tests {
         let mut storage = SyncEnv::new(CountingStorage::default());
         storage.with_sync(|s, _| s.inner.seed("/book.epub", &epub));
         let env = storage.clone();
-        let mut prepared = open_epub_with_fast_target(
+        let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            Some((0, target)),
-            true,
-            true,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: Some((0, target)),
+                fast_target: true,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3073,10 +3191,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3143,10 +3265,14 @@ pub(super) mod tests {
         assert!(open_epub(
             "/bad.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3178,10 +3304,14 @@ pub(super) mod tests {
         let prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3203,10 +3333,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3221,10 +3355,14 @@ pub(super) mod tests {
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3242,10 +3380,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3259,10 +3401,14 @@ pub(super) mod tests {
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3285,10 +3431,14 @@ pub(super) mod tests {
         let mut prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3304,10 +3454,14 @@ pub(super) mod tests {
         let reopened = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3325,10 +3479,14 @@ pub(super) mod tests {
         let healed = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3349,10 +3507,14 @@ pub(super) mod tests {
         let prepared = open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )
@@ -3380,10 +3542,14 @@ pub(super) mod tests {
         open_epub(
             "/book.epub",
             &mut storage,
-            false,
-            480,
-            None,
-            RestoreWindow::default(),
+            OpenOptions {
+                cache: CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: RestoreWindow::default(),
+            },
             &mut inflate::InflatePool::new(),
             env,
         )

@@ -29,7 +29,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{Builder, InflatePool, Prepared, Toc};
+use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared, Toc};
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
@@ -555,10 +555,18 @@ impl ReaderActivity {
         // blits 1:1 with no per-render resampling.
         let (content, notice) = resolve_content(
             &path,
-            disable_cache,
-            content_width,
-            target,
-            fast_target,
+            OpenOptions {
+                cache: if disable_cache {
+                    CachePolicy::Rebuild
+                } else {
+                    CachePolicy::Reuse
+                },
+                image_width: content_width,
+                target,
+                fast_target,
+                index_images: true,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             storage,
             pool,
             env,
