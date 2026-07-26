@@ -31,7 +31,9 @@ mod bus;
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{Input, Output};
 use esp_println::println;
-use ferris_hal::{EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel};
+use ferris_hal::{
+    BusyHook, EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode, SleepingPanel,
+};
 
 use crate::luts::{self, LutBank};
 
@@ -177,6 +179,13 @@ impl<'d> Uc8253X3Panel<'d> {
         Ok(())
     }
 
+    /// Start one bounded decode slice at the first controller-BUSY boundary.
+    fn start_overlap(overlap: &mut Option<BusyHook<'_>>) {
+        if let Some(hook) = overlap.take() {
+            hook();
+        }
+    }
+
     /// Verbatim OEM init (Uc8253X3Driver::initController). The resolution
     /// and gate/source bytes are the OEM values — do not recompute them.
     async fn init_controller(&mut self) -> PanelResult {
@@ -270,6 +279,36 @@ impl<'d> Uc8253X3Panel<'d> {
         mode: RefreshMode,
         power: PowerAfter,
     ) -> PanelResult {
+        self.display_inner(frame, mode, power, &mut None).await
+    }
+
+    /// [`display`](Self::display) with one unit of work constrained to its
+    /// first controller-BUSY interval.
+    async fn display_overlapping(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+        power: PowerAfter,
+        overlap: BusyHook<'_>,
+    ) -> PanelResult {
+        let mut overlap = Some(overlap);
+        let result = self.display_inner(frame, mode, power, &mut overlap).await;
+        // A transport failure can happen before the first BUSY interval. Start
+        // the overlap exactly once even then; its caller owns the completion
+        // barrier.
+        if let Some(hook) = overlap {
+            hook();
+        }
+        result
+    }
+
+    async fn display_inner(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+        power: PowerAfter,
+        overlap: &mut Option<BusyHook<'_>>,
+    ) -> PanelResult {
         // Real (non-debug) check: a frame built for another device panics
         // loudly instead of desyncing the DTM write pointer. Two compares
         // per multi-hundred-ms refresh.
@@ -316,10 +355,12 @@ impl<'d> Uc8253X3Panel<'d> {
         // A full sync re-powers the charge pump even if already on.
         if !self.is_screen_on || do_full_sync {
             self.bus.cmd(CMD_POWER_ON).await?;
+            Self::start_overlap(overlap);
             self.bus.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
         self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
+        Self::start_overlap(overlap);
         self.bus.wait_busy("X3_DRF").await?;
         if power == PowerAfter::PowerOff {
             self.bus.cmd(CMD_POWER_OFF).await?;
@@ -381,6 +422,16 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         self.display(frame, mode, PowerAfter::StayOn).await
     }
 
+    async fn push_frame_overlapping(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+        overlap: BusyHook<'_>,
+    ) -> PanelResult {
+        self.display_overlapping(frame, mode, PowerAfter::StayOn, overlap)
+            .await
+    }
+
     async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> PanelResult {
         assert!(
             frame.geometry() == GEOMETRY,
@@ -388,6 +439,23 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         );
         self.scrub_white().await?;
         self.display(frame, RefreshMode::Half, PowerAfter::StayOn)
+            .await
+    }
+
+    async fn clean_frame_overlapping(
+        &mut self,
+        frame: PackedFrame<'_>,
+        overlap: BusyHook<'_>,
+    ) -> PanelResult {
+        assert!(
+            frame.geometry() == GEOMETRY,
+            "frame rendered for a different panel geometry"
+        );
+        if let Err(error) = self.scrub_white().await {
+            overlap();
+            return Err(error);
+        }
+        self.display_overlapping(frame, RefreshMode::Half, PowerAfter::StayOn, overlap)
             .await
     }
 

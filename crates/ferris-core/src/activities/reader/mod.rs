@@ -355,6 +355,10 @@ pub struct ReaderActivity {
     /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
     /// when the reader is popped, which stops decoding.
     build: Option<Builder>,
+    /// Decode percentages frozen for one split presentation. The decode
+    /// machine may advance while the panel is BUSY, but every grayscale pass
+    /// must rebuild the exact same scene as the already-pushed BW base.
+    present_progress: Option<(u8, u8)>,
     /// The page-map build, run in the background after decode finishes when no
     /// valid map is cached yet. It records every page start and persists them, so
     /// the next open resumes a deeply-read book at once (see [`crate::book::pagemap`]).
@@ -718,6 +722,7 @@ impl ReaderActivity {
             notice,
             pager,
             build,
+            present_progress: None,
             map_build: None,
             map_ctx,
             have_map,
@@ -766,6 +771,63 @@ impl ReaderActivity {
             return;
         }
         self.persist_place(storage);
+    }
+
+    pub(crate) fn begin_present(&mut self) {
+        self.present_progress = self.build.as_ref().map(|build| {
+            let (done, total) = build.progress();
+            let overall = (done.saturating_mul(100))
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
+            let (consumed, size) = build.section_progress();
+            let section = (consumed.saturating_mul(100))
+                .checked_div(size)
+                .unwrap_or(0)
+                .min(100) as u8;
+            (overall, section)
+        });
+    }
+
+    pub(crate) fn end_present(&mut self) {
+        self.present_progress = None;
+    }
+
+    pub(crate) fn machine_progress_token(&self) -> u64 {
+        let (done, total, consumed, size) = self.build.as_ref().map_or((0, 0, 0, 0), |build| {
+            let (done, total) = build.progress();
+            let (consumed, size) = build.section_progress();
+            (done as u64, total as u64, consumed, size)
+        });
+        done ^ total.rotate_left(11)
+            ^ consumed.rotate_left(23)
+            ^ size.rotate_left(37)
+            ^ u64::from(self.pending_step.is_some()).rotate_left(53)
+            ^ u64::from(self.map_done).rotate_left(59)
+    }
+
+    fn present_percent(&self, section: bool) -> usize {
+        self.present_progress.map_or_else(
+            || {
+                let Some(build) = &self.build else {
+                    return 0;
+                };
+                if section {
+                    let (done, total) = build.section_progress();
+                    done.saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100) as usize
+                } else {
+                    let (done, total) = build.progress();
+                    done.saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100)
+                }
+            },
+            |(overall, section_pct)| usize::from(if section { section_pct } else { overall }),
+        )
     }
 
     /// One-line internal state dump for the `status` debug command.
@@ -995,7 +1057,7 @@ impl ReaderActivity {
     }
 
     pub(crate) fn close_has_background_work(&self) -> bool {
-        self.build.is_some() || (self.close_save_pending() && !self.save_retry_wait)
+        self.build.is_some() || !self.close_save_pending() || !self.save_retry_wait
     }
 
     pub(crate) fn rearm_close_save(&mut self) {

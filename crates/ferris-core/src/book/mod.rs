@@ -24,6 +24,8 @@ mod builder;
 mod coro;
 mod epub;
 #[cfg(test)]
+pub(crate) use epub::tests::build_epub as build_test_epub;
+#[cfg(test)]
 pub(crate) use epub::tests::{count_allocations, with_refused_layout, with_refused_next};
 pub mod image;
 mod inflate;

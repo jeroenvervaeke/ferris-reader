@@ -398,7 +398,8 @@ async fn main(spawner: Spawner) {
         })
     };
     static KICK: runner::DecodeKick = runner::DecodeKick::new();
-    spawner.spawn(runner::decode_task(app_mutex, &KICK).expect("decode task pool"));
+    static DECODE_DONE: runner::DecodeDone = runner::DecodeDone::new();
+    spawner.spawn(runner::decode_task(app_mutex, &KICK, &DECODE_DONE).expect("decode task pool"));
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
 
     // Serial debug channel: read commands from the same USB-Serial-JTAG the
@@ -418,6 +419,7 @@ async fn main(spawner: Spawner) {
         app_mutex,
         env_mutex,
         &KICK,
+        &DECODE_DONE,
         &EVENTS,
         &CLOCK_SET,
         &mut fb,

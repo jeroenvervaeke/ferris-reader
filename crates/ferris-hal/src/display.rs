@@ -3,6 +3,9 @@
 
 use crate::PanelGeometry;
 
+/// A caller-owned hook a panel invokes at its first hardware-only wait.
+pub type BusyHook<'a> = &'a mut dyn FnMut();
+
 /// E-ink refresh strategies, using the freeink-sdk waveform names
 /// (`PanelDriver.h`: Full / Half / Fast).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,10 +99,42 @@ pub trait EinkPanel: Sized {
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
 
+    /// Present a frame while running one bounded unit of independent work in
+    /// a controller-BUSY window.
+    ///
+    /// Implementations that override this must not invoke `overlap` until
+    /// pre-refresh transport has released its shared resources, and must
+    /// invoke it exactly once. The caller owns the completion barrier. The
+    /// safe default starts the work after the whole panel operation.
+    async fn push_frame_overlapping(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+        overlap: BusyHook<'_>,
+    ) -> Result<(), Self::Error> {
+        let result = self.push_frame(frame, mode).await;
+        overlap();
+        result
+    }
+
     /// Clear retained charge before presenting `frame`. Panels without a
     /// dedicated cleaning sequence fall back to an ordinary Full refresh.
     async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
         self.push_frame(frame, RefreshMode::Full).await
+    }
+
+    /// Cleaning variant of [`EinkPanel::push_frame_overlapping`]. The default
+    /// preserves correctness by completing the clean before invoking
+    /// `overlap`; drivers with a bus-free cleaning refresh window can override
+    /// it to overlap the work.
+    async fn clean_frame_overlapping(
+        &mut self,
+        frame: PackedFrame<'_>,
+        overlap: BusyHook<'_>,
+    ) -> Result<(), Self::Error> {
+        let result = self.clean_frame(frame).await;
+        overlap();
+        result
     }
 
     /// Write one grayscale nudge plane into controller RAM (no refresh).

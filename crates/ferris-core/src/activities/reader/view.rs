@@ -155,16 +155,14 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     // frontier. The true end of the book keeps the quiet flow marker: that
     // one *should* be subtle.
     match &reader.build {
-        Some(build) => {
-            let (done, total) = build.progress();
-            let pct = (done * 100).checked_div(total).unwrap_or(0);
+        Some(_) => {
+            let pct = reader.present_percent(false);
             let message = if reader.pending_resume.is_some() {
                 // Byte progress of the one section being awaited: the
                 // section-count percentage stays 0 for the restore's whole
                 // life (the target section decodes first, alone), which
                 // read as frozen.
-                let (consumed, size) = build.section_progress();
-                let pct = (consumed * 100).checked_div(size).unwrap_or(0);
+                let pct = reader.present_percent(true);
                 // ASCII hyphen: an em dash has no glyph in the UI faces.
                 Some(banner_text(format_args!("Restoring your place - {pct}%"))?)
             } else if pager.at_end() {
