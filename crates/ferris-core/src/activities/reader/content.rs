@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 
 use ferris_hal::Storage;
 
-use crate::book::{InflatePool, Prepared};
+use crate::book::{InflatePool, OpenOptions, Prepared};
 
 /// A book's readable content: a plain-text file to page directly, or a prepared
 /// EPUB (its section-cache paths plus the resumable background build). The EPUB
@@ -23,16 +23,12 @@ pub(super) enum Content {
 /// Decide where a book's readable content lives and whether it can be rendered.
 /// Returns the content to page through (`None` when it can't be shown) and, in
 /// that case, a notice to display instead. An EPUB has its first section decoded
-/// here (or every section re-decoded when `disable_cache` is set); a decode
+/// here (or every section re-decoded when the options request it); a decode
 /// failure degrades to a notice rather than an error screen, and saves no
 /// reading position.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_content(
     path: &str,
-    disable_cache: bool,
-    image_width: u32,
-    target: Option<(usize, u64)>,
-    fast_target: bool,
+    options: OpenOptions,
     storage: &mut dyn Storage,
     pool: &mut InflatePool,
     env: &dyn crate::book::EnvFactory,
@@ -42,17 +38,7 @@ pub(super) fn resolve_content(
         Format::Text => (Some(Content::Text(path.to_string())), None),
         Format::Markdown => (None, Some("Markdown support coming soon")),
         Format::Epub => {
-            match env.open_epub(
-                path,
-                storage,
-                disable_cache,
-                image_width,
-                target,
-                fast_target,
-                true,
-                crate::book::RestoreWindow::default(),
-                pool,
-            ) {
+            match env.open_epub(path, storage, options, pool) {
                 Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
                 // A decode that ran out of heap gets its own message; everything
                 // else (bad zip, malformed EPUB) is one generic notice.
@@ -119,10 +105,14 @@ mod tests {
         let mut pool = InflatePool::new();
         let (content, notice) = resolve_content(
             "/Books/a.txt",
-            false,
-            480,
-            None,
-            false,
+            OpenOptions {
+                cache: crate::book::CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             &mut storage,
             &mut pool,
             &env,
@@ -138,10 +128,14 @@ mod tests {
         let mut pool = InflatePool::new();
         let (content, notice) = resolve_content(
             "/Books/a.md",
-            false,
-            480,
-            None,
-            false,
+            OpenOptions {
+                cache: crate::book::CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             &mut storage,
             &mut pool,
             &env,
@@ -158,10 +152,14 @@ mod tests {
         let mut pool = InflatePool::new();
         let (content, notice) = resolve_content(
             "/Books/broken.epub",
-            false,
-            480,
-            None,
-            false,
+            OpenOptions {
+                cache: crate::book::CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
             &mut storage,
             &mut pool,
             &env,
