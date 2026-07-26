@@ -25,6 +25,11 @@ and informed by the stock
 **Legend:** ✅ Implemented · 🟡 Partially implemented · 🧭 Planned
 (linked issue) · 🚫 Not planned
 
+> **Hardware status:** All implemented and partially implemented features below
+> are tested in the emulator and on a physical X3. The X4 profile is
+> emulator-tested, but physical X4 validation is still pending—the device is on
+> its way. Coming soon.
+
 ### Reading and library
 
 | Status | Feature |
