@@ -18,12 +18,11 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ferris_emulator::{DeviceProfile, Emulator};
-use ferris_hal::{Button, DirEntry, Storage, StorageError};
+use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
+use ferris_hal::{Button, Storage};
 
 mod common;
 
@@ -91,123 +90,6 @@ unsafe impl GlobalAlloc for Capping {
 #[global_allocator]
 static ALLOCATOR: Capping = Capping;
 
-/// Disk-backed storage, same shape as the sibling suites': cache writes land
-/// on disk, not in the capped heap.
-struct FsStorage {
-    root: PathBuf,
-}
-
-impl FsStorage {
-    fn new(root: PathBuf) -> Self {
-        fs::create_dir_all(&root).expect("create storage root");
-        Self { root }
-    }
-
-    fn resolve(&self, path: &str) -> PathBuf {
-        self.root.join(path.trim_start_matches('/'))
-    }
-}
-
-fn io_err<E>(_: E) -> StorageError {
-    StorageError::Io
-}
-
-impl Storage for FsStorage {
-    fn read_dir(
-        &mut self,
-        path: &str,
-        visit: &mut dyn FnMut(DirEntry<'_>),
-    ) -> Result<(), StorageError> {
-        let entries = fs::read_dir(self.resolve(path)).map_err(io_err)?;
-        for entry in entries {
-            let entry = entry.map_err(io_err)?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let is_dir = entry.file_type().map_err(io_err)?.is_dir();
-            let size = if is_dir {
-                0
-            } else {
-                entry.metadata().map(|m| m.len()).unwrap_or(0)
-            };
-            visit(DirEntry {
-                name: &name,
-                is_dir,
-                size,
-            });
-        }
-        Ok(())
-    }
-
-    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let mut file = fs::File::open(self.resolve(path)).map_err(|_| StorageError::NotFound)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = file.read(&mut buf[filled..]).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        Ok(filled)
-    }
-
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let mut file = fs::File::open(self.resolve(path)).map_err(|_| StorageError::NotFound)?;
-        file.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = file.read(&mut buf[filled..]).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        Ok(filled)
-    }
-
-    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        fs::metadata(self.resolve(path))
-            .map(|m| m.len())
-            .map_err(|_| StorageError::NotFound)
-    }
-
-    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let full = self.resolve(path);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        fs::write(full, bytes).map_err(io_err)
-    }
-
-    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let full = self.resolve(path);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(full)
-            .map_err(io_err)?;
-        file.write_all(bytes).map_err(io_err)
-    }
-
-    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        fs::create_dir_all(self.resolve(path)).map_err(io_err)
-    }
-
-    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
-        fs::remove_file(self.resolve(path)).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => StorageError::NotFound,
-            _ => StorageError::Io,
-        })
-    }
-
-    fn exists(&mut self, path: &str) -> bool {
-        self.resolve(path).exists()
-    }
-}
-
 /// The completion marker(s) under `<root>/ferris/cache`, parsed as
 /// `(complete, total)` from `"<format> <complete> <total> [..]"`.
 fn markers(root: &Path) -> Vec<(u32, u32)> {
@@ -230,6 +112,7 @@ fn markers(root: &Path) -> Vec<(u32, u32)> {
 fn a_figure_dense_decode_completes_on_a_heap_with_only_small_holes() {
     let root = std::env::temp_dir().join(format!("ferris-oomcarry-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create storage root");
 
     // Figure-dense sections: an image every paragraph, so the per-push image
     // cap (1) fires on the second image of every ~8 KB push and parks a
@@ -250,12 +133,12 @@ fn a_figure_dense_decode_completes_on_a_heap_with_only_small_holes() {
         ("deep", &dense),
         ("tail", &dense),
     ]);
-    let mut seed = FsStorage::new(root.clone());
+    let mut seed = DirStorage::new(root.clone());
     seed.write_file("/figures.epub", &book).expect("seed book");
     drop((seed, book, dense));
 
     let mut emu =
-        Emulator::with_storage(DeviceProfile::x3(), Box::new(FsStorage::new(root.clone())));
+        Emulator::with_storage(DeviceProfile::x3(), Box::new(DirStorage::new(root.clone())));
     emu.finish_boot();
     emu.retain_latest_frame_only();
     emu.press(Button::Confirm); // Home -> Library

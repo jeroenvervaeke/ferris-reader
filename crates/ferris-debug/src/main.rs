@@ -497,12 +497,15 @@ fn run_ttfr(
         let fixture = fixture
             .as_ref()
             .unwrap_or_else(|| fail("benchmark records require --book and --position"));
-        write_ttfr_record(
+        write_record(
             path,
-            &results,
-            cache_mode,
-            source.as_ref().expect("TTFR source"),
-            fixture,
+            &format_ttfr_record(
+                &results,
+                cache_mode,
+                source.as_ref().expect("TTFR source"),
+                fixture,
+                recorded_unix_ms(),
+            ),
         );
         eprintln!("benchmark record: {path}");
     }
@@ -510,15 +513,18 @@ fn run_ttfr(
         let profile_runs = profile_runs
             .as_deref()
             .unwrap_or_else(|| fail("device firmware was built without --features bench-profile"));
-        write_profile_record(
+        write_record(
             path,
-            &results,
-            profile_runs,
-            cache_mode,
-            source.as_ref().expect("TTFR source"),
-            fixture
-                .as_ref()
-                .unwrap_or_else(|| fail("profile records require --book and --position")),
+            &format_profile_record(
+                &results,
+                profile_runs,
+                cache_mode,
+                source.as_ref().expect("TTFR source"),
+                fixture
+                    .as_ref()
+                    .unwrap_or_else(|| fail("profile records require --book and --position")),
+                recorded_unix_ms(),
+            ),
         );
         eprintln!("profile benchmark record: {path}");
     }
@@ -643,8 +649,8 @@ fn parse_tocbench_result(line: &str) -> Option<TocBenchResult> {
         warm_refresh_fast: value_count(line, "warm_refresh_fast=")?,
         warm_refresh_half: value_count(line, "warm_refresh_half=")?,
         warm_refresh_full: value_count(line, "warm_refresh_full=")?,
-        decoding_at_open: parse_bool(value_text(line, "decoding_at_open=")?)?,
-        decode_resumed: parse_bool(value_text(line, "decode_resumed=")?)?,
+        decoding_at_open: value_text(line, "decoding_at_open=")?.parse().ok()?,
+        decode_resumed: value_text(line, "decode_resumed=")?.parse().ok()?,
         open_sd_read_ms: value_count(line, "open_sd_r_ms=")?,
         open_sd_read_bytes: value_count(line, "open_sd_r_bytes=")?,
         open_sd_write_ms: value_count(line, "open_sd_w_ms=")?,
@@ -661,14 +667,6 @@ fn parse_tocbench_result(line: &str) -> Option<TocBenchResult> {
         resume_sd_write_bytes: value_count(line, "resume_sd_w_bytes=")?,
         resume_sd_metadata_ms: value_count(line, "resume_sd_m_ms=")?,
     })
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
 }
 
 fn write_tocbench_phase(label: &str, values: impl Iterator<Item = u64>) {
@@ -808,11 +806,7 @@ fn parse_ttfr_phases(line: &str) -> Option<TtfrPhases> {
         refresh_fast: value_count(line, "refresh_fast=")?,
         refresh_half: value_count(line, "refresh_half=")?,
         refresh_full: value_count(line, "refresh_full=")?,
-        cache_ready_at_start: match value_text(line, "cache_ready=")? {
-            "true" => true,
-            "false" => false,
-            _ => return None,
-        },
+        cache_ready_at_start: value_text(line, "cache_ready=")?.parse().ok()?,
     })
 }
 
@@ -900,11 +894,7 @@ fn parse_ttfr_source(line: &str) -> Option<TtfrSource> {
     }
     Some(TtfrSource {
         git_commit: git_commit.to_string(),
-        working_tree_dirty: match value_text(line, "dirty=")? {
-            "true" => true,
-            "false" => false,
-            _ => return None,
-        },
+        working_tree_dirty: value_text(line, "dirty=")?.parse().ok()?,
         tree_fingerprint: tree_fingerprint.to_string(),
     })
 }
@@ -1183,38 +1173,6 @@ fn duration_us(value: u64) -> String {
 
 fn duration_us_range(min: u64, max: u64) -> String {
     format!("{}–{}", duration_us(min), duration_us(max))
-}
-
-fn write_ttfr_record(
-    path: &str,
-    results: &[TtfrResult],
-    cache_mode: &str,
-    source: &TtfrSource,
-    fixture: &TtfrFixture<'_>,
-) {
-    write_record(
-        path,
-        &format_ttfr_record(results, cache_mode, source, fixture, recorded_unix_ms()),
-    );
-}
-
-fn write_profile_record(
-    path: &str,
-    results: &[TtfrResult],
-    profiles: &[&ProfileRun],
-    cache_mode: &str,
-    source: &TtfrSource,
-    fixture: &TtfrFixture<'_>,
-) {
-    let record = format_profile_record(
-        results,
-        profiles,
-        cache_mode,
-        source,
-        fixture,
-        recorded_unix_ms(),
-    );
-    write_record(path, &record);
 }
 
 fn write_record(path: &str, record: &str) {
@@ -1572,13 +1530,7 @@ fn put_file(serial: &mut File, local: &str, remote: &str) {
             None => fail(&format!("timed out waiting for \"{accept}\"")),
         }
     };
-    let send = |serial: &mut File, line: &str| {
-        if let Err(e) = writeln!(serial, "{line}").and_then(|()| serial.flush()) {
-            fail(&format!("write failed: {e}"));
-        }
-    };
-
-    send(serial, &format!("put {remote} {}", bytes.len()));
+    send_line(serial, &format!("put {remote} {}", bytes.len()));
     expect(serial, "put ready");
     let chunks = bytes.chunks(ferris_core::debug::PUT_CHUNK_MAX);
     let total = chunks.len();
@@ -1588,13 +1540,13 @@ fn put_file(serial: &mut File, local: &str, remote: &str) {
         for byte in chunk {
             hex.push_str(&format!("{byte:02x}"));
         }
-        send(serial, &hex);
+        send_line(serial, &hex);
         expect(serial, "putc ");
         if (i + 1) % 25 == 0 {
             eprintln!("put: {}/{total} chunks", i + 1);
         }
     }
-    send(serial, "putd");
+    send_line(serial, "putd");
     let done = expect(serial, "put done");
     println!("{done}");
 }
@@ -1605,9 +1557,7 @@ fn put_file(serial: &mut File, local: &str, remote: &str) {
 /// (padding-free except the final slice) and decoded with the same decoder the
 /// `shot` path uses; the decoded length is checked against the header.
 fn get_file(serial: &mut File, remote: &str, local: &str) {
-    if let Err(e) = writeln!(serial, "get {remote}").and_then(|()| serial.flush()) {
-        fail(&format!("write failed: {e}"));
-    }
+    send_line(serial, &format!("get {remote}"));
     // Data-driven, not a fixed budget: a multi-MB book streams for minutes, so
     // wait as long as bytes keep flowing (reset on each read) and only give up
     // after a stall. A hard cap bounds a truly hung device.

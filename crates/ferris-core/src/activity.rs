@@ -6,7 +6,7 @@
 
 use alloc::string::String;
 
-use ferris_hal::{BatteryReading, Clock, DeviceCapabilities, DeviceModel, InputEvent, Storage};
+use ferris_hal::{BatteryReading, Clock, DeviceModel, InputEvent, Storage};
 
 use crate::layout::Widget;
 use crate::render::RenderCtx;
@@ -32,13 +32,6 @@ pub struct Ctx<'a> {
     /// futures can reach storage on their own later (see
     /// [`crate::book::EnvFactory`]).
     pub env: &'a dyn crate::book::EnvFactory,
-}
-
-impl Ctx<'_> {
-    #[must_use]
-    pub fn caps(&self) -> DeviceCapabilities {
-        self.model.caps()
-    }
 }
 
 /// Events the shell delivers to the app. Most flow on to the active activity
