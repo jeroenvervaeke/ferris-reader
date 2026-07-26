@@ -20,30 +20,38 @@ pub(super) enum Content {
     Epub(Box<Prepared>),
 }
 
+/// The result of resolving a book path. A book is either readable content or a
+/// notice explaining why it cannot be read; callers cannot construct both (or
+/// neither).
+pub(super) enum ResolvedContent {
+    Readable(Content),
+    Notice(&'static str),
+}
+
 /// Decide where a book's readable content lives and whether it can be rendered.
-/// Returns the content to page through (`None` when it can't be shown) and, in
-/// that case, a notice to display instead. An EPUB has its first section decoded
-/// here (or every section re-decoded when the options request it); a decode
-/// failure degrades to a notice rather than an error screen, and saves no
-/// reading position.
+/// An EPUB has its first section decoded here (or every section re-decoded when
+/// the options request it); a decode failure degrades to a notice rather than
+/// an error screen, and saves no reading position.
 pub(super) fn resolve_content(
     path: &str,
     options: OpenOptions,
     storage: &mut dyn Storage,
     pool: &mut InflatePool,
     env: &dyn crate::book::EnvFactory,
-) -> (Option<Content>, Option<&'static str>) {
+) -> ResolvedContent {
     crate::profile_scope!("content.resolve");
     match format_of(path) {
-        Format::Text => (Some(Content::Text(path.to_string())), None),
-        Format::Markdown => (None, Some("Markdown support coming soon")),
+        Format::Text => ResolvedContent::Readable(Content::Text(path.to_string())),
+        Format::Markdown => ResolvedContent::Notice("Markdown support coming soon"),
         Format::Epub => {
             match env.open_epub(path, storage, options, pool) {
-                Ok(prepared) => (Some(Content::Epub(Box::new(prepared))), None),
+                Ok(prepared) => ResolvedContent::Readable(Content::Epub(Box::new(prepared))),
                 // A decode that ran out of heap gets its own message; everything
                 // else (bad zip, malformed EPUB) is one generic notice.
-                Err(crate::book::EpubError::OutOfMemory) => (None, Some("Book too large to open")),
-                Err(_) => (None, Some("Can't open this EPUB")),
+                Err(crate::book::EpubError::OutOfMemory) => {
+                    ResolvedContent::Notice("Book too large to open")
+                }
+                Err(_) => ResolvedContent::Notice("Can't open this EPUB"),
             }
         }
     }
@@ -103,7 +111,7 @@ mod tests {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let env = storage.clone();
         let mut pool = InflatePool::new();
-        let (content, notice) = resolve_content(
+        let resolved = resolve_content(
             "/Books/a.txt",
             OpenOptions {
                 cache: crate::book::CachePolicy::Reuse,
@@ -117,8 +125,10 @@ mod tests {
             &mut pool,
             &env,
         );
-        assert!(notice.is_none());
-        assert!(matches!(content, Some(Content::Text(path)) if path == "/Books/a.txt"));
+        assert!(matches!(
+            resolved,
+            ResolvedContent::Readable(Content::Text(path)) if path == "/Books/a.txt"
+        ));
     }
 
     #[test]
@@ -126,7 +136,7 @@ mod tests {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let env = storage.clone();
         let mut pool = InflatePool::new();
-        let (content, notice) = resolve_content(
+        let resolved = resolve_content(
             "/Books/a.md",
             OpenOptions {
                 cache: crate::book::CachePolicy::Reuse,
@@ -140,8 +150,10 @@ mod tests {
             &mut pool,
             &env,
         );
-        assert!(content.is_none());
-        assert_eq!(notice, Some("Markdown support coming soon"));
+        assert!(matches!(
+            resolved,
+            ResolvedContent::Notice("Markdown support coming soon")
+        ));
     }
 
     #[test]
@@ -150,7 +162,7 @@ mod tests {
         storage.with_sync(|s, _| s.seed("/Books/broken.epub", b"this is not a zip archive"));
         let env = storage.clone();
         let mut pool = InflatePool::new();
-        let (content, notice) = resolve_content(
+        let resolved = resolve_content(
             "/Books/broken.epub",
             OpenOptions {
                 cache: crate::book::CachePolicy::Reuse,
@@ -164,7 +176,9 @@ mod tests {
             &mut pool,
             &env,
         );
-        assert!(content.is_none());
-        assert_eq!(notice, Some("Can't open this EPUB"));
+        assert!(matches!(
+            resolved,
+            ResolvedContent::Notice("Can't open this EPUB")
+        ));
     }
 }

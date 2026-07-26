@@ -70,7 +70,7 @@ impl ReaderActivity {
     /// Contents. Small images stay in RAM; only pages above the decode-safe
     /// budget are converted to tiny banded handles.
     pub(super) fn park_page_images(&mut self, storage: &mut dyn Storage) {
-        let Some(pager) = &self.pager else {
+        let Some(pager) = self.body.pager() else {
             return;
         };
         collect_page_image_ids(pager, &mut self.page_image_ids);
@@ -133,7 +133,7 @@ impl ReaderActivity {
         if self.image_dir.is_none() {
             return false;
         }
-        let Some(pager) = &self.pager else {
+        let Some(pager) = self.body.pager() else {
             return false;
         };
         collect_page_image_ids(pager, &mut self.page_image_ids);
@@ -236,8 +236,8 @@ impl ReaderActivity {
             && self.decode_retry.is_none()
             && self.image_dir.is_some()
             && self
-                .pager
-                .as_ref()
+                .body
+                .pager()
                 .is_some_and(|p| !p.errored() && self.prefetched_at != Some(p.position()))
     }
 
@@ -267,39 +267,39 @@ impl ReaderActivity {
         // idle with an empty box on screen" path (two distinct ones were
         // found on device; this covers the class).
         let repaint = self.sync_page_images(storage);
-        let Some(position) = self.pager.as_ref().map(Pager::position) else {
+        let Some(position) = self.body.pager().map(Pager::position) else {
             return repaint;
         };
         // Mark up front: even a partial pass (budget exhausted, images not yet
         // decoded) shouldn't re-run until the page changes again.
         self.prefetched_at = Some(position);
         let moved_next = self
-            .pager
-            .as_mut()
+            .body
+            .pager_mut()
             .is_some_and(|pager| pager.next_page(storage));
         if moved_next {
-            if let Some(pager) = &self.pager {
+            if let Some(pager) = self.body.pager() {
                 collect_page_image_ids(pager, &mut self.page_image_ids);
             }
             self.load_collected_page_images(storage);
-            if let Some(pager) = &mut self.pager {
+            if let Some(pager) = self.body.pager_mut() {
                 pager.prev_page(storage);
             }
         }
         let moved_prev = self
-            .pager
-            .as_mut()
+            .body
+            .pager_mut()
             .is_some_and(|pager| pager.prev_page(storage));
         if moved_prev {
-            if let Some(pager) = &self.pager {
+            if let Some(pager) = self.body.pager() {
                 collect_page_image_ids(pager, &mut self.page_image_ids);
             }
             self.load_collected_page_images(storage);
-            if let Some(pager) = &mut self.pager {
+            if let Some(pager) = self.body.pager_mut() {
                 pager.next_page(storage);
             }
         }
-        if let Some(pager) = &self.pager {
+        if let Some(pager) = self.body.pager() {
             collect_page_image_ids(pager, &mut self.page_image_ids);
         }
         repaint
@@ -330,7 +330,7 @@ impl ReaderActivity {
         if self.build.is_some() || self.map_build.is_some() || self.decode_retry.is_some() {
             return false;
         }
-        let Some(pager) = self.pager.as_ref() else {
+        let Some(pager) = self.body.pager() else {
             return false;
         };
         self.image_dir.is_some()
@@ -368,7 +368,7 @@ impl ReaderActivity {
         let Some(id) = target else {
             // Every visible image is present or already attempted — this page
             // is settled; don't re-check it until it changes.
-            self.backfilled_at = self.pager.as_ref().map(|p| p.position());
+            self.backfilled_at = self.body.pager().map(|pager| pager.position());
             return false;
         };
         let outcome =
@@ -381,7 +381,7 @@ impl ReaderActivity {
             if self.backfill_failed.try_reserve(1).is_ok() {
                 self.backfill_failed.push(id);
             } else {
-                self.backfilled_at = self.pager.as_ref().map(|p| p.position());
+                self.backfilled_at = self.body.pager().map(|pager| pager.position());
             }
             return false;
         }

@@ -26,7 +26,9 @@ use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
 use super::decode::DecodeRetry;
-use super::{toc_branch_entry, toc_branch_len, toc_has_children, ReaderActivity, ReaderOverlay};
+use super::{
+    toc_branch_entry, toc_branch_len, toc_has_children, ReaderActivity, ReaderBody, ReaderOverlay,
+};
 
 /// Height of the title strip (the centered book name plus the gap under it),
 /// above the page content.
@@ -61,7 +63,7 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     // Title strip: the book name, centered, small print, truncated so an
     // overlong OPF title (subtitle and all) never overruns the margins.
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-    let item_count = reader.pager.as_ref().map_or(0, Pager::item_count);
+    let item_count = reader.pager().map_or(0, Pager::item_count);
     // One reserve up front for the worst case this scene can push: title +
     // gap, every page item, and the banner (or the end marker's two
     // widgets). The pushes below then never allocate.
@@ -70,15 +72,12 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     children.push(widgets::title_line(&reader.title, content_w));
     children.push(Widget::Spacer { height: TITLE_GAP });
 
-    if let Some(message) = reader.notice {
-        children.push(widgets::note(message));
-        return with_overlay(reader, ctx, body(children));
-    }
-    let Some(pager) = reader.pager.as_ref() else {
-        // `notice.is_none()` implies a pager; fall back to a notice rather
-        // than panic if that invariant is ever broken.
-        children.push(widgets::note("Can't read book"));
-        return with_overlay(reader, ctx, body(children));
+    let pager = match &reader.body {
+        ReaderBody::Notice(message) => {
+            children.push(widgets::note(message));
+            return with_overlay(reader, ctx, body(children));
+        }
+        ReaderBody::Pager(pager) => pager,
     };
     if pager.errored() {
         children.push(widgets::note("Can't read book"));

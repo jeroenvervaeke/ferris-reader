@@ -40,7 +40,7 @@ use crate::render::RenderCtx;
 use crate::settings::ImageTones;
 use crate::typography::{text_width, Font, ReadSize, Weight};
 
-use content::{display_name, resolve_content, Content};
+use content::{display_name, resolve_content, Content, ResolvedContent};
 use decode::DecodeRetry;
 use view::geometry;
 
@@ -48,6 +48,30 @@ use view::geometry;
 /// (the cold-decode session, where the idle-instant save never gets a slot).
 /// The most reading a crash, dead battery, or reflash can lose mid-decode.
 const AUTOSAVE_TURNS: u16 = 20;
+
+/// What the reader can draw below its title. A readable book always owns a
+/// pager; an unsupported or failed book always owns exactly one notice.
+#[allow(clippy::large_enum_variant)] // ReaderActivity is already boxed; another box only adds churn.
+enum ReaderBody {
+    Pager(Pager),
+    Notice(&'static str),
+}
+
+impl ReaderBody {
+    fn pager(&self) -> Option<&Pager> {
+        match self {
+            Self::Pager(pager) => Some(pager),
+            Self::Notice(_) => None,
+        }
+    }
+
+    fn pager_mut(&mut self) -> Option<&mut Pager> {
+        match self {
+            Self::Pager(pager) => Some(pager),
+            Self::Notice(_) => None,
+        }
+    }
+}
 
 enum ReaderOverlay {
     Closed,
@@ -339,18 +363,9 @@ pub struct ReaderActivity {
     /// Title shown at the top: the book's OPF title when its metadata declares
     /// one, else the file name without directory or extension.
     title: String,
-    /// `Some(message)` when the book can't be paged: Markdown (still awaiting a
-    /// styling pass) or an EPUB that failed to decode. The reader shows the
-    /// notice instead of a page, and persists nothing. `None` once there is text
-    /// to page — a `.txt` or a decoded EPUB cache — and then [`pager`] is set.
-    ///
-    /// [`pager`]: Self::pager
-    notice: Option<&'static str>,
-    /// The layout engine over the book's text; `None` exactly when [`notice`] is
-    /// set.
-    ///
-    /// [`notice`]: Self::notice
-    pager: Option<Pager>,
+    /// Either the layout engine over readable text or the notice that replaces
+    /// it. The two modes cannot overlap or both be absent.
+    body: ReaderBody,
     /// The resumable EPUB decoder while a background build is in progress;
     /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
     /// when the reader is popped, which stops decoding.
@@ -553,7 +568,7 @@ impl ReaderActivity {
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let (content, notice) = resolve_content(
+        let resolved = resolve_content(
             &path,
             OpenOptions {
                 cache: if disable_cache {
@@ -576,126 +591,131 @@ impl ReaderActivity {
         let mut have_map = false;
         let mut image_dir = None;
         let mut marker_path = None;
-        let pager = content.map(|content| {
-            let doc: Box<dyn Document + Send> = match content {
-                Content::Text(p) => Box::new(TextDocument::new(p)),
-                Content::Epub(prepared) => {
-                    let Prepared {
-                        cache_dir,
-                        marker,
-                        fragment,
-                        build: remaining,
-                        meta,
-                    } = *prepared;
-                    build = remaining;
-                    image_dir = Some(cache_dir.clone());
-                    marker_path = Some(marker.clone());
-                    if let Some(book_title) = meta.title {
-                        title = book_title;
-                    }
-                    // A legacy saved place (a flat byte offset from a session
-                    // before positions became section-encoded) is translated
-                    // exactly against the decoded prefix. An offset the prefix
-                    // doesn't cover yet stays *untranslated*: the rebuild
-                    // reproduces the same section lengths, so it is re-tried as
-                    // sections complete (see `retranslate_pending`) — never
-                    // silently dropped.
-                    if let Some(pos) = saved_pos {
-                        if structured::split_section_position(pos.block).is_none() {
-                            if let Some(block) =
-                                structured::translate_flat(&cache_dir, &marker, pos.block, storage)
-                            {
-                                saved_pos = Some(Position {
-                                    block,
-                                    within: pos.within,
-                                });
+        let body = match resolved {
+            ResolvedContent::Notice(message) => ReaderBody::Notice(message),
+            ResolvedContent::Readable(content) => {
+                let doc: Box<dyn Document + Send> = match content {
+                    Content::Text(p) => Box::new(TextDocument::new(p)),
+                    Content::Epub(prepared) => {
+                        let Prepared {
+                            cache_dir,
+                            marker,
+                            fragment,
+                            build: remaining,
+                            meta,
+                        } = *prepared;
+                        build = remaining;
+                        image_dir = Some(cache_dir.clone());
+                        marker_path = Some(marker.clone());
+                        if let Some(book_title) = meta.title {
+                            title = book_title;
+                        }
+                        // A legacy saved place (a flat byte offset from a session
+                        // before positions became section-encoded) is translated
+                        // exactly against the decoded prefix. An offset the prefix
+                        // doesn't cover yet stays *untranslated*: the rebuild
+                        // reproduces the same section lengths, so it is re-tried as
+                        // sections complete (see `retranslate_pending`) — never
+                        // silently dropped.
+                        if let Some(pos) = saved_pos {
+                            if structured::split_section_position(pos.block).is_none() {
+                                if let Some(block) = structured::translate_flat(
+                                    &cache_dir, &marker, pos.block, storage,
+                                ) {
+                                    saved_pos = Some(Position {
+                                        block,
+                                        within: pos.within,
+                                    });
+                                }
                             }
                         }
+                        // The page-map is a card-cache artifact: with the cache
+                        // disabled (the decoder-iteration debug toggle) the book is
+                        // re-decoded every open and the map is never loaded, so
+                        // building it would be pure wasted background work — skip it.
+                        if !disable_cache {
+                            map_ctx = Some(MapCtx {
+                                cache_dir: cache_dir.clone(),
+                                marker: marker.clone(),
+                                content_width,
+                                page_height,
+                                font_size,
+                            });
+                        }
+                        Box::new(SectionedDocument::with_fragment(
+                            cache_dir, marker, fragment, storage,
+                        ))
                     }
-                    // The page-map is a card-cache artifact: with the cache
-                    // disabled (the decoder-iteration debug toggle) the book is
-                    // re-decoded every open and the map is never loaded, so
-                    // building it would be pure wasted background work — skip it.
-                    if !disable_cache {
-                        map_ctx = Some(MapCtx {
-                            cache_dir: cache_dir.clone(),
-                            marker: marker.clone(),
-                            content_width,
-                            page_height,
-                            font_size,
-                        });
-                    }
-                    Box::new(SectionedDocument::with_fragment(
-                        cache_dir, marker, fragment, storage,
-                    ))
-                }
-            };
-            let mut pager = Pager::open(doc, content_width, page_height, body_font, storage);
-            // Restore the saved place *without* blocking the open. A page-map (from
-            // a prior session, valid only once the book is fully decoded) seeds the
-            // Prev history in memory and lands on the place — `O(1)`. With no map,
-            // seek straight to the place instead of re-paginating the whole way
-            // there: the re-pagination is `O(pages)` of SD reads and runs before the
-            // first render, so a deep place froze the open with no feedback. Seek is
-            // `O(1)` when the place is decoded; when it is not yet (a fresh decode,
-            // place past the decoded set), park on the first page of the place's
-            // *section* — the decoder is bringing that section in first — and let
-            // the background restore land on it (see [`try_resume_pending`], with a
-            // progress hint).
-            //
-            // [`try_resume_pending`]: Self::try_resume_pending
-            let map = map_ctx
-                .as_ref()
-                .filter(|_| build.is_none())
-                .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
-            have_map = map.is_some();
-            if let Some(saved) = saved_pos {
-                match &map {
-                    Some(map) => pager.resume_from_starts(storage, saved, map.starts()),
-                    None => {
-                        pager.seek(storage, saved);
-                        if pager.item_count() == 0 && saved != Position::default() {
-                            // The place didn't lay out. If its section is already
-                            // fully decoded (a complete cache whose bytes were
-                            // since rewritten — the disable-cache iteration
-                            // workflow), the offset is just stale: snap to the
-                            // nearest record boundary. Otherwise it simply isn't
-                            // decoded yet: park at the place's section start
-                            // (the decoder brings that section in first), falling
-                            // back to the book start if even that has nothing.
-                            let snap = structured::split_section_position(saved.block)
-                                .filter(|&(section, _)| {
-                                    build.as_ref().is_none_or(|b| b.is_decoded(section))
-                                })
-                                .and_then(|(section, local)| {
-                                    structured::snap_to_record(
-                                        image_dir.as_deref()?,
-                                        section,
-                                        local,
-                                        storage,
-                                    )
-                                });
-                            if let Some(block) = snap {
-                                pager.seek(storage, Position { block, within: 0 });
-                            }
-                            if pager.item_count() == 0 {
-                                let section_start = target
-                                    .map(|(section, _)| Position {
-                                        block: structured::section_position(section, 0),
-                                        within: 0,
+                };
+                let mut pager = Pager::open(doc, content_width, page_height, body_font, storage);
+                // Restore the saved place *without* blocking the open. A page-map (from
+                // a prior session, valid only once the book is fully decoded) seeds the
+                // Prev history in memory and lands on the place — `O(1)`. With no map,
+                // seek straight to the place instead of re-paginating the whole way
+                // there: the re-pagination is `O(pages)` of SD reads and runs before the
+                // first render, so a deep place froze the open with no feedback. Seek is
+                // `O(1)` when the place is decoded; when it is not yet (a fresh decode,
+                // place past the decoded set), park on the first page of the place's
+                // *section* — the decoder is bringing that section in first — and let
+                // the background restore land on it (see [`try_resume_pending`], with a
+                // progress hint).
+                //
+                // [`try_resume_pending`]: Self::try_resume_pending
+                let map = map_ctx
+                    .as_ref()
+                    .filter(|_| build.is_none())
+                    .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
+                have_map = map.is_some();
+                if let Some(saved) = saved_pos {
+                    match &map {
+                        Some(map) => pager.resume_from_starts(storage, saved, map.starts()),
+                        None => {
+                            pager.seek(storage, saved);
+                            if pager.item_count() == 0 && saved != Position::default() {
+                                // The place didn't lay out. If its section is already
+                                // fully decoded (a complete cache whose bytes were
+                                // since rewritten — the disable-cache iteration
+                                // workflow), the offset is just stale: snap to the
+                                // nearest record boundary. Otherwise it simply isn't
+                                // decoded yet: park at the place's section start
+                                // (the decoder brings that section in first), falling
+                                // back to the book start if even that has nothing.
+                                let snap = structured::split_section_position(saved.block)
+                                    .filter(|&(section, _)| {
+                                        build.as_ref().is_none_or(|b| b.is_decoded(section))
                                     })
-                                    .unwrap_or_default();
-                                pager.seek(storage, section_start);
-                                if pager.item_count() == 0 && section_start != Position::default() {
-                                    pager.seek(storage, Position::default());
+                                    .and_then(|(section, local)| {
+                                        structured::snap_to_record(
+                                            image_dir.as_deref()?,
+                                            section,
+                                            local,
+                                            storage,
+                                        )
+                                    });
+                                if let Some(block) = snap {
+                                    pager.seek(storage, Position { block, within: 0 });
+                                }
+                                if pager.item_count() == 0 {
+                                    let section_start = target
+                                        .map(|(section, _)| Position {
+                                            block: structured::section_position(section, 0),
+                                            within: 0,
+                                        })
+                                        .unwrap_or_default();
+                                    pager.seek(storage, section_start);
+                                    if pager.item_count() == 0
+                                        && section_start != Position::default()
+                                    {
+                                        pager.seek(storage, Position::default());
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                ReaderBody::Pager(pager)
             }
-            pager
-        });
+        };
         // The open decodes nothing (#48): on a cold cache the page is empty here
         // and the scene shows the progress banner instead. The first background
         // slices reveal the first content and `land_first_content` puts the
@@ -709,14 +729,13 @@ impl ReaderActivity {
         let pending_resume = saved_pos.filter(|&saved| {
             saved != Position::default()
                 && build.is_some()
-                && pager.as_ref().is_some_and(|p| p.position() != saved)
+                && body.pager().is_some_and(|pager| pager.position() != saved)
         });
         let mut activity = Self {
             path,
             progress,
             title,
-            notice,
-            pager,
+            body,
             build,
             map_build: None,
             map_ctx,
@@ -755,6 +774,14 @@ impl ReaderActivity {
         activity.ensure_map_build(storage);
         let _ = activity.sync_page_images(storage);
         activity
+    }
+
+    fn pager(&self) -> Option<&Pager> {
+        self.body.pager()
+    }
+
+    fn pager_mut(&mut self) -> Option<&mut Pager> {
+        self.body.pager_mut()
     }
 
     /// The background autosave (and the shell's sleep intercept): persist the
@@ -846,7 +873,7 @@ impl ReaderActivity {
         if self.pending_resume.is_some() {
             return false;
         }
-        let Some(pager) = &self.pager else {
+        let Some(pager) = self.pager() else {
             return true; // a notice is already the final open screen
         };
         if pager.errored() || (pager.item_count() == 0 && self.build.is_none()) {
@@ -930,13 +957,13 @@ impl ReaderActivity {
     /// save is appropriate — see [`exit`](Self::exit) and
     /// [`save_place`](Self::save_place) for the gates).
     fn persist_place(&mut self, storage: &mut dyn Storage) {
-        let saved = match (&self.pager, &mut self.progress) {
-            (Some(pager), Some(progress)) => {
+        let saved = match (&self.body, &mut self.progress) {
+            (ReaderBody::Pager(pager), Some(progress)) => {
                 progress.set(&self.path, pager.position());
                 progress.save(storage).is_ok()
             }
-            (None, _) => true,
-            (_, None) => false,
+            (ReaderBody::Notice(_), _) => true,
+            (ReaderBody::Pager(_), None) => false,
         };
         if saved {
             self.unsaved_turns = 0;
@@ -986,9 +1013,6 @@ impl ReaderActivity {
     pub(crate) fn begin_close(&mut self) -> bool {
         let save_pending = self.close_save_pending();
         self.page_images = Vec::new();
-        if !save_pending {
-            self.pager = None;
-        }
         self.map_build = None;
         self.map_done = false;
         self.build.is_some() || save_pending
@@ -1014,11 +1038,7 @@ impl ReaderActivity {
         if self.close_save_pending() && !self.save_retry_wait {
             self.persist_place(storage);
         }
-        let complete = !self.close_save_pending();
-        if complete {
-            self.pager = None;
-        }
-        complete
+        !self.close_save_pending()
     }
 
     pub(crate) fn poll_close(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
@@ -1048,19 +1068,18 @@ impl ReaderActivity {
         pool: &mut InflatePool,
     ) -> Result<(), &'static str> {
         if self.toc.is_none() {
-            let pager_released = self.toc_paused == TocPaused::Decode && self.pager.is_some();
-            if let Some(pager) = self.pager.as_mut().filter(|_| pager_released) {
+            let pager_released = self.toc_paused == TocPaused::Decode && self.pager().is_some();
+            if let Some(pager) = self.pager_mut().filter(|_| pager_released) {
                 pager.release_page_buffers();
             }
             let loaded = crate::book::load_toc(&self.path, storage, pool);
             if pager_released
                 && !self
-                    .pager
-                    .as_mut()
+                    .pager_mut()
                     .is_some_and(|pager| pager.restore_page_buffers(storage))
             {
                 drop(loaded);
-                if let Some(pager) = &mut self.pager {
+                if let Some(pager) = self.pager_mut() {
                     let _ = pager.restore_page_buffers(storage);
                 }
                 return Err("Not enough memory for contents");
@@ -1072,7 +1091,7 @@ impl ReaderActivity {
                     "Couldn't load contents"
                 }
             })?;
-            if let Some(pager) = &mut self.pager {
+            if let Some(pager) = self.pager_mut() {
                 resolve_toc_targets(&mut toc, pager, storage);
             }
             self.toc = Some(toc);
@@ -1082,10 +1101,7 @@ impl ReaderActivity {
             .as_ref()
             .filter(|toc| !toc.is_empty())
             .ok_or("No table of contents")?;
-        let position = self
-            .pager
-            .as_ref()
-            .map_or(Position::default(), Pager::position);
+        let position = self.pager().map_or(Position::default(), Pager::position);
         let current = current_toc_entry(toc, position);
         self.overlay = contents_overlay(toc, current, None, Some(current), self.content_width);
         Ok(())
@@ -1264,7 +1280,7 @@ impl ReaderActivity {
                             return Outcome::Stay(RenderRequest::None);
                         };
                         let target = entry.target();
-                        let Some(pager) = &mut self.pager else {
+                        let Some(pager) = self.body.pager_mut() else {
                             return Outcome::Stay(RenderRequest::None);
                         };
                         let before = pager.position();
@@ -1321,7 +1337,7 @@ impl Activity for ReaderActivity {
         }
 
         let decoding = self.build.is_some();
-        let Some(pager) = &mut self.pager else {
+        let Some(pager) = self.pager_mut() else {
             // A notice screen: only Back does anything (return to the list).
             return if back_pressed {
                 Outcome::Pop
