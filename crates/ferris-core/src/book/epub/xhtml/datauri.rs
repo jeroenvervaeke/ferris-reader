@@ -13,8 +13,261 @@
 //! three pending base64 characters between feeds, the same discipline as the
 //! token lexer's carry.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Marker prefix of a synthetic `data:` image href. A real document href
+/// cannot collide: raw `data:` hrefs are consumed here and never reach the
+/// pending-image queue.
+pub const DATA_HREF_PREFIX: &str = "data:#";
+
+/// Preferred capacity of the decoded-payload hand-over buffer: two SD-append
+/// hops per typical embedded icon/equation. ponytail: a >256 KB data image
+/// crosses in 2 KB hops (~128 appends); raise if big embedded covers show up.
+pub(super) const DATA_BUF: usize = 2048;
+
+/// Fallback capacity below the fragmented heap's observed contiguous-hole
+/// floor. It costs more drain stops but preserves identical bytes.
+const DATA_BUF_MIN: usize = 768;
+
+/// Hostile payload bound: keep consuming the attribute, but stop retaining
+/// decoded bytes beyond this point.
+pub(super) const MAX_DATA_IMAGE_BYTES: u32 = 256 * 1024;
+
+/// Leading decoded bytes included in the content id before folding in length.
+const DATA_HASH_PREFIX: u32 = 4096;
+
+/// The completed payload the XHTML parent must place as an inline image or
+/// figure before calling [`Stream::settle`].
+pub(super) struct Completed {
+    pub href: String,
+    id: u32,
+    len: u32,
+}
+
+/// Result of consuming one input slice.
+pub(super) enum Pump {
+    /// The payload continues in the next input slice.
+    Pending(usize),
+    /// Stop before the next character so the caller can drain [`Stream::bytes`].
+    Drain(usize),
+    /// The closing `>` was consumed. `None` means the image was deliberately
+    /// dropped while its tag was still eaten safely.
+    Finished {
+        consumed: usize,
+        image: Option<Completed>,
+    },
+}
+
+impl Pump {
+    pub fn consumed(&self) -> usize {
+        match *self {
+            Self::Pending(consumed) | Self::Drain(consumed) | Self::Finished { consumed, .. } => {
+                consumed
+            }
+        }
+    }
+}
+
+/// Streaming state, bounded byte handoff, and completion pairing for one
+/// `data:` image at a time.
+#[derive(Default)]
+pub(super) struct Stream {
+    state: Option<State>,
+    out: Vec<u8>,
+    abandoned: bool,
+    completed: Option<(u32, u32)>,
+}
+
+struct State {
+    quote: u8,
+    tail: bool,
+    b64: B64,
+    hash: u32,
+    hashed: u32,
+    len: u32,
+    dropped: bool,
+}
+
+impl State {
+    fn new(kind: DataKind, quote: u8, omit: bool) -> Self {
+        Self {
+            quote,
+            tail: false,
+            b64: B64::default(),
+            hash: FNV_BASIS,
+            hashed: 0,
+            len: 0,
+            dropped: omit || kind == DataKind::Skip,
+        }
+    }
+}
+
+impl Stream {
+    pub fn start(&mut self, kind: DataKind, quote: u8, omit: bool) {
+        self.state = Some(State::new(kind, quote, omit));
+    }
+
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.state.is_some()
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.out
+    }
+
+    pub fn clear(&mut self) {
+        self.out.clear();
+    }
+
+    #[must_use]
+    pub fn backlog(&self) -> bool {
+        !self.out.is_empty() || self.completed.is_some()
+    }
+
+    pub fn take_abandoned(&mut self) -> bool {
+        core::mem::take(&mut self.abandoned)
+    }
+
+    pub fn take_completed(&mut self) -> Option<(u32, u64)> {
+        self.completed.take().map(|(id, len)| (id, u64::from(len)))
+    }
+
+    /// Drop an input that ended before the closing quote/tag.
+    pub fn abort(&mut self) {
+        if self.state.take().is_some_and(|state| state.len > 0) {
+            self.abandoned = true;
+            self.out.clear();
+        }
+    }
+
+    /// Consume payload/tail characters without exposing them to the XHTML
+    /// lexer. The caller owns only tag detection, image placement, and whether
+    /// a returned drain/completion stops the outer parser.
+    pub fn pump(&mut self, rest: &str) -> Pump {
+        let Some(mut state) = self.state.take() else {
+            return Pump::Pending(0);
+        };
+        if !state.tail && !state.dropped && !self.ensure_buf() {
+            self.drop_image(&mut state);
+        }
+        let mut consumed = 0;
+        for (i, ch) in rest.char_indices() {
+            if state.tail {
+                consumed = i + ch.len_utf8();
+                if ch == '>' {
+                    return Pump::Finished {
+                        consumed,
+                        image: self.finish(state),
+                    };
+                }
+                continue;
+            }
+            if u32::from(state.quote) == u32::from(ch) {
+                consumed = i + ch.len_utf8();
+                state.tail = true;
+                if !state.dropped {
+                    let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
+                    match state.b64.finish(&mut chunk) {
+                        Ok(()) => self.store(&mut state, &chunk),
+                        Err(()) => self.drop_image(&mut state),
+                    }
+                }
+                continue;
+            }
+            if !state.dropped {
+                if self.out.len() + 3 > self.out.capacity() {
+                    self.state = Some(state);
+                    return Pump::Drain(i);
+                }
+                let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
+                match state.b64.feed(ch, &mut chunk) {
+                    Ok(()) => self.store(&mut state, &chunk),
+                    Err(()) => self.drop_image(&mut state),
+                }
+            }
+            consumed = i + ch.len_utf8();
+        }
+        self.state = Some(state);
+        Pump::Pending(consumed)
+    }
+
+    /// Pair the final bytes with the pending image entry. A refused href/image
+    /// allocation instead abandons those bytes so no spill can be claimed later.
+    pub fn settle(&mut self, image: Completed, placed: bool) {
+        if placed {
+            self.completed = Some((image.id, image.len));
+        } else {
+            self.abandoned = true;
+            self.out.clear();
+        }
+    }
+
+    fn store(&mut self, state: &mut State, bytes: &[u8]) {
+        if bytes.is_empty() || state.dropped {
+            return;
+        }
+        if state.len.saturating_add(bytes.len() as u32) > MAX_DATA_IMAGE_BYTES {
+            self.drop_image(state);
+            return;
+        }
+        let unhashed = (DATA_HASH_PREFIX.saturating_sub(state.hashed) as usize).min(bytes.len());
+        state.hash = fnv_update(state.hash, bytes.get(..unhashed).unwrap_or(bytes));
+        state.hashed += unhashed as u32;
+        state.len += bytes.len() as u32;
+        self.out.extend_from_slice(bytes);
+    }
+
+    fn drop_image(&mut self, state: &mut State) {
+        state.dropped = true;
+        if state.len > 0 {
+            self.abandoned = true;
+            self.out.clear();
+        }
+    }
+
+    fn finish(&mut self, state: State) -> Option<Completed> {
+        if state.dropped || state.len == 0 {
+            return None;
+        }
+        let id = fnv_update(state.hash, &state.len.to_le_bytes());
+        let Some(href) = data_href(id, state.len) else {
+            self.abandoned = true;
+            self.out.clear();
+            return None;
+        };
+        Some(Completed {
+            href,
+            id,
+            len: state.len,
+        })
+    }
+
+    fn ensure_buf(&mut self) -> bool {
+        if self.out.capacity() >= DATA_BUF_MIN {
+            return true;
+        }
+        if self.out.try_reserve_exact(DATA_BUF).is_ok() {
+            return true;
+        }
+        self.out.try_reserve_exact(DATA_BUF_MIN).is_ok()
+    }
+}
+
+/// Build the tiny synthetic `data:#<id>:<len>` href fallibly.
+fn data_href(id: u32, len: u32) -> Option<String> {
+    let mut href = String::new();
+    href.try_reserve_exact(DATA_HREF_PREFIX.len() + 8 + 1 + 20)
+        .ok()?;
+    use core::fmt::Write as _;
+    write!(href, "{DATA_HREF_PREFIX}{id:08x}:{len}").ok()?;
+    Some(href)
+}
+
 /// What [`probe`] decided about the tag starting at a `<`.
-pub enum Probe {
+pub(super) enum Probe {
     /// Not a data-URI image tag — lex it normally.
     No,
     /// Can't tell yet from the bytes present; wait for more input.
@@ -31,7 +284,7 @@ pub enum Probe {
 
 /// The payload format behind `data:image/...;base64,`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DataKind {
+pub(super) enum DataKind {
     Png,
     Jpeg,
     /// Any other mediatype or a non-base64 encoding: the payload is consumed
@@ -46,7 +299,7 @@ pub enum DataKind {
 /// value bytes — so the decision is made long before the payload, from
 /// bounded input. Quoted values only (XHTML); an unquoted `src=` never
 /// matches and falls to the normal lexer.
-pub fn probe(s: &str, is_final: bool) -> Probe {
+pub(super) fn probe(s: &str, is_final: bool) -> Probe {
     let undecided = |_: ()| {
         if is_final {
             Probe::No
@@ -144,7 +397,7 @@ pub fn probe(s: &str, is_final: bool) -> Probe {
 /// quad between feeds, so a payload split anywhere across pump chunks decodes
 /// identically.
 #[derive(Default)]
-pub struct B64 {
+struct B64 {
     /// The 6-bit values of the incomplete quad.
     quad: [u8; 4],
     have: u8,
@@ -221,14 +474,14 @@ impl B64 {
 }
 
 /// FNV-1a, streaming: the id of a data image is the hash of its first
-/// [`super::DATA_HASH_PREFIX`] decoded bytes continued over its total length
+/// [`DATA_HASH_PREFIX`] decoded bytes continued over its total length
 /// — a data URI has no entry name to hash (issue #55). Same constants as the
 /// cache key's `fnv32`, so ids share one namespace with entry-name ids.
-pub const FNV_BASIS: u32 = 0x811c_9dc5;
+const FNV_BASIS: u32 = 0x811c_9dc5;
 
 /// Continue an FNV-1a hash over `bytes`.
 #[must_use]
-pub fn fnv_update(mut hash: u32, bytes: &[u8]) -> u32 {
+fn fnv_update(mut hash: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         hash ^= byte as u32;
         hash = hash.wrapping_mul(0x0100_0193);

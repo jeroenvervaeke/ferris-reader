@@ -442,6 +442,11 @@ impl SectionText {
         self.emitter.take_images()
     }
 
+    /// Swap pending images into the builder's reusable batch.
+    pub fn swap_images(&mut self, batch: &mut alloc::vec::Vec<PendingImage>) {
+        self.emitter.swap_images(batch);
+    }
+
     fn anchor_record(&self, hash: u32) -> Option<u32> {
         self.emitter.anchor_record(hash)
     }
