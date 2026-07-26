@@ -17,6 +17,16 @@ const CELL_VERTICAL_PADDING: u32 = 2;
 const STACKED_SEPARATOR_HEIGHT: u32 = 6;
 const CELL_META_BYTES: usize = 2 + 2 + 2 + 2 + 1;
 
+/// A grid row resumes by visual line, unlike every text block's byte offset.
+#[derive(Clone, Copy)]
+pub(super) struct TableLine(u32);
+
+impl TableLine {
+    pub(super) fn new(line: u32) -> Self {
+        Self(line)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn place_table_cell(
     pack: &mut Packer,
@@ -64,7 +74,8 @@ pub fn place_table_row(
     items: &mut Items,
     row: &TableRow<'_>,
     metrics: Metrics,
-    from: Position,
+    block: u64,
+    from: TableLine,
 ) -> Placement {
     let font = metrics.body;
     let line_height = font
@@ -108,13 +119,17 @@ pub fn place_table_row(
         column += span;
     }
 
-    for _ in 0..from.within {
+    let mut line = 0;
+    while line < from.0 && cursors.iter().any(|cursor| cursor.pos < cursor.end) {
         for cursor in &mut cursors {
             cursor.skip_line(page, font);
         }
+        line += 1;
     }
 
-    let mut line = from.within;
+    if line < from.0 {
+        return Placement::Placed;
+    }
     let mut first = true;
     loop {
         let has_text = cursors.iter().any(|cursor| cursor.pos < cursor.end);
@@ -129,7 +144,7 @@ pub fn place_table_row(
                 *bottom = true;
             }
             return Placement::Full(Position {
-                block: from.block,
+                block,
                 within: line,
             });
         }

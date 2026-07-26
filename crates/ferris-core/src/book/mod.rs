@@ -755,7 +755,7 @@ struct Schedule {
 /// image job is live) is now [`run_build`]'s control flow.
 struct Run {
     epub: epub::Epub,
-    dir: String,
+    section_path: SectionPath,
     marker: String,
     sched: Schedule,
     section: Option<epub::SectionText>,
@@ -879,6 +879,8 @@ impl Builder {
                 start,
                 path: target_fragment_file(&dir, section),
             });
+        let mut section_path =
+            SectionPath::from_dir(dir, total.saturating_sub(1)).ok_or(EpubError::OutOfMemory)?;
         // Never expose bytes left by an interrupted fast pass. The fragment is
         // session-only and the completion marker deliberately says nothing
         // about it.
@@ -891,11 +893,11 @@ impl Builder {
         // nothing (#48) — so without this truncate the reader could page a
         // dead cache's leftovers before the build's first flush replaces them.
         if fresh_start && fragment.is_none() {
-            storage.write_file(&section_file(&dir, sched.cursor), b"")?;
+            storage.write_file(section_path.set(sched.cursor), b"")?;
         }
         let run_state = Run {
             epub,
-            dir,
+            section_path,
             marker: marker.clone(),
             sched,
             section: None,
@@ -1579,8 +1581,9 @@ async fn run_build_inner<E: DecodeEnv>(
                 let (storage, pool) = g.parts();
                 revealed |= run.flush_records(storage).await?;
                 if !run.section_written {
-                    let path = section_file(&run.dir, run.sched.cursor);
-                    storage.write_file(&path, b"").await?;
+                    storage
+                        .write_file(run.section_path.set(run.sched.cursor), b"")
+                        .await?;
                     run.section_written = true;
                 }
                 // The section's text is durable and no probe needs its base
@@ -1634,7 +1637,9 @@ async fn run_build_inner<E: DecodeEnv>(
             run.data_spill = None;
             run.data_files.clear();
             let flushed = run.section_flushed;
-            run.sched.advance_cursor(flushed, &run.dir, storage).await;
+            run.sched
+                .advance_cursor(flushed, run.section_path.dir(), storage)
+                .await;
             run.commit_marker(storage).await?;
         }
         let finished = run.sched.is_finished();
@@ -2134,7 +2139,7 @@ impl Run {
                 return Some(crate::doc::ImageRef { id, width, height });
             }
         }
-        let path = image::fim_path(&self.dir, id);
+        let path = image::fim_path(self.section_path.dir(), id);
         let source = if data.is_some() {
             data_source? // nothing stored and no bytes: a tombstone
         } else {
@@ -2164,7 +2169,7 @@ impl Run {
         let bucket = 1u16 << (id & 0xF);
         if self.created_buckets & bucket == 0 {
             if storage
-                .create_dir(&image::bucket_dir(&self.dir, id))
+                .create_dir(&image::bucket_dir(self.section_path.dir(), id))
                 .is_err()
             {
                 return None; // skip the image, keep the book
@@ -2287,7 +2292,7 @@ impl Run {
         let spill = match &mut self.data_spill {
             Some(spill) => spill,
             None => {
-                let path = data_spill_path(&self.dir, self.data_counter);
+                let path = data_spill_path(self.section_path.dir(), self.data_counter);
                 self.data_counter = self.data_counter.wrapping_add(1);
                 self.data_spill.insert(DataSpill {
                     path,
@@ -2329,27 +2334,23 @@ impl Run {
         &mut self,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> Result<bool, EpubError> {
-        if self.flush_len() == 0 {
+        let flush_len = self.flush_len();
+        if flush_len == 0 {
             return Ok(false);
         }
-        let canonical;
         let path = if let Some(fast) = &self.fast {
             fast.path.as_str()
         } else {
-            canonical = section_file(&self.dir, self.sched.cursor);
-            &canonical
+            self.section_path.set(self.sched.cursor)
         };
-        let bytes = self
-            .records
-            .get(..self.flush_len())
-            .unwrap_or(&self.records);
+        let bytes = self.records.get(..flush_len).unwrap_or(&self.records);
         if self.section_written {
             storage.append_file(path, bytes).await?;
         } else {
             storage.write_file(path, bytes).await?;
             self.section_written = true;
         }
-        let len = self.flush_len();
+        let len = flush_len;
         self.section_flushed += len as u64;
         if len == self.records.len() {
             self.records.clear();
@@ -2520,6 +2521,45 @@ pub(crate) fn section_file(dir: &str, index: usize) -> String {
     s.push_str(&index.to_string());
     s.push_str(".fbk");
     s
+}
+
+/// One section-cache path allocation, reserved before page turns/decode slices
+/// and rewritten in place as the current section changes.
+pub(crate) struct SectionPath {
+    path: String,
+}
+
+impl SectionPath {
+    pub(crate) fn from_dir(mut dir: String, max_index: usize) -> Option<Self> {
+        let suffix_len = 1 + decimal_digits(max_index) + 4;
+        dir.try_reserve_exact(suffix_len).ok()?;
+        dir.push('/');
+        Some(Self { path: dir })
+    }
+
+    pub(crate) fn set(&mut self, index: usize) -> &str {
+        use core::fmt::Write as _;
+
+        let suffix = self.path.rfind('/').map_or(0, |at| at + 1);
+        self.path.truncate(suffix);
+        // `String`'s formatter is infallible; the suffix capacity was reserved.
+        let _ = write!(self.path, "{index}.fbk");
+        &self.path
+    }
+
+    pub(crate) fn dir(&self) -> &str {
+        let end = self.path.rfind('/').unwrap_or(self.path.len());
+        self.path.get(..end).unwrap_or_default()
+    }
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn target_fragment_file(dir: &str, index: usize) -> String {
@@ -2785,6 +2825,27 @@ mod tests {
         fn take(&mut self) -> StorageOps {
             self.with_sync(|s, _| s.take())
         }
+    }
+
+    #[test]
+    fn repeated_canonical_flush_paths_reuse_the_open_time_allocation() {
+        let mut path =
+            SectionPath::from_dir(String::from("/ferris/cache/89abcdef"), usize::MAX).unwrap();
+
+        let ((), allocations) = count_allocations(|| {
+            for section in [21, 21, 22, usize::MAX] {
+                let rendered = path.set(section);
+                assert!(rendered.starts_with("/ferris/cache/89abcdef/"));
+                assert!(rendered.ends_with(".fbk"));
+            }
+        });
+
+        assert_eq!(allocations, 0);
+        assert_eq!(
+            path.set(21),
+            "/ferris/cache/89abcdef/21.fbk",
+            "rewriting a larger index must preserve exact addressing"
+        );
     }
 
     /// A real EPUB fixture with two spine sections.

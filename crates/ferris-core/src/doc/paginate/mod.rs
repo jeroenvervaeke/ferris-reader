@@ -30,7 +30,7 @@ use super::{
 };
 use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
-use table::{place_table_cell, place_table_row, table_line_cells};
+use table::{place_table_cell, place_table_row, table_line_cells, TableLine};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
@@ -898,10 +898,8 @@ impl Pager {
                     &mut self.items,
                     row,
                     metrics,
-                    Position {
-                        block: at,
-                        within: within as u32,
-                    },
+                    at,
+                    TableLine::new(within as u32),
                 ),
                 Block::TableCell { last, .. } => place_table_cell(
                     &mut pack,
@@ -1034,13 +1032,21 @@ mod tests {
         assert!(!pager.at_end(), "fixture must span pages");
         assert_eq!((first.ops, first.bytes), (1, SCRATCH_BYTES as u64));
 
-        assert!(pager.next_page(&mut storage));
-        let next = storage.take();
+        let ((next_ok, next, prev_ok, prev), allocations) = crate::book::count_allocations(|| {
+            let next_ok = pager.next_page(&mut storage);
+            let next = storage.take();
+            let prev_ok = pager.prev_page(&mut storage);
+            let prev = storage.take();
+            (next_ok, next, prev_ok, prev)
+        });
+        assert!(next_ok);
         assert_eq!((next.ops, next.bytes), (1, SCRATCH_BYTES as u64));
-
-        assert!(pager.prev_page(&mut storage));
-        let prev = storage.take();
+        assert!(prev_ok);
         assert_eq!((prev.ops, prev.bytes), (1, SCRATCH_BYTES as u64));
+        assert_eq!(
+            allocations, 0,
+            "cached section paths and page buffers must make turns allocation-free"
+        );
     }
 
     #[test]
@@ -1765,6 +1771,110 @@ mod tests {
             }
         }
         assert!(lines > 1, "narrow headers must wrap");
+    }
+
+    fn table_page(pager: &Pager) -> String {
+        let mut text = String::new();
+        for index in 0..pager.item_count() {
+            if let Some(PageItem::TableLine { cells, .. }) = pager.item(index) {
+                for cell in cells {
+                    text.push_str(cell.text);
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn valid_table_line_resume_still_starts_at_the_next_visual_line() {
+        use crate::doc::structured::{write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+
+        let cells = [TableCell {
+            text: "alpha beta gamma delta epsilon",
+            colspan: 1,
+            header: false,
+        }];
+        let mut records = std::vec::Vec::new();
+        write_table_row(&mut records, 1, &[4; MAX_TABLE_COLUMNS], &cells).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut pager = Pager::open(doc, 90, budget(1), Font::Body, &mut storage);
+
+        let first = table_page(&pager);
+        let resume = pager.next.expect("the row wraps onto another page");
+        assert_eq!(resume.within, 1, "table positions count visual lines");
+        pager.seek(&mut storage, resume);
+        let second = table_page(&pager);
+
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
+        assert_ne!(second, first, "the resumed row must not repeat line zero");
+        assert_eq!(pager.position(), resume);
+    }
+
+    #[test]
+    fn hostile_persisted_table_line_is_bounded_by_the_rows_text() {
+        use crate::doc::structured::{write_paragraph, write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+        use crate::state_paths::PROGRESS_PATH;
+
+        let cells = [TableCell {
+            text: "short row",
+            colspan: 1,
+            header: false,
+        }];
+        let mut records = std::vec::Vec::new();
+        write_table_row(&mut records, 1, &[8; MAX_TABLE_COLUMNS], &cells).unwrap();
+        write_paragraph(&mut records, "after table", &[], &[], false).unwrap();
+        let progress = std::format!("0.{}@{} /table.fbk\n", u32::MAX, crate::book::CACHE_FORMAT);
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+        storage.seed(PROGRESS_PATH, progress.as_bytes());
+        let target = crate::progress::Progress::load(&mut storage)
+            .position_for("/table.fbk")
+            .expect("hostile position parses");
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut pager = Pager::open(doc, 120, budget(2), Font::Body, &mut storage);
+
+        pager.seek(&mut storage, target);
+
+        assert_eq!(page(&pager).replace('\n', " "), "after table");
+    }
+
+    #[test]
+    fn persisted_text_byte_resume_is_unchanged() {
+        use crate::doc::structured::{write_paragraph, StructuredDocument};
+
+        let mut records = std::vec::Vec::new();
+        write_paragraph(
+            &mut records,
+            "alpha beta gamma delta epsilon",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/text.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/text.fbk".to_string()));
+        let mut pager = Pager::open(doc, 90, budget(1), Font::Body, &mut storage);
+        let resume = pager.next.expect("paragraph wraps");
+        assert!(resume.within > 0, "text positions remain byte offsets");
+        assert!(pager.next_page(&mut storage));
+        let expected = page(&pager);
+        let mut progress = crate::progress::Progress::default();
+        progress.set("/text.fbk", resume);
+        progress.save(&mut storage).unwrap();
+        let saved = crate::progress::Progress::load(&mut storage)
+            .position_for("/text.fbk")
+            .unwrap();
+
+        pager.seek(&mut storage, saved);
+
+        assert_eq!(page(&pager), expected);
+        assert_eq!(pager.position(), resume);
     }
 
     #[test]
