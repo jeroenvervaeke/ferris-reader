@@ -114,8 +114,8 @@ impl Activity for SetClockActivity {
             // The physical side buttons are laid out with the up-stepping one
             // (`+`) on the right, so it reports `Down`; map so `+` steps up and
             // `-` (which reports `Up`) steps down.
-            Event::Action(InputEvent::Press(Button::Down)) => self.adjust(1),
-            Event::Action(InputEvent::Press(Button::Up)) => self.adjust(-1),
+            Event::PhysicalInput(InputEvent::Press(Button::Down)) => self.adjust(1),
+            Event::PhysicalInput(InputEvent::Press(Button::Up)) => self.adjust(-1),
             // Front Left/Right are the big-step buttons (±12h / ±30m).
             Event::Action(InputEvent::Press(Button::Left)) => self.big_step(false),
             Event::Action(InputEvent::Press(Button::Right)) => self.big_step(true),
@@ -338,7 +338,11 @@ mod tests {
             pool: &mut pool,
             env: &env,
         };
-        activity.on_event(ctx, Event::Action(InputEvent::Press(button)))
+        let event = match button {
+            Button::Up | Button::Down => Event::PhysicalInput(InputEvent::Press(button)),
+            _ => Event::Action(InputEvent::Press(button)),
+        };
+        activity.on_event(ctx, event)
     }
 
     #[test]

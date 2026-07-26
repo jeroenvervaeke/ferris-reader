@@ -610,12 +610,22 @@ impl App {
             }
         }
         // Physical→logical front-button remap, applied exactly once here.
-        // The remap wizard is the sole physical-input activity; internal
-        // benchmark actions arrive as `Action` and bypass user mappings.
+        // The remap wizard keeps every raw position; the clock setter keeps
+        // its position-bound side controls. Internal benchmark actions arrive
+        // as `Action` and bypass user mappings.
         let event = match event {
-            Event::PhysicalInput(input) if !matches!(self.top(), ActivityState::ButtonRemap(_)) => {
-                Event::Action(self.settings.map_input(input))
+            Event::PhysicalInput(input)
+                if matches!(self.top(), ActivityState::ButtonRemap(_))
+                    || matches!(self.top(), ActivityState::SetClock(_))
+                        && matches!(
+                            input,
+                            InputEvent::Press(Button::Up | Button::Down)
+                                | InputEvent::LongPress(Button::Up | Button::Down)
+                        ) =>
+            {
+                Event::PhysicalInput(input)
             }
+            Event::PhysicalInput(input) => Event::Action(self.settings.map_input(input)),
             other => other,
         };
         // The reborrow lives only for on_event; `storage` is free again for

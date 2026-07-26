@@ -34,9 +34,11 @@ pub struct Ctx<'a> {
     pub env: &'a dyn crate::book::EnvFactory,
 }
 
-/// Events the shell delivers to the app. Physical input is remapped exactly
-/// once at the app boundary into an [`Event::Action`]; internal automation
-/// emits `Action` directly and therefore cannot be changed by user mappings.
+/// Events the shell delivers to the app. Configurable front input is remapped
+/// exactly once at the app boundary into an [`Event::Action`]; controls that
+/// depend on hardware position remain [`Event::PhysicalInput`]. Internal
+/// automation emits `Action` directly and therefore cannot be changed by user
+/// mappings.
 /// [`Event::Battery`], [`Event::Clock`], and [`Event::ClockWritten`] are
 /// ambient shell state handled by [`crate::App`] and never reach an activity.
 /// A physical Power short-press is likewise app-owned (the sleep/wake toggle).
