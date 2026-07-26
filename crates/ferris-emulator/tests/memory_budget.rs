@@ -16,12 +16,10 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ferris_emulator::{DeviceProfile, Emulator};
-use ferris_hal::{Button, DirEntry, Storage, StorageError};
+use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
+use ferris_hal::{Button, Storage};
 
 mod common;
 
@@ -64,123 +62,6 @@ unsafe impl GlobalAlloc for Tracking {
 #[global_allocator]
 static ALLOCATOR: Tracking = Tracking;
 
-/// Disk-backed `Storage` over a temp directory — cache writes land on disk,
-/// like the SD card, not in the measured heap.
-struct FsStorage {
-    root: PathBuf,
-}
-
-impl FsStorage {
-    fn new(root: PathBuf) -> Self {
-        fs::create_dir_all(&root).expect("create storage root");
-        Self { root }
-    }
-
-    fn resolve(&self, path: &str) -> PathBuf {
-        self.root.join(path.trim_start_matches('/'))
-    }
-}
-
-fn io_err<E>(_: E) -> StorageError {
-    StorageError::Io
-}
-
-impl Storage for FsStorage {
-    fn read_dir(
-        &mut self,
-        path: &str,
-        visit: &mut dyn FnMut(DirEntry<'_>),
-    ) -> Result<(), StorageError> {
-        let entries = fs::read_dir(self.resolve(path)).map_err(io_err)?;
-        for entry in entries {
-            let entry = entry.map_err(io_err)?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let is_dir = entry.file_type().map_err(io_err)?.is_dir();
-            let size = if is_dir {
-                0
-            } else {
-                entry.metadata().map(|m| m.len()).unwrap_or(0)
-            };
-            visit(DirEntry {
-                name: &name,
-                is_dir,
-                size,
-            });
-        }
-        Ok(())
-    }
-
-    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let mut file = fs::File::open(self.resolve(path)).map_err(|_| StorageError::NotFound)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = file.read(&mut buf[filled..]).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        Ok(filled)
-    }
-
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
-        let mut file = fs::File::open(self.resolve(path)).map_err(|_| StorageError::NotFound)?;
-        file.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = file.read(&mut buf[filled..]).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        Ok(filled)
-    }
-
-    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
-        fs::metadata(self.resolve(path))
-            .map(|m| m.len())
-            .map_err(|_| StorageError::NotFound)
-    }
-
-    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let full = self.resolve(path);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        fs::write(full, bytes).map_err(io_err)
-    }
-
-    fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let full = self.resolve(path);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(full)
-            .map_err(io_err)?;
-        file.write_all(bytes).map_err(io_err)
-    }
-
-    fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
-        fs::create_dir_all(self.resolve(path)).map_err(io_err)
-    }
-
-    fn remove_file(&mut self, path: &str) -> Result<(), StorageError> {
-        fs::remove_file(self.resolve(path)).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => StorageError::NotFound,
-            _ => StorageError::Io,
-        })
-    }
-
-    fn exists(&mut self, path: &str) -> bool {
-        self.resolve(path).exists()
-    }
-}
-
 /// Peak heap the decode phase may add on top of the booted app, in bytes.
 ///
 /// Derivation from the device: 256 KB heap, minus the boot-time baseline the
@@ -206,6 +87,7 @@ const MAX_DECODE_HEAP_DELTA: usize = 171 * 1000;
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
     let root = std::env::temp_dir().join(format!("ferris-membudget-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create storage root");
 
     // A book shaped like the ones that crashed the device: hundreds of tiny
     // inline images plus multi-megabyte DEFLATEd charts. Built and written to
@@ -239,14 +121,14 @@ fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
             &image_refs,
         )
     };
-    let mut seed = FsStorage::new(root.clone());
+    let mut seed = DirStorage::new(root.clone());
     seed.write_file("/pictures.epub", &book).expect("seed book");
     drop(images);
     drop((book, dense, tiny, chart));
 
     // Boot to the reader threshold; everything allocated so far is baseline.
     let mut emu =
-        Emulator::with_storage(DeviceProfile::x3(), Box::new(FsStorage::new(root.clone())));
+        Emulator::with_storage(DeviceProfile::x3(), Box::new(DirStorage::new(root.clone())));
     emu.finish_boot();
     // Two host-model exclusions the device has no equivalent of: presented-
     // frame history (keep only the latest), and the gray plane buffers the
