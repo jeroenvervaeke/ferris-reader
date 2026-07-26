@@ -104,8 +104,10 @@ impl Storage for FixedStorage {
         Err(StorageError::Io)
     }
 
-    fn len(&mut self, _path: &str) -> Result<u64, StorageError> {
-        Err(StorageError::Io)
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        matches!(path, "/keep.epub" | "/new.epub")
+            .then_some(4)
+            .ok_or(StorageError::NotFound)
     }
 
     fn write_file(&mut self, _path: &str, bytes: &[u8]) -> Result<(), StorageError> {
@@ -136,17 +138,15 @@ impl Storage for FixedStorage {
 fn load_record_and_save_survive_refused_allocations() {
     let mut storage = FixedStorage::default();
 
-    for (allocation, expected) in [
-        (0, &[][..]),
-        (1, &[][..]),
-        (2, &[][..]),
-        (3, &["/keep.epub"][..]),
-    ] {
+    for allocation in 0..4 {
         refuse_after(allocation);
         let recents = RecentBooks::load(&mut storage);
         assert_refused();
-        assert_eq!(recents.paths(), expected);
+        assert_eq!(recents, Err(StorageError::Io));
+        assert_eq!(storage.written_len, 0);
     }
+    let recents = RecentBooks::load(&mut storage).expect("retry load");
+    assert_eq!(recents.paths(), ["/keep.epub", "/new.epub"]);
 
     let mut recents = RecentBooks::default();
     refuse_after(1);

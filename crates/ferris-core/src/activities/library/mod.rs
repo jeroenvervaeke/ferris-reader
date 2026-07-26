@@ -55,9 +55,10 @@ impl LibraryActivity {
             Some(Opened::Book(path)) => {
                 // Record the pick as most-recent (failures tolerated — nothing
                 // for this screen to show), then open it in the reader.
-                let mut recents = RecentBooks::load(storage);
-                recents.record(&path);
-                let _ = recents.save(storage);
+                if let Ok(mut recents) = RecentBooks::load(storage) {
+                    recents.record(&path);
+                    let _ = recents.save(storage);
+                }
                 Outcome::Push(ActivityKind::Reader { path })
             }
             None => Outcome::Stay(RenderRequest::None),

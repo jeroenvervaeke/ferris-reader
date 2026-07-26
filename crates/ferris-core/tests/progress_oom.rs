@@ -141,7 +141,7 @@ fn progress_is_bounded_reusable_and_oom_safe() {
         let mut storage = FixedStorage::default();
 
         start_tracking();
-        let mut progress = Progress::load(&mut storage);
+        let mut progress = Progress::load(&mut storage).expect("load");
         let (allocations, deallocations) = stop_tracking();
         assert_eq!(
             allocations - deallocations,
@@ -207,6 +207,7 @@ fn progress_is_bounded_reusable_and_oom_safe() {
         let mut storage = FixedStorage::default();
         FAIL_NEXT.store(true, Ordering::Relaxed);
         let progress = Progress::load(&mut storage);
-        assert_eq!(progress, Progress::default());
+        assert_eq!(progress, Err(StorageError::Io));
+        assert_eq!(storage.written_len, 0);
     }
 }

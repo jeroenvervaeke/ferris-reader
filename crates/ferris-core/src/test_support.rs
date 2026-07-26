@@ -16,6 +16,9 @@ pub struct MemStorage {
     pub files: BTreeMap<String, Vec<u8>>,
     pub dirs: BTreeSet<String>,
     pub broken: bool,
+    pub fail_next_read: Option<StorageError>,
+    pub fail_next_len: Option<StorageError>,
+    pub fail_next_write: Option<StorageError>,
 }
 
 impl MemStorage {
@@ -74,6 +77,9 @@ impl Storage for MemStorage {
     }
 
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if let Some(error) = self.fail_next_read.take() {
+            return Err(error);
+        }
         if self.broken {
             return Err(StorageError::NotAvailable);
         }
@@ -95,6 +101,9 @@ impl Storage for MemStorage {
     }
 
     fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        if let Some(error) = self.fail_next_len.take() {
+            return Err(error);
+        }
         if self.broken {
             return Err(StorageError::NotAvailable);
         }
@@ -103,6 +112,9 @@ impl Storage for MemStorage {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        if let Some(error) = self.fail_next_write.take() {
+            return Err(error);
+        }
         if self.broken {
             return Err(StorageError::NotAvailable);
         }

@@ -294,9 +294,11 @@ scope, not a checklist to replicate one-to-one.
    too: Settings → "Set clock" (RTC models only) opens a boxed `HH:MM` + AM/PM
    picker (side Up/Down adjust the field, Confirm steps hour→minute→commit,
    Left/Right pick AM/PM); the committed 24h time flows core→shell via
-   `App::take_clock_write`, and the sensor task (sole I2C owner, woken by an
+   `App::pending_clock_write`, and the sensor task (sole I2C owner, woken by an
    embassy `Signal`) writes the DS3231 — zeroing seconds, clearing EOSC/OSF so a
-   chip frozen after power loss restarts. An unset chip reads `00:00` until set.
+   chip frozen after power loss restarts. The pending value is acknowledged
+   only after a successful write; failed writes retry and a newer setting
+   supersedes the old one. An unset chip reads `00:00` until set.
 8. **Network (optional, later)** — Wi-Fi via `esp-radio`, file transfer,
    OPDS. Scope-gate deliberately: reading experience first.
 
