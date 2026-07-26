@@ -1934,51 +1934,39 @@ impl Run {
         {
             self.close_data_file(id, len, g).await;
         }
-        let pending = self
-            .section
-            .as_mut()
-            .map(epub::SectionText::take_images)
-            .unwrap_or_default();
-        // Figures splice new records; inline slots are already written into
-        // their paragraph records and only need a deferred dim patch. Each
-        // stays in ascending `at` order (document order). Reserved up front,
-        // fallibly: an image-dense section carries hundreds of entries, and
-        // the doubling growth this replaces was an infallible allocation at
-        // the decode trough (#53's freeze class). On refusal the section's
-        // images are dropped (tombstones) and the prose flows on.
-        let mut figures: alloc::vec::Vec<(usize, String)> = alloc::vec::Vec::new();
-        let mut inline: alloc::vec::Vec<(usize, usize, String)> = alloc::vec::Vec::new();
-        if figures.try_reserve_exact(pending.len()).is_err()
-            || inline.try_reserve_exact(pending.len()).is_err()
-        {
-            return;
+        let mut pending = alloc::vec::Vec::new();
+        if let Some(section) = self.section.as_mut() {
+            section.swap_images(&mut pending);
         }
-        for image in pending {
+        // Keep the batch allocation after this call, then return its empty
+        // capacity to the emitter at the next swap. Resolve and compact in
+        // place: figures and inline slots stay in document order without two
+        // mutually-exclusive staging allocations.
+        let mut read = 0;
+        while read < pending.len() {
+            let Some(image) = pending.get_mut(read) else {
+                break;
+            };
+            let raw_href = core::mem::take(&mut image.href);
             // A completed `data:` image (#55): its drained payload bytes
             // become a source file next to the cache (or nothing, for a
             // repeat of an already-decoded payload), and its synthetic href
             // gains the file's path for the probe. `None` drops it — the
             // figure splices no record, an inline slot stays a tombstone.
-            let href = if image.href.starts_with(epub::DATA_HREF_PREFIX) {
-                match self.place_data_image(&image.href, g).await {
-                    Some(href) => href,
-                    None => continue,
-                }
+            let href = if raw_href.starts_with(epub::DATA_HREF_PREFIX) {
+                self.place_data_image(&raw_href, g).await
             } else {
                 let Some(base) = self.section.as_ref().map(epub::SectionText::base) else {
-                    continue;
+                    break;
                 };
-                let Some(href) = self.epub.image_name(base, &image.href) else {
-                    continue;
-                };
-                href
+                self.epub.image_name(base, &raw_href)
             };
-            if image.inline {
-                inline.push((image.at, image.record_at, href));
-            } else {
-                figures.push((image.at, href));
+            if let (Some(image), Some(href)) = (pending.get_mut(read), href) {
+                image.href = href;
             }
+            read += 1;
         }
+        pending.retain(|image| !image.href.is_empty());
         // Payload bytes with no completion this slice (a big image mid-
         // stream): spill them so the emitter's bounded buffer frees up.
         self.spill_data(g).await;
@@ -1986,28 +1974,32 @@ impl Run {
         // resident cap, replace unneeded index slots in one directory walk;
         // the paced probes below then do only their local-header reads.
         {
-            let names = figures
+            let names = pending
                 .iter()
-                .map(|(_, name)| name.as_str())
-                .chain(inline.iter().map(|(_, _, name)| name.as_str()))
+                .map(|image| image.href.as_str())
                 .filter(|name| !name.starts_with(epub::DATA_HREF_PREFIX));
             self.epub.prepare_images(names);
         }
         // Splice figures first; each insertion shifts the offsets of the inline
         // slots that follow it, so map every inline offset through the shifts.
-        let shifts = self.splice_figures(figures);
-        for (off, record_at, href) in inline {
+        let shifts = self.splice_figures(&mut pending);
+        for image in pending.drain(..).filter(epub::PendingImage::is_inline) {
+            let at = image.at as usize;
+            let record_at = image.record_at as usize;
             let shift: usize = shifts
                 .iter()
-                .filter(|&&(at, _)| at <= off)
+                .filter(|&&(boundary, _)| boundary <= at)
                 .map(|&(_, len)| len)
                 .sum();
             if self.pending_probes.try_reserve(1).is_ok() {
                 self.pending_probes
-                    .push_back((off + shift, record_at + shift, href));
+                    .push_back((at + shift, record_at + shift, image.href));
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
+        }
+        if let Some(section) = self.section.as_mut() {
+            section.swap_images(&mut pending);
         }
     }
 
@@ -2020,15 +2012,16 @@ impl Run {
     /// best-effort contract.
     fn splice_figures(
         &mut self,
-        figures: alloc::vec::Vec<(usize, String)>,
+        images: &mut [epub::PendingImage],
     ) -> alloc::vec::Vec<(usize, usize)> {
         let mut shifts = alloc::vec::Vec::new();
-        if figures.is_empty() {
+        let figures = images.iter().filter(|image| !image.is_inline()).count();
+        if figures == 0 {
             return shifts;
         }
         // Fallible like every list in this pass — a hundred-figure section's
         // shift table must not become an infallible doubling at the trough.
-        if shifts.try_reserve_exact(figures.len()).is_err() {
+        if shifts.try_reserve_exact(figures).is_err() {
             return shifts; // keep the text; drop the figures (no offsets shift)
         }
         // Every placeholder record is byte-identical (zeroed id/dims), so
@@ -2052,7 +2045,7 @@ impl Run {
         inflate::mark(7);
         if self
             .records
-            .try_reserve(figures.len().saturating_mul(record.len()))
+            .try_reserve(figures.saturating_mul(record.len()))
             .is_err()
         {
             return shifts; // keep the text; drop the figures (no offsets shift)
@@ -2063,8 +2056,10 @@ impl Run {
         // the figures inserted before it — `rank * record.len()`, since the
         // records are identical — which is what the probe offset (the
         // patchable id sits 2 bytes into the record) must address.
-        for (rank, (at, href)) in figures.into_iter().enumerate().rev() {
-            let end = at.min(original_len);
+        let mut rank = figures;
+        for image in images.iter_mut().rev().filter(|image| !image.is_inline()) {
+            rank -= 1;
+            let end = (image.at as usize).min(original_len);
             self.records.splice(end..end, record.iter().copied());
             shifts.push((end, record.len()));
             if self.pending_probes.try_reserve(1).is_ok() {
@@ -2073,7 +2068,7 @@ impl Run {
                 self.pending_probes.push_back((
                     end + rank * record.len() + 2,
                     end + rank * record.len(),
-                    href,
+                    core::mem::take(&mut image.href),
                 ));
             }
             // On OOM the probe slot stays unqueued and the placeholder a
