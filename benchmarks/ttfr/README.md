@@ -141,6 +141,13 @@ EPUB list rendering's exact-master controls and candidate are:
 - `results/2026-07-25-epub-lists-base-cache-enabled.json`
 - `results/2026-07-25-epub-lists-candidate-cache-enabled.json`
 
+Issues #133/#134's ponytail cleanup controls and candidate are:
+
+- `results/2026-07-26-ponytail-base-cache-disabled.json`
+- `results/2026-07-26-ponytail-candidate-cache-disabled.json`
+- `results/2026-07-26-ponytail-base-cache-enabled.json`
+- `results/2026-07-26-ponytail-candidate-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`
