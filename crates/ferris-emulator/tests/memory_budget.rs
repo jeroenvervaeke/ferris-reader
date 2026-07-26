@@ -85,7 +85,9 @@ const MAX_DECODE_HEAP_DELTA: usize = 171 * 1000;
 
 #[test]
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
-    let root = std::env::temp_dir().join(format!("ferris-membudget-{}", std::process::id()));
+    // Keep the host-only storage prefix fixed-width: its length affects tracked
+    // path allocations and must not make the device budget depend on PID digits.
+    let root = std::env::temp_dir().join(format!("m-{:08x}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("create storage root");
 
