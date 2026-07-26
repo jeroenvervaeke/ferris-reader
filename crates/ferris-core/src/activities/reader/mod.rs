@@ -9,8 +9,9 @@
 //!
 //! The concerns split across the submodules: [`content`] resolves what a path
 //! holds, [`view`] lowers the page to widgets, [`images`] budgets the visible
-//! page's pictures, [`decode`] steps the background build (and its retry), and
-//! [`restore`] lands the saved place across a still-running decode.
+//! page's pictures, [`toc`] owns Contents navigation and lifecycle,
+//! [`decode`] steps the background build (and its retry), and [`restore`]
+//! lands the saved place across a still-running decode.
 //!
 //! [`Document`]: crate::doc::Document
 
@@ -18,18 +19,18 @@ mod content;
 mod decode;
 mod images;
 mod restore;
+mod toc;
 mod view;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared, Toc};
+use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
@@ -38,10 +39,11 @@ use crate::layout::Widget;
 use crate::progress::Progress;
 use crate::render::RenderCtx;
 use crate::settings::ImageTones;
-use crate::typography::{text_width, Font, ReadSize, Weight};
+use crate::typography::{Font, ReadSize};
 
 use content::{display_name, resolve_content, Content, ResolvedContent};
 use decode::DecodeRetry;
+use toc::{ContentsSheet, ContentsState, SheetAction};
 use view::geometry;
 
 /// Unsaved page turns that force a place-save even while storage is busy
@@ -70,284 +72,6 @@ impl ReaderBody {
             Self::Pager(pager) => Some(pager),
             Self::Notice(_) => None,
         }
-    }
-}
-
-enum ReaderOverlay {
-    Closed,
-    Menu {
-        selected: usize,
-        message: Option<&'static str>,
-    },
-    Contents {
-        branch: Option<usize>,
-        selected: usize,
-        current: usize,
-        status: heapless::String<24>,
-        breadcrumb: heapless::String<96>,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TocWork {
-    None,
-    Load,
-    Resume,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TocPaused {
-    None,
-    Decode,
-    Map,
-}
-
-fn contents_status(selected: usize, total: usize, truncated: bool) -> heapless::String<24> {
-    let mut status = heapless::String::new();
-    let pages = total.div_ceil(view::CONTENTS_ROWS).max(1);
-    let _ = write!(
-        status,
-        "Contents - Page {}/{}{}",
-        selected / view::CONTENTS_ROWS + 1,
-        pages,
-        if truncated { "+" } else { "" }
-    );
-    status
-}
-
-fn toc_parent(toc: &Toc, index: usize) -> Option<usize> {
-    let depth = toc.entries().get(index)?.depth();
-    toc.entries()
-        .get(..index)?
-        .iter()
-        .rposition(|entry| entry.depth() < depth)
-}
-
-fn toc_has_children(toc: &Toc, index: usize) -> bool {
-    toc.entries()
-        .get(index + 1)
-        .zip(toc.entries().get(index))
-        .is_some_and(|(next, entry)| next.depth() > entry.depth())
-}
-
-fn toc_branch_spec(toc: &Toc, branch: Option<usize>) -> (usize, usize, u8, usize) {
-    let entries = toc.entries();
-    match branch {
-        Some(index) => {
-            let Some(parent) = entries.get(index) else {
-                return (0, 0, 0, 0);
-            };
-            let end = entries
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find_map(|(index, entry)| (entry.depth() <= parent.depth()).then_some(index))
-                .unwrap_or(entries.len());
-            (index + 1, end, parent.depth().saturating_add(1), 2)
-        }
-        None => (
-            0,
-            entries.len(),
-            entries.iter().map(|entry| entry.depth()).min().unwrap_or(0),
-            0,
-        ),
-    }
-}
-
-fn toc_branch_len(toc: &Toc, branch: Option<usize>) -> usize {
-    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
-    own_row
-        + toc
-            .entries()
-            .get(start..end)
-            .unwrap_or(&[])
-            .iter()
-            .filter(|entry| entry.depth() == depth)
-            .count()
-}
-
-fn toc_branch_entry(toc: &Toc, branch: Option<usize>, row: usize) -> Option<usize> {
-    if branch.is_some() && row < 2 {
-        return branch;
-    }
-    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
-    toc.entries()
-        .get(start..end)?
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.depth() == depth)
-        .nth(row.checked_sub(own_row)?)
-        .map(|(offset, _)| start + offset)
-}
-
-fn toc_branch_row(toc: &Toc, branch: Option<usize>, index: usize) -> Option<usize> {
-    if branch == Some(index) {
-        return Some(1);
-    }
-    let (start, end, depth, own_row) = toc_branch_spec(toc, branch);
-    toc.entries()
-        .get(start..end)?
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.depth() == depth)
-        .position(|(offset, _)| start + offset == index)
-        .map(|row| row + own_row)
-}
-
-fn selected_for_branch(toc: &Toc, branch: Option<usize>, current: usize) -> usize {
-    if branch == Some(current) {
-        return 1;
-    }
-    let mut child = current;
-    loop {
-        let parent = toc_parent(toc, child);
-        if parent == branch {
-            return toc_branch_row(toc, branch, child).unwrap_or(0);
-        }
-        let Some(parent) = parent else {
-            return 0;
-        };
-        child = parent;
-    }
-}
-
-fn breadcrumb_candidate(
-    toc: &Toc,
-    branch: usize,
-    with_parent: bool,
-    max_width: u32,
-) -> Option<heapless::String<96>> {
-    let mut text = heapless::String::new();
-    let parent = toc_parent(toc, branch);
-    if with_parent {
-        let parent = parent?;
-        text.push_str("... > ").ok()?;
-        text.push_str(toc.entries().get(parent)?.label()).ok()?;
-        text.push_str(" > ").ok()?;
-    } else {
-        text.push_str(if parent.is_some() {
-            "... > "
-        } else {
-            "Book > "
-        })
-        .ok()?;
-    }
-    text.push_str(toc.entries().get(branch)?.label()).ok()?;
-    (text_width(Font::Small, Weight::Regular, text.as_str()) <= max_width).then_some(text)
-}
-
-fn contents_breadcrumb(toc: &Toc, branch: Option<usize>, max_width: u32) -> heapless::String<96> {
-    let Some(branch) = branch else {
-        return heapless::String::try_from("Book").unwrap_or_default();
-    };
-    if let Some(text) = breadcrumb_candidate(toc, branch, true, max_width)
-        .or_else(|| breadcrumb_candidate(toc, branch, false, max_width))
-    {
-        return text;
-    }
-
-    let mut text = heapless::String::new();
-    let _ = text.push_str(if toc_parent(toc, branch).is_some() {
-        "... > "
-    } else {
-        "Book > "
-    });
-    let Some(label) = toc.entries().get(branch).map(|entry| entry.label()) else {
-        return text;
-    };
-    let suffix_width = text_width(Font::Small, Weight::Regular, "...");
-    let mut truncated = false;
-    for character in label.chars() {
-        let old_len = text.len();
-        if text.push(character).is_err()
-            || text_width(Font::Small, Weight::Regular, text.as_str()) + suffix_width > max_width
-        {
-            text.truncate(old_len);
-            truncated = true;
-            break;
-        }
-    }
-    if truncated {
-        let _ = text.push_str("...");
-    }
-    text
-}
-
-fn contents_overlay(
-    toc: &Toc,
-    current: usize,
-    branch: Option<usize>,
-    focus: Option<usize>,
-    content_width: u32,
-) -> ReaderOverlay {
-    let total = toc_branch_len(toc, branch);
-    let selected = focus
-        .and_then(|index| toc_branch_row(toc, branch, index))
-        .unwrap_or_else(|| selected_for_branch(toc, branch, current))
-        .min(total.saturating_sub(1));
-    ReaderOverlay::Contents {
-        branch,
-        selected,
-        current,
-        status: contents_status(selected, total, toc.truncated()),
-        breadcrumb: contents_breadcrumb(toc, branch, content_width),
-    }
-}
-
-fn position_at_or_before(candidate: Position, current: Position) -> bool {
-    match (
-        structured::split_section_position(candidate.block),
-        structured::split_section_position(current.block),
-    ) {
-        (Some((candidate_section, candidate_local)), Some((current_section, current_local))) => {
-            (candidate_section, candidate_local, candidate.within)
-                <= (current_section, current_local, current.within)
-        }
-        _ => (candidate.block, candidate.within) <= (current.block, current.within),
-    }
-}
-
-fn current_toc_entry(toc: &Toc, position: Position) -> usize {
-    let mut current = 0;
-    let mut best = None;
-    for (index, entry) in toc.entries().iter().enumerate() {
-        let target = entry.target();
-        if position_at_or_before(target, position)
-            && best.is_none_or(|best| target != best && position_at_or_before(best, target))
-        {
-            current = index;
-            best = Some(target);
-        }
-    }
-    current
-}
-
-fn resolve_toc_targets(toc: &mut Toc, pager: &mut Pager, storage: &mut dyn Storage) {
-    for index in 0..toc.entries().len() {
-        let Some(section) = toc.entries().get(index).map(|entry| entry.section()) else {
-            continue;
-        };
-        if toc
-            .entries()
-            .get(..index)
-            .unwrap_or(&[])
-            .iter()
-            .any(|entry| entry.section() == section)
-            || !toc
-                .entries()
-                .iter()
-                .any(|entry| entry.section() == section && entry.anchor_record().is_some())
-        {
-            continue;
-        }
-        let entries = toc.entries_mut();
-        pager.visit_section_records(section, storage, |ordinal, target| {
-            for entry in entries.iter_mut().filter(|entry| {
-                entry.section() == section && entry.anchor_record() == Some(ordinal)
-            }) {
-                entry.set_target(target);
-            }
-        });
     }
 }
 
@@ -390,16 +114,9 @@ pub struct ReaderActivity {
     /// place is re-translated against as the rebuild progresses. `None` for a
     /// `.txt` or a notice.
     marker: Option<String>,
-    /// Reader-local menu state. The TOC is parsed only when Contents is
-    /// selected, never during book open. It is retained unless a paused decode
-    /// needs the memory back when the sheet closes.
-    overlay: ReaderOverlay,
-    toc: Option<Toc>,
-    /// Contents may interrupt background caching so the visible UI gets the
-    /// heap first.
-    toc_work: TocWork,
-    /// Background work stopped for Contents and restarted after it closes.
-    toc_paused: TocPaused,
+    /// Menu visibility, TOC ownership, and the exact background phase Contents
+    /// interrupted. The TOC is parsed only when selected, never during open.
+    contents: ContentsState,
     /// Decoded pixels for the images on the *visible* page — plus the
     /// neighbouring pages' images kept warm around them, all sharing the
     /// [`MAX_PAGE_IMAGE_BYTES`](images::MAX_PAGE_IMAGE_BYTES) budget. On the
@@ -742,10 +459,7 @@ impl ReaderActivity {
             have_map,
             image_dir,
             marker: marker_path,
-            overlay: ReaderOverlay::Closed,
-            toc: None,
-            toc_work: TocWork::None,
-            toc_paused: TocPaused::None,
+            contents: ContentsState::Closed(None),
             page_images: Vec::new(),
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
@@ -903,12 +617,22 @@ impl ReaderActivity {
 
     pub(crate) fn contents_state(&self) -> crate::app::ReaderContentsState {
         use crate::app::ReaderContentsState;
-        match (&self.overlay, self.toc_work) {
-            (ReaderOverlay::Contents { .. }, _) => ReaderContentsState::Open,
-            (ReaderOverlay::Menu { .. }, TocWork::Load) => ReaderContentsState::Loading,
-            (ReaderOverlay::Menu { .. }, _) => ReaderContentsState::Menu,
-            (ReaderOverlay::Closed, TocWork::Resume) => ReaderContentsState::Resuming,
-            (ReaderOverlay::Closed, _) => ReaderContentsState::Closed,
+        match &self.contents {
+            ContentsState::Closed(_) | ContentsState::ParkedDecode(_) => {
+                ReaderContentsState::Closed
+            }
+            ContentsState::Menu { .. } | ContentsState::MenuDecode { .. } => {
+                ReaderContentsState::Menu
+            }
+            ContentsState::LoadingDecode | ContentsState::LoadingMap => {
+                ReaderContentsState::Loading
+            }
+            ContentsState::Open(_) | ContentsState::OpenDecode(_) | ContentsState::OpenMap(_) => {
+                ReaderContentsState::Open
+            }
+            ContentsState::ResumingDecode | ContentsState::ResumingMap => {
+                ReaderContentsState::Resuming
+            }
         }
     }
 
@@ -920,14 +644,17 @@ impl ReaderActivity {
     /// the decoder. The serial benchmark uses this one parked state to measure
     /// the real retained-TOC reopen path before a normal Back resumes decoding.
     pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {
-        if self.toc_paused != TocPaused::Decode
-            || self.toc.is_none()
-            || !matches!(self.overlay, ReaderOverlay::Contents { .. })
-        {
-            return false;
+        let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
+        match state {
+            ContentsState::OpenDecode(sheet) => {
+                self.contents = ContentsState::ParkedDecode(sheet.toc);
+                true
+            }
+            state => {
+                self.contents = state;
+                false
+            }
         }
-        self.overlay = ReaderOverlay::Closed;
-        true
     }
 
     /// Start the background page-map build when it is both possible and needed:
@@ -1062,60 +789,99 @@ impl ReaderActivity {
         1 + usize::from(self.has_contents())
     }
 
-    fn show_contents(
+    fn load_contents(
         &mut self,
+        toc: Option<crate::book::Toc>,
+        release_pager: bool,
         storage: &mut dyn Storage,
         pool: &mut InflatePool,
-    ) -> Result<(), &'static str> {
-        if self.toc.is_none() {
-            let pager_released = self.toc_paused == TocPaused::Decode && self.pager().is_some();
-            if let Some(pager) = self.pager_mut().filter(|_| pager_released) {
-                pager.release_page_buffers();
-            }
-            let loaded = crate::book::load_toc(&self.path, storage, pool);
-            if pager_released
-                && !self
-                    .pager_mut()
-                    .is_some_and(|pager| pager.restore_page_buffers(storage))
-            {
-                drop(loaded);
-                if let Some(pager) = self.pager_mut() {
-                    let _ = pager.restore_page_buffers(storage);
-                }
-                return Err("Not enough memory for contents");
-            }
-            let mut toc = loaded.map_err(|error| {
-                if matches!(error, crate::book::EpubError::OutOfMemory) {
-                    "Not enough memory for contents"
-                } else {
-                    "Couldn't load contents"
-                }
-            })?;
-            if let Some(pager) = self.pager_mut() {
-                resolve_toc_targets(&mut toc, pager, storage);
-            }
-            self.toc = Some(toc);
-        }
-        let toc = self
-            .toc
-            .as_ref()
-            .filter(|toc| !toc.is_empty())
-            .ok_or("No table of contents")?;
+    ) -> Result<ContentsSheet, &'static str> {
         let position = self.pager().map_or(Position::default(), Pager::position);
-        let current = current_toc_entry(toc, position);
-        self.overlay = contents_overlay(toc, current, None, Some(current), self.content_width);
-        Ok(())
+        let toc = match toc {
+            Some(toc) => toc,
+            None => {
+                if let Some(pager) = self.pager_mut().filter(|_| release_pager) {
+                    pager.release_page_buffers();
+                }
+                let loaded = crate::book::load_toc(&self.path, storage, pool);
+                if release_pager && !self.restore_pager_after_contents(storage) {
+                    drop(loaded);
+                    let _ = self.restore_pager_after_contents(storage);
+                    return Err("Not enough memory for contents");
+                }
+                let mut toc = loaded.map_err(|error| {
+                    if matches!(error, crate::book::EpubError::OutOfMemory) {
+                        "Not enough memory for contents"
+                    } else {
+                        "Couldn't load contents"
+                    }
+                })?;
+                if let Some(pager) = self.pager_mut() {
+                    toc::resolve_targets(&mut toc, pager, storage);
+                }
+                toc
+            }
+        };
+        if toc.is_empty() {
+            return Err("No table of contents");
+        }
+        let current = toc::current_entry(&toc, position);
+        Ok(toc::sheet(
+            toc,
+            current,
+            None,
+            Some(current),
+            self.content_width,
+        ))
     }
 
-    fn close_overlay(&mut self) {
-        self.overlay = ReaderOverlay::Closed;
-        if self.toc_work == TocWork::Load || self.toc_paused != TocPaused::None {
-            self.toc_work = TocWork::Resume;
-            self.toc = None;
+    fn restore_pager_after_contents(&mut self, storage: &mut dyn Storage) -> bool {
+        self.pager_mut()
+            .is_none_or(|pager| pager.restore_page_buffers(storage))
+    }
+
+    fn close_contents(&mut self) {
+        let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
+        self.contents = match state {
+            ContentsState::Menu { toc, .. } => ContentsState::Closed(toc),
+            ContentsState::Open(sheet) => ContentsState::Closed(Some(sheet.toc)),
+            ContentsState::LoadingDecode
+            | ContentsState::OpenDecode(_)
+            | ContentsState::MenuDecode { .. }
+            | ContentsState::ParkedDecode(_) => ContentsState::ResumingDecode,
+            ContentsState::LoadingMap | ContentsState::OpenMap(_) => ContentsState::ResumingMap,
+            state @ (ContentsState::Closed(_)
+            | ContentsState::ResumingDecode
+            | ContentsState::ResumingMap) => state,
+        };
+    }
+
+    fn jump_to(&mut self, target: Position, storage: &mut dyn Storage) -> RenderRequest {
+        let Some(pager) = self.body.pager_mut() else {
+            return RenderRequest::None;
+        };
+        let before = pager.position();
+        pager.seek(storage, target);
+        if pager.item_count() == 0 {
+            pager.seek(storage, before);
+            self.pending_resume = Some(target);
+            return RenderRequest::Fast;
+        }
+        self.pending_resume = None;
+        let changed = pager.position() != before;
+        if changed {
+            self.save_retry_wait = false;
+            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+        }
+        let _ = self.sync_page_images(storage);
+        if changed {
+            RenderRequest::Navigate
+        } else {
+            RenderRequest::Fast
         }
     }
 
-    fn handle_overlay(
+    fn handle_contents(
         &mut self,
         event: Event,
         storage: &mut dyn Storage,
@@ -1126,7 +892,7 @@ impl ReaderActivity {
             Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
         if back {
-            self.close_overlay();
+            self.close_contents();
             return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Tick) {
@@ -1142,173 +908,156 @@ impl ReaderActivity {
 
         let has_contents = self.has_contents();
         let menu_item_count = self.menu_item_count();
-        match &mut self.overlay {
-            ReaderOverlay::Menu { selected, .. } => match event {
+        let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
+        match state {
+            ContentsState::Menu {
+                mut selected,
+                message,
+                toc,
+            } => match event {
                 Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                    *selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
+                    selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
+                    self.contents = ContentsState::Menu {
+                        selected,
+                        message,
+                        toc,
+                    };
                     Outcome::Stay(RenderRequest::Fast)
                 }
                 Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
-                    *selected = (*selected + 1) % menu_item_count;
+                    selected = (selected + 1) % menu_item_count;
+                    self.contents = ContentsState::Menu {
+                        selected,
+                        message,
+                        toc,
+                    };
                     Outcome::Stay(RenderRequest::Fast)
                 }
                 Event::Action(InputEvent::Press(Button::Confirm)) => {
-                    let contents_selected = has_contents && *selected == 0;
-                    if !contents_selected {
-                        self.overlay = ReaderOverlay::Closed;
+                    if !has_contents || selected != 0 {
+                        self.contents = ContentsState::Closed(toc);
                         return Outcome::Stay(RenderRequest::Full);
                     }
-                    if self.toc.is_none() {
-                        // A page-map is only a future-open accelerator; restart
-                        // it after the sheet closes instead of making the UI
-                        // fight it.
+                    if toc.is_none() {
+                        // A page map is only a future-open accelerator. Drop it
+                        // so the foreground TOC gets the heap, then rebuild it
+                        // after the sheet closes.
                         if self.map_build.take().is_some() {
                             self.map_done = false;
-                            self.toc_paused = TocPaused::Map;
+                            self.contents = ContentsState::LoadingMap;
+                            return Outcome::Stay(RenderRequest::Fast);
                         }
-                        if self.build.is_some() || self.toc_paused != TocPaused::None {
-                            self.toc_work = TocWork::Load;
-                            self.overlay = ReaderOverlay::Menu {
-                                selected: 0,
-                                message: Some("Loading contents"),
-                            };
+                        if self.build.is_some() {
+                            self.contents = ContentsState::LoadingDecode;
                             return Outcome::Stay(RenderRequest::Fast);
                         }
                         self.park_page_images(storage);
                     }
-                    if let Err(message) = self.show_contents(storage, pool) {
-                        self.overlay = ReaderOverlay::Menu {
+                    self.contents = match self.load_contents(toc, false, storage, pool) {
+                        Ok(sheet) => ContentsState::Open(sheet),
+                        Err(message) => ContentsState::Menu {
                             selected: 0,
                             message: Some(message),
-                        };
-                        return Outcome::Stay(RenderRequest::Fast);
-                    }
+                            toc: None,
+                        },
+                    };
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                _ => Outcome::Stay(RenderRequest::None),
+                _ => {
+                    self.contents = ContentsState::Menu {
+                        selected,
+                        message,
+                        toc,
+                    };
+                    Outcome::Stay(RenderRequest::None)
+                }
             },
-            ReaderOverlay::Contents {
-                branch,
-                selected,
-                current,
-                status,
-                ..
-            } => {
-                let Some(toc) = &self.toc else {
-                    self.overlay = ReaderOverlay::Closed;
-                    return Outcome::Stay(RenderRequest::Fast);
-                };
-                let total = toc_branch_len(toc, *branch);
-                let truncated = toc.truncated();
-                match event {
-                    Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                        let before = *selected;
-                        *selected = selected.saturating_sub(1);
-                        if *selected == before {
-                            Outcome::Stay(RenderRequest::None)
-                        } else {
-                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
-                                *status = contents_status(*selected, total, truncated);
-                            }
-                            Outcome::Stay(RenderRequest::Fast)
-                        }
-                    }
-                    Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
-                        let before = *selected;
-                        *selected = (*selected + 1).min(total - 1);
-                        if *selected == before {
-                            Outcome::Stay(RenderRequest::None)
-                        } else {
-                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
-                                *status = contents_status(*selected, total, truncated);
-                            }
-                            Outcome::Stay(RenderRequest::Fast)
-                        }
-                    }
-                    Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
-                        let before = *selected;
-                        *selected = selected.saturating_sub(view::CONTENTS_ROWS);
-                        if *selected == before {
-                            Outcome::Stay(RenderRequest::None)
-                        } else {
-                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
-                                *status = contents_status(*selected, total, truncated);
-                            }
-                            Outcome::Stay(RenderRequest::Fast)
-                        }
-                    }
-                    Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
-                        let before = *selected;
-                        *selected = selected.saturating_add(view::CONTENTS_ROWS).min(total - 1);
-                        if *selected == before {
-                            Outcome::Stay(RenderRequest::None)
-                        } else {
-                            if *selected / view::CONTENTS_ROWS != before / view::CONTENTS_ROWS {
-                                *status = contents_status(*selected, total, truncated);
-                            }
-                            Outcome::Stay(RenderRequest::Fast)
-                        }
-                    }
-                    Event::Action(InputEvent::Press(Button::Confirm)) => {
-                        if *selected == 0 {
-                            if let Some(branch_index) = *branch {
-                                self.overlay = contents_overlay(
-                                    toc,
-                                    *current,
-                                    toc_parent(toc, branch_index),
-                                    Some(branch_index),
-                                    self.content_width,
-                                );
-                                return Outcome::Stay(RenderRequest::Fast);
+            ContentsState::MenuDecode { mut selected, toc } => match event {
+                Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
+                    selected = selected.checked_sub(1).unwrap_or(menu_item_count - 1);
+                    self.contents = ContentsState::MenuDecode { selected, toc };
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
+                    selected = (selected + 1) % menu_item_count;
+                    self.contents = ContentsState::MenuDecode { selected, toc };
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Action(InputEvent::Press(Button::Confirm)) if selected == 0 => {
+                    self.contents = match self.load_contents(Some(toc), false, storage, pool) {
+                        Ok(sheet) => ContentsState::OpenDecode(sheet),
+                        Err(message) => {
+                            let _ = self.resume_after_contents(storage, pool);
+                            ContentsState::Menu {
+                                selected: 0,
+                                message: Some(message),
+                                toc: None,
                             }
                         }
-                        let Some(index) = toc_branch_entry(toc, *branch, *selected) else {
-                            return Outcome::Stay(RenderRequest::None);
-                        };
-                        let open_branch = *branch == Some(index) && *selected == 1;
-                        if !open_branch && toc_has_children(toc, index) {
-                            self.overlay = contents_overlay(
-                                toc,
-                                *current,
-                                Some(index),
-                                Some(*current),
-                                self.content_width,
-                            );
-                            return Outcome::Stay(RenderRequest::Fast);
-                        }
-                        let Some(entry) = toc.entries().get(index) else {
-                            return Outcome::Stay(RenderRequest::None);
-                        };
-                        let target = entry.target();
-                        let Some(pager) = self.body.pager_mut() else {
-                            return Outcome::Stay(RenderRequest::None);
-                        };
-                        let before = pager.position();
-                        pager.seek(storage, target);
-                        if pager.item_count() == 0 {
-                            pager.seek(storage, before);
-                            self.pending_resume = Some(target);
-                            self.close_overlay();
-                            return Outcome::Stay(RenderRequest::Fast);
-                        }
-                        self.pending_resume = None;
-                        let changed = pager.position() != before;
-                        if changed {
-                            self.save_retry_wait = false;
-                            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
-                        }
-                        let _ = self.sync_page_images(storage);
-                        self.close_overlay();
-                        Outcome::Stay(if changed {
-                            RenderRequest::Navigate
-                        } else {
-                            RenderRequest::Fast
-                        })
+                    };
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Action(InputEvent::Press(Button::Confirm)) => {
+                    self.contents = ContentsState::ParkedDecode(toc);
+                    Outcome::Stay(RenderRequest::Full)
+                }
+                _ => {
+                    self.contents = ContentsState::MenuDecode { selected, toc };
+                    Outcome::Stay(RenderRequest::None)
+                }
+            },
+            ContentsState::Open(sheet) => {
+                let (sheet, action) = sheet.handle(event, self.content_width);
+                match action {
+                    SheetAction::Stay(request) => {
+                        self.contents = ContentsState::Open(sheet);
+                        Outcome::Stay(request)
                     }
-                    _ => Outcome::Stay(RenderRequest::None),
+                    SheetAction::Jump(target) => {
+                        let request = self.jump_to(target, storage);
+                        self.contents = ContentsState::Closed(Some(sheet.toc));
+                        Outcome::Stay(request)
+                    }
                 }
             }
-            ReaderOverlay::Closed => Outcome::Stay(RenderRequest::None),
+            ContentsState::OpenDecode(sheet) => {
+                let (sheet, action) = sheet.handle(event, self.content_width);
+                match action {
+                    SheetAction::Stay(request) => {
+                        self.contents = ContentsState::OpenDecode(sheet);
+                        Outcome::Stay(request)
+                    }
+                    SheetAction::Jump(target) => {
+                        let request = self.jump_to(target, storage);
+                        drop(sheet);
+                        self.contents = ContentsState::ResumingDecode;
+                        Outcome::Stay(request)
+                    }
+                }
+            }
+            ContentsState::OpenMap(sheet) => {
+                let (sheet, action) = sheet.handle(event, self.content_width);
+                match action {
+                    SheetAction::Stay(request) => {
+                        self.contents = ContentsState::OpenMap(sheet);
+                        Outcome::Stay(request)
+                    }
+                    SheetAction::Jump(target) => {
+                        let request = self.jump_to(target, storage);
+                        drop(sheet);
+                        self.contents = ContentsState::ResumingMap;
+                        Outcome::Stay(request)
+                    }
+                }
+            }
+            state @ (ContentsState::LoadingDecode | ContentsState::LoadingMap) => {
+                self.contents = state;
+                Outcome::Stay(RenderRequest::None)
+            }
+            state => {
+                self.contents = state;
+                Outcome::Stay(RenderRequest::None)
+            }
         }
     }
 }
@@ -1325,15 +1074,28 @@ impl Activity for ReaderActivity {
             event,
             Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
-        if !matches!(self.overlay, ReaderOverlay::Closed) {
-            return self.handle_overlay(event, storage, pool);
+        if self.contents.is_overlay_visible() {
+            return self.handle_contents(event, storage, pool);
+        }
+        if back_pressed && matches!(&self.contents, ContentsState::ParkedDecode(_)) {
+            self.close_contents();
+            return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
-            self.overlay = ReaderOverlay::Menu {
-                selected: 0,
-                message: None,
+            let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
+            self.contents = match state {
+                ContentsState::Closed(toc) => ContentsState::Menu {
+                    selected: 0,
+                    message: None,
+                    toc,
+                },
+                ContentsState::ParkedDecode(toc) => ContentsState::MenuDecode { selected: 0, toc },
+                state => state,
             };
             return Outcome::Stay(RenderRequest::Fast);
+        }
+        if !matches!(&self.contents, ContentsState::Closed(_)) {
+            return Outcome::Stay(RenderRequest::None);
         }
 
         let decoding = self.build.is_some();
@@ -1400,30 +1162,28 @@ impl Activity for ReaderActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        match &self.overlay {
-            ReaderOverlay::Closed => ButtonLabels {
-                back: Some("Back"),
-                confirm: Some("Menu"),
-                left: Some("Prev"),
-                right: Some("Next"),
-            },
-            ReaderOverlay::Menu { .. } | ReaderOverlay::Contents { .. } => ButtonLabels {
+        if self.contents.is_overlay_visible() {
+            ButtonLabels {
                 back: Some("Back"),
                 confirm: Some("Select"),
                 left: Some("Up"),
                 right: Some("Down"),
-            },
+            }
+        } else {
+            ButtonLabels {
+                back: Some("Back"),
+                confirm: Some("Menu"),
+                left: Some("Prev"),
+                right: Some("Next"),
+            }
         }
     }
 
     fn has_background_work(&self) -> bool {
-        if (matches!(self.overlay, ReaderOverlay::Contents { .. })
-            || self.toc_paused != TocPaused::None)
-            && self.toc_work == TocWork::None
-        {
+        if self.contents.owns_foreground() {
             return false;
         }
-        self.toc_work != TocWork::None
+        self.contents.is_transition()
             || self.build.is_some()
             || self.map_build.is_some()
             || self.wants_prefetch()
@@ -1442,17 +1202,20 @@ impl Activity for ReaderActivity {
                 more: true,
             });
         }
-        let finish_visible_image = self.toc_work == TocWork::Load
+        let stopping_decoder = matches!(
+            &self.contents,
+            ContentsState::LoadingDecode | ContentsState::ResumingDecode
+        );
+        let finish_visible_image = matches!(&self.contents, ContentsState::LoadingDecode)
             && self
                 .page_image_ids
                 .iter()
                 .any(|&id| !self.has_page_image(id));
-        if self.toc_work != TocWork::None && !finish_visible_image {
+        if stopping_decoder && !finish_visible_image {
             if let Some(builder) = &mut self.build {
                 return match builder.poll_cancel(cx) {
                     Poll::Ready(()) => {
                         self.build = None;
-                        self.toc_paused = TocPaused::Decode;
                         Poll::Ready(Background {
                             repaint: false,
                             more: true,
@@ -1480,7 +1243,7 @@ impl Activity for ReaderActivity {
                 Poll::Pending => Poll::Pending,
             };
         }
-        if self.toc_work != TocWork::None {
+        if self.contents.is_transition() {
             return Poll::Ready(Background {
                 repaint: false,
                 more: true,
@@ -1541,41 +1304,61 @@ impl Activity for ReaderActivity {
         // Contents owns the decoder's pooled buffers while visible. Stop the
         // decoder cooperatively, load the TOC, then rebuild from its on-card
         // marker after the sheet closes.
-        if self.toc_work != TocWork::None && self.build.is_none() {
-            match core::mem::replace(&mut self.toc_work, TocWork::None) {
-                TocWork::Load => {
+        if self.contents.is_transition() && self.build.is_none() {
+            let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
+            let repaint = match state {
+                ContentsState::LoadingDecode => {
                     self.park_page_images(storage);
-                    if let Err(message) = self.show_contents(storage, pool) {
-                        self.overlay = ReaderOverlay::Menu {
-                            selected: 0,
-                            message: Some(message),
-                        };
-                        if self.toc_paused != TocPaused::None {
-                            self.toc_work = TocWork::Resume;
+                    self.contents = match self.load_contents(None, true, storage, pool) {
+                        Ok(sheet) => ContentsState::OpenDecode(sheet),
+                        Err(message) => {
+                            let _ = self.resume_after_contents(storage, pool);
+                            ContentsState::Menu {
+                                selected: 0,
+                                message: Some(message),
+                                toc: None,
+                            }
                         }
-                    }
-                    return Background {
-                        repaint: true,
-                        more: self.has_background_work(),
                     };
+                    true
                 }
-                TocWork::Resume => {
-                    self.toc = None;
-                    let repaint = match core::mem::replace(&mut self.toc_paused, TocPaused::None) {
-                        TocPaused::Decode => self.resume_after_contents(storage, pool),
-                        TocPaused::Map => {
+                ContentsState::LoadingMap => {
+                    self.park_page_images(storage);
+                    self.contents = match self.load_contents(None, false, storage, pool) {
+                        Ok(sheet) => ContentsState::OpenMap(sheet),
+                        Err(message) => {
                             self.ensure_map_build(storage);
-                            false
+                            ContentsState::Menu {
+                                selected: 0,
+                                message: Some(message),
+                                toc: None,
+                            }
                         }
-                        TocPaused::None => false,
                     };
-                    return Background {
-                        repaint,
-                        more: self.has_background_work(),
-                    };
+                    true
                 }
-                TocWork::None => unreachable!(),
-            }
+                ContentsState::ResumingDecode => {
+                    let repaint = self.resume_after_contents(storage, pool);
+                    self.contents = ContentsState::Closed(None);
+                    repaint
+                }
+                ContentsState::ResumingMap => {
+                    self.ensure_map_build(storage);
+                    self.contents = ContentsState::Closed(None);
+                    false
+                }
+                ContentsState::Closed(_)
+                | ContentsState::Menu { .. }
+                | ContentsState::Open(_)
+                | ContentsState::OpenDecode(_)
+                | ContentsState::OpenMap(_)
+                | ContentsState::ParkedDecode(_)
+                | ContentsState::MenuDecode { .. } => unreachable!(),
+            };
+            return Background {
+                repaint,
+                more: self.has_background_work(),
+            };
         }
         if self.build.is_some() {
             // Machine mid-flight with nothing to apply yet.
