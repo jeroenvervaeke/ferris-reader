@@ -380,16 +380,18 @@ impl Emulator {
     pub(crate) fn settle(&mut self) {
         // Persist committed settings changes, exactly like the firmware shell
         // does at the end of a loop iteration.
-        if let Some(settings) = self.app.take_dirty_settings() {
-            if let Err(e) = settings.save_to(&mut self.env) {
-                eprintln!("settings save failed: {e:?}");
+        if let Some(settings) = self.app.pending_settings() {
+            match settings.save_to(&mut self.env) {
+                Ok(()) => self.app.ack_settings_saved(settings),
+                Err(e) => eprintln!("settings save failed: {e:?}"),
             }
         }
         // A set-clock commit: the firmware writes it to the DS3231; the emulator
         // has no chip, so it just records the override (the app already updated
         // the indicator) to freeze the host-time thread on the set value.
-        if self.app.take_clock_write().is_some() {
+        if let Some(clock) = self.app.pending_clock_write() {
             self.clock_overridden = true;
+            self.app.ack_clock_write(clock);
         }
         // Mirror the app's sleep flag onto the panel typestate around the
         // present — the firmware loop's order: wake *before* presenting (the

@@ -390,6 +390,7 @@ pub async fn sensor_task(
     events: &'static EventChannel,
     clock_set: &'static ClockSetSignal,
 ) {
+    let mut pending_clock = None;
     loop {
         match crate::probe::read_battery(&mut i2c) {
             Some(reading) => {
@@ -413,12 +414,15 @@ pub async fn sensor_task(
         // through and re-reads, so the indicator picks up the new time at once.
         match select(Timer::after(SENSOR_POLL), clock_set.wait()).await {
             Either::First(()) => {}
-            Either::Second(clock) => {
-                if crate::probe::write_clock(&mut i2c, clock) {
-                    println!("[RTC] set to {:02}:{:02}", clock.hour(), clock.minute());
-                } else {
-                    println!("[RTC] set failed");
-                }
+            Either::Second(clock) => pending_clock = Some(clock),
+        }
+        if let Some(clock) = pending_clock {
+            if crate::probe::write_clock(&mut i2c, clock) {
+                println!("[RTC] set to {:02}:{:02}", clock.hour(), clock.minute());
+                pending_clock = None;
+                events.send(Event::ClockWritten(clock)).await;
+            } else {
+                println!("[RTC] set failed; retrying after the next poll");
             }
         }
     }
@@ -493,7 +497,7 @@ enum LoopAction {
 /// during refreshes.
 ///
 /// Settings persistence happens here because it is shell wiring: the core
-/// flags a change (`take_dirty_settings`), the shell owns the storage.
+/// flags a change (`pending_settings`), the shell owns the storage.
 /// Saved after the repaint so the screen responds before the ~ms-scale SD
 /// write; writes only happen on an actual value change, and a failed save
 /// (no card) is logged — the in-memory settings keep working.
@@ -522,6 +526,7 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut upload: Option<Upload> = None;
     let mut ttfr: Option<TtfrRun> = None;
     let mut tocbench: Option<TocBenchRun> = None;
+    let mut clock_sent = None;
     let factory = FwEnv(env_mutex);
 
     // Initial boot splash paint.
@@ -610,6 +615,10 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Benchmark => Wake::Command,
             LoopAction::Render => Wake::Deadline,
         };
+        // A failed settings write stays pending. Retry on the coarse heartbeat
+        // even when it produces no repaint; background decode slices must not
+        // turn an unavailable card into a tight write/log loop.
+        let retry_settings = matches!(&action, LoopAction::Event(Event::Tick));
         // A screen query (scene/tree/shot) answers *after* the pending frame
         // presents below, so what it reports is exactly what the glass shows —
         // not app state the debounce hasn't painted yet.
@@ -883,8 +892,13 @@ pub async fn run_app<'d, P: EinkPanel>(
         // A set-clock commit (from Settings) hands the time to the sensor task,
         // the only owner of the I2C bus, to write to the RTC. Handled every
         // iteration (not gated on presenting) so the write is prompt.
-        if let Some(clock) = app.take_clock_write() {
-            clock_set.signal(clock);
+        match app.pending_clock_write() {
+            Some(clock) if clock_sent != Some(clock) => {
+                clock_set.signal(clock);
+                clock_sent = Some(clock);
+            }
+            None => clock_sent = None,
+            _ => {}
         }
         // Hand the policy what the app observed; it decides present vs hold
         // (route changes, sleep transitions, and state-changing commands
@@ -894,7 +908,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             needs_render: app.needs_render(),
             sleep_changed: app.is_sleeping() != was_sleeping,
         };
-        match presenter.decide(wake, observed, Instant::now()) {
+        let presented = match presenter.decide(wake, observed, Instant::now()) {
             Decision::Present => {
                 // Mirror the app's sleep flag onto the panel typestate *around*
                 // the render: wake before it (the queued Full flash lands on a
@@ -1036,15 +1050,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                     tx.flush();
                     slot = slot.sync(true).await?;
                 }
-                // Persist after the repaint so the screen responds before the
-                // ~ms-scale SD write. Debouncing coalesces rapid edits, so the
-                // final settings are saved once.
-                if let Some(settings) = app.take_dirty_settings() {
-                    match settings.save_to(storage) {
-                        Ok(()) => println!("[SETTINGS] saved"),
-                        Err(e) => println!("[SETTINGS] save failed: {e:?}"),
-                    }
-                }
+                true
             }
             Decision::Dirty => {
                 if trace {
@@ -1056,8 +1062,22 @@ pub async fn run_app<'d, P: EinkPanel>(
                     let _ = writeln!(tx, "[TRACE] dirty activity={}", app.current_activity());
                     tx.flush();
                 }
+                false
             }
-            Decision::Hold => {}
+            Decision::Hold => false,
+        };
+        // First attempt after the repaint; if it fails, the next dwell tick
+        // retries without requiring another edit or repaint.
+        if presented || retry_settings {
+            if let Some(settings) = app.pending_settings() {
+                match settings.save_to(storage) {
+                    Ok(()) => {
+                        app.ack_settings_saved(settings);
+                        println!("[SETTINGS] saved");
+                    }
+                    Err(e) => println!("[SETTINGS] save failed: {e:?}"),
+                }
+            }
         }
         // Answer a deferred screen query now that the frame above is on glass.
         if let Some(query) = deferred_query {

@@ -333,10 +333,9 @@ pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
     /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
-    /// Session-owned progress database. Its validated input buffer is retained
-    /// as the serialized model, so autosaves update and write it without
-    /// reconstructing heap state at the decode trough.
-    progress: Progress,
+    /// Session-owned progress database. `None` when loading was unavailable,
+    /// making it impossible to persist a fallback over saved bookmarks.
+    progress: Option<Progress>,
     /// Title shown at the top: the book's OPF title when its metadata declares
     /// one, else the file name without directory or extension.
     title: String,
@@ -441,6 +440,9 @@ pub struct ReaderActivity {
     /// shell's dwell heartbeat): the next background slice persists the place
     /// even mid-decode.
     save_due: bool,
+    /// The last save failed; wait for another heartbeat or user action before
+    /// retrying so an unavailable card cannot spin the background loop.
+    save_retry_wait: bool,
     /// The session-lifetime DEFLATE window pool, loaned into every build and
     /// map slice (see `book::coro`): owning it here — outside the build — is
     /// what keeps the ~43 KB window alive across build deaths, so a retry
@@ -534,11 +536,20 @@ impl ReaderActivity {
         // The saved place is loaded *before* the EPUB is opened: its section
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
-        let mut progress = Progress::load(storage);
-        progress.prepare_for(&path);
-        let fast_target =
-            resume_override.is_some() || progress.current_cache_position_for(&path).is_some();
-        let mut saved_pos = resume_override.or_else(|| progress.position_for(&path));
+        let mut progress = Progress::load(storage).ok();
+        if let Some(progress) = &mut progress {
+            progress.prepare_for(&path);
+        }
+        let fast_target = resume_override.is_some()
+            || progress
+                .as_ref()
+                .and_then(|progress| progress.current_cache_position_for(&path))
+                .is_some();
+        let mut saved_pos = resume_override.or_else(|| {
+            progress
+                .as_ref()
+                .and_then(|progress| progress.position_for(&path))
+        });
         let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
@@ -716,6 +727,7 @@ impl ReaderActivity {
             image_tones,
             unsaved_turns: 0,
             save_due: false,
+            save_retry_wait: false,
             env: env.clone_box(),
             disable_cache,
             content_width,
@@ -742,7 +754,6 @@ impl ReaderActivity {
     /// the reader is parked, not where the user was reading, and writing now
     /// would overwrite the real bookmark.
     pub fn save_place(&mut self, storage: &mut dyn Storage) {
-        self.save_due = false;
         if self.unsaved_turns == 0 || self.pending_resume.is_some() {
             return;
         }
@@ -911,14 +922,22 @@ impl ReaderActivity {
     /// save is appropriate — see [`exit`](Self::exit) and
     /// [`save_place`](Self::save_place) for the gates).
     fn persist_place(&mut self, storage: &mut dyn Storage) {
-        if let Some(pager) = &self.pager {
-            self.progress.set(&self.path, pager.position());
-            let _ = self.progress.save(storage);
+        let saved = match (&self.pager, &mut self.progress) {
+            (Some(pager), Some(progress)) => {
+                progress.set(&self.path, pager.position());
+                progress.save(storage).is_ok()
+            }
+            (None, _) => true,
+            (_, None) => false,
+        };
+        if saved {
+            self.unsaved_turns = 0;
+            self.save_due = false;
+            self.save_retry_wait = false;
+        } else {
+            self.save_due = false;
+            self.save_retry_wait = true;
         }
-        // Cleared even on the (unreachable) no-pager path, so `owes_save`
-        // can never wedge the background loop on a save that cannot happen.
-        self.unsaved_turns = 0;
-        self.save_due = false;
     }
 
     /// The background loop owes a place-save: turns are unsaved and either a
@@ -927,6 +946,8 @@ impl ReaderActivity {
     /// immediately rather than waiting out the 20-turn cap.
     fn owes_save(&self) -> bool {
         self.unsaved_turns > 0
+            && self.progress.is_some()
+            && !self.save_retry_wait
             && self.pending_resume.is_none()
             && (self.save_due
                 || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
@@ -1049,6 +1070,7 @@ impl ReaderActivity {
         }
         if matches!(event, Event::Tick) {
             if self.unsaved_turns > 0 {
+                self.save_retry_wait = false;
                 self.save_due = true;
             }
             if let Some(retry) = &mut self.decode_retry {
@@ -1211,6 +1233,7 @@ impl ReaderActivity {
                         self.pending_resume = None;
                         let changed = pager.position() != before;
                         if changed {
+                            self.save_retry_wait = false;
                             self.unsaved_turns = self.unsaved_turns.saturating_add(1);
                         }
                         let _ = self.sync_page_images(storage);
@@ -1277,6 +1300,7 @@ impl Activity for ReaderActivity {
             // busy with the decode.
             Event::Tick => {
                 if self.unsaved_turns > 0 {
+                    self.save_retry_wait = false;
                     self.save_due = true;
                 }
                 if let Some(retry) = &mut self.decode_retry {
@@ -1292,6 +1316,7 @@ impl Activity for ReaderActivity {
         // let the autosave (or exit) persist where they are.
         if turned {
             self.pending_resume = None;
+            self.save_retry_wait = false;
             self.unsaved_turns = self.unsaved_turns.saturating_add(1);
             if self.unsaved_turns >= AUTOSAVE_TURNS {
                 self.save_due = true;
@@ -1590,5 +1615,113 @@ impl MapCtx {
     /// The reading body face the map's pagination must match the reader's.
     fn body_font(&self) -> Font {
         Font::Reading(self.font_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use ferris_hal::StorageError;
+
+    use super::*;
+    use crate::activity::Ctx;
+    use crate::book::{InflatePool, SyncEnv};
+    use crate::state_paths::PROGRESS_PATH;
+    use crate::test_support::MemStorage;
+    use crate::Settings;
+
+    fn open_text(storage: &mut SyncEnv<MemStorage>) -> ReaderActivity {
+        let env = storage.clone();
+        let mut pool = InflatePool::new();
+        let settings = Settings::default();
+        ReaderActivity::open(
+            String::from("/book.txt"),
+            DeviceModel::X4,
+            false,
+            settings.font_size,
+            settings.image_tones,
+            None,
+            storage,
+            &mut pool,
+            &env,
+        )
+    }
+
+    fn tick(reader: &mut ReaderActivity, storage: &mut SyncEnv<MemStorage>) {
+        let env = storage.clone();
+        let mut pool = InflatePool::new();
+        let _ = reader.on_event(
+            Ctx {
+                model: DeviceModel::X4,
+                storage,
+                pool: &mut pool,
+                env: &env,
+            },
+            Event::Tick,
+        );
+    }
+
+    #[test]
+    fn unavailable_progress_load_cannot_overwrite_saved_bookmarks() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.txt", b"one page");
+        memory.seed(PROGRESS_PATH, b"7.0@8 /kept.epub\n");
+        let saved = memory.files.get(PROGRESS_PATH).cloned();
+        memory.fail_next_read = Some(StorageError::Io);
+        let mut storage = SyncEnv::new(memory);
+        let mut reader = open_text(&mut storage);
+
+        let env = storage.clone();
+        let mut pool = InflatePool::new();
+        let outcome = reader.on_event(
+            Ctx {
+                model: DeviceModel::X4,
+                storage: &mut storage,
+                pool: &mut pool,
+                env: &env,
+            },
+            Event::Input(InputEvent::Press(Button::Back)),
+        );
+
+        assert_eq!(outcome, Outcome::Pop);
+        storage.with_sync(|memory, _| assert_eq!(memory.files.get(PROGRESS_PATH).cloned(), saved));
+    }
+
+    #[test]
+    fn failed_progress_save_waits_for_a_tick_then_retries_once() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.txt", b"one page");
+        let mut storage = SyncEnv::new(memory);
+        let mut reader = open_text(&mut storage);
+        reader.unsaved_turns = 1;
+        reader.save_due = true;
+        storage.with_sync(|memory, _| memory.fail_next_write = Some(StorageError::Io));
+
+        reader.save_place(&mut storage);
+
+        assert_eq!(reader.unsaved_turns, 1);
+        assert!(!reader.save_due);
+        assert!(reader.save_retry_wait);
+        assert!(!reader.has_background_work(), "a failed save must not spin");
+
+        tick(&mut reader, &mut storage);
+        assert!(
+            reader.has_background_work(),
+            "the heartbeat rearms the save"
+        );
+        let mut pool = InflatePool::new();
+        let _ = reader.run_background(&mut storage, &mut pool);
+
+        assert_eq!(reader.unsaved_turns, 0);
+        assert!(!reader.save_due);
+        assert!(!reader.save_retry_wait);
+        assert!(
+            !reader.has_background_work(),
+            "a successful retry is acknowledged"
+        );
+        storage.with_sync(|memory, _| {
+            assert!(memory.files.contains_key(PROGRESS_PATH));
+        });
     }
 }

@@ -81,7 +81,7 @@ pub struct App {
     model: DeviceModel,
     settings: Settings,
     /// Set when an activity committed new settings; cleared when the shell
-    /// collects them via [`App::take_dirty_settings`].
+    /// acknowledges them via [`App::ack_settings_saved`].
     settings_dirty: bool,
     /// The bottom of the stack. Kept separate from `overlay` so an empty
     /// stack is unrepresentable and popping the root is structurally a
@@ -111,8 +111,7 @@ pub struct App {
     clock: Option<Clock>,
     clock_label: heapless::String<5>,
     /// A time the user set via the clock setter, waiting for the shell to write
-    /// it to the RTC. Collected by [`take_clock_write`](Self::take_clock_write),
-    /// mirroring the settings-persistence handshake.
+    /// it to the RTC. Cleared only by a matching successful acknowledgement.
     clock_write_pending: Option<Clock>,
     /// Set when an event pushed, popped, or replaced an activity — a route
     /// change, as opposed to an in-screen update. Collected by
@@ -270,13 +269,18 @@ impl App {
         self.clock
     }
 
-    /// If the user set the clock since the last call, hand the time over for the
-    /// shell to write to the RTC. Shells call this after each event, like
-    /// [`take_dirty_settings`](Self::take_dirty_settings); the write only happens
-    /// on an actual set, never on a poll.
+    /// The latest user-set time still awaiting a successful RTC write.
     #[must_use]
-    pub fn take_clock_write(&mut self) -> Option<Clock> {
-        self.clock_write_pending.take()
+    pub fn pending_clock_write(&self) -> Option<Clock> {
+        self.clock_write_pending
+    }
+
+    /// Acknowledge a successful RTC write. An older completion cannot clear a
+    /// newer pending value.
+    pub fn ack_clock_write(&mut self, written: Clock) {
+        if self.clock_write_pending == Some(written) {
+            self.clock_write_pending = None;
+        }
     }
 
     /// True while the device sleeps (see the `sleeping` field). Shells read
@@ -440,17 +444,17 @@ impl App {
         self.top_mut().park_contents_for_benchmark()
     }
 
-    /// If settings changed since the last call, hand them over for
-    /// persistence. Shells call this after each event; writes are
-    /// change-guarded by construction because activities only emit
-    /// `UpdateSettings` on an actual value change.
+    /// The latest settings still awaiting successful persistence.
     #[must_use]
-    pub fn take_dirty_settings(&mut self) -> Option<Settings> {
-        if self.settings_dirty {
+    pub fn pending_settings(&self) -> Option<Settings> {
+        self.settings_dirty.then_some(self.settings)
+    }
+
+    /// Acknowledge a successful settings write. A stale completion cannot
+    /// clear settings changed again while the write was in flight.
+    pub fn ack_settings_saved(&mut self, saved: Settings) {
+        if self.settings_dirty && self.settings == saved {
             self.settings_dirty = false;
-            Some(self.settings)
-        } else {
-            None
         }
     }
 
@@ -563,6 +567,10 @@ impl App {
         // current on wake.
         if let Event::Clock(clock) = event {
             self.set_clock(clock);
+            return;
+        }
+        if let Event::ClockWritten(clock) = event {
+            self.ack_clock_write(clock);
             return;
         }
         // Sleep/wake is device policy owned here, like the battery intercept:
@@ -1139,6 +1147,8 @@ impl App {
 mod tests {
     extern crate std;
 
+    use ferris_hal::StorageError;
+
     use super::*;
     use crate::test_support::MemStorage;
 
@@ -1250,5 +1260,48 @@ mod tests {
         assert_eq!(app.current_activity(), activity);
         assert_eq!(app.refresh.take(15), Some(RefreshMode::Full));
         assert!(!app.settings_dirty);
+    }
+
+    #[test]
+    fn failed_settings_write_retries_without_another_edit() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let mut app = app(&mut storage);
+        app.settings.disable_cache = true;
+        app.settings_dirty = true;
+        storage.with_sync(|memory, _| {
+            memory.fail_next_write = Some(StorageError::Io);
+        });
+
+        let pending = app.pending_settings().expect("pending settings");
+        assert_eq!(pending.save_to(&mut storage), Err(StorageError::Io));
+        assert_eq!(app.pending_settings(), Some(pending));
+
+        pending.save_to(&mut storage).expect("retry");
+        app.ack_settings_saved(pending);
+        assert_eq!(app.pending_settings(), None);
+    }
+
+    #[test]
+    fn failed_rtc_write_stays_pending_and_latest_request_wins() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let mut app = app(&mut storage);
+        let older = Clock::new(9, 15).expect("clock");
+        let newer = Clock::new(9, 16).expect("clock");
+
+        app.clock_write_pending = Some(older);
+        assert_eq!(app.pending_clock_write(), Some(older));
+        // A failed shell attempt sends no acknowledgement, so peeking for the
+        // next retry returns the same intent.
+        assert_eq!(app.pending_clock_write(), Some(older));
+
+        app.clock_write_pending = Some(newer);
+        app.ack_clock_write(older);
+        assert_eq!(
+            app.pending_clock_write(),
+            Some(newer),
+            "an older completion cannot clear the newer write"
+        );
+        app.ack_clock_write(newer);
+        assert_eq!(app.pending_clock_write(), None);
     }
 }

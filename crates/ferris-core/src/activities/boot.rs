@@ -27,7 +27,9 @@ impl Activity for BootActivity {
             // so these are unreachable in practice — but a background poll must
             // never dismiss the splash, so it stays put rather than falling
             // through to the wake-and-go-home arm above.
-            Event::Battery(_) | Event::Clock(_) => Outcome::Stay(RenderRequest::None),
+            Event::Battery(_) | Event::Clock(_) | Event::ClockWritten(_) => {
+                Outcome::Stay(RenderRequest::None)
+            }
         }
     }
 

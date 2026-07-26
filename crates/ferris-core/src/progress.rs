@@ -50,24 +50,28 @@ struct Entry<'a> {
 }
 
 impl Progress {
-    /// Load from storage. A missing/unreadable file = no saved places; a file
-    /// truncated at the size cap or corrupt past some point keeps the places
-    /// it can still parse (every unparsed book just opens at the start).
-    #[must_use]
-    pub fn load(storage: &mut dyn Storage) -> Self {
+    /// Load from storage. A genuinely missing file means no saved places; an
+    /// unavailable read or allocation returns an error so a caller cannot save
+    /// a fallback over existing bookmarks. A readable file truncated at the
+    /// size cap or corrupt past some point keeps the places it can still parse.
+    pub fn load(storage: &mut dyn Storage) -> Result<Self, StorageError> {
         crate::profile_scope!("progress.load");
         // Heap, not stack: this runs on the firmware main-task stack alongside
         // the SD block cache during the same call (see the same note in
         // `RecentBooks::load`). Fallibly: the reader autosaves places *during*
         // a decode, at the build's heap trough — an infallible buffer here
         // panicked the device mid-book ("memory allocation of 8192 bytes
-        // failed"). No memory = no saved places, same as no file.
+        // failed"). Refuse the load instead of making the empty fallback
+        // saveable.
         let mut data = Vec::new();
-        if data.try_reserve_exact(FILE_MAX_BYTES).is_err() {
-            return Self::default();
-        }
+        data.try_reserve_exact(FILE_MAX_BYTES)
+            .map_err(|_| StorageError::Io)?;
         data.resize(FILE_MAX_BYTES, 0);
-        let n = storage.read_file(PROGRESS_PATH, &mut data).unwrap_or(0);
+        let n = match storage.read_file(PROGRESS_PATH, &mut data) {
+            Ok(n) => n,
+            Err(StorageError::NotFound) => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
         // Salvage the valid UTF-8 prefix: at the FILE_MAX_BYTES cap the read
         // can stop mid-character, and dropping only that incomplete tail (which
         // `parse_line` then rejects) keeps the earlier places instead of
@@ -103,7 +107,7 @@ impl Progress {
         }
         data.truncate(write);
         data.shrink_to_fit();
-        Self { data }
+        Ok(Self { data })
     }
 
     /// The saved [`Position`] for `path`, if any.
@@ -318,7 +322,7 @@ mod tests {
             },
         );
         progress.save(&mut storage).expect("save");
-        let loaded = Progress::load(&mut storage);
+        let loaded = Progress::load(&mut storage).expect("load");
         assert_eq!(
             loaded.position_for("/b.txt"),
             Some(Position {
@@ -368,7 +372,7 @@ mod tests {
         let mut progress = Progress::default();
         progress.set("/My Books/The Silent Meadow.txt", at(123456));
         progress.save(&mut storage).expect("save");
-        let loaded = Progress::load(&mut storage);
+        let loaded = Progress::load(&mut storage).expect("load");
         assert_eq!(
             loaded.position_for("/My Books/The Silent Meadow.txt"),
             Some(at(123456))
@@ -384,7 +388,7 @@ mod tests {
             PROGRESS_PATH,
             b"\n42.5 /ok.txt\ngarbage line\n\n999\n7 /old.txt\n",
         );
-        let progress = Progress::load(&mut storage);
+        let progress = Progress::load(&mut storage).expect("load");
         assert_eq!(
             progress.position_for("/ok.txt"),
             Some(Position {
@@ -405,7 +409,7 @@ mod tests {
             PROGRESS_PATH,
             std::format!("42.5@{old} /book.epub\n").as_bytes(),
         );
-        let progress = Progress::load(&mut storage);
+        let progress = Progress::load(&mut storage).expect("load");
         assert_eq!(
             progress.position_for("/book.epub"),
             Some(Position {
@@ -420,11 +424,11 @@ mod tests {
     fn saving_does_not_trust_an_unstamped_position() {
         let mut storage = MemStorage::default();
         storage.seed(PROGRESS_PATH, b"42.5 /old.epub\n");
-        let mut progress = Progress::load(&mut storage);
+        let mut progress = Progress::load(&mut storage).expect("load");
         progress.set("/new.epub", at(7));
         progress.save(&mut storage).expect("save");
 
-        let loaded = Progress::load(&mut storage);
+        let loaded = Progress::load(&mut storage).expect("load");
         assert_eq!(
             loaded.position_for("/old.epub"),
             Some(Position {
@@ -442,14 +446,26 @@ mod tests {
         // places parsed from the valid prefix — it does not forget them all.
         let mut storage = MemStorage::default();
         storage.seed(PROGRESS_PATH, b"42.0 /ok.txt\n\xFF\xFE binary\n");
-        let progress = Progress::load(&mut storage);
+        let progress = Progress::load(&mut storage).expect("load");
         assert_eq!(progress.position_for("/ok.txt"), Some(at(42)));
         assert_eq!(progress.entry_count(), 1);
     }
 
     #[test]
     fn load_missing_file_is_empty() {
-        let progress = Progress::load(&mut MemStorage::default());
+        let mut storage = MemStorage::default();
+        let mut progress = Progress::load(&mut storage).expect("missing is empty");
         assert_eq!(progress, Progress::default());
+
+        progress.set("/new.epub", at(3));
+        progress
+            .save(&mut storage)
+            .expect("missing state is saveable");
+        assert_eq!(
+            Progress::load(&mut storage)
+                .expect("reload")
+                .position_for("/new.epub"),
+            Some(at(3))
+        );
     }
 }
