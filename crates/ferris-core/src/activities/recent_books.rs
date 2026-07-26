@@ -32,10 +32,15 @@ impl RecentBooksActivity {
     /// Load the persisted list, prune-and-save (pruning on entry so stale
     /// rows never render).
     pub fn new(storage: &mut dyn Storage) -> Self {
-        let recents = RecentBooks::load(storage);
-        // Pruning may have shrunk the list; persisting here keeps the file
-        // honest without waiting for the next record().
-        let _ = recents.save(storage);
+        let recents = match RecentBooks::load(storage) {
+            Ok(recents) => {
+                // Pruning may have shrunk the list; persisting here keeps the
+                // file honest without waiting for the next record().
+                let _ = recents.save(storage);
+                recents
+            }
+            Err(_) => RecentBooks::default(),
+        };
         let metas = load_metas(&recents, storage);
         Self {
             recents,
@@ -170,4 +175,29 @@ fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<Bo
 fn display_name(path: &str) -> &str {
     let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use ferris_hal::StorageError;
+
+    use super::*;
+    use crate::state_paths::RECENT_PATH;
+    use crate::test_support::MemStorage;
+
+    #[test]
+    fn unavailable_load_does_not_replace_saved_recents() {
+        let mut storage = MemStorage::default();
+        storage.seed("/kept.epub", b"book");
+        storage.seed(RECENT_PATH, b"/kept.epub\n");
+        let saved = storage.files.get(RECENT_PATH).cloned();
+        storage.fail_next_read = Some(StorageError::Io);
+
+        let activity = RecentBooksActivity::new(&mut storage);
+
+        assert!(activity.recents.paths().is_empty());
+        assert_eq!(storage.files.get(RECENT_PATH).cloned(), saved);
+    }
 }

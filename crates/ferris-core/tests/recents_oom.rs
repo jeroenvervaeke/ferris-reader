@@ -1,4 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ferris_core::recents::RecentBooks;
@@ -8,22 +9,29 @@ use ferris_hal::{DirEntry, Storage, StorageError};
 struct Refusing;
 
 const DISARMED: usize = usize::MAX;
-static FAIL_AFTER: AtomicUsize = AtomicUsize::new(DISARMED);
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
 
+std::thread_local! {
+    // libtest may allocate on a coordinator thread while this test is armed.
+    // Refuse only allocations made by the thread exercising RecentBooks.
+    static FAIL_AFTER: Cell<usize> = const { Cell::new(DISARMED) };
+}
+
 fn should_fail() -> bool {
-    match FAIL_AFTER.load(Ordering::Relaxed) {
-        DISARMED => false,
-        0 => {
-            FAIL_AFTER.store(DISARMED, Ordering::Relaxed);
-            REFUSED.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        _ => {
-            FAIL_AFTER.fetch_sub(1, Ordering::Relaxed);
-            false
-        }
-    }
+    FAIL_AFTER
+        .try_with(|remaining| match remaining.get() {
+            DISARMED => false,
+            0 => {
+                remaining.set(DISARMED);
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            count => {
+                remaining.set(count - 1);
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
 unsafe impl GlobalAlloc for Refusing {
@@ -53,11 +61,11 @@ static ALLOCATOR: Refusing = Refusing;
 
 fn refuse_after(successes: usize) {
     REFUSED.store(0, Ordering::Relaxed);
-    FAIL_AFTER.store(successes, Ordering::Relaxed);
+    FAIL_AFTER.with(|remaining| remaining.set(successes));
 }
 
 fn assert_refused() {
-    FAIL_AFTER.store(DISARMED, Ordering::Relaxed);
+    FAIL_AFTER.with(|remaining| remaining.set(DISARMED));
     assert_eq!(REFUSED.load(Ordering::Relaxed), 1);
 }
 
@@ -104,8 +112,10 @@ impl Storage for FixedStorage {
         Err(StorageError::Io)
     }
 
-    fn len(&mut self, _path: &str) -> Result<u64, StorageError> {
-        Err(StorageError::Io)
+    fn len(&mut self, path: &str) -> Result<u64, StorageError> {
+        matches!(path, "/keep.epub" | "/new.epub")
+            .then_some(4)
+            .ok_or(StorageError::NotFound)
     }
 
     fn write_file(&mut self, _path: &str, bytes: &[u8]) -> Result<(), StorageError> {
@@ -136,17 +146,15 @@ impl Storage for FixedStorage {
 fn load_record_and_save_survive_refused_allocations() {
     let mut storage = FixedStorage::default();
 
-    for (allocation, expected) in [
-        (0, &[][..]),
-        (1, &[][..]),
-        (2, &[][..]),
-        (3, &["/keep.epub"][..]),
-    ] {
+    for allocation in 0..4 {
         refuse_after(allocation);
         let recents = RecentBooks::load(&mut storage);
         assert_refused();
-        assert_eq!(recents.paths(), expected);
+        assert_eq!(recents, Err(StorageError::Io));
+        assert_eq!(storage.written_len, 0);
     }
+    let recents = RecentBooks::load(&mut storage).expect("retry load");
+    assert_eq!(recents.paths(), ["/keep.epub", "/new.epub"]);
 
     let mut recents = RecentBooks::default();
     refuse_after(1);

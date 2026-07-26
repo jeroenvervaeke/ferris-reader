@@ -15,6 +15,9 @@ pub enum Structure {
     /// A block-level boundary (`<p>`, `</div>`, `<h2>`, `<li>`, …): the current
     /// block ends and the next one is of the carried [`BlockKind`].
     Block(BlockKind),
+    /// An opening or closing `<blockquote>` boundary. The emitter owns the
+    /// nesting depth because it spans child paragraphs.
+    Quote(bool),
     /// An `<hr>`: a horizontal rule.
     Rule,
     /// A `<br>`: a single hard line break within the current block.
@@ -23,13 +26,16 @@ pub enum Structure {
     NotStructural,
 }
 
-/// The kind of block a boundary starts. Only the variants the paginator renders
-/// distinctly today; list markers and quote depth stay folded into `Paragraph`
-/// until the renderer grows to show them.
+/// The kind of block a boundary starts.
 #[derive(Clone, Copy)]
 pub enum BlockKind {
     Paragraph,
     Heading(u8),
+    Quote(u8),
+    ListItem {
+        marker: Option<crate::doc::ListMarker>,
+        depth: u8,
+    },
 }
 
 /// The three elements whose text content is markup/metadata, not prose.
@@ -73,6 +79,9 @@ pub fn classify(name: &str, closing: bool) -> Structure {
             BlockKind::Heading(level)
         });
     }
+    if name.eq_ignore_ascii_case("blockquote") {
+        return Structure::Quote(closing);
+    }
     if name.eq_ignore_ascii_case("br") {
         return Structure::LineBreak;
     }
@@ -112,7 +121,6 @@ fn is_block(name: &str) -> bool {
         "dl",
         "dd",
         "dt",
-        "blockquote",
         "pre",
         "table",
         "tr",
@@ -161,6 +169,18 @@ mod tests {
         assert!(matches!(
             classify("div", true),
             Structure::Block(BlockKind::Paragraph)
+        ));
+    }
+
+    #[test]
+    fn blockquotes_keep_their_open_or_close_direction() {
+        assert!(matches!(
+            classify("blockquote", false),
+            Structure::Quote(false)
+        ));
+        assert!(matches!(
+            classify("BLOCKQUOTE", true),
+            Structure::Quote(true)
         ));
     }
 

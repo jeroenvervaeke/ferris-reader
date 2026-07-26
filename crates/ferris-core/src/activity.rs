@@ -6,7 +6,7 @@
 
 use alloc::string::String;
 
-use ferris_hal::{BatteryReading, Clock, DeviceCapabilities, DeviceModel, InputEvent, Storage};
+use ferris_hal::{BatteryReading, Clock, DeviceModel, InputEvent, Storage};
 
 use crate::layout::Widget;
 use crate::render::RenderCtx;
@@ -34,19 +34,12 @@ pub struct Ctx<'a> {
     pub env: &'a dyn crate::book::EnvFactory,
 }
 
-impl Ctx<'_> {
-    #[must_use]
-    pub fn caps(&self) -> DeviceCapabilities {
-        self.model.caps()
-    }
-}
-
 /// Events the shell delivers to the app. Most flow on to the active activity
-/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`] and [`Event::Clock`]
-/// are ambient device state the app stores and the chrome reads, so they stop
-/// at [`crate::App`] and never reach an activity. A Power short-press is
-/// likewise app-owned (the sleep/wake toggle) — activities never see it, except
-/// the boot splash where it acts as a plain "skip" press.
+/// ([`Event::Input`], [`Event::Tick`]); [`Event::Battery`], [`Event::Clock`],
+/// and [`Event::ClockWritten`] are ambient shell state handled by
+/// [`crate::App`] and never reach an activity. A Power short-press is likewise
+/// app-owned (the sleep/wake toggle) — activities never see it, except the boot
+/// splash where it acts as a plain "skip" press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Input(InputEvent),
@@ -63,6 +56,9 @@ pub enum Event {
     /// unlike battery, repaints on a minute rollover — a *quiet* refresh that
     /// presents but doesn't feed the escalation (see [`crate::App::set_clock`]).
     Clock(Clock),
+    /// The shell successfully wrote this user-set value to the RTC. Matching
+    /// the value prevents an older completion from clearing a newer request.
+    ClockWritten(Clock),
 }
 
 impl From<InputEvent> for Event {
@@ -130,7 +126,8 @@ pub enum Outcome {
     UpdateSettingsAndPop(Settings),
     /// Set the wall clock and pop back to the parent — how the clock setter
     /// finishes. The app updates the indicator immediately and hands the value
-    /// to the shell to write to the RTC (see [`crate::App::take_clock_write`]).
+    /// to the shell to write to the RTC (see
+    /// [`crate::App::pending_clock_write`]).
     SetClockAndPop(Clock),
 }
 

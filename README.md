@@ -65,14 +65,14 @@ an ebook that matter most on a small monochrome screen.
 | Status | Capability | Details |
 |---|---|---|
 | ✅ | Container and reading order | ZIP `DEFLATE`/`STORE`, UTF-8 entry names, `container.xml` → OPF, manifest, and spine order across content documents |
-| ✅ | Reflowable structure | Paragraphs, line breaks, headings, horizontal rules, and chapter text across the full spine |
+| ✅ | Reflowable structure | Paragraphs, line breaks, headings, horizontal rules, nested bulleted and numbered lists, indented nested blockquotes, and fresh-page chapter starts |
 | ✅ | Tables | Centered bordered grids, captions, header emphasis, `colspan`, cell wrapping, multi-page rows, and stacked wide-table fallback; nested tables keep their text |
 | ✅ | Text and emphasis | UTF-8, Latin accents, General Punctuation, Greek, character entities, and true bold/italic/bold-italic from semantic tags or CSS emphasis rules |
 | ✅ | Navigation | EPUB 3 `nav.xhtml` and EPUB 2 NCX contents with nested drill-down, exact targets, current-chapter feedback, and cooperative loading during decode |
 | ✅ | Book metadata | First OPF title and creator shown in the reader and Recent Books |
 | ✅ | Images | Baseline/extended-sequential JPEG and non-interlaced PNG covers and figures, including base64 `data:` images, scaled and dithered to four gray levels |
 | ✅ | Reader behavior | Reflowable pagination, adjustable font size, resume, page-history Back, fallible oversized-book handling, instant cache reopen, and page-map resume |
-| 🟡 | Rich block structure | Heading levels are preserved but share one visual size; lists, blockquotes, and preformatted/code blocks keep their text but lose markers, indentation, or monospace treatment. Completion is tracked in [#149](https://github.com/jeroenvervaeke/ferris-reader/issues/149) |
+| 🟡 | Heading and code styling | Heading levels are preserved but share one visual size; preformatted and code blocks keep their text but collapse whitespace and use the regular reading face. Completion is tracked in [#149](https://github.com/jeroenvervaeke/ferris-reader/issues/149) |
 | 🟡 | Package edge cases | The first rendition is opened; `mimetype`, non-linear spine items, and manifest fallbacks are not fully honored. Completion is tracked in [#152](https://github.com/jeroenvervaeke/ferris-reader/issues/152) |
 | 🟡 | CSS | `font-weight` and `font-style` emphasis work; colors, margins, sizing, alignment, and layout rules are ignored |
 | 🧭 | In-book links, cross-references, and footnotes | [#148](https://github.com/jeroenvervaeke/ferris-reader/issues/148) |

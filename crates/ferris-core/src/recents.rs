@@ -31,44 +31,52 @@ pub struct RecentBooks {
 
 impl RecentBooks {
     /// Load from storage and drop entries whose file no longer exists
-    /// (card swapped, book deleted on a computer). Missing/unreadable file
-    /// = empty list. Allocation failure keeps the entries parsed so far.
-    #[must_use]
-    pub fn load(storage: &mut dyn Storage) -> Self {
+    /// (card swapped, book deleted on a computer). A genuinely missing list is
+    /// empty; allocation, read, and book-stat failures return an error so a
+    /// caller cannot accidentally persist a fallback over the saved list.
+    pub fn load(storage: &mut dyn Storage) -> Result<Self, StorageError> {
         // On the heap, not the stack: this runs synchronously on the
         // firmware's main-task stack (inside `App::handle_event`), which
         // also carries the SD block cache and LFN buffers during the same
         // call — a 4KB stack frame here would eat into that headroom. And
         // fallibly, because it can run while a decode holds the heap at its
-        // trough: no memory = empty list, same as no file.
+        // trough. Refuse the load instead of manufacturing an authoritative
+        // empty list that a caller could persist over the saved one.
         let mut buf = Vec::new();
-        if buf.try_reserve_exact(RECENT_FILE_MAX_BYTES).is_err() {
-            return Self { paths: Vec::new() };
-        }
+        buf.try_reserve_exact(RECENT_FILE_MAX_BYTES)
+            .map_err(|_| StorageError::Io)?;
         buf.resize(RECENT_FILE_MAX_BYTES, 0);
-        let n = storage.read_file(RECENT_PATH, &mut buf).unwrap_or(0);
+        let n = match storage.read_file(RECENT_PATH, &mut buf) {
+            Ok(n) => n,
+            Err(StorageError::NotFound) => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
         // `n` is the byte count read into `buf`, so `n <= buf.len()` and the
         // `&[]` fallback is unreachable.
         let text = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("");
         let mut paths = Vec::new();
-        if paths.try_reserve_exact(MAX_RECENT_BOOKS).is_err() {
-            return Self { paths: Vec::new() };
-        }
+        paths
+            .try_reserve_exact(MAX_RECENT_BOOKS)
+            .map_err(|_| StorageError::Io)?;
         for path in text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .take(MAX_RECENT_BOOKS)
-            .filter(|path| storage.exists(path))
         {
-            let mut owned_path = String::new();
-            if owned_path.try_reserve_exact(path.len()).is_err() {
-                break;
+            match storage.len(path) {
+                Ok(_) => {}
+                Err(StorageError::NotFound) => continue,
+                Err(error) => return Err(error),
             }
+            let mut owned_path = String::new();
+            owned_path
+                .try_reserve_exact(path.len())
+                .map_err(|_| StorageError::Io)?;
             owned_path.push_str(path);
             paths.push(owned_path);
         }
-        Self { paths }
+        Ok(Self { paths })
     }
 
     /// The paths, most recent first.
@@ -150,7 +158,7 @@ mod tests {
         recents.record("/a.epub");
         recents.record("/b.txt");
         recents.save(&mut storage).expect("save");
-        let loaded = RecentBooks::load(&mut storage);
+        let loaded = RecentBooks::load(&mut storage).expect("load");
         assert_eq!(loaded.paths(), ["/b.txt", "/a.epub"]);
     }
 
@@ -178,15 +186,47 @@ mod tests {
     fn load_prunes_missing_files() {
         let mut storage = storage_with_books(&["/kept.epub"]);
         storage.seed(RECENT_PATH, b"/kept.epub\n/deleted.epub\n");
-        let recents = RecentBooks::load(&mut storage);
+        let recents = RecentBooks::load(&mut storage).expect("load");
         assert_eq!(recents.paths(), ["/kept.epub"]);
     }
 
     #[test]
-    fn load_missing_file_is_empty() {
+    fn load_read_or_stat_failure_is_not_a_saveable_list() {
+        let mut storage = storage_with_books(&["/a.epub", "/b.epub"]);
+        storage.seed(RECENT_PATH, b"/a.epub\n/b.epub\n");
+        let saved = storage.files.get(RECENT_PATH).cloned();
+
+        storage.fail_next_read = Some(StorageError::Io);
+        assert_eq!(RecentBooks::load(&mut storage), Err(StorageError::Io));
+        assert_eq!(storage.files.get(RECENT_PATH).cloned(), saved);
+
+        storage.fail_next_len = Some(StorageError::NotAvailable);
         assert_eq!(
-            RecentBooks::load(&mut MemStorage::default()).paths(),
-            &[] as &[String]
+            RecentBooks::load(&mut storage),
+            Err(StorageError::NotAvailable)
+        );
+        assert_eq!(storage.files.get(RECENT_PATH).cloned(), saved);
+
+        assert_eq!(
+            RecentBooks::load(&mut storage).expect("retry").paths(),
+            ["/a.epub", "/b.epub"]
+        );
+    }
+
+    #[test]
+    fn load_missing_file_is_empty() {
+        let mut storage = MemStorage::default();
+        let mut recents = RecentBooks::load(&mut storage).expect("missing is empty");
+        assert_eq!(recents.paths(), &[] as &[String]);
+
+        storage.seed("/new.epub", b"book");
+        recents.record("/new.epub");
+        recents
+            .save(&mut storage)
+            .expect("missing state is saveable");
+        assert_eq!(
+            RecentBooks::load(&mut storage).expect("reload").paths(),
+            ["/new.epub"]
         );
     }
 
@@ -194,12 +234,15 @@ mod tests {
     fn load_tolerates_garbage_and_blank_lines() {
         let mut storage = storage_with_books(&["/ok.txt"]);
         storage.seed(RECENT_PATH, b"\n\n/ok.txt\n\xFF\xFE binary junk\n");
-        let recents = RecentBooks::load(&mut storage);
+        let recents = RecentBooks::load(&mut storage).expect("load");
         // Invalid UTF-8 empties the whole parse rather than guessing.
         assert_eq!(recents.paths(), &[] as &[String]);
 
         storage.seed(RECENT_PATH, b"\n  \n/ok.txt\n");
-        assert_eq!(RecentBooks::load(&mut storage).paths(), ["/ok.txt"]);
+        assert_eq!(
+            RecentBooks::load(&mut storage).expect("load").paths(),
+            ["/ok.txt"]
+        );
     }
 
     #[test]

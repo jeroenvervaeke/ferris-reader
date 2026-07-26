@@ -4,7 +4,7 @@
 //! This is deliberately *not* a DOM or an XML parser — the reader needs readable
 //! prose with the little structure it renders, so this is a single streaming
 //! pass that keeps text, turns block-level elements into [`Block`] boundaries
-//! (paragraphs, headings, a rule for `<hr>`), turns inline emphasis
+//! (paragraphs, headings, nested quotes, a rule for `<hr>`), turns inline emphasis
 //! (`<b>`/`<i>`/`<em>`/`<code>`) into styled runs, drops every other inline tag
 //! and the whole contents of `<head>`/`<script>`/`<style>`, and decodes
 //! character entities. Pure: text in, block-record bytes out — no storage, no
@@ -47,8 +47,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
-use crate::doc::{ImageRef, InlineImage, InlineStyle, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT};
-use datauri::{DataKind, Probe, B64};
+use crate::doc::{
+    ImageRef, InlineImage, InlineStyle, ListMarker, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
+};
+pub use datauri::DATA_HREF_PREFIX;
+use datauri::{Probe, Pump};
+#[cfg(test)]
+use datauri::{DATA_BUF, MAX_DATA_IMAGE_BYTES};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
 use tokenize::{tag_span, RawTag};
@@ -119,60 +124,17 @@ pub struct BlockEmitter {
     /// leaves this empty. A hit records the ordinal of the next ordinary block
     /// record; the reader resolves that ordinal against the finished cache,
     /// where image/table records can differ without shifting the target.
-    anchors: Vec<TrackedAnchor>,
+    /// Fragment targets followed by open list states. They never overlap in
+    /// shape: anchors are a fixed prefix, lists a push/pop suffix.
+    tracked: Vec<Tracked>,
     records: u32,
-    anchor_only: bool,
-    /// The `data:` image payload currently streaming through the lexer, if
-    /// any (issue #55). While set, input is consumed by [`pump_data`] instead
-    /// of the token lexer — the multi-KB payload never enters the carry.
-    ///
-    /// [`pump_data`]: Self::pump_data
-    data: Option<DataImage>,
-    /// Decoded payload bytes awaiting the cache builder, bounded at
-    /// [`DATA_BUF`]: filling up forces a capped stop so the builder drains
-    /// ([`data_bytes`]/[`clear_data`]) to its spill file between slices —
-    /// the payload crosses to storage in bounded hops, never held whole.
-    ///
-    /// [`data_bytes`]: Self::data_bytes
-    /// [`clear_data`]: Self::clear_data
-    data_out: Vec<u8>,
-    /// A data image that already handed bytes over was dropped mid-stream
-    /// (overflow, malformed payload, allocation refusal): the builder must
-    /// discard its spill. Cleared by [`take_data_abandoned`].
-    ///
-    /// [`take_data_abandoned`]: Self::take_data_abandoned
-    data_abandoned: bool,
-    /// The last stop was a `data:` drain point (full buffer, or a completed
-    /// image) — the flavour of [`capped`](Self::capped) the caller must
-    /// answer with a byte drain, not just a resume.
-    data_capped: bool,
-    /// A data image completed at the last drain stop: its `(id, decoded
-    /// length)`. Taken by the builder to close the payload's file — the
-    /// pairing signal that must arrive *with* the bytes, not with the
-    /// (possibly later) pending-image record entry.
-    data_completed: Option<(u32, u64)>,
-}
-
-/// The streaming state of one `data:` image payload (issue #55): the base64
-/// carry, the running content hash that becomes the image id, and where in
-/// the tag the stream is. Deliberately tiny — the payload itself only ever
-/// exists as bounded slices in [`BlockEmitter::data_out`].
-struct DataImage {
-    /// The quote byte that ends the payload.
-    quote: u8,
-    /// Payload consumed; now eating the rest of the tag to its `>`.
-    tail: bool,
-    b64: B64,
-    /// FNV-1a over the first [`DATA_HASH_PREFIX`] decoded bytes; folded with
-    /// the total length at the end, this is the image id (a data URI has no
-    /// entry name to hash).
-    hash: u32,
-    hashed: u32,
-    /// Total decoded bytes.
-    len: u64,
-    /// The image is being consumed but discarded (unsupported mediatype,
-    /// over the size cap, malformed base64, or no buffer memory).
-    dropped: bool,
+    /// Bit 0 = anchor-only pass; upper bits = untracked list nesting.
+    mode: u8,
+    /// Open `<blockquote>` nesting. Wider than the cache byte so malformed
+    /// markup can saturate each emitted depth without losing close-tag balance.
+    quote_depth: u16,
+    /// Streaming `data:` payload state and bounded decoded-byte handoff.
+    data: datauri::Stream,
 }
 
 struct TrackedAnchor {
@@ -181,21 +143,9 @@ struct TrackedAnchor {
     pending: bool,
 }
 
-impl DataImage {
-    fn new(kind: DataKind, quote: u8) -> Self {
-        Self {
-            quote,
-            tail: false,
-            b64: B64::default(),
-            hash: datauri::FNV_BASIS,
-            hashed: 0,
-            len: 0,
-            // An undecodable payload (unsupported mediatype/encoding) is
-            // eaten without decoding — the format itself is sniffed later
-            // from the decoded bytes' magic, so `Png`/`Jpeg` need no field.
-            dropped: kind == DataKind::Skip,
-        }
-    }
+enum Tracked {
+    Anchor(TrackedAnchor),
+    List(ListState),
 }
 
 /// One `<img>`/`<image>` the emitter passed over, for the cache builder to
@@ -207,16 +157,20 @@ impl DataImage {
 pub struct PendingImage {
     /// Byte offset into the caller's record buffer: a record boundary (figure)
     /// or an inline slot's id-field (inline).
-    pub at: usize,
+    pub at: u32,
     /// Start of the record containing `at`. Bytes before this boundary can be
     /// flushed without exposing an unresolved image slot.
-    pub record_at: usize,
+    pub record_at: u32,
     /// The tag's `src` / `xlink:href`, exactly as written (resolved later
     /// against the section's directory).
     pub href: String,
-    /// Whether this is an inline slot to patch in place (`true`) rather than a
-    /// figure record to splice (`false`).
-    pub inline: bool,
+}
+
+impl PendingImage {
+    #[must_use]
+    pub fn is_inline(&self) -> bool {
+        self.at != self.record_at
+    }
 }
 
 impl BlockEmitter {
@@ -245,14 +199,11 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: false,
-            anchors: Vec::new(),
+            tracked: Vec::new(),
             records: 0,
-            anchor_only: false,
-            data: None,
-            data_out: Vec::new(),
-            data_abandoned: false,
-            data_capped: false,
-            data_completed: None,
+            mode: 0,
+            quote_depth: 0,
+            data: datauri::Stream::default(),
         }
     }
 
@@ -261,29 +212,33 @@ impl BlockEmitter {
         hashes: impl Iterator<Item = u32>,
     ) -> Self {
         let mut emitter = Self::with_css(css);
-        emitter.anchor_only = true;
+        emitter.mode |= 1;
         for hash in hashes {
-            if emitter.anchors.iter().any(|anchor| anchor.hash == hash) {
+            if emitter
+                .tracked
+                .iter()
+                .any(|tracked| matches!(tracked, Tracked::Anchor(anchor) if anchor.hash == hash))
+            {
                 continue;
             }
-            if emitter.anchors.try_reserve(1).is_err() {
+            if emitter.tracked.try_reserve(1).is_err() {
                 emitter.error = true;
                 break;
             }
-            emitter.anchors.push(TrackedAnchor {
+            emitter.tracked.push(Tracked::Anchor(TrackedAnchor {
                 hash,
                 record: None,
                 pending: false,
-            });
+            }));
         }
         emitter
     }
 
     pub(super) fn anchor_record(&self, hash: u32) -> Option<u32> {
-        self.anchors
-            .iter()
-            .find(|anchor| anchor.hash == hash)
-            .and_then(|anchor| anchor.record)
+        self.tracked.iter().find_map(|tracked| match tracked {
+            Tracked::Anchor(anchor) if anchor.hash == hash => anchor.record,
+            _ => None,
+        })
     }
 
     /// Whether the last push stopped at the per-push image cap with
@@ -340,6 +295,13 @@ impl BlockEmitter {
         core::mem::take(&mut self.images)
     }
 
+    /// Swap pending images into a caller-owned reusable batch. The caller
+    /// returns its emptied capacity to the emitter for the next parse slice.
+    pub fn swap_images(&mut self, batch: &mut Vec<PendingImage>) {
+        batch.clear();
+        core::mem::swap(&mut self.images, batch);
+    }
+
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     #[cfg(test)]
@@ -372,7 +334,6 @@ impl BlockEmitter {
     /// parked segments themselves.
     fn push_inner(&mut self, chunk: &str, out: &mut Vec<u8>, park_capped: bool) -> usize {
         self.capped = false;
-        self.data_capped = false;
         let mut rest = chunk;
         // A token parked from last time spans the chunk seam: give the carry
         // a chance to consume on its own (the `resume` path feeds no new
@@ -452,11 +413,9 @@ impl BlockEmitter {
     /// Flush any buffered input and the final open block at end of document; a
     /// still-incomplete token is treated as complete (best effort on a truncated
     /// document). Returns `false` when the flush stopped at a `data:` image
-    /// drain point (a completed payload, or a full [`data_out`] buffer): the
+    /// drain point (a completed payload, or a full data buffer): the
     /// driver drains the bytes and calls `finish` again — re-entrant until it
     /// returns `true`.
-    ///
-    /// [`data_out`]: Self::data_out
     pub fn finish(&mut self, out: &mut Vec<u8>) -> bool {
         // Drain the post-cap backlog first, image cap disabled (`finishing`):
         // the final flush consumes everything, and nobody drains images
@@ -468,7 +427,6 @@ impl BlockEmitter {
                 break;
             }
             self.capped = false;
-            self.data_capped = false;
             if let Some(seg) = self.parked.pop_front() {
                 let before = self.parked.len();
                 self.push_inner(&seg, out, true);
@@ -499,12 +457,7 @@ impl BlockEmitter {
         }
         // A payload the document truncated mid-stream: drop the image,
         // best-effort like any other truncated token.
-        if let Some(st) = self.data.take() {
-            if st.len > 0 {
-                self.data_abandoned = true;
-                self.data_out.clear();
-            }
-        }
+        self.data.abort();
         if let Some(mut table) = self.table.take() {
             if table.finish(out).is_err() {
                 self.error = true;
@@ -520,12 +473,12 @@ impl BlockEmitter {
     /// the completed image's source file) between build steps.
     #[must_use]
     pub fn data_bytes(&self) -> &[u8] {
-        &self.data_out
+        self.data.bytes()
     }
 
     /// The builder consumed [`data_bytes`](Self::data_bytes).
     pub fn clear_data(&mut self) {
-        self.data_out.clear();
+        self.data.clear();
     }
 
     /// Whether the emitter stopped at a `data:` drain point, or holds decoded
@@ -534,21 +487,21 @@ impl BlockEmitter {
     /// backlog, which the end-of-document flush may consume in one go.
     #[must_use]
     pub fn data_backlog(&self) -> bool {
-        self.data_capped || !self.data_out.is_empty()
+        self.data.backlog()
     }
 
     /// Whether a data image was dropped *after* handing bytes over (overflow,
     /// malformed payload, allocation refusal): the builder discards its spill.
     /// Cleared by the call.
     pub fn take_data_abandoned(&mut self) -> bool {
-        core::mem::take(&mut self.data_abandoned)
+        self.data.take_abandoned()
     }
 
     /// The `(id, decoded length)` of a data image that completed at this
     /// drain stop, if one did — the builder closes the payload's file against
     /// it. Cleared by the call.
     pub fn take_data_completed(&mut self) -> Option<(u32, u64)> {
-        self.data_completed.take()
+        self.data.take_completed()
     }
 
     /// Whether a record append (or a stylesheet parse) ran out of heap during
@@ -594,11 +547,35 @@ impl BlockEmitter {
         let mut consumed = 0;
         while !rest.is_empty() {
             // A `data:` image payload in flight consumes ahead of the lexer.
-            if self.data.is_some() {
-                let step = self.pump_data(rest, out);
+            if self.data.active() {
+                let pumped = self.data.pump(rest);
+                let step = pumped.consumed();
                 consumed += step;
                 rest = rest.get(step..).unwrap_or("");
-                if self.capped || self.error || self.data.is_some() {
+                match pumped {
+                    Pump::Drain(_) => self.capped = true,
+                    Pump::Finished {
+                        image: Some(mut image),
+                        ..
+                    } => {
+                        let href = core::mem::take(&mut image.href);
+                        let placed = if self.anchor_only() {
+                            self.note_anchor_image(out);
+                            false
+                        } else if self.cur.started {
+                            self.note_inline_image(href, out)
+                        } else {
+                            self.note_figure_image(href, out)
+                        };
+                        self.data.settle(image, placed);
+                        self.capped = placed;
+                    }
+                    Pump::Finished { image: None, .. } if self.anchor_only() => {
+                        self.note_anchor_image(out);
+                    }
+                    Pump::Pending(_) | Pump::Finished { .. } => {}
+                }
+                if self.capped || self.error || self.data.active() {
                     // Stopped at a drain point, or the payload continues in
                     // the next chunk — either way this chunk is done.
                     break;
@@ -632,13 +609,15 @@ impl BlockEmitter {
                         Probe::No => {}
                         Probe::Undecided => break, // wait for more input
                         Probe::Data { skip, kind, quote } => {
-                            let mut data = DataImage::new(kind, quote);
                             // Table images are deliberately omitted, but their
                             // payload still needs the streaming eater: handing
                             // a multi-KB data URI to the tag lexer can overflow
                             // its bounded carry and expose base64 as prose.
-                            data.dropped = self.anchor_only || self.table.is_some() || data.dropped;
-                            self.data = Some(data);
+                            self.data.start(
+                                kind,
+                                quote,
+                                self.anchor_only() || self.table.is_some(),
+                            );
                             consumed += skip;
                             rest = rest.get(skip..).unwrap_or("");
                             continue;
@@ -692,159 +671,6 @@ impl BlockEmitter {
             rest = rest.get(span..).unwrap_or("");
         }
         consumed
-    }
-
-    /// Consume characters of the in-flight `data:` image from `rest` — payload
-    /// (base64 → decoded bytes into [`data_out`](Self::data_out)) and then the
-    /// tag's tail up to its `>`. Returns the bytes consumed. Stops with
-    /// [`capped`](Self::capped) set at a drain point: a full byte buffer
-    /// mid-payload, or a completed image (its final bytes and pending-image
-    /// entry cross to the builder together).
-    fn pump_data(&mut self, rest: &str, out: &mut Vec<u8>) -> usize {
-        let Some(mut st) = self.data.take() else {
-            return 0;
-        };
-        // The buffer is carved before the first payload char, while the
-        // reserve is small against whatever the heap looks like; refusal
-        // drops just this image (the prose flows on).
-        if !st.tail && !st.dropped && !self.ensure_data_buf() {
-            self.drop_data(&mut st);
-        }
-        let mut consumed = 0;
-        for (i, ch) in rest.char_indices() {
-            if st.tail {
-                consumed = i + ch.len_utf8();
-                if ch == '>' {
-                    self.finish_data(st, out);
-                    return consumed;
-                }
-                continue;
-            }
-            if u32::from(st.quote) == u32::from(ch) {
-                consumed = i + ch.len_utf8();
-                st.tail = true;
-                if !st.dropped {
-                    // Flush an unpadded final base64 quad.
-                    let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
-                    match st.b64.finish(&mut chunk) {
-                        Ok(()) => self.store_data(&mut st, &chunk),
-                        Err(()) => self.drop_data(&mut st),
-                    }
-                }
-                continue;
-            }
-            if !st.dropped {
-                if self.data_out.len() + 3 > self.data_out.capacity() {
-                    // Stop *before* this char: the builder drains the buffer
-                    // to its spill file, then the stream resumes here.
-                    self.capped = true;
-                    self.data_capped = true;
-                    self.data = Some(st);
-                    return i;
-                }
-                let mut chunk: heapless::Vec<u8, 3> = heapless::Vec::new();
-                match st.b64.feed(ch, &mut chunk) {
-                    Ok(()) => self.store_data(&mut st, &chunk),
-                    Err(()) => self.drop_data(&mut st),
-                }
-            }
-            consumed = i + ch.len_utf8();
-        }
-        // Input exhausted mid-stream: the payload continues in the next chunk.
-        self.data = Some(st);
-        consumed
-    }
-
-    /// Append freshly decoded payload bytes to [`data_out`](Self::data_out),
-    /// feeding the id hash over the first [`DATA_HASH_PREFIX`] of them and
-    /// enforcing the total-size cap.
-    fn store_data(&mut self, st: &mut DataImage, bytes: &[u8]) {
-        if bytes.is_empty() || st.dropped {
-            return;
-        }
-        if st.len.saturating_add(bytes.len() as u64) > MAX_DATA_IMAGE_BYTES {
-            // A hostile multi-MB payload: stop storing, keep eating.
-            self.drop_data(st);
-            return;
-        }
-        let unhashed = (DATA_HASH_PREFIX.saturating_sub(st.hashed) as usize).min(bytes.len());
-        st.hash = datauri::fnv_update(st.hash, bytes.get(..unhashed).unwrap_or(bytes));
-        st.hashed += unhashed as u32;
-        st.len += bytes.len() as u64;
-        // Room was checked before the char that produced these bytes was
-        // consumed, so this never grows the buffer.
-        self.data_out.extend_from_slice(bytes);
-    }
-
-    /// Drop the in-flight data image (overflow, malformed payload, or no
-    /// buffer memory): the rest of its payload is eaten undecoded, and any
-    /// bytes already handed over are flagged for the builder to discard.
-    fn drop_data(&mut self, st: &mut DataImage) {
-        st.dropped = true;
-        if st.len > 0 {
-            self.data_abandoned = true;
-            self.data_out.clear();
-        }
-    }
-
-    /// The tag's `>`: turn the completed payload into a pending image — a
-    /// figure or an inline slot, exactly like a path-referenced image — under
-    /// a tiny synthetic `data:#<id>:<len>` href, and stop at a drain point so
-    /// the builder consumes the final bytes and the pending entry together.
-    fn finish_data(&mut self, st: DataImage, out: &mut Vec<u8>) {
-        if self.anchor_only {
-            self.note_anchor_image(out);
-            return;
-        }
-        if st.dropped || st.len == 0 {
-            return; // dropped payloads already flagged any handed-over bytes
-        }
-        // The id: FNV over the first decoded bytes, folded with the length —
-        // repeated identical payloads (a book's equation icons) share one id,
-        // so they decode once and reuse one `.fim`.
-        let id = datauri::fnv_update(st.hash, &st.len.to_le_bytes());
-        let placed = match data_href(id, st.len) {
-            Some(href) => {
-                if self.cur.started {
-                    self.note_inline_image(&href, out)
-                } else {
-                    self.note_figure_image(&href, out)
-                }
-            }
-            None => false,
-        };
-        if placed {
-            // Announce the completion *at this drain stop*, alongside the
-            // final payload bytes. The pending-image entry can arrive later —
-            // an inline image's record is written only when its paragraph
-            // flushes — so the byte↔image pairing must not ride on it: the
-            // builder closes the payload's file against this `(id, len)` now,
-            // and the pending finds the file by id when it lands. (Pairing on
-            // the pending tombstoned every inline data image whose paragraph
-            // was still open when the next payload started — found on
-            // device.)
-            self.data_completed = Some((id, st.len));
-            self.capped = true;
-            self.data_capped = true;
-        } else {
-            // No pending entry will claim the bytes: tell the builder to
-            // discard them (and any spill).
-            self.data_abandoned = true;
-            self.data_out.clear();
-        }
-    }
-
-    /// Carve the payload byte buffer, once, fallibly: full-size, or a smaller
-    /// buffer a fragmented heap can always serve (more drain stops, same
-    /// bytes), or not at all (this image is dropped; a later one retries).
-    fn ensure_data_buf(&mut self) -> bool {
-        if self.data_out.capacity() >= DATA_BUF_MIN {
-            return true;
-        }
-        if self.data_out.try_reserve_exact(DATA_BUF).is_ok() {
-            return true;
-        }
-        self.data_out.try_reserve_exact(DATA_BUF_MIN).is_ok()
     }
 
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
@@ -933,7 +759,7 @@ impl BlockEmitter {
                 Ok(true) => {
                     self.table = None;
                     self.styles.clear();
-                    self.cur.kind = BlockKind::Paragraph;
+                    self.cur.kind = self.active_block_kind();
                 }
                 Ok(false) => {}
                 Err(_) => self.error = true,
@@ -954,7 +780,97 @@ impl BlockEmitter {
             } else {
                 self.table = Some(table);
             }
-            self.cur.kind = BlockKind::Paragraph;
+            self.cur.kind = self.active_block_kind();
+            return;
+        }
+        if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
+            self.flush_block(out);
+            self.styles.clear();
+            if closing {
+                let closed = if self.take_list_overflow() {
+                    false
+                } else if matches!(self.tracked.last(), Some(Tracked::List(_))) {
+                    self.tracked.pop();
+                    true
+                } else {
+                    false
+                };
+                if closed && self.list_len() == 0 {
+                    if structured::write_list_end(out).is_err() {
+                        self.error = true;
+                    } else {
+                        self.note_record();
+                    }
+                }
+            } else if !self_closing {
+                let ordered = name.eq_ignore_ascii_case("ol");
+                let next = if ordered {
+                    super::attr(attrs, "start")
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
+                if self.list_len() >= MAX_LIST_DEPTH || self.tracked.try_reserve(1).is_err() {
+                    // ponytail: deeper/refused list state flattens to the last
+                    // retained style; raise the cap only for real books.
+                    self.add_list_overflow();
+                } else {
+                    self.tracked.push(Tracked::List(ListState {
+                        ordered,
+                        next,
+                        item_open: false,
+                        marker: None,
+                    }));
+                }
+            }
+            self.cur.kind = self.active_block_kind();
+            return;
+        }
+        if name.eq_ignore_ascii_case("li") {
+            self.flush_block(out);
+            self.styles.clear();
+            self.cur.kind = if closing {
+                if self.list_overflow() == 0 {
+                    if let Some(list) = self.last_list_mut() {
+                        list.item_open = false;
+                        list.marker = None;
+                    }
+                }
+                self.active_block_kind()
+            } else {
+                let depth = self
+                    .list_len()
+                    .saturating_add(usize::from(self.list_overflow()))
+                    .saturating_sub(1)
+                    .min(u8::MAX as usize) as u8;
+                let marker = match self.last_list_mut() {
+                    Some(list) if list.ordered => {
+                        let value = super::attr(attrs, "value")
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(list.next);
+                        list.next = value.saturating_add(1);
+                        ListMarker::Ordinal(value)
+                    }
+                    _ => ListMarker::Bullet,
+                };
+                if self.list_overflow() == 0 {
+                    if let Some(list) = self.last_list_mut() {
+                        list.item_open = true;
+                        list.marker = Some(marker);
+                    }
+                }
+                BlockKind::ListItem {
+                    marker: Some(marker),
+                    depth,
+                }
+            };
+            if !closing {
+                let style = self.element_style(name, attrs);
+                if style != InlineStyle::PLAIN {
+                    self.styles.open(style);
+                }
+            }
             return;
         }
         match structure::classify(name, closing) {
@@ -965,13 +881,33 @@ impl BlockEmitter {
                     let _ = self.skip.push(kind);
                 }
             }
+            Structure::Quote(closing) => {
+                self.flush_block(out);
+                self.styles.clear();
+                if closing {
+                    self.quote_depth = self.quote_depth.saturating_sub(1);
+                } else if !self_closing {
+                    self.quote_depth = self.quote_depth.saturating_add(1);
+                }
+                self.cur.kind = self.active_block_kind();
+                if !closing && !self_closing {
+                    let style = self.element_style(name, attrs);
+                    if style != InlineStyle::PLAIN {
+                        self.styles.open(style);
+                    }
+                }
+            }
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
             Structure::Block(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                self.cur.kind = kind;
+                self.cur.kind = if matches!(kind, BlockKind::Paragraph) {
+                    self.active_block_kind()
+                } else {
+                    kind
+                };
                 // A block element can itself carry emphasis via a CSS class or
                 // inline style (`<p class="verse">`, `<blockquote
                 // style="font-style:italic">`) — apply it to the whole block by
@@ -989,7 +925,7 @@ impl BlockEmitter {
                 self.flush_block(out);
                 self.styles.clear();
                 self.emit_rule(out);
-                self.cur.kind = BlockKind::Paragraph;
+                self.cur.kind = self.active_block_kind();
             }
             Structure::LineBreak => {
                 self.cur.newline = true;
@@ -1021,21 +957,106 @@ impl BlockEmitter {
     }
 
     fn register_anchor(&mut self, hash: u32) {
-        for anchor in &mut self.anchors {
-            if anchor.hash == hash && anchor.record.is_none() {
-                anchor.pending = true;
+        for tracked in &mut self.tracked {
+            if let Tracked::Anchor(anchor) = tracked {
+                if anchor.hash == hash && anchor.record.is_none() {
+                    anchor.pending = true;
+                }
             }
         }
     }
 
     fn note_record(&mut self) {
-        for anchor in &mut self.anchors {
-            if anchor.pending {
-                anchor.record = Some(self.records);
-                anchor.pending = false;
+        for tracked in &mut self.tracked {
+            if let Tracked::Anchor(anchor) = tracked {
+                if anchor.pending {
+                    anchor.record = Some(self.records);
+                    anchor.pending = false;
+                }
             }
         }
         self.records = self.records.saturating_add(1);
+    }
+
+    fn anchor_only(&self) -> bool {
+        self.mode & 1 != 0
+    }
+
+    fn list_overflow(&self) -> u8 {
+        self.mode >> 1
+    }
+
+    fn add_list_overflow(&mut self) {
+        let overflow = self.list_overflow().saturating_add(1).min(0x7f);
+        self.mode = (self.mode & 1) | (overflow << 1);
+    }
+
+    fn take_list_overflow(&mut self) -> bool {
+        let overflow = self.list_overflow();
+        if overflow == 0 {
+            return false;
+        }
+        self.mode = (self.mode & 1) | ((overflow - 1) << 1);
+        true
+    }
+
+    fn list_len(&self) -> usize {
+        self.tracked
+            .iter()
+            .filter(|tracked| matches!(tracked, Tracked::List(_)))
+            .count()
+    }
+
+    fn last_list(&self) -> Option<&ListState> {
+        self.tracked.iter().rev().find_map(|tracked| match tracked {
+            Tracked::List(list) => Some(list),
+            Tracked::Anchor(_) => None,
+        })
+    }
+
+    fn last_list_mut(&mut self) -> Option<&mut ListState> {
+        self.tracked
+            .iter_mut()
+            .rev()
+            .find_map(|tracked| match tracked {
+                Tracked::List(list) => Some(list),
+                Tracked::Anchor(_) => None,
+            })
+    }
+
+    fn list_at_mut(&mut self, depth: usize) -> Option<&mut ListState> {
+        self.tracked
+            .iter_mut()
+            .filter_map(|tracked| match tracked {
+                Tracked::List(list) => Some(list),
+                Tracked::Anchor(_) => None,
+            })
+            .nth(depth)
+    }
+
+    fn active_list_kind(&self) -> Option<BlockKind> {
+        let list = self.last_list()?;
+        list.item_open.then_some(BlockKind::ListItem {
+            marker: list.marker,
+            depth: self
+                .list_len()
+                .saturating_add(usize::from(self.list_overflow()))
+                .saturating_sub(1)
+                .min(u8::MAX as usize) as u8,
+        })
+    }
+
+    fn active_block_kind(&self) -> BlockKind {
+        // ponytail: a quote nested inside an open list item keeps the list's
+        // hanging indent instead of combining two decorations. Add orthogonal
+        // block decorations only if real books need both at once.
+        self.active_list_kind().unwrap_or_else(|| {
+            if self.quote_depth == 0 {
+                BlockKind::Paragraph
+            } else {
+                BlockKind::Quote(self.quote_depth.min(u8::MAX as u16) as u8)
+            }
+        })
     }
 
     fn element_style(&self, name: &str, attrs: &str) -> InlineStyle {
@@ -1075,10 +1096,7 @@ impl BlockEmitter {
         let Some(href) = href else {
             return;
         };
-        if href.is_empty() {
-            return; // dropping the image is the graceful failure
-        }
-        if self.anchor_only {
+        if self.anchor_only() {
             self.note_anchor_image(out);
             return;
         }
@@ -1090,13 +1108,17 @@ impl BlockEmitter {
         // allocation the trough's shredded free list always has a hole for.
         // Dropping is survival, not support — rendering base64-embedded
         // images (streamed, never held as an owned payload) is issue #55.
-        if href.len() > MAX_HREF
+        if href.is_empty()
+            || href.len() > MAX_HREF
             || href
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
         {
             return;
         }
+        let Some(href) = owned_href(href) else {
+            return;
+        };
         if self.cur.started {
             self.note_inline_image(href, out);
         } else {
@@ -1120,19 +1142,28 @@ impl BlockEmitter {
     /// A block-level figure: end the current block and remember the image's
     /// place in the record stream for the builder to splice a `KIND_IMAGE`
     /// record into. `false` = the entry could not be reserved (image dropped).
-    fn note_figure_image(&mut self, href: &str, out: &mut Vec<u8>) -> bool {
-        if self.images.try_reserve(1).is_err() {
+    fn note_figure_image(&mut self, href: String, out: &mut Vec<u8>) -> bool {
+        if !self.reserve_images(1) {
             return false; // dropping the image is the graceful failure
         }
-        let href: String = href.into();
         self.flush_block(out);
+        let Ok(at) = u32::try_from(out.len()) else {
+            return false;
+        };
         self.images.push(PendingImage {
-            at: out.len(),
-            record_at: out.len(),
+            at,
+            record_at: at,
             href,
-            inline: false,
         });
         true
+    }
+
+    fn reserve_images(&mut self, additional: usize) -> bool {
+        if self.images.capacity() == 0 {
+            self.images.try_reserve_exact(additional).is_ok()
+        } else {
+            self.images.try_reserve(additional).is_ok()
+        }
     }
 
     /// An inline image: weave an invisible [`OBJECT_REPLACEMENT`] sentinel into
@@ -1140,7 +1171,7 @@ impl BlockEmitter {
     /// flows continuously and the builder can splice the resolved image into the
     /// paragraph's inline table. The block is *not* ended. `false` = the entry
     /// could not be reserved (image dropped).
-    fn note_inline_image(&mut self, href: &str, out: &mut Vec<u8>) -> bool {
+    fn note_inline_image(&mut self, href: String, out: &mut Vec<u8>) -> bool {
         // The sentinel stands in for a visible char, so flush any pending
         // space/break first (in its own emphasis) — word-spacing around the
         // image must survive, exactly as `push_char` does before a real glyph.
@@ -1155,7 +1186,7 @@ impl BlockEmitter {
             return false; // dropping the image is the graceful failure
         }
         let at = self.cur.text.len() as u32;
-        self.cur.inline.push((at, href.into()));
+        self.cur.inline.push((at, href));
         // Append the invisible anchor. `append` may `split` at the size cap; the
         // entry just pushed is rebased alongside `marks` by `split`.
         self.append(OBJECT_REPLACEMENT, self.styles.current(), out);
@@ -1172,6 +1203,12 @@ impl BlockEmitter {
             return;
         }
         self.emit_current(true, out);
+        if let BlockKind::ListItem { depth, .. } = self.cur.kind {
+            self.cur.kind = BlockKind::ListItem {
+                marker: None,
+                depth,
+            };
+        }
         self.cur.text.clear();
         self.cur.marks.clear();
         self.cur.inline.clear();
@@ -1182,7 +1219,7 @@ impl BlockEmitter {
     /// the tail is dropped (a book with a megabyte of inline CSS still decodes;
     /// it just parses the first chunk). A reservation failure surfaces as OOM.
     fn collect_style(&mut self, text: &str) {
-        if self.anchor_only {
+        if self.anchor_only() {
             return; // style changes record bytes, never logical record ordinals
         }
         if self.style_buf.len() >= MAX_STYLE_TEXT {
@@ -1302,6 +1339,12 @@ impl BlockEmitter {
         self.cur.text.truncate(cut);
         self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
         self.emit_current(true, out);
+        if let BlockKind::ListItem { depth, .. } = self.cur.kind {
+            self.cur.kind = BlockKind::ListItem {
+                marker: None,
+                depth,
+            };
+        }
         self.cur.text = tail;
         self.cur.marks = tail_marks;
         self.cur.inline = tail_inline;
@@ -1430,6 +1473,23 @@ impl BlockEmitter {
                 &inline,
                 continues,
             ),
+            BlockKind::Quote(depth) => structured::write_quote(
+                out,
+                depth,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
+            BlockKind::ListItem { marker, depth } => structured::write_list_item(
+                out,
+                marker,
+                depth,
+                &self.cur.text,
+                &self.cur.marks,
+                &inline,
+                continues,
+            ),
         };
         if res.is_err() {
             crate::book::inflate::mark(33);
@@ -1437,21 +1497,40 @@ impl BlockEmitter {
             return;
         }
         self.note_record();
+        if let BlockKind::ListItem {
+            marker: Some(_),
+            depth,
+        } = self.cur.kind
+        {
+            if let Some(list) = self.list_at_mut(depth as usize) {
+                list.marker = None;
+            }
+        }
         // Record a pending inline image at each placeholder slot's id-field, so
         // the builder patches resolved dimensions in place once decoded. The
         // record was just appended, so `out.len()` is exactly its end.
         let count = self.cur.inline.len();
-        for (index, (_, href)) in self.cur.inline.iter().enumerate() {
-            if self.images.try_reserve(1).is_err() {
-                return; // losing a later patch is the graceful failure
+        let keep_images = self.reserve_images(count);
+        if keep_images {
+            for (index, (_, href)) in self.cur.inline.drain(..).enumerate() {
+                let Ok(at) =
+                    u32::try_from(structured::inline_id_field_offset(out.len(), count, index))
+                else {
+                    continue;
+                };
+                let Ok(record_at) = u32::try_from(record_at) else {
+                    continue;
+                };
+                self.images.push(PendingImage {
+                    at,
+                    record_at,
+                    href,
+                });
             }
-            let at = structured::inline_id_field_offset(out.len(), count, index);
-            self.images.push(PendingImage {
-                at,
-                record_at,
-                href: href.clone(),
-                inline: true,
-            });
+        } else {
+            // The already-encoded slots remain tombstones; dropping just their
+            // hrefs preserves readable prose under allocation pressure.
+            self.cur.inline.clear();
         }
     }
 
@@ -1483,74 +1562,18 @@ const MAX_CARRY: usize = 8192;
 /// always serves (its recorded failures start at ~896 contiguous bytes).
 const MAX_HREF: usize = 512;
 
+fn owned_href(href: &str) -> Option<String> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(href.len()).ok()?;
+    owned.push_str(href);
+    Some(owned)
+}
+
 /// Bytes moved into the carry per attempt while completing a seam-spanning
 /// token (see [`BlockEmitter::push`]): small enough that the reserve finds a
 /// hole in a fragmented heap, large enough that a typical split tag or
 /// entity completes in one step.
 const SEAM_STEP: usize = 1024;
-
-/// The synthetic pending-image href of a completed `data:` image:
-/// `data:#<id, 8 hex><SEP><decoded len, decimal>`. Tiny and bounded — the
-/// payload itself never rides in an href (issue #55). The builder appends
-/// `<SEP><source file path>` once the bytes are on storage, and the probe
-/// path parses the triple back out. Built fallibly; `None` drops the image.
-fn data_href(id: u32, len: u64) -> Option<String> {
-    let mut s = String::new();
-    // "data:#" + 8 hex + ':' + at most 20 decimal digits.
-    s.try_reserve_exact(DATA_HREF_PREFIX.len() + 8 + 1 + 20)
-        .ok()?;
-    s.push_str(DATA_HREF_PREFIX);
-    for shift in (0..8).rev() {
-        let nibble = (id >> (shift * 4)) & 0xF;
-        // Masked to 0..16, so `from_digit` always succeeds.
-        s.push(char::from_digit(nibble, 16).unwrap_or('0'));
-    }
-    s.push(':');
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut rest = len;
-    loop {
-        at -= 1;
-        if let Some(slot) = digits.get_mut(at) {
-            *slot = b'0' + (rest % 10) as u8;
-        }
-        rest /= 10;
-        if rest == 0 || at == 0 {
-            break;
-        }
-    }
-    for &d in digits.get(at..).unwrap_or(&[]) {
-        s.push(d as char);
-    }
-    Some(s)
-}
-
-/// Marker prefix of a synthetic `data:` image href (see [`data_href`]). A
-/// real document href can never collide: raw `data:` hrefs are consumed by
-/// the payload streamer (or dropped by `note_image`'s guard) and never reach
-/// a [`PendingImage`].
-pub const DATA_HREF_PREFIX: &str = "data:#";
-
-/// Preferred capacity of the decoded-payload hand-over buffer: two SD-append
-/// hops per typical embedded icon/equation. ponytail: a >256 KB data image
-/// crosses in 2 KB hops (~128 appends); raise if big embedded covers show up.
-const DATA_BUF: usize = 2048;
-
-/// Fallback buffer size when the full [`DATA_BUF`] reserve is refused — under
-/// the fragmented trough's observed ~896-byte contiguous-hole floor, so a
-/// mid-decode data image still gets a buffer (just more drain hops).
-const DATA_BUF_MIN: usize = 768;
-
-/// Cap on a data image's *decoded* payload. Beyond it the image is dropped
-/// and the rest of the payload eaten undecoded — a hostile multi-MB data URI
-/// costs bounded time and no heap.
-const MAX_DATA_IMAGE_BYTES: u64 = 256 * 1024;
-
-/// How many leading decoded bytes feed the id hash (with the total length
-/// folded in at the end). Enough to tell apart real payloads whose headers
-/// agree (JPEGs from one exporter share long EXIF prefixes); the length
-/// distinguishes the rest.
-const DATA_HASH_PREFIX: u32 = 4096;
 
 /// Most images collected per [`BlockEmitter::push`]. Each *new* pending image
 /// costs the cache builder real storage work (a cache-dir probe is ~150 ms on
@@ -1600,6 +1623,15 @@ const MAX_SKIP_DEPTH: usize = 4;
 /// clamped by the writer, not lost here, while still bounding the mark list
 /// against markup that flips emphasis on every character.
 const MAX_MARKS: usize = 2 * crate::doc::MAX_RUNS;
+const MAX_LIST_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ListState {
+    ordered: bool,
+    next: i32,
+    item_open: bool,
+    marker: Option<ListMarker>,
+}
 
 /// The block currently being accumulated: its kind, its collapsed text with the
 /// inline-style boundaries over it, and the pending-whitespace state that
@@ -1649,6 +1681,7 @@ impl CurBlock {
 mod tests {
     extern crate std;
 
+    use std::alloc::Layout;
     use std::string::{String, ToString};
     use std::vec::Vec;
 
@@ -1662,6 +1695,8 @@ mod tests {
     struct Blk {
         kind: &'static str,
         text: String,
+        marker: Option<ListMarker>,
+        depth: u8,
     }
 
     /// Drive `finish` to completion the way the cache builder does: drain the
@@ -1717,33 +1752,66 @@ mod tests {
         let mut at = 0u64;
         let mut buf = std::vec![0u8; 8192];
         while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
-            let (kind, text): (&'static str, String) = match &read.block {
-                Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect()),
-                Block::Heading { level, text } => {
-                    let k = match level {
-                        1 => "h1",
-                        2 => "h2",
-                        _ => "h",
-                    };
-                    (k, text.runs.iter().map(|r| r.text).collect())
-                }
-                Block::Caption(text) => ("caption", text.runs.iter().map(|r| r.text).collect()),
-                Block::TableRow(row) => (
-                    "table-row",
-                    row.cells
-                        .iter()
-                        .map(|cell| cell.text)
-                        .collect::<std::vec::Vec<_>>()
-                        .join("|"),
-                ),
-                Block::TableCell { text, .. } => {
-                    ("table-cell", text.runs.iter().map(|r| r.text).collect())
-                }
-                Block::TableEnd => ("table-end", String::new()),
-                Block::Rule => ("rule", String::new()),
-                _ => ("other", String::new()),
-            };
-            out.push(Blk { kind, text });
+            let (kind, text, marker, depth): (&'static str, String, Option<ListMarker>, u8) =
+                match &read.block {
+                    Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect(), None, 0),
+                    Block::Heading { level, text } => {
+                        let k = match level {
+                            1 => "h1",
+                            2 => "h2",
+                            _ => "h",
+                        };
+                        (k, text.runs.iter().map(|r| r.text).collect(), None, 0)
+                    }
+                    Block::ListItem {
+                        marker,
+                        depth,
+                        text,
+                    } => (
+                        "li",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        *marker,
+                        *depth,
+                    ),
+                    Block::Quote { depth, text } => (
+                        "quote",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        *depth,
+                    ),
+                    Block::ListEnd => ("list-end", String::new(), None, 0),
+                    Block::Caption(text) => (
+                        "caption",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        0,
+                    ),
+                    Block::TableRow(row) => (
+                        "table-row",
+                        row.cells
+                            .iter()
+                            .map(|cell| cell.text)
+                            .collect::<std::vec::Vec<_>>()
+                            .join("|"),
+                        None,
+                        0,
+                    ),
+                    Block::TableCell { text, .. } => (
+                        "table-cell",
+                        text.runs.iter().map(|r| r.text).collect(),
+                        None,
+                        0,
+                    ),
+                    Block::TableEnd => ("table-end", String::new(), None, 0),
+                    Block::Rule => ("rule", String::new(), None, 0),
+                    _ => ("other", String::new(), None, 0),
+                };
+            out.push(Blk {
+                kind,
+                text,
+                marker,
+                depth,
+            });
             at = read.next;
         }
         out
@@ -1753,6 +1821,26 @@ mod tests {
         Blk {
             kind,
             text: text.to_string(),
+            marker: None,
+            depth: 0,
+        }
+    }
+
+    fn li(marker: ListMarker, depth: u8, text: &str) -> Blk {
+        Blk {
+            kind: "li",
+            text: text.to_string(),
+            marker: Some(marker),
+            depth,
+        }
+    }
+
+    fn quote(depth: u8, text: &str) -> Blk {
+        Blk {
+            kind: "quote",
+            text: text.to_string(),
+            marker: None,
+            depth,
         }
     }
 
@@ -1824,10 +1912,48 @@ mod tests {
     }
 
     #[test]
-    fn headings_become_heading_blocks_and_list_items_paragraphs() {
+    fn lists_keep_markers_numbering_and_nesting() {
         assert_eq!(
-            blocks("<h1>Title</h1><ul><li>one</li><li>two</li></ul>"),
-            std::vec![blk("h1", "Title"), blk("p", "one"), blk("p", "two")]
+            blocks(
+                "<h1>Title</h1><ol start='-2'><li><p>minus two</p></li>\
+                 <li value='7'><p>seven</p><ul><li><div>nested</div></li></ul></li>\
+                 <li>eight</li></ol>"
+            ),
+            std::vec![
+                blk("h1", "Title"),
+                li(ListMarker::Ordinal(-2), 0, "minus two"),
+                li(ListMarker::Ordinal(7), 0, "seven"),
+                li(ListMarker::Bullet, 1, "nested"),
+                li(ListMarker::Ordinal(8), 0, "eight"),
+                blk("list-end", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn blockquotes_keep_paragraphs_nesting_and_inline_styles() {
+        use crate::doc::InlineStyle;
+
+        assert_eq!(
+            blocks(
+                "<p>Before.</p><blockquote><p>One.</p>\
+                 <blockquote><p><em>Nested.</em></p></blockquote>\
+                 <p>Two.</p></blockquote><p>After.</p>"
+            ),
+            std::vec![
+                blk("p", "Before."),
+                quote(1, "One."),
+                quote(2, "Nested."),
+                quote(1, "Two."),
+                blk("p", "After."),
+            ]
+        );
+        assert_eq!(
+            styled("<blockquote><p>plain <em>slanted</em></p></blockquote>"),
+            std::vec![std::vec![
+                run("plain ", InlineStyle::PLAIN),
+                run("slanted", InlineStyle::ITALIC),
+            ]]
         );
     }
 
@@ -2166,9 +2292,98 @@ mod tests {
         // Both offsets fall between the records around them: after "before",
         // before "after" — and in order.
         assert!(images[0].at <= images[1].at);
-        assert!(images[1].at < out.len());
+        assert!((images[1].at as usize) < out.len());
         // Draining twice yields nothing new.
         assert!(emitter.take_images().is_empty());
+    }
+
+    #[test]
+    fn refused_figure_href_allocation_drops_only_the_image() {
+        let mut href = "f".repeat(300);
+        href.push_str(".png");
+        let html = std::format!("<p>before</p><img src=\"{href}\"/><p>after</p>");
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let ((), refused) = crate::book::with_refused_layout(
+            Layout::array::<u8>(href.len()).expect("href layout"),
+            || emitter.push(&html, &mut out),
+        );
+        finish_all(&mut emitter, &mut out);
+
+        assert!(refused, "the owned href allocation was exercised");
+        assert!(!emitter.out_of_memory(), "an image OOM is recoverable");
+        assert!(emitter.take_images().is_empty());
+        assert_eq!(
+            decode(&out),
+            std::vec![blk("p", "before"), blk("p", "after")]
+        );
+    }
+
+    #[test]
+    fn refused_inline_href_allocation_leaves_plain_prose() {
+        let mut href = "i".repeat(300);
+        href.push_str(".png");
+        let html = std::format!("<p>before <img src=\"{href}\"/> after</p>");
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        let ((), refused) = crate::book::with_refused_layout(
+            Layout::array::<u8>(href.len()).expect("href layout"),
+            || emitter.push(&html, &mut out),
+        );
+        finish_all(&mut emitter, &mut out);
+
+        assert!(refused, "the owned href allocation was exercised");
+        assert!(!emitter.out_of_memory(), "an image OOM is recoverable");
+        assert!(emitter.take_images().is_empty());
+        assert_eq!(decode(&out), std::vec![blk("p", "before after")]);
+    }
+
+    #[test]
+    fn emitting_an_inline_image_moves_its_href_without_reallocating() {
+        let mut href = "m".repeat(300);
+        href.push_str(".png");
+        let open = std::format!("<p>a<img src=\"{href}\"/>b");
+        let mut emitter = BlockEmitter::new();
+        let mut out = Vec::new();
+        emitter.push(&open, &mut out);
+
+        let ((), refused) = crate::book::with_refused_layout(
+            Layout::array::<u8>(href.len()).expect("href layout"),
+            || emitter.push("</p>", &mut out),
+        );
+
+        assert!(!refused, "emission must move, not clone, the owned href");
+        let images = emitter.take_images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].href, href);
+        assert!(images[0].is_inline());
+    }
+
+    #[test]
+    fn consecutive_round_trip_image_batches_reuse_one_vector() {
+        let mut emitter = BlockEmitter::new();
+        let mut batch = Vec::new();
+        let mut out = Vec::new();
+
+        emitter.push("<img src=\"a.png\"/>", &mut out);
+        emitter.swap_images(&mut batch);
+        assert_eq!(batch.len(), 1);
+        batch.clear();
+        emitter.swap_images(&mut batch);
+
+        for html in ["<img src=\"b.png\"/>", "<img src=\"c.png\"/>"] {
+            let ((), allocations) = crate::book::count_allocations(|| {
+                emitter.push(html, &mut out);
+                emitter.swap_images(&mut batch);
+            });
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                allocations, 1,
+                "only the href String allocates after the batch vector warms"
+            );
+            batch.clear();
+            emitter.swap_images(&mut batch);
+        }
     }
 
     /// Emit `input` in one chunk and return `(decoded blocks, all pending
@@ -2304,7 +2519,7 @@ mod tests {
         let (blocks, images) = blocks_and_images("<p>a<img src=\"x.png\">b</p>");
         assert_eq!(blocks, std::vec![blk("p", "a\u{FFFC}b")]);
         assert_eq!(images.len(), 1);
-        assert!(images[0].inline, "a mid-paragraph image is inline");
+        assert!(images[0].is_inline(), "a mid-paragraph image is inline");
         assert_eq!(images[0].href, "x.png");
     }
 
@@ -2316,7 +2531,7 @@ mod tests {
         let (blocks, images) = blocks_and_images("<p>a</p><img src=\"x.png\"><p>b</p>");
         assert_eq!(blocks, std::vec![blk("p", "a"), blk("p", "b")]);
         assert_eq!(images.len(), 1);
-        assert!(!images[0].inline, "a between-blocks image is a figure");
+        assert!(!images[0].is_inline(), "a between-blocks image is a figure");
     }
 
     #[test]
@@ -2326,7 +2541,7 @@ mod tests {
         let (blocks, images) = blocks_and_images("<p><img src=\"x.png\">text</p>");
         assert_eq!(blocks, std::vec![blk("p", "text")]);
         assert_eq!(images.len(), 1);
-        assert!(!images[0].inline);
+        assert!(!images[0].is_inline());
     }
 
     #[test]
@@ -2334,7 +2549,7 @@ mod tests {
         let (blocks, images) = blocks_and_images("<h2>Ch<img src=\"x.png\">apter</h2>");
         assert_eq!(blocks, std::vec![blk("h2", "Ch\u{FFFC}apter")]);
         assert_eq!(images.len(), 1);
-        assert!(images[0].inline);
+        assert!(images[0].is_inline());
     }
 
     #[test]
@@ -2343,7 +2558,7 @@ mod tests {
         // swallowed by the sentinel), and none after (the source has none).
         let (blocks, images) = blocks_and_images("<p>a <img src=\"x.png\">b</p>");
         assert_eq!(blocks, std::vec![blk("p", "a \u{FFFC}b")]);
-        assert!(images[0].inline);
+        assert!(images[0].is_inline());
     }
 
     #[test]
@@ -2358,7 +2573,7 @@ mod tests {
         }
         html.push_str("z</p>");
         let (blocks, images) = blocks_and_images(&html);
-        let inline_count = images.iter().filter(|i| i.inline).count();
+        let inline_count = images.iter().filter(|i| i.is_inline()).count();
         assert_eq!(inline_count, n, "no inline image dropped on overflow");
         assert!(
             blocks.len() > 1,
@@ -2716,7 +2931,7 @@ mod tests {
         assert!(!driven.abandoned);
         assert_eq!(driven.pending.len(), 1);
         let pending = driven.pending.first().expect("one pending image");
-        assert!(!pending.inline, "between blocks: a figure");
+        assert!(!pending.is_inline(), "between blocks: a figure");
         let (_, len) = data_pending(pending);
         assert_eq!(len, payload.len() as u64);
     }
@@ -2731,7 +2946,7 @@ mod tests {
         let driven = drive(&html, usize::MAX);
         assert_eq!(driven.data, payload);
         let pending = driven.pending.first().expect("one pending image");
-        assert!(pending.inline, "mid-paragraph: an inline slot");
+        assert!(pending.is_inline(), "mid-paragraph: an inline slot");
         // The sentinel keeps the prose flowing as one block.
         assert_eq!(
             driven.blocks,
@@ -2877,7 +3092,7 @@ mod tests {
         assert!(driven.pending.is_empty(), "the oversized image is dropped");
         assert!(driven.abandoned);
         assert!(
-            driven.data.len() as u64 <= MAX_DATA_IMAGE_BYTES,
+            driven.data.len() <= MAX_DATA_IMAGE_BYTES as usize,
             "nothing past the cap crosses"
         );
     }

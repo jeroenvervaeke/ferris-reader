@@ -25,7 +25,7 @@
 //! - [`settings`] — the user settings schema, the physical→logical front
 //!   button remap, and the self-validating persistence blob (a
 //!   `ferris-hal::SettingsStore` moves the bytes; shells persist when
-//!   [`app::App::take_dirty_settings`] reports a change).
+//!   [`app::App::pending_settings`] reports a change).
 
 #![no_std]
 // This crate is deterministic logic over untrusted input (EPUB bytes, persisted

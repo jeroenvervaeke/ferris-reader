@@ -49,8 +49,9 @@ use crate::typography::Font;
 /// (see [`crate::doc::structured::SECTION_POS_TAG`]), so a v3 map's starts
 /// address nothing under the current documents and it must rebuild. v4 maps
 /// validated the cache by statting every section file; v5 invalidates the map
-/// before cache rebuilds and validates the map itself with a checksum.
-const PAGEMAP_FORMAT: u8 = 5;
+/// before cache rebuilds and validates the map itself with a checksum. v6 starts
+/// each EPUB spine section on a fresh page.
+const PAGEMAP_FORMAT: u8 = 6;
 
 /// Fixed header size: two format bytes, the font-size index, a reserved byte, the
 /// two `u16` geometry fields, the `u32` entry count, and a `u32` checksum.

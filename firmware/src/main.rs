@@ -212,7 +212,7 @@ async fn main(spawner: Spawner) {
     );
 
     // ---- X3 I2C bus: fingerprint probe + battery ------------------------
-    // Pins and probe semantics per the Xteink X3 hardware (see hw.rs / probe.rs).
+    // GPIO20 SDA / GPIO0 SCL; probe semantics live in probe.rs.
     let i2c_config =
         esp_hal::i2c::master::Config::default().with_frequency(Rate::from_khz(hw::X3_I2C_FREQ_KHZ));
     let mut i2c = I2c::new(peripherals.I2C0, i2c_config)
@@ -315,7 +315,8 @@ async fn main(spawner: Spawner) {
     input_spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
 
     // ---- Shared SPI bus: UC8253 display + SD card --------------------------
-    // Pins from the shared Xteink pin map (freeink-sdk BoardConfig.h);
+    // GPIO8 SCLK / GPIO10 MOSI / GPIO7 MISO; display CS/DC/RST/BUSY are
+    // GPIO21/4/5/6 and SD CS is GPIO12 (freeink-sdk BoardConfig.h).
     // The bus is async with DMA (#41): SD transfers are awaited by the
     // executor instead of stuffing the FIFO with the CPU, and the panel's
     // plane pushes ride the same DMA. Per-device rates are applied at use

@@ -11,7 +11,9 @@ use crate::doc::{
 };
 use crate::typography::{char_width, Align, Font, Slant, Weight};
 
-use super::{items_full, ImageAnchor, Items, Placed, Placement, StyleMark, PAGE_MARKS_CAP};
+use super::{
+    items_full, ImageAnchor, Items, Placed, PlacedInset, Placement, StyleMark, PAGE_MARKS_CAP,
+};
 
 /// Height of a horizontal-rule component, in pixels.
 const RULE_HEIGHT: u32 = 12;
@@ -73,6 +75,8 @@ pub fn place_spacer(
         len: 0,
         font: metrics.body,
         align: Align::Left,
+        inset: PlacedInset::plain(0),
+        marker: None,
     });
     pack.advance(adv);
     Placement::Placed
@@ -104,7 +108,11 @@ pub fn place_text(
     let within = from.within as usize;
     let font = block_font(block, metrics.body);
     let base = page.len();
-    let cw = metrics.content_width;
+    let (inset, marker) = block_layout(block, font, metrics.content_width);
+    let cw = metrics
+        .content_width
+        .saturating_sub(u32::from(inset.pixels()))
+        .max(1);
     let adv = font.line_advance();
     // Inline images anchored in this block, copied out (each is `Copy`) so the
     // wrapping loop below borrows only `page`. Their `at` is a byte offset into
@@ -195,6 +203,8 @@ pub fn place_text(
             len: visible as u32,
             font,
             align: block_align(block),
+            inset,
+            marker: (pos == 0).then_some(marker).flatten(),
         });
         // Record the inline images that actually landed on this line so the
         // reader can interleave them with the line's text.
@@ -287,9 +297,28 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
 fn block_font(block: &Block<'_>, body: Font) -> Font {
     match block {
         Block::Heading { .. } | Block::Caption(_) => body.reading_heading(),
-        // Paragraph, list item and quote read as body text for now; distinct
-        // list/quote treatment (markers, indent) is a later stage.
         _ => body,
+    }
+}
+
+fn block_layout(
+    block: &Block<'_>,
+    font: Font,
+    content_width: u32,
+) -> (PlacedInset, Option<crate::doc::ListMarker>) {
+    match block {
+        Block::ListItem { marker, depth, .. } => {
+            let advance = font.line_advance();
+            // ponytail: cap pathological nesting at half the line width; widen
+            // this only if real books need deeper visual hierarchy.
+            let inset = (advance + u32::from(*depth) * advance.div_ceil(2)).min(content_width / 2);
+            (PlacedInset::plain(inset as u16), *marker)
+        }
+        Block::Quote { depth, .. } => {
+            let inset = crate::layout::quote_layout(font, *depth, content_width).inset;
+            (PlacedInset::quote(inset), None)
+        }
+        _ => (PlacedInset::plain(0), None),
     }
 }
 

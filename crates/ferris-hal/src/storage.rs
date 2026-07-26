@@ -99,8 +99,8 @@ pub trait Storage {
     fn remove_file(&mut self, path: &str) -> Result<(), StorageError>;
 
     /// True if a file or directory exists at `path`. Backends that cannot
-    /// tell (no card) report false — callers treating "unknown" as "gone"
-    /// is the right default for its one use, pruning recent-book entries.
+    /// tell (no card) report false, so callers that must distinguish missing
+    /// from unavailable storage use [`Storage::len`] instead.
     fn exists(&mut self, path: &str) -> bool;
 }
 

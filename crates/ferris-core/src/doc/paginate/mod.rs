@@ -25,12 +25,12 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{
-    Block, Document, ImageRef, InlineStyle, Position, RecordWindow, MAX_INLINE_IMAGES, MAX_RUNS,
-    MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
+    Block, Document, ImageRef, InlineStyle, ListMarker, Position, RecordWindow, MAX_INLINE_IMAGES,
+    MAX_RUNS, MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
 };
 use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
-use table::{place_table_cell, place_table_row, table_line_cells};
+use table::{place_table_cell, place_table_row, table_line_cells, TableLine};
 
 /// Most components a page can hold. Comfortably above any device's items-per-page
 /// (~15–25 body lines); the height budget stops layout well before this, so it
@@ -52,6 +52,9 @@ pub enum PageItem<'a> {
         text: &'a str,
         font: Font,
         align: Align,
+        inset: u16,
+        marker: Option<ListMarker>,
+        quote_depth: u8,
     },
     /// One visual line of a bordered table row.
     TableLine {
@@ -168,6 +171,8 @@ enum Placed {
         len: u32,
         font: Font,
         align: Align,
+        inset: PlacedInset,
+        marker: Option<ListMarker>,
     },
     TableLine {
         cells_at: u16,
@@ -179,6 +184,37 @@ enum Placed {
     },
     Image(ImageRef),
     Rule,
+}
+
+/// Pixel inset plus one internal quote bit. Device content is under 800 px
+/// wide, so the high bit is otherwise unused; keeping it here preserves the
+/// original placed-line size and avoids another write on every ordinary line.
+#[derive(Clone, Copy)]
+struct PlacedInset(u16);
+
+impl PlacedInset {
+    const QUOTE: u16 = 1 << 15;
+    const PIXELS: u16 = Self::QUOTE - 1;
+
+    fn plain(pixels: u16) -> Self {
+        Self(pixels.min(Self::PIXELS))
+    }
+
+    fn quote(pixels: u16) -> Self {
+        Self(Self::plain(pixels).0 | Self::QUOTE)
+    }
+
+    fn pixels(self) -> u16 {
+        self.0 & Self::PIXELS
+    }
+
+    fn quote_depth(self, font: Font) -> u8 {
+        if self.0 & Self::QUOTE == 0 {
+            return 0;
+        }
+        let step = crate::layout::quote_layout(font, 1, u32::MAX).step.max(1);
+        self.pixels().div_ceil(step).clamp(1, u16::from(u8::MAX)) as u8
+    }
 }
 
 /// The current page's laid-out components, reserved once and reused every page.
@@ -448,7 +484,11 @@ impl Pager {
             let next = read.next;
             if matches!(
                 read.block,
-                Block::Paragraph(_) | Block::Heading { .. } | Block::Rule
+                Block::Paragraph(_)
+                    | Block::Heading { .. }
+                    | Block::ListItem { .. }
+                    | Block::Quote { .. }
+                    | Block::Rule
             ) {
                 visit(
                     ordinal,
@@ -498,12 +538,17 @@ impl Pager {
                 len,
                 font,
                 align,
+                inset,
+                marker,
             } => {
                 let bytes = self.page.get(*start as usize..(*start + *len) as usize)?;
                 Some(PageItem::Line {
                     text: core::str::from_utf8(bytes).ok()?,
                     font: *font,
                     align: *align,
+                    inset: inset.pixels(),
+                    marker: *marker,
+                    quote_depth: inset.quote_depth(*font),
                 })
             }
             Placed::TableLine {
@@ -823,6 +868,14 @@ impl Pager {
             let next = read.next;
             let ends_paragraph = read.ends_paragraph;
 
+            // EPUB spine sections are separate content documents and normally
+            // chapters. Keep the first block of each on a fresh screen, unless
+            // this page already starts there.
+            if let Some(block) = read.page_break_before.filter(|_| !self.items.is_empty()) {
+                self.next = Some(Position { block, within: 0 });
+                return;
+            }
+
             // A blank spacer separating this block from the previous paragraph.
             if leading_blank {
                 if let Placement::Full(pos) = place_spacer(
@@ -845,10 +898,8 @@ impl Pager {
                     &mut self.items,
                     row,
                     metrics,
-                    Position {
-                        block: at,
-                        within: within as u32,
-                    },
+                    at,
+                    TableLine::new(within as u32),
                 ),
                 Block::TableCell { last, .. } => place_table_cell(
                     &mut pack,
@@ -981,13 +1032,100 @@ mod tests {
         assert!(!pager.at_end(), "fixture must span pages");
         assert_eq!((first.ops, first.bytes), (1, SCRATCH_BYTES as u64));
 
-        assert!(pager.next_page(&mut storage));
-        let next = storage.take();
+        let ((next_ok, next, prev_ok, prev), allocations) = crate::book::count_allocations(|| {
+            let next_ok = pager.next_page(&mut storage);
+            let next = storage.take();
+            let prev_ok = pager.prev_page(&mut storage);
+            let prev = storage.take();
+            (next_ok, next, prev_ok, prev)
+        });
+        assert!(next_ok);
         assert_eq!((next.ops, next.bytes), (1, SCRATCH_BYTES as u64));
-
-        assert!(pager.prev_page(&mut storage));
-        let prev = storage.take();
+        assert!(prev_ok);
         assert_eq!((prev.ops, prev.bytes), (1, SCRATCH_BYTES as u64));
+        assert_eq!(
+            allocations, 0,
+            "cached section paths and page buffers must make turns allocation-free"
+        );
+    }
+
+    #[test]
+    fn spine_sections_start_on_fresh_pages_and_skip_empty_sections() {
+        use crate::doc::structured::{section_position, write_paragraph, SectionedDocument};
+
+        let mut first = std::vec::Vec::new();
+        write_paragraph(&mut first, "Chapter one.", &[], &[], false).unwrap();
+        let mut third = std::vec::Vec::new();
+        write_paragraph(&mut third, "Chapter three.", &[], &[], false).unwrap();
+
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 3 3", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage.seed(&crate::book::section_file("/cache", 0), &first);
+        storage.seed(&crate::book::section_file("/cache", 1), &[]);
+        storage.seed(&crate::book::section_file("/cache", 2), &third);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, budget(10), Font::Body, &mut storage);
+
+        assert_eq!(page(&pager), "Chapter one.");
+        assert_eq!(
+            pager.next,
+            Some(Position {
+                block: section_position(2, 0),
+                within: 0,
+            }),
+            "the next page uses the non-empty section's canonical start"
+        );
+        assert!(pager.next_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter three.");
+        assert!(pager.at_end());
+        assert!(pager.prev_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter one.");
+    }
+
+    #[test]
+    fn a_newly_decoded_section_appears_as_a_new_page() {
+        use crate::doc::structured::{write_paragraph, SectionedDocument};
+
+        let mut first = std::vec::Vec::new();
+        write_paragraph(&mut first, "Chapter one.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 1 2", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage.seed(&crate::book::section_file("/cache", 0), &first);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, budget(10), Font::Body, &mut storage);
+        assert_eq!(page(&pager), "Chapter one.");
+        assert!(pager.at_end());
+
+        let mut second = std::vec::Vec::new();
+        write_paragraph(&mut second, "Chapter two.", &[], &[], false).unwrap();
+        storage.seed(&crate::book::section_file("/cache", 1), &second);
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 2 2", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+
+        assert!(pager.refresh_tail(&mut storage));
+        assert_eq!(
+            page(&pager),
+            "Chapter one.",
+            "new content does not fill the preceding chapter's page"
+        );
+        assert!(pager.next_page(&mut storage));
+        assert_eq!(page(&pager), "Chapter two.");
     }
 
     #[test]
@@ -1003,6 +1141,115 @@ mod tests {
                 .split_whitespace()
                 .collect::<std::vec::Vec<_>>()
         );
+    }
+
+    #[test]
+    fn list_items_keep_a_hanging_indent_across_wrapped_lines() {
+        use crate::doc::structured::{
+            write_list_end, write_list_item, write_paragraph, StructuredDocument,
+        };
+
+        let mut bytes = std::vec::Vec::new();
+        write_list_item(
+            &mut bytes,
+            Some(ListMarker::Ordinal(-2)),
+            1,
+            "A deliberately long list item that wraps onto several display lines.",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        write_list_end(&mut bytes).unwrap();
+        write_paragraph(&mut bytes, "After.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &bytes);
+        let pager = Pager::open(
+            Box::new(StructuredDocument::new("/b.fbk".to_string())),
+            150,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
+
+        let lines: std::vec::Vec<_> = (0..pager.item_count())
+            .filter_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text,
+                    inset,
+                    marker,
+                    ..
+                }) if !text.is_empty() && text != "After." => {
+                    Some((text.to_string(), inset, marker))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 1, "fixture must wrap");
+        assert_eq!(lines[0].2, Some(ListMarker::Ordinal(-2)));
+        assert!(lines.iter().skip(1).all(|line| line.2.is_none()));
+        assert!(lines.iter().all(|line| line.1 == lines[0].1 && line.1 > 0));
+        assert!(
+            (0..pager.item_count())
+                .any(|index| matches!(pager.item(index), Some(PageItem::Line { text: "", .. }))),
+            "the outer-list boundary restores paragraph spacing"
+        );
+    }
+
+    #[test]
+    fn blockquotes_keep_depth_and_indent_across_wrapped_lines() {
+        use crate::doc::structured::{write_paragraph, write_quote, StructuredDocument};
+
+        let mut bytes = std::vec::Vec::new();
+        write_quote(
+            &mut bytes,
+            2,
+            "A deliberately long nested quotation that wraps onto several display lines.",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        write_paragraph(&mut bytes, "After.", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &bytes);
+        let pager = Pager::open(
+            Box::new(StructuredDocument::new("/b.fbk".to_string())),
+            150,
+            budget(20),
+            Font::Body,
+            &mut storage,
+        );
+
+        let quoted: std::vec::Vec<_> = (0..pager.item_count())
+            .filter_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text,
+                    inset,
+                    quote_depth,
+                    ..
+                }) if !text.is_empty() && text != "After." => {
+                    Some((text.to_string(), inset, quote_depth))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(quoted.len() > 1, "fixture must wrap");
+        assert!(quoted
+            .iter()
+            .all(|(_, inset, depth)| *inset > 0 && *depth == 2));
+        assert!(matches!(
+            (0..pager.item_count()).find_map(|index| match pager.item(index) {
+                Some(PageItem::Line {
+                    text: "After.",
+                    inset,
+                    quote_depth,
+                    ..
+                }) => Some((inset, quote_depth)),
+                _ => None,
+            }),
+            Some((0, 0))
+        ));
     }
 
     #[test]
@@ -1330,6 +1577,7 @@ mod tests {
                 Some(Read {
                     block,
                     next,
+                    page_break_before: None,
                     ends_paragraph: false, // no blank spacers, so kinds are adjacent
                 })
             };
@@ -1416,6 +1664,7 @@ mod tests {
                     height: 0,
                 }),
                 next: 1,
+                page_break_before: None,
                 ends_paragraph: false,
             }))
         }
@@ -1522,6 +1771,112 @@ mod tests {
             }
         }
         assert!(lines > 1, "narrow headers must wrap");
+    }
+
+    fn table_page(pager: &Pager) -> String {
+        let mut text = String::new();
+        for index in 0..pager.item_count() {
+            if let Some(PageItem::TableLine { cells, .. }) = pager.item(index) {
+                for cell in cells {
+                    text.push_str(cell.text);
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn valid_table_line_resume_still_starts_at_the_next_visual_line() {
+        use crate::doc::structured::{write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+
+        let cells = [TableCell {
+            text: "alpha beta gamma delta epsilon",
+            colspan: 1,
+            header: false,
+        }];
+        let mut records = std::vec::Vec::new();
+        write_table_row(&mut records, 1, &[4; MAX_TABLE_COLUMNS], &cells).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut pager = Pager::open(doc, 90, budget(1), Font::Body, &mut storage);
+
+        let first = table_page(&pager);
+        let resume = pager.next.expect("the row wraps onto another page");
+        assert_eq!(resume.within, 1, "table positions count visual lines");
+        pager.seek(&mut storage, resume);
+        let second = table_page(&pager);
+
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
+        assert_ne!(second, first, "the resumed row must not repeat line zero");
+        assert_eq!(pager.position(), resume);
+    }
+
+    #[test]
+    fn hostile_persisted_table_line_is_bounded_by_the_rows_text() {
+        use crate::doc::structured::{write_paragraph, write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+        use crate::state_paths::PROGRESS_PATH;
+
+        let cells = [TableCell {
+            text: "short row",
+            colspan: 1,
+            header: false,
+        }];
+        let mut records = std::vec::Vec::new();
+        write_table_row(&mut records, 1, &[8; MAX_TABLE_COLUMNS], &cells).unwrap();
+        write_paragraph(&mut records, "after table", &[], &[], false).unwrap();
+        let progress = std::format!("0.{}@{} /table.fbk\n", u32::MAX, crate::book::CACHE_FORMAT);
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+        storage.seed(PROGRESS_PATH, progress.as_bytes());
+        let target = crate::progress::Progress::load(&mut storage)
+            .expect("progress loads")
+            .position_for("/table.fbk")
+            .expect("hostile position parses");
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut pager = Pager::open(doc, 120, budget(2), Font::Body, &mut storage);
+
+        pager.seek(&mut storage, target);
+
+        assert_eq!(page(&pager).replace('\n', " "), "after table");
+    }
+
+    #[test]
+    fn persisted_text_byte_resume_is_unchanged() {
+        use crate::doc::structured::{write_paragraph, StructuredDocument};
+
+        let mut records = std::vec::Vec::new();
+        write_paragraph(
+            &mut records,
+            "alpha beta gamma delta epsilon",
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/text.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/text.fbk".to_string()));
+        let mut pager = Pager::open(doc, 90, budget(1), Font::Body, &mut storage);
+        let resume = pager.next.expect("paragraph wraps");
+        assert!(resume.within > 0, "text positions remain byte offsets");
+        assert!(pager.next_page(&mut storage));
+        let expected = page(&pager);
+        let mut progress = crate::progress::Progress::default();
+        progress.set("/text.fbk", resume);
+        progress.save(&mut storage).unwrap();
+        let saved = crate::progress::Progress::load(&mut storage)
+            .expect("progress loads")
+            .position_for("/text.fbk")
+            .unwrap();
+
+        pager.seek(&mut storage, saved);
+
+        assert_eq!(page(&pager), expected);
+        assert_eq!(pager.position(), resume);
     }
 
     #[test]
