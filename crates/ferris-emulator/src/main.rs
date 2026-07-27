@@ -185,11 +185,17 @@ fn main() {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                if !service_idle(&mut emulator) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
     }
+}
+
+fn service_idle(emulator: &mut Emulator) -> bool {
+    emulator.step_background()
 }
 
 fn handle(mut stream: TcpStream, emulator: &mut Emulator) -> std::io::Result<()> {
@@ -340,4 +346,36 @@ fn index_html(emu: &Emulator) -> String {
     // The page is a plain HTML asset (syntax-highlightable, no brace
     // escaping) with one placeholder token substituted at serve time.
     include_str!("index.html").replace("__DEVICE__", emu.profile().model.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_emulator::MemoryStorage;
+
+    const EPUB: &[u8] = include_bytes!("../../../testdata/books/test_tables_torture.epub");
+
+    #[test]
+    fn interactive_idle_path_advances_a_cold_epub_to_readable_content() {
+        let store = MemoryStorage::new();
+        store.seed("/book.epub", EPUB);
+        let mut emulator = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+        emulator.finish_boot();
+        emulator.press(Button::Confirm);
+        emulator.press(Button::Confirm);
+
+        assert_eq!(emulator.activity(), "reader");
+        assert!(emulator.has_background_work());
+        let readable = |emu: &Emulator| emu.reader_page_state().is_some_and(|page| page.readable());
+        assert!(!readable(&emulator));
+
+        assert!(
+            (0..64).any(|_| {
+                let frames = emulator.frames().len();
+                service_idle(&mut emulator);
+                readable(&emulator) && emulator.frames().len() > frames
+            }),
+            "readable content was not presented"
+        );
+    }
 }
