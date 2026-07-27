@@ -168,6 +168,7 @@ pub enum Widget<'a> {
         label: Cow<'a, str>,
         value: &'a str,
         selected: bool,
+        inset: i32,
     },
     /// A centered home-menu row, with an optional selection highlight.
     MenuRow {
@@ -578,7 +579,18 @@ impl<'a> Widget<'a> {
                 label,
                 value,
                 selected,
-            } => layout_list_row(label, value, selected, rect, out),
+                inset,
+            } => layout_list_row(
+                label,
+                value,
+                selected,
+                Rect {
+                    x: rect.x + inset,
+                    w: shrink_width(rect.w, inset, inset),
+                    ..rect
+                },
+                out,
+            ),
             Widget::MenuRow {
                 label, selected, ..
             } => {

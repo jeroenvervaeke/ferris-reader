@@ -24,6 +24,24 @@ pub fn list_row<'a>(
         label: fit_label(label, value, content_w),
         value,
         selected,
+        inset: 0,
+    }
+}
+
+/// A list row with extra symmetric space for edge controls.
+#[must_use]
+pub fn list_row_inset<'a>(
+    label: Cow<'a, str>,
+    value: &'a str,
+    selected: bool,
+    content_w: u32,
+    inset: i32,
+) -> Widget<'a> {
+    Widget::ListRow {
+        label: fit_label(label, value, content_w),
+        value,
+        selected,
+        inset,
     }
 }
 

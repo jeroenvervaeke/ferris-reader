@@ -319,7 +319,7 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
     // Settings rows: Front buttons, Font size, Text smoothing, Images,
     // Clean screen, Auto sleep, Developer, Set clock.
     for _ in 0..7 {
-        emu.press(Button::Down);
+        emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "set-clock");
@@ -364,7 +364,7 @@ fn cancelling_the_clock_setter_leaves_the_time_unchanged() {
     emu.set_clock(clk(9, 15)).unwrap();
     open_settings(&mut emu);
     for _ in 0..7 {
-        emu.press(Button::Down);
+        emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "set-clock");

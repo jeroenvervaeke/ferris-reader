@@ -101,7 +101,6 @@ fn a_press_burst_coalesces_into_one_frame_after_the_debounce() {
     let mut plain = {
         let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
         emu.finish_boot();
-        emu.press(Button::Down); // Continue reading -> Library
         emu.press(Button::Confirm);
         emu.press(Button::Confirm);
         emu

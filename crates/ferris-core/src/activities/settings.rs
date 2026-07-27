@@ -1,9 +1,10 @@
 //! Settings screens: end-user controls and a separate developer page.
 //!
 //! Compact list: one line per setting, name left, current
-//! value right, thin rounded highlight on the selected row. Up/Down move the
-//! selection, Left/Right adjust enum values, and Confirm opens actions or
-//! toggles booleans.
+//! value right, thin rounded highlight on the selected row. The front Up/Down
+//! controls move the selection, Confirm changes or opens the selected row, and
+//! the physical side -/+ buttons optionally step enum values in either
+//! direction.
 
 use core::fmt::Write;
 
@@ -12,12 +13,16 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Button, Clock, DeviceModel, InputEvent};
 
-use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{
+    Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons,
+};
 use crate::layout::Widget;
 use crate::render::RenderCtx;
 use crate::settings::{cycle, ImageTones, InactivityTimeout, RefreshFrequency, Settings};
 use crate::typography::{Align, Font, ReadSize};
 use crate::ui::{widgets, METRICS};
+
+const SIDE_CONTROL_INSET: i32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -271,7 +276,8 @@ impl SettingsActivity {
         }
     }
 
-    /// Confirm on actions and boolean rows.
+    /// Confirm changes the selected row: cycle enums, toggle booleans, or open
+    /// action screens.
     fn activate(&mut self) -> Outcome {
         match self.selected {
             Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
@@ -288,7 +294,7 @@ impl SettingsActivity {
             Item::FontSize
             | Item::ImageTones
             | Item::RefreshFrequency
-            | Item::InactivityTimeout => Outcome::Stay(RenderRequest::None),
+            | Item::InactivityTimeout => self.adjust(true),
         }
     }
 }
@@ -303,14 +309,14 @@ impl Activity for SettingsActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Action(InputEvent::Press(Button::Down)) => {
+            Event::Action(InputEvent::Press(Button::Right)) => {
                 self.select(cycle(&self.items(), self.selected, true))
             }
-            Event::Action(InputEvent::Press(Button::Up)) => {
+            Event::Action(InputEvent::Press(Button::Left)) => {
                 self.select(cycle(&self.items(), self.selected, false))
             }
-            Event::Action(InputEvent::Press(Button::Left)) => self.adjust(false),
-            Event::Action(InputEvent::Press(Button::Right)) => self.adjust(true),
+            Event::Action(InputEvent::Press(Button::Up)) => self.adjust(false),
+            Event::Action(InputEvent::Press(Button::Down)) => self.adjust(true),
             Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
@@ -318,7 +324,7 @@ impl Activity for SettingsActivity {
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+        let content_w = ctx.dimensions.width - 2 * (METRICS.margin + SIDE_CONTROL_INSET) as u32;
         let items = self.items();
         if self.values.len() != items.len() {
             return Widget::Skip;
@@ -348,11 +354,12 @@ impl Activity for SettingsActivity {
             rows.push(Widget::Spacer { height: 16 });
         }
         for (item, value) in items.iter().zip(&self.values) {
-            rows.push(widgets::list_row(
+            rows.push(widgets::list_row_inset(
                 Cow::Borrowed(item.label()),
                 value,
                 *item == self.selected,
                 content_w,
+                SIDE_CONTROL_INSET,
             ));
         }
         if show_open_hint {
@@ -386,10 +393,21 @@ impl Activity for SettingsActivity {
                 Item::FontSize
                 | Item::ImageTones
                 | Item::RefreshFrequency
-                | Item::InactivityTimeout => None,
+                | Item::InactivityTimeout => Some("Change"),
             },
-            left: self.selected.is_enum().then_some("Previous"),
-            right: self.selected.is_enum().then_some("Next"),
+            left: Some("Up"),
+            right: Some("Down"),
+        }
+    }
+
+    fn side_buttons(&self) -> SideButtons {
+        if self.selected.is_enum() {
+            SideButtons {
+                left: Some("-"),
+                right: Some("+"),
+            }
+        } else {
+            SideButtons::NONE
         }
     }
 }
