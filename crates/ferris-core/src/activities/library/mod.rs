@@ -25,12 +25,15 @@ use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome,
 use crate::layout::Widget;
 use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
+use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
 
 /// Vertical strip reserved above the button sheet for the path footer.
 const PATH_FOOTER_RESERVED: i32 = 28;
+/// Extra footer strip used only when a contextual long-press hint is visible.
+const LONG_PRESS_HINT_RESERVED: i32 = 24;
 
 pub struct LibraryActivity {
     browser: FileBrowser,
@@ -73,6 +76,28 @@ impl LibraryActivity {
             None => "No books here",
         }
     }
+
+    fn page_and_hint(&self, model: DeviceModel) -> (usize, Option<&'static str>) {
+        let entries = self.browser.entries();
+        if entries.is_empty() {
+            return (rows_per_page(model, false), None);
+        }
+
+        let root_jump = self.browser.path() != "/";
+        let mut page = rows_per_page(model, root_jump);
+        let mut page_jump = entries.len() > page;
+        if page_jump && !root_jump {
+            page = rows_per_page(model, true);
+            page_jump = entries.len() > page;
+        }
+        let hint = match (page_jump, root_jump) {
+            (true, true) => Some("Hold Up/Down: page | Hold Back: root"),
+            (true, false) => Some("Hold Up/Down: page"),
+            (false, true) => Some("Hold Back: root"),
+            (false, false) => None,
+        };
+        (page, hint)
+    }
 }
 
 impl Activity for LibraryActivity {
@@ -90,10 +115,10 @@ impl Activity for LibraryActivity {
                 stay_if(self.browser.move_selection(false))
             }
             Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
-                stay_if(self.browser.page(rows_per_page(model), true))
+                stay_if(self.browser.page(self.page_and_hint(model).0, true))
             }
             Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
-                stay_if(self.browser.page(rows_per_page(model), false))
+                stay_if(self.browser.page(self.page_and_hint(model).0, false))
             }
             Event::Action(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
             Event::Action(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
@@ -124,12 +149,15 @@ impl Activity for LibraryActivity {
         };
 
         let entries = self.browser.entries();
-        let page = rows_per_page(ctx.model);
+        let (page, long_press_hint) = self.page_and_hint(ctx.model);
         let selected = self.browser.selected();
         let page_start = (selected / page) * page;
 
         let mut body: Vec<Widget<'_>> = Vec::new();
-        if body.try_reserve_exact(page + 3).is_err() {
+        if body
+            .try_reserve_exact(page + 3 + usize::from(long_press_hint.is_some()) * 2)
+            .is_err()
+        {
             return Widget::Skip;
         }
         if entries.is_empty() {
@@ -165,6 +193,14 @@ impl Activity for LibraryActivity {
         } else {
             body.push(widgets::path_footer(Cow::Borrowed(path), content_w));
         }
+        if let Some(hint) = long_press_hint {
+            body.push(Widget::Spacer { height: 8 });
+            body.push(widgets::text(
+                Cow::Borrowed(hint),
+                Font::Small,
+                Align::Center,
+            ));
+        }
         widgets::screen(title, body)
     }
 
@@ -192,9 +228,17 @@ fn stay_if(changed: bool) -> Outcome {
 
 /// List rows that fit between the header and the path footer. The app is
 /// portrait-only, so the logical height is the panel's native width.
-fn rows_per_page(model: DeviceModel) -> usize {
+fn rows_per_page(model: DeviceModel, long_press_hint: bool) -> usize {
     let h = model.geometry().width() as i32;
-    let list_space = h - METRICS.list_top - METRICS.sheet_height as i32 - PATH_FOOTER_RESERVED;
+    let list_space = h
+        - METRICS.list_top
+        - METRICS.sheet_height as i32
+        - PATH_FOOTER_RESERVED
+        - if long_press_hint {
+            LONG_PRESS_HINT_RESERVED
+        } else {
+            0
+        };
     ((list_space / METRICS.row_height) as usize).max(1)
 }
 

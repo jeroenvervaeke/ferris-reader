@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
-use ferris_core::state_paths::SETTINGS_PATH;
+use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_core::typography::{text_width, Align, ReadSize};
 use ferris_core::{Rotation, Settings};
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
@@ -676,6 +676,36 @@ fn remap_applies_to_home_navigation_end_to_end() {
     // Physical Left = logical Confirm: opens About.
     emu.press(Button::Left);
     assert_eq!(emu.activity(), "about");
+}
+
+#[test]
+fn library_hold_hint_remains_truthful_after_remapping() {
+    let store = MemoryStorage::new();
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            front_buttons: reversed(),
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    for i in 0..30 {
+        store.seed(&format!("/book-{i:02}.txt"), b"x");
+    }
+    let mut emu = boot_on(store.clone());
+    emu.finish_boot();
+    emu.press(Button::Left); // mapped Confirm -> Library
+
+    assert!(scene_has_text(&emu, "Hold Up/Down: page"));
+    assert!(scene_has_sheet_text(&emu, "Up"));
+    assert!(scene_has_sheet_text(&emu, "Down"));
+    emu.long_press(Button::Back); // mapped Down -> next page
+    emu.press(Button::Left); // mapped Confirm -> selected book
+    assert_eq!(emu.activity(), "reader");
+    assert_eq!(
+        String::from_utf8(store.file(RECENT_PATH).expect("recent")).expect("utf-8"),
+        "/book-14.txt\n"
+    );
 }
 
 #[test]
