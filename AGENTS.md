@@ -14,3 +14,10 @@ When asked to fix an issue:
   behavior.
 - Create a pull request, monitor its CI, and address failures until every check
   is green.
+
+## Merging pull requests
+
+- Never merge a pull request or enable auto-merge unless the user explicitly
+  confirms that specific merge.
+- Creating, monitoring, fixing, or preparing a pull request is not permission
+  to merge it. Once it is ready, leave it open for the user's review.
