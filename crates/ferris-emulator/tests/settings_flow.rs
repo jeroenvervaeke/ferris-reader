@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
 use ferris_core::state_paths::SETTINGS_PATH;
-use ferris_core::typography::{text_width, ReadSize};
+use ferris_core::typography::{text_width, Align, ReadSize};
 use ferris_core::{Rotation, Settings};
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
@@ -234,6 +234,128 @@ fn confirm_toggles_text_antialias_and_it_persists() {
 }
 
 #[test]
+fn display_controls_use_plain_names_and_show_every_value() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    open_settings(&mut emu);
+    for old in ["Text antialias", "Image tones", "Full refresh"] {
+        assert!(!scene_has_text(&emu, old));
+    }
+
+    emu.press(Button::Down); // Font size
+    assert!(scene_has_text(&emu, "Applies when a book opens."));
+
+    emu.press(Button::Down); // Text smoothing
+    assert!(scene_has_text(&emu, "Text smoothing"));
+    assert!(scene_has_text(
+        &emu,
+        "Smoothing can make page turns slower."
+    ));
+    snapshot(&emu, "x4-settings-text-smoothing-off");
+    emu.press(Button::Confirm);
+    snapshot(&emu, "x4-settings-text-smoothing-on");
+
+    emu.press(Button::Down); // Images
+    assert!(scene_has_text(&emu, "B&W modes make image pages faster."));
+    for (tone, snapshot_name) in [
+        (ImageTones::Gray, "x4-settings-images-grayscale"),
+        (ImageTones::BwSmall, "x4-settings-images-bw-small"),
+        (ImageTones::BwAll, "x4-settings-images-bw-all"),
+    ] {
+        assert_eq!(emu.settings().image_tones, tone);
+        assert!(scene_has_text(&emu, tone.label()));
+        snapshot(&emu, snapshot_name);
+        emu.press(Button::Confirm);
+    }
+
+    emu.press(Button::Down); // Clean screen
+    assert!(!scene_has_text(&emu, "Applies when a book opens."));
+    for (frequency, snapshot_name) in [
+        (
+            RefreshFrequency::Every15,
+            "x4-settings-clean-every-15-pages",
+        ),
+        (
+            RefreshFrequency::Every30,
+            "x4-settings-clean-every-30-pages",
+        ),
+        (RefreshFrequency::Every1, "x4-settings-clean-every-page"),
+        (RefreshFrequency::Every5, "x4-settings-clean-every-5-pages"),
+        (
+            RefreshFrequency::Every10,
+            "x4-settings-clean-every-10-pages",
+        ),
+    ] {
+        assert_eq!(emu.settings().refresh_frequency, frequency);
+        assert!(scene_has_text(&emu, frequency.label()));
+        snapshot(&emu, snapshot_name);
+        emu.press(Button::Confirm);
+    }
+}
+
+#[test]
+fn display_control_labels_fit_both_profiles_and_orientations() {
+    let mut cases = Vec::new();
+    for image_tones in ImageTones::ALL {
+        cases.push((
+            Settings {
+                image_tones,
+                ..Settings::default()
+            },
+            3,
+            "Images",
+            image_tones.label(),
+        ));
+    }
+    for refresh_frequency in RefreshFrequency::ALL {
+        cases.push((
+            Settings {
+                refresh_frequency,
+                ..Settings::default()
+            },
+            4,
+            "Clean screen",
+            refresh_frequency.label(),
+        ));
+    }
+    for text_antialias in [false, true] {
+        cases.push((
+            Settings {
+                text_antialias,
+                ..Settings::default()
+            },
+            2,
+            "Text smoothing",
+            if text_antialias { "On" } else { "Off" },
+        ));
+    }
+
+    for (settings, moves, label, value) in cases {
+        for profile in [DeviceProfile::x3(), DeviceProfile::x4()] {
+            let storage = MemoryStorage::new();
+            storage.seed(SETTINGS_PATH, &settings.encode());
+            let mut emu = Emulator::with_storage(profile, Box::new(storage));
+            open_settings(&mut emu);
+            for _ in 0..moves {
+                emu.press(Button::Down);
+            }
+            for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
+                emu.set_rotation(rotation);
+                assert_scene_text_fits(&emu, label);
+                assert_scene_text_fits(&emu, value);
+                if moves < 4 {
+                    assert_scene_text_fits(&emu, "Applies when a book opens.");
+                }
+                if moves == 2 {
+                    assert_scene_text_fits(&emu, "Smoothing can make page turns slower.");
+                } else if moves == 3 {
+                    assert_scene_text_fits(&emu, "B&W modes make image pages faster.");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn main_settings_moves_cache_control_into_developer_screen() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
@@ -315,6 +437,35 @@ fn scene_has_sheet_text(emu: &Emulator, needle: &str) -> bool {
     emu.scene().iter().any(
         |element| matches!(element, Element::Text { text, y, .. } if text == needle && *y > height as i32 - 100),
     )
+}
+
+fn assert_scene_text_fits(emu: &Emulator, needle: &str) {
+    let (font, weight, align, x) = emu
+        .scene()
+        .iter()
+        .find_map(|element| match element {
+            Element::Text {
+                text,
+                font,
+                weight,
+                align,
+                x,
+                ..
+            } if text == needle => Some((*font, *weight, *align, *x)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing text {needle:?}"));
+    let width = text_width(font, weight, needle) as i32;
+    let (left, right) = match align {
+        Align::Left => (x, x + width),
+        Align::Center => (x - width / 2, x + (width + 1) / 2),
+        Align::Right => (x - width, x),
+    };
+    let (screen_width, _) = emu.screen_size();
+    assert!(
+        left >= 0 && right <= screen_width as i32,
+        "{needle:?} spans {left}..{right} on {screen_width}px"
+    );
 }
 
 #[test]

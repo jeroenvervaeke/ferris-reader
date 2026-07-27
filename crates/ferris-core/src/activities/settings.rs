@@ -47,12 +47,27 @@ impl Item {
         match self {
             Item::FrontButtons => "Front buttons",
             Item::FontSize => "Font size",
-            Item::TextAntialias => "Text antialias",
-            Item::ImageTones => "Image tones",
-            Item::RefreshFrequency => "Full refresh",
+            Item::TextAntialias => "Text smoothing",
+            Item::ImageTones => "Images",
+            Item::RefreshFrequency => "Clean screen",
             Item::Developer => "Developer",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
+        }
+    }
+
+    fn applies_on_book_open(self) -> bool {
+        matches!(
+            self,
+            Item::FontSize | Item::TextAntialias | Item::ImageTones
+        )
+    }
+
+    fn speed_hint(self) -> Option<&'static str> {
+        match self {
+            Item::TextAntialias => Some("Smoothing can make page turns slower."),
+            Item::ImageTones => Some("B&W modes make image pages faster."),
+            _ => None,
         }
     }
 }
@@ -277,7 +292,13 @@ impl Activity for SettingsActivity {
         if self.values.len() != items.len() {
             return Widget::Skip;
         }
-        let extra = usize::from(self.page == Page::Developer) * 3;
+        let show_open_hint = self.page == Page::Main && self.selected.applies_on_book_open();
+        let speed_hint = self.selected.speed_hint();
+        let extra = if self.page == Page::Developer {
+            3
+        } else {
+            usize::from(show_open_hint) * 2 + usize::from(speed_hint.is_some())
+        };
         let mut rows = Vec::new();
         if rows.try_reserve_exact(items.len() + extra).is_err() {
             return Widget::Skip;
@@ -302,6 +323,17 @@ impl Activity for SettingsActivity {
                 *item == self.selected,
                 content_w,
             ));
+        }
+        if show_open_hint {
+            rows.push(Widget::Spacer { height: 16 });
+            rows.push(widgets::text(
+                Cow::Borrowed("Applies when a book opens."),
+                Font::Small,
+                Align::Left,
+            ));
+        }
+        if let Some(hint) = speed_hint {
+            rows.push(widgets::text(Cow::Borrowed(hint), Font::Small, Align::Left));
         }
         widgets::screen(
             match self.page {

@@ -130,11 +130,11 @@ impl RefreshFrequency {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            RefreshFrequency::Every1 => "Every update",
-            RefreshFrequency::Every5 => "Every 5",
-            RefreshFrequency::Every10 => "Every 10",
-            RefreshFrequency::Every15 => "Every 15",
-            RefreshFrequency::Every30 => "Every 30",
+            RefreshFrequency::Every1 => "Every page",
+            RefreshFrequency::Every5 => "Every 5 pages",
+            RefreshFrequency::Every10 => "Every 10 pages",
+            RefreshFrequency::Every15 => "Every 15 pages",
+            RefreshFrequency::Every30 => "Every 30 pages",
         }
     }
 }
@@ -162,9 +162,9 @@ impl ImageTones {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            ImageTones::Gray => "Gray",
-            ImageTones::BwSmall => "B&W small",
-            ImageTones::BwAll => "B&W",
+            ImageTones::Gray => "Grayscale",
+            ImageTones::BwSmall => "B&W small images",
+            ImageTones::BwAll => "B&W all images",
         }
     }
 }

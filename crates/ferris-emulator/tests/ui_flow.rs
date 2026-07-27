@@ -316,8 +316,8 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
         "the X3 shows the clock row"
     );
 
-    // Settings rows: Front buttons, Font size, Text antialias, Image tones,
-    // Full refresh, Disable cache, Set clock.
+    // Settings rows: Front buttons, Font size, Text smoothing, Images,
+    // Clean screen, Developer, Set clock.
     for _ in 0..6 {
         emu.press(Button::Down);
     }
