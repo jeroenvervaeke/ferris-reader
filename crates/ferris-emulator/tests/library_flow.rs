@@ -40,6 +40,13 @@ fn scene_has_text(emu: &Emulator, expected: &str) -> bool {
         .any(|element| matches!(element, Element::Text { text, .. } if text == expected))
 }
 
+fn scene_has_sheet_text(emu: &Emulator, expected: &str) -> bool {
+    let (_, height) = emu.screen_size();
+    emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, y, .. } if text == expected && *y > height as i32 - 100),
+    )
+}
+
 fn scene_has_hold_hint(emu: &Emulator) -> bool {
     emu.scene()
         .iter()
@@ -200,6 +207,10 @@ fn browser_hides_dotfiles_state_dir_and_foreign_extensions() {
     store.seed_dir("/.git");
     let mut emu = open_library(store.clone());
     snapshot(&emu, "x4-library-empty");
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    for dead in ["Select", "Open", "Up", "Down", "Retry"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
 
     // Everything is filtered: the list is empty, so Confirm neither
     // navigates, records, nor burns a refresh.
@@ -387,7 +398,9 @@ fn recent_books_truncates_a_long_title() {
 #[test]
 fn missing_sd_root_shows_the_error_screen_and_stays_navigable() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("does-not-exist");
-    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root)));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut emu =
+        Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root.clone())));
     emu.finish_boot();
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "library");
@@ -395,9 +408,32 @@ fn missing_sd_root_shows_the_error_screen_and_stays_navigable() {
         emu.ink_coverage() > 0.0,
         "error screen must render something"
     );
+    assert!(scene_has_text(&emu, "No SD card"));
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    assert!(scene_has_sheet_text(&emu, "Retry"));
+    for dead in ["Select", "Open", "Up", "Down"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
     snapshot(&emu, "x4-library-no-card");
+
+    // A failed retry stays on the same clear, actionable error.
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    assert!(scene_has_text(&emu, "No SD card"));
+    assert!(scene_has_sheet_text(&emu, "Retry"));
+
+    // Inserting a card before Retry reloads this Library in place.
+    std::fs::create_dir_all(&root).expect("insert card");
+    std::fs::write(root.join("recovered.txt"), b"Readable after retry.").expect("seed book");
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+    assert!(scene_has_text(&emu, "recovered"));
+    assert!(!scene_has_sheet_text(&emu, "Retry"));
+
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
+    drop(emu);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -541,6 +577,10 @@ fn empty_recent_books_screen_is_inert_but_renders() {
     assert_eq!(emu.activity(), "recent-books");
     assert!(emu.ink_coverage() > 0.0);
     assert!(!scene_has_hold_hint(&emu));
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    for dead in ["Select", "Up", "Down", "Retry"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
     snapshot(&emu, "x4-recent-books-empty");
     let frames = emu.frames().len();
     emu.press(Button::Confirm);

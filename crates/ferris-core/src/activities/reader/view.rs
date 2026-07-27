@@ -71,14 +71,14 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     children.push(Widget::Spacer { height: TITLE_GAP });
 
     let pager = match &reader.body {
-        ReaderBody::Notice(message) => {
+        ReaderBody::Notice { message, .. } => {
             children.push(widgets::note(message));
             return with_overlay(reader, ctx, body(children));
         }
         ReaderBody::Pager(pager) => pager,
     };
     if pager.errored() {
-        children.push(widgets::note("Can't read book"));
+        children.push(widgets::note("Storage error reading book"));
         return with_overlay(reader, ctx, body(children));
     }
 

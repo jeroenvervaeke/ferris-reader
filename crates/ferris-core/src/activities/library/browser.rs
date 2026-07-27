@@ -98,6 +98,11 @@ impl FileBrowser {
         self.entries().get(self.selected)
     }
 
+    /// Retry the current directory after a storage failure.
+    pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
+        self.load(storage);
+    }
+
     /// Move the selection ±1 with wrap. Returns whether anything moved
     /// (false on an empty listing).
     pub(super) fn move_selection(&mut self, forward: bool) -> bool {

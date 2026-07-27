@@ -28,7 +28,9 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
-use crate::activity::{Activity, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{
+    Activity, ActivityKind, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest,
+};
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
 use crate::doc::paginate::Pager;
@@ -56,21 +58,24 @@ const AUTOSAVE_TURNS: u16 = 20;
 #[allow(clippy::large_enum_variant)] // ReaderActivity is already boxed; another box only adds churn.
 enum ReaderBody {
     Pager(Pager),
-    Notice(&'static str),
+    Notice {
+        message: &'static str,
+        retryable: bool,
+    },
 }
 
 impl ReaderBody {
     fn pager(&self) -> Option<&Pager> {
         match self {
             Self::Pager(pager) => Some(pager),
-            Self::Notice(_) => None,
+            Self::Notice { .. } => None,
         }
     }
 
     fn pager_mut(&mut self) -> Option<&mut Pager> {
         match self {
             Self::Pager(pager) => Some(pager),
-            Self::Notice(_) => None,
+            Self::Notice { .. } => None,
         }
     }
 }
@@ -313,7 +318,9 @@ impl ReaderActivity {
         let mut image_dir = None;
         let mut marker_path = None;
         let body = match resolved {
-            ResolvedContent::Notice(message) => ReaderBody::Notice(message),
+            ResolvedContent::Notice { message, retryable } => {
+                ReaderBody::Notice { message, retryable }
+            }
             ResolvedContent::Readable(content) => {
                 let doc: Box<dyn Document + Send> = match content {
                     Content::Text(p) => Box::new(TextDocument::new(p)),
@@ -751,7 +758,7 @@ impl ReaderActivity {
                 progress.set(&self.path, pager.position());
                 progress.save(storage).is_ok()
             }
-            (ReaderBody::Notice(_), _) => true,
+            (ReaderBody::Notice { .. }, _) => true,
             (ReaderBody::Pager(_), None) => false,
         };
         if saved {
@@ -1143,6 +1150,30 @@ impl Activity for ReaderActivity {
             self.close_contents();
             return Outcome::Stay(RenderRequest::Fast);
         }
+        if let ReaderBody::Notice { retryable, .. } = &self.body {
+            return if back_pressed {
+                Outcome::Pop
+            } else if *retryable
+                && matches!(event, Event::Action(InputEvent::Press(Button::Confirm)))
+            {
+                Outcome::Replace(ActivityKind::Reader {
+                    path: self.path.clone(),
+                })
+            } else {
+                Outcome::Stay(RenderRequest::None)
+            };
+        }
+        if self.pager().is_some_and(Pager::errored) {
+            return if back_pressed {
+                self.exit(storage)
+            } else if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
+                Outcome::Replace(ActivityKind::Reader {
+                    path: self.path.clone(),
+                })
+            } else {
+                Outcome::Stay(RenderRequest::None)
+            };
+        }
         if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
             let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
             self.contents = match state {
@@ -1230,6 +1261,20 @@ impl Activity for ReaderActivity {
                 confirm: Some("Select"),
                 left: Some("Up"),
                 right: Some("Down"),
+            }
+        } else if let ReaderBody::Notice { retryable, .. } = &self.body {
+            ButtonLabels {
+                back: Some("Back"),
+                confirm: retryable.then_some("Retry"),
+                left: None,
+                right: None,
+            }
+        } else if self.pager().is_some_and(Pager::errored) {
+            ButtonLabels {
+                back: Some("Back"),
+                confirm: Some("Retry"),
+                left: None,
+                right: None,
             }
         } else {
             ButtonLabels {
