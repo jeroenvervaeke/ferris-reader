@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
+use ferris_core::typography::Font;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, DirEntry, Storage, StorageError};
 
@@ -96,9 +97,15 @@ impl BudgetEmu {
         );
         let mut this = Self { emu, counts };
         this.emu.finish_boot();
-        if this.emu.scene().iter().any(
-            |element| matches!(element, Element::Text { text, .. } if text == "Continue reading"),
-        ) {
+        if this.emu.scene().iter().any(|element| {
+            matches!(
+                element,
+                Element::Text {
+                    font: Font::Heading,
+                    ..
+                }
+            )
+        }) {
             this.emu.press(Button::Down);
         }
         this.emu.press(Button::Confirm); // home -> library

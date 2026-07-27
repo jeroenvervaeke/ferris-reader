@@ -175,6 +175,17 @@ pub fn epub_bytes_titled(title: &str, author: &str, sections: &[(&str, &str)]) -
     epub_bytes_full(title, author, sections, &[])
 }
 
+/// Like [`epub_bytes_titled`], with caller-supplied image entries.
+#[allow(dead_code)]
+pub fn epub_bytes_titled_with_images(
+    title: &str,
+    author: &str,
+    sections: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
+    epub_bytes_full(title, author, sections, images)
+}
+
 /// Like [`epub_bytes`], but with DEFLATEd section entries — the real-book
 /// shape: the entry reader inflates in [`OUT_CHUNK`]-sized (8 KB) pieces
 /// instead of STORE's 4 KB input chunks, which matters to tests pinning

@@ -44,7 +44,7 @@ fn open_wizard(emu: &mut Emulator) {
 fn open_developer(emu: &mut Emulator) {
     open_settings(emu);
     for _ in 0..6 {
-        emu.press(Button::Down);
+        emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "developer");
@@ -134,14 +134,14 @@ fn settings_screen_opens_from_home_and_returns() {
 }
 
 #[test]
-fn up_down_navigation_never_changes_values() {
+fn front_up_down_navigation_never_changes_values() {
     // The regression that prompted the redesign: moving around the settings
     // list used to remap buttons by accident.
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
     for _ in 0..3 {
-        emu.press(Button::Down);
-        emu.press(Button::Up);
+        emu.press(Button::Right);
+        emu.press(Button::Left);
     }
     assert_eq!(emu.settings(), Settings::default());
     emu.press(Button::Back);
@@ -150,21 +150,21 @@ fn up_down_navigation_never_changes_values() {
 }
 
 #[test]
-fn left_right_adjust_refresh_frequency_in_both_directions_and_wrap() {
+fn side_minus_plus_adjust_refresh_frequency_in_both_directions_and_wrap() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
-    emu.press(Button::Down); // Font size
-    emu.press(Button::Down); // Text smoothing
-    emu.press(Button::Down); // Images
-    emu.press(Button::Down); // Clean screen
-    emu.press(Button::Right);
+    emu.press(Button::Right); // Font size
+    emu.press(Button::Right); // Text smoothing
+    emu.press(Button::Right); // Images
+    emu.press(Button::Right); // Clean screen
+    emu.press(Button::Down);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every30);
     assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every1);
-    emu.press(Button::Left);
+    emu.press(Button::Up);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every30);
-    emu.press(Button::Left);
+    emu.press(Button::Up);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every15);
 }
 
@@ -174,17 +174,17 @@ fn inactivity_timeout_cycles_and_persists() {
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
     for _ in 0..5 {
-        emu.press(Button::Down);
+        emu.press(Button::Right);
     }
     assert_eq!(emu.settings().inactivity_timeout, InactivityTimeout::Off);
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(
         emu.settings().inactivity_timeout,
         InactivityTimeout::Minutes5
     );
-    emu.press(Button::Left);
+    emu.press(Button::Up);
     assert_eq!(emu.settings().inactivity_timeout, InactivityTimeout::Off);
-    emu.press(Button::Left);
+    emu.press(Button::Up);
     assert_eq!(
         emu.settings().inactivity_timeout,
         InactivityTimeout::Minutes30
@@ -197,21 +197,20 @@ fn inactivity_timeout_cycles_and_persists() {
 }
 
 #[test]
-fn right_adjusts_font_size_and_it_persists() {
+fn confirm_adjusts_font_size_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
-    emu.press(Button::Down); // select "Font size"
+    emu.press(Button::Right); // select "Font size"
     assert_eq!(emu.settings().font_size, ReadSize::default());
+    snapshot(&emu, "x4-settings-font-size");
     emu.press(Button::Confirm);
-    assert_eq!(
+    assert_ne!(
         emu.settings().font_size,
         ReadSize::default(),
-        "confirm does not adjust enum rows"
+        "confirm changes enum rows"
     );
-    emu.press(Button::Right); // cycle forward one rung
     let cycled = emu.settings().font_size;
-    assert_ne!(cycled, ReadSize::default(), "right changes the size");
     drop(emu);
 
     // The chosen size survives a reboot through the store.
@@ -224,29 +223,29 @@ fn right_adjusts_font_size_and_it_persists() {
 }
 
 #[test]
-fn left_right_adjust_image_tones_and_wrap() {
+fn side_minus_plus_adjust_image_tones_and_wrap() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
-    emu.press(Button::Down); // Font size
-    emu.press(Button::Down); // Text smoothing
-    emu.press(Button::Down); // Images
+    emu.press(Button::Right); // Font size
+    emu.press(Button::Right); // Text smoothing
+    emu.press(Button::Right); // Images
     assert_eq!(emu.settings().image_tones, ImageTones::Gray, "gray default");
-    emu.press(Button::Left);
+    emu.press(Button::Up);
     assert_eq!(
         emu.settings().image_tones,
         ImageTones::BwAll,
         "previous wraps"
     );
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(emu.settings().image_tones, ImageTones::Gray);
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(emu.settings().image_tones, ImageTones::BwSmall);
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(emu.settings().image_tones, ImageTones::BwAll);
-    emu.press(Button::Right);
+    emu.press(Button::Down);
     assert_eq!(emu.settings().image_tones, ImageTones::Gray, "cycle wraps");
-    emu.press(Button::Right); // land on B&W small, to persist
+    emu.press(Button::Down); // land on B&W small, to persist
     drop(emu);
 
     // Reboot: the choice survives through the store.
@@ -263,8 +262,8 @@ fn confirm_toggles_text_antialias_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
     open_settings(&mut emu);
-    emu.press(Button::Down); // Font size
-    emu.press(Button::Down); // Text smoothing
+    emu.press(Button::Right); // Font size
+    emu.press(Button::Right); // Text smoothing
     assert!(!emu.settings().text_antialias, "off by default");
     emu.press(Button::Confirm);
     assert!(emu.settings().text_antialias);
@@ -287,10 +286,10 @@ fn display_controls_use_plain_names_and_show_every_value() {
         assert!(!scene_has_text(&emu, old));
     }
 
-    emu.press(Button::Down); // Font size
+    emu.press(Button::Right); // Font size
     assert!(scene_has_text(&emu, "Applies when a book opens."));
 
-    emu.press(Button::Down); // Text smoothing
+    emu.press(Button::Right); // Text smoothing
     assert!(scene_has_text(&emu, "Text smoothing"));
     assert!(scene_has_text(
         &emu,
@@ -300,7 +299,7 @@ fn display_controls_use_plain_names_and_show_every_value() {
     emu.press(Button::Confirm);
     snapshot(&emu, "x4-settings-text-smoothing-on");
 
-    emu.press(Button::Down); // Images
+    emu.press(Button::Right); // Images
     assert!(scene_has_text(&emu, "B&W modes make image pages faster."));
     for (tone, snapshot_name) in [
         (ImageTones::Gray, "x4-settings-images-grayscale"),
@@ -310,10 +309,10 @@ fn display_controls_use_plain_names_and_show_every_value() {
         assert_eq!(emu.settings().image_tones, tone);
         assert!(scene_has_text(&emu, tone.label()));
         snapshot(&emu, snapshot_name);
-        emu.press(Button::Right);
+        emu.press(Button::Down);
     }
 
-    emu.press(Button::Down); // Clean screen
+    emu.press(Button::Right); // Clean screen
     assert!(!scene_has_text(&emu, "Applies when a book opens."));
     for (frequency, snapshot_name) in [
         (
@@ -334,7 +333,7 @@ fn display_controls_use_plain_names_and_show_every_value() {
         assert_eq!(emu.settings().refresh_frequency, frequency);
         assert!(scene_has_text(&emu, frequency.label()));
         snapshot(&emu, snapshot_name);
-        emu.press(Button::Right);
+        emu.press(Button::Down);
     }
 }
 
@@ -343,35 +342,32 @@ fn settings_sheet_labels_only_the_selected_rows_actions() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
     assert!(scene_has_sheet_text(&emu, "Remap"));
-    assert!(!scene_has_sheet_text(&emu, "Previous"));
-    assert!(!scene_has_sheet_text(&emu, "Next"));
+    assert!(scene_has_sheet_text(&emu, "Up"));
+    assert!(scene_has_sheet_text(&emu, "Down"));
 
-    emu.press(Button::Down); // Font size
-    assert!(scene_has_sheet_text(&emu, "Previous"));
-    assert!(scene_has_sheet_text(&emu, "Next"));
+    emu.press(Button::Right); // Font size
+    assert!(scene_has_sheet_text(&emu, "Change"));
+    assert!(scene_has_text(&emu, "-"));
+    assert!(scene_has_text(&emu, "+"));
     assert!(!scene_has_sheet_text(&emu, "Remap"));
 
-    emu.press(Button::Down); // Text smoothing
+    emu.press(Button::Right); // Text smoothing
     assert!(scene_has_sheet_text(&emu, "Toggle"));
-    assert!(!scene_has_sheet_text(&emu, "Previous"));
-    assert!(!scene_has_sheet_text(&emu, "Next"));
+    assert!(!scene_has_text(&emu, "-"));
+    assert!(!scene_has_text(&emu, "+"));
 
-    emu.press(Button::Down); // Images
-    assert!(scene_has_sheet_text(&emu, "Previous"));
-    assert!(scene_has_sheet_text(&emu, "Next"));
+    emu.press(Button::Right); // Images
+    assert!(scene_has_sheet_text(&emu, "Change"));
 
-    emu.press(Button::Down); // Clean screen
-    assert!(scene_has_sheet_text(&emu, "Previous"));
-    assert!(scene_has_sheet_text(&emu, "Next"));
+    emu.press(Button::Right); // Clean screen
+    assert!(scene_has_sheet_text(&emu, "Change"));
 
-    emu.press(Button::Down); // Auto sleep
-    assert!(scene_has_sheet_text(&emu, "Previous"));
-    assert!(scene_has_sheet_text(&emu, "Next"));
+    emu.press(Button::Right); // Auto sleep
+    assert!(scene_has_sheet_text(&emu, "Change"));
 
-    emu.press(Button::Down); // Developer
+    emu.press(Button::Right); // Developer
     assert!(scene_has_sheet_text(&emu, "Open"));
-    assert!(!scene_has_sheet_text(&emu, "Previous"));
-    assert!(!scene_has_sheet_text(&emu, "Next"));
+    assert!(!scene_has_sheet_text(&emu, "Change"));
 }
 
 #[test]
@@ -393,13 +389,13 @@ fn remapped_logical_controls_adjust_settings_on_both_profiles() {
         emu.press(Button::Left); // remapped logical Confirm
         assert_eq!(emu.activity(), "settings");
 
-        emu.press(Button::Down); // Font size
-        emu.press(Button::Confirm); // remapped logical Left
-        assert_eq!(emu.settings().font_size, ReadSize::Medium);
-        emu.press(Button::Back); // remapped logical Right
+        emu.press(Button::Back); // remapped logical Right: Font size
+        emu.press(Button::Left); // remapped logical Confirm: change
+        assert_eq!(emu.settings().font_size, ReadSize::ExtraLarge);
+        emu.press(Button::Up); // physical side minus
         assert_eq!(emu.settings().font_size, ReadSize::Large);
-        emu.press(Button::Left); // remapped logical Confirm: enum no-op
-        assert_eq!(emu.settings().font_size, ReadSize::Large);
+        emu.press(Button::Down); // physical side plus
+        assert_eq!(emu.settings().font_size, ReadSize::ExtraLarge);
         emu.press(Button::Right); // remapped logical Back
         assert_eq!(emu.activity(), "home");
     }
@@ -460,7 +456,7 @@ fn display_control_labels_fit_both_profiles_and_orientations() {
             let mut emu = Emulator::with_storage(profile, Box::new(storage));
             open_settings(&mut emu);
             for _ in 0..moves {
-                emu.press(Button::Down);
+                emu.press(Button::Right);
             }
             for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
                 emu.set_rotation(rotation);
@@ -487,7 +483,7 @@ fn main_settings_moves_cache_control_into_developer_screen() {
     assert!(!scene_has_text(&emu, "Disable cache"));
 
     for _ in 0..6 {
-        emu.press(Button::Down);
+        emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "developer");
@@ -790,11 +786,11 @@ fn settings_survive_a_reboot_through_the_store() {
 
     let mut first = boot_on(store.clone());
     open_settings(&mut first);
-    first.press(Button::Down); // Font size
-    first.press(Button::Down); // Text smoothing
-    first.press(Button::Down); // Images
-    first.press(Button::Down); // Clean screen
-    first.press(Button::Right); // Every15 -> Every30
+    first.press(Button::Right); // Font size
+    first.press(Button::Right); // Text smoothing
+    first.press(Button::Right); // Images
+    first.press(Button::Right); // Clean screen
+    first.press(Button::Confirm); // Every15 -> Every30
     assert_eq!(
         first.settings().refresh_frequency,
         RefreshFrequency::Every30

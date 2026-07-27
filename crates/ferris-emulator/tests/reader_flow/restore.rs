@@ -111,9 +111,13 @@ fn continue_reading_resumes_the_saved_page_after_a_reboot() {
 
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
     emu.finish_boot();
-    assert!(scene_texts(&emu)
-        .iter()
-        .any(|text| text == "Continue reading"));
+    assert!(emu.scene().iter().any(|element| matches!(
+        element,
+        Element::Text {
+            font: Font::Heading,
+            ..
+        }
+    )));
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "reader");
     common::settle_open(&mut emu);

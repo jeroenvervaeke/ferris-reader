@@ -168,10 +168,23 @@ pub enum Widget<'a> {
         label: Cow<'a, str>,
         value: &'a str,
         selected: bool,
+        inset: i32,
     },
     /// A centered home-menu row, with an optional selection highlight.
     MenuRow {
         label: &'a str,
+        selected: bool,
+        height: u32,
+    },
+    /// The home screen's recent-book hero: cover at left, title/author at
+    /// right, with the whole card acting as the selected resume target.
+    BookPreview {
+        title: [Cow<'a, str>; 2],
+        author: Cow<'a, str>,
+        cover_id: u32,
+        cover_w: u32,
+        cover_h: u32,
+        cover: Option<ImageData<'a>>,
         selected: bool,
         height: u32,
     },
@@ -339,7 +352,7 @@ impl<'a> Widget<'a> {
             }
             Widget::Stack { height, .. } => *height,
             Widget::ListRow { .. } => METRICS.row_height as u32,
-            Widget::MenuRow { height, .. } => *height,
+            Widget::MenuRow { height, .. } | Widget::BookPreview { height, .. } => *height,
         }
     }
 
@@ -578,7 +591,18 @@ impl<'a> Widget<'a> {
                 label,
                 value,
                 selected,
-            } => layout_list_row(label, value, selected, rect, out),
+                inset,
+            } => layout_list_row(
+                label,
+                value,
+                selected,
+                Rect {
+                    x: rect.x + inset,
+                    w: shrink_width(rect.w, inset, inset),
+                    ..rect
+                },
+                out,
+            ),
             Widget::MenuRow {
                 label, selected, ..
             } => {
@@ -601,7 +625,158 @@ impl<'a> Widget<'a> {
                     color: if selected { Ink::White } else { Ink::Black },
                 });
             }
+            Widget::BookPreview {
+                title,
+                author,
+                cover_id,
+                cover_w,
+                cover_h,
+                cover,
+                selected,
+                ..
+            } => layout_book_preview(
+                title, author, cover_id, cover_w, cover_h, cover, selected, rect, out,
+            ),
         }
+    }
+}
+
+const PREVIEW_PADDING: i32 = 12;
+const PREVIEW_COVER_W: u32 = 132;
+const PREVIEW_GAP: u32 = 18;
+
+/// Width available to the title/author half of a [`Widget::BookPreview`].
+#[must_use]
+pub(crate) fn book_preview_text_width(width: u32) -> u32 {
+    width
+        .saturating_sub((PREVIEW_PADDING * 2) as u32 + PREVIEW_COVER_W.min(width / 3) + PREVIEW_GAP)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_book_preview<'a>(
+    title: [Cow<'a, str>; 2],
+    author: Cow<'a, str>,
+    cover_id: u32,
+    cover_w: u32,
+    cover_h: u32,
+    cover: Option<ImageData<'a>>,
+    selected: bool,
+    rect: Rect,
+    out: &mut ElementSink<'a>,
+) {
+    let card = Rect {
+        x: rect.x - 4,
+        y: rect.y + 4,
+        w: rect.w + 8,
+        h: rect.h.saturating_sub(8),
+    };
+    out.push(Element::TabOutline {
+        x: card.x,
+        y: card.y,
+        w: card.w,
+        h: card.h,
+        radius: METRICS.corner_radius,
+        corners: crate::render::RoundedCorners::All,
+    });
+    if selected {
+        out.push(Element::FillRounded {
+            x: card.x + 8,
+            y: card.y + 16,
+            w: 6,
+            h: card.h.saturating_sub(32),
+            radius: 3,
+        });
+    }
+
+    let slot_w = PREVIEW_COVER_W.min(rect.w / 3);
+    let slot_h = card.h.saturating_sub((PREVIEW_PADDING * 2) as u32);
+    let slot_x = rect.x + PREVIEW_PADDING;
+    let slot_y = card.y + PREVIEW_PADDING;
+    let (image_w, image_h) = fit_box(cover_w, cover_h, slot_w, slot_h);
+    let image_x = slot_x + (slot_w.saturating_sub(image_w) / 2) as i32;
+    let image_y = slot_y + (slot_h.saturating_sub(image_h) / 2) as i32;
+
+    out.push(Element::TabOutline {
+        x: image_x,
+        y: image_y,
+        w: image_w,
+        h: image_h,
+        radius: 2,
+        corners: crate::render::RoundedCorners::All,
+    });
+    if let Some(data) = cover {
+        let inner_w = image_w.saturating_sub(2);
+        let inner_h = image_h.saturating_sub(2);
+        out.push(Element::Image {
+            x: image_x + 1,
+            y: image_y + 1,
+            w: inner_w,
+            h: inner_h,
+            id: cover_id,
+            data,
+        });
+    } else {
+        out.push(Element::Text {
+            text: Cow::Borrowed("BOOK"),
+            font: Font::Small,
+            weight: Weight::Bold,
+            slant: Slant::Regular,
+            align: Align::Center,
+            x: image_x + image_w as i32 / 2,
+            y: image_y + image_h as i32 / 2,
+            color: Ink::Black,
+        });
+    }
+
+    let text_x = rect.x + PREVIEW_PADDING + slot_w as i32 + PREVIEW_GAP as i32;
+    let title_top = card.y + 52;
+    for (line, y) in title
+        .into_iter()
+        .zip([title_top, title_top + Font::Heading.line_advance() as i32])
+    {
+        if !line.is_empty() {
+            out.push(Element::Text {
+                text: line,
+                font: Font::Heading,
+                weight: Weight::Bold,
+                slant: Slant::Regular,
+                align: Align::Left,
+                x: text_x,
+                y,
+                color: Ink::Black,
+            });
+        }
+    }
+    if !author.is_empty() {
+        out.push(Element::Text {
+            text: author,
+            font: Font::Body,
+            weight: Weight::Regular,
+            slant: Slant::Regular,
+            align: Align::Left,
+            x: text_x,
+            y: title_top + 2 * Font::Heading.line_advance() as i32 + 20,
+            color: Ink::Black,
+        });
+    }
+}
+
+fn fit_box(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return (max_w, max_h);
+    }
+    let scale_w = u64::from(max_w) * u64::from(h);
+    let scale_h = u64::from(max_h) * u64::from(w);
+    if scale_w <= scale_h {
+        (
+            max_w,
+            (u64::from(h) * u64::from(max_w) / u64::from(w)) as u32,
+        )
+    } else {
+        (
+            (u64::from(w) * u64::from(max_h) / u64::from(h)) as u32,
+            max_h,
+        )
     }
 }
 
@@ -968,6 +1143,32 @@ mod tests {
         }
         // A pure overlay claims no flow height.
         assert_eq!(measured, 0);
+    }
+
+    #[test]
+    fn selected_book_preview_uses_a_small_accent_instead_of_inverting_the_card() {
+        let mut out = ElementSink::with_reserve(16).expect("test sink");
+        layout_book_preview(
+            [Cow::Borrowed("Title"), Cow::Borrowed("")],
+            Cow::Borrowed("Author"),
+            0,
+            2,
+            3,
+            None,
+            true,
+            Rect::new(24, 100, 480, 240),
+            &mut out,
+        );
+
+        assert!(matches!(out[0], Element::TabOutline { w: 488, h: 232, .. }));
+        assert!(matches!(out[1], Element::FillRounded { w: 6, h: 200, .. }));
+        assert!(out.iter().all(|element| !matches!(
+            element,
+            Element::Text {
+                color: Ink::White,
+                ..
+            }
+        )));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_core::typography::{text_width, Align, Slant, Weight};
+use ferris_core::typography::{text_width, Align, Font, Slant, Weight};
 use ferris_core::Rotation;
 use ferris_emulator::{
     CountingStorage, DeviceProfile, DirStorage, Emulator, LatencyModel, MemoryStorage,
@@ -75,11 +75,16 @@ fn open_book(store: MemoryStorage) -> Emulator {
 fn open_book_on(profile: DeviceProfile, store: MemoryStorage) -> Emulator {
     let mut emu = Emulator::with_storage(profile, Box::new(store));
     emu.finish_boot();
-    if scene_texts(&emu)
-        .iter()
-        .any(|text| text == "Continue reading")
-    {
-        emu.press(Button::Down); // Continue reading -> Library
+    if emu.scene().iter().any(|element| {
+        matches!(
+            element,
+            Element::Text {
+                font: Font::Heading,
+                ..
+            }
+        )
+    }) {
+        emu.press(Button::Down); // preview -> Library
     }
     emu.press(Button::Confirm); // Library
     assert_eq!(emu.activity(), "library");

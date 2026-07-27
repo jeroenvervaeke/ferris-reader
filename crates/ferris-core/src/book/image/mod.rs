@@ -467,6 +467,18 @@ fn manifest_path(dir: &str) -> String {
     path
 }
 
+/// First complete image recorded for a book. Images are appended in reading
+/// order, so this is the cover for the common EPUB shape (cover page first).
+pub(super) fn first_manifest_id(dir: &str, storage: &mut dyn Storage) -> Option<u32> {
+    let path = manifest_path(dir);
+    let mut first = [0u8; MANIFEST_MAGIC.len() + MANIFEST_RECORD];
+    let n = storage.read_file(&path, &mut first).ok()?;
+    if n < first.len() || first.get(..MANIFEST_MAGIC.len())? != MANIFEST_MAGIC {
+        return None;
+    }
+    parse_manifest_record(first.get(MANIFEST_MAGIC.len()..)?).map(|(id, _, _)| id)
+}
+
 fn stored_len(width: u16, height: u16) -> Option<u32> {
     let len = (FIM_HEADER as u64)
         .checked_add((GrayImage::stride(width) as u64).checked_mul(u64::from(height))?)?;

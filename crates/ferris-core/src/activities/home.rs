@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::book;
+use crate::book::image::BandImage;
 use crate::layout::{MainAlign, Widget};
 use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
@@ -91,37 +93,44 @@ impl MenuItem {
 /// is unrepresentable and there is no array indexing to defend.
 pub struct HomeActivity {
     selected: MenuItem,
-    continue_path: Option<String>,
+    continue_book: Option<ContinueBook>,
+}
+
+struct ContinueBook {
+    path: String,
+    title: String,
+    author: String,
+    cover: Option<BandImage>,
 }
 
 impl Default for HomeActivity {
     fn default() -> Self {
         Self {
             selected: MenuItem::Library,
-            continue_path: None,
+            continue_book: None,
         }
     }
 }
 
 impl HomeActivity {
     pub fn new(storage: &mut dyn Storage) -> Self {
-        let continue_path = load_continue_path(storage);
+        let continue_book = load_continue_book(storage);
         Self {
-            selected: if continue_path.is_some() {
+            selected: if continue_book.is_some() {
                 MenuItem::ContinueReading
             } else {
                 MenuItem::Library
             },
-            continue_path,
+            continue_book,
         }
     }
 
     pub fn reload(&mut self, storage: &mut dyn Storage) {
-        let had_recent = self.continue_path.is_some();
-        self.continue_path = load_continue_path(storage);
-        if self.continue_path.is_none() && self.selected == MenuItem::ContinueReading {
+        let had_recent = self.continue_book.is_some();
+        self.continue_book = load_continue_book(storage);
+        if self.continue_book.is_none() && self.selected == MenuItem::ContinueReading {
             self.selected = MenuItem::Library;
-        } else if !had_recent && self.continue_path.is_some() {
+        } else if !had_recent && self.continue_book.is_some() {
             self.selected = MenuItem::ContinueReading;
         }
     }
@@ -134,20 +143,36 @@ impl HomeActivity {
     fn confirm(&self) -> Outcome {
         if self.selected == MenuItem::ContinueReading {
             return self
-                .continue_path
+                .continue_book
                 .as_ref()
-                .map(|path| Outcome::Push(ActivityKind::Reader { path: path.clone() }))
+                .map(|book| {
+                    Outcome::Push(ActivityKind::Reader {
+                        path: book.path.clone(),
+                    })
+                })
                 .unwrap_or(Outcome::Stay(RenderRequest::None));
         }
         Outcome::Push(self.selected.target())
     }
 }
 
-fn load_continue_path(storage: &mut dyn Storage) -> Option<String> {
+fn load_continue_book(storage: &mut dyn Storage) -> Option<ContinueBook> {
     let recents = RecentBooks::load(storage).ok()?;
     let path = recents.paths().first().cloned();
     let _ = recents.save(storage);
-    path
+    let path = path?;
+    let meta = book::book_meta(&path, storage).unwrap_or_default();
+    let title = meta
+        .title
+        .unwrap_or_else(|| String::from(display_name(&path)));
+    let author = meta.author.unwrap_or_default();
+    let cover = book::book_cover(&path, storage);
+    Some(ContinueBook {
+        path,
+        title,
+        author,
+        cover,
+    })
 }
 
 impl Activity for HomeActivity {
@@ -158,10 +183,10 @@ impl Activity for HomeActivity {
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
-                self.select(self.selected.next(self.continue_path.is_some()))
+                self.select(self.selected.next(self.continue_book.is_some()))
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                self.select(self.selected.prev(self.continue_path.is_some()))
+                self.select(self.selected.prev(self.continue_book.is_some()))
             }
             Event::Action(InputEvent::Press(Button::Confirm)) => self.confirm(),
             _ => Outcome::Stay(RenderRequest::None),
@@ -174,7 +199,7 @@ impl Activity for HomeActivity {
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
         let mut children = Vec::new();
         if children
-            .try_reserve_exact(if self.continue_path.is_some() { 9 } else { 8 })
+            .try_reserve_exact(if self.continue_book.is_some() { 9 } else { 8 })
             .is_err()
         {
             return Widget::Skip;
@@ -186,10 +211,11 @@ impl Activity for HomeActivity {
         ));
         children.push(Widget::Spacer { height: 40 });
 
-        if let Some(path) = self.continue_path.as_deref() {
-            children.push(widgets::list_row(
-                Cow::Borrowed(display_name(path)),
-                MenuItem::ContinueReading.label(),
+        if let Some(book) = &self.continue_book {
+            children.push(widgets::book_preview(
+                &book.title,
+                &book.author,
+                book.cover.as_ref(),
                 self.selected == MenuItem::ContinueReading,
                 ctx.dimensions.width - 2 * METRICS.margin as u32,
             ));
@@ -283,7 +309,7 @@ mod tests {
     fn scene_opens_with_the_title() {
         let home = HomeActivity {
             selected: MenuItem::Library,
-            continue_path: None,
+            continue_book: None,
         };
         let elements = scene_elements(&home);
         assert!(
@@ -300,7 +326,7 @@ mod tests {
         for selected in MenuItem::FIXED {
             let home = HomeActivity {
                 selected,
-                continue_path: None,
+                continue_book: None,
             };
             let elements = scene_elements(&home);
             assert_eq!(
@@ -320,11 +346,11 @@ mod tests {
     fn highlight_drops_one_row_for_the_next_item() {
         let first = HomeActivity {
             selected: MenuItem::Library,
-            continue_path: None,
+            continue_book: None,
         };
         let second = HomeActivity {
             selected: MenuItem::Library.next(false),
-            continue_path: None,
+            continue_book: None,
         };
         let here = highlight_y(&scene_elements(&first)).expect("a highlight");
         let next = highlight_y(&scene_elements(&second)).expect("a highlight");
@@ -358,7 +384,11 @@ mod tests {
             })
             .collect();
         assert!(texts.contains(&"Long Walk"));
-        assert!(texts.contains(&"Continue reading"));
+        assert!(!texts.contains(&"Continue reading"));
+        assert!(matches!(
+            elements.first(),
+            Some(Element::Text { text, font: Font::Title, .. }) if text.as_ref() == FIRMWARE_NAME
+        ));
     }
 
     #[test]
@@ -369,7 +399,10 @@ mod tests {
 
         let home = HomeActivity::new(&mut storage);
 
-        assert_eq!(home.continue_path.as_deref(), Some("/kept.txt"));
+        assert_eq!(
+            home.continue_book.as_ref().map(|book| book.path.as_str()),
+            Some("/kept.txt")
+        );
         assert_eq!(
             storage.files.get(RECENT_PATH).map(Vec::as_slice),
             Some(b"/kept.txt\n".as_slice())
