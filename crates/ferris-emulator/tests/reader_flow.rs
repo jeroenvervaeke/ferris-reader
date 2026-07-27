@@ -61,6 +61,12 @@ fn open_book(store: MemoryStorage) -> Emulator {
 fn open_book_on(profile: DeviceProfile, store: MemoryStorage) -> Emulator {
     let mut emu = Emulator::with_storage(profile, Box::new(store));
     emu.finish_boot();
+    if scene_texts(&emu)
+        .iter()
+        .any(|text| text == "Continue reading")
+    {
+        emu.press(Button::Down); // Continue reading -> Library
+    }
     emu.press(Button::Confirm); // Library
     assert_eq!(emu.activity(), "library");
     emu.press(Button::Confirm); // the one book -> reader
@@ -1147,6 +1153,7 @@ fn recent_books_lists_the_opf_title_and_author() {
     emu.press(Button::Back); // reader -> library
     emu.press(Button::Back); // library -> home
     emu.press(Button::Down); // Home order: Library, Recent Books, …
+    emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
 

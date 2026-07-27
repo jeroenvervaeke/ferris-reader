@@ -75,7 +75,7 @@ impl ActivityState {
     ) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
-            ActivityKind::Home => ActivityState::Home(HomeActivity::default()),
+            ActivityKind::Home => ActivityState::Home(HomeActivity::new(storage)),
             ActivityKind::Library => ActivityState::Library(LibraryActivity::new(storage)),
             ActivityKind::RecentBooks => {
                 ActivityState::RecentBooks(RecentBooksActivity::new(storage))
@@ -210,6 +210,13 @@ impl ActivityState {
     pub fn on_clock_changed(&mut self, clock: Clock) {
         if let ActivityState::Settings(a) = self {
             a.on_clock_changed(clock);
+        }
+    }
+
+    /// Refresh storage-backed state when navigation reveals an existing parent.
+    pub fn on_revealed(&mut self, storage: &mut dyn Storage) {
+        if let ActivityState::Home(a) = self {
+            a.reload(storage);
         }
     }
 }

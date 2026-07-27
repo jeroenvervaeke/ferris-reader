@@ -901,6 +901,7 @@ impl App {
                     if closing_reader {
                         self.reader_open_pending = false;
                     }
+                    self.top_mut().on_revealed(storage);
                     self.navigated = true;
                     self.refresh.request(Some(RefreshMode::Fast));
                 }
