@@ -17,6 +17,7 @@ use crate::book::{book_meta, BookMeta};
 use crate::layout::Widget;
 use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
+use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
 
 pub struct RecentBooksActivity {
@@ -122,7 +123,7 @@ impl Activity for RecentBooksActivity {
         }
         let mut body = Vec::new();
         if body
-            .try_reserve_exact(self.recents.paths().len() + 3)
+            .try_reserve_exact(self.recents.paths().len() + 5)
             .is_err()
         {
             return Widget::Skip;
@@ -148,6 +149,12 @@ impl Activity for RecentBooksActivity {
                 content_w,
             ));
         }
+        body.push(Widget::Spacer { height: 8 });
+        body.push(widgets::text(
+            Cow::Borrowed("Hold Select: remove"),
+            Font::Small,
+            Align::Center,
+        ));
         widgets::screen("Recent Books", body)
     }
 

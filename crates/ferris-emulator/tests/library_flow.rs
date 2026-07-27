@@ -9,7 +9,9 @@
 
 use std::path::PathBuf;
 
+use ferris_core::render::Element;
 use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
+use ferris_core::typography::text_width;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 
@@ -30,6 +32,18 @@ fn recents_in(store: &MemoryStorage) -> Vec<String> {
         .lines()
         .map(str::to_string)
         .collect()
+}
+
+fn scene_has_text(emu: &Emulator, expected: &str) -> bool {
+    emu.scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text == expected))
+}
+
+fn scene_has_hold_hint(emu: &Emulator) -> bool {
+    emu.scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text.starts_with("Hold ")))
 }
 
 /// Boot an X4 on the given storage and open the Library (first home entry).
@@ -76,6 +90,8 @@ fn browser_lists_dirs_first_then_files_case_insensitively() {
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "library");
     assert_eq!(recents_in(&store), Vec::<String>::new());
+    assert!(scene_has_text(&emu, "Hold Back: root"));
+    assert!(!scene_has_text(&emu, "Hold Up/Down: page"));
     snapshot(&emu, "x4-library-books-dir");
 
     // Inside /Books the only row is nested.epub; selecting it records the
@@ -217,23 +233,25 @@ fn selection_wraps_and_extension_matching_ignores_case() {
 
 #[test]
 fn long_press_pages_through_a_long_list() {
-    // 40 books: book-00 .. book-39; both devices fit 15 rows per page.
+    // 40 books: book-00 .. book-39; both devices fit 14 rows plus the hint.
     let store = MemoryStorage::new();
     for i in 0..40 {
         store.seed(&format!("/book-{i:02}.txt"), b"x");
     }
     let mut emu = open_library(store.clone());
+    assert!(scene_has_text(&emu, "Hold Up/Down: page"));
+    assert!(!scene_has_text(&emu, "Hold Back: root"));
     snapshot(&emu, "x4-library-paged");
 
     // Long-press Down jumps to the top of page 2.
     emu.long_press(Button::Down);
     select_book(&mut emu);
-    assert_eq!(recents_in(&store)[0], "/book-15.txt");
+    assert_eq!(recents_in(&store)[0], "/book-14.txt");
 
-    // Two more forward jumps: page 3 (index 30), then wrap to index 0.
+    // Two more forward jumps: page 3 (index 28), then wrap to index 0.
     emu.long_press(Button::Down);
     select_book(&mut emu);
-    assert_eq!(recents_in(&store)[0], "/book-30.txt");
+    assert_eq!(recents_in(&store)[0], "/book-28.txt");
     emu.long_press(Button::Down);
     select_book(&mut emu);
     assert_eq!(recents_in(&store)[0], "/book-00.txt");
@@ -241,7 +259,69 @@ fn long_press_pages_through_a_long_list() {
     // Long-press Up from page 1 wraps to the last page's start.
     emu.long_press(Button::Up);
     select_book(&mut emu);
-    assert_eq!(recents_in(&store)[0], "/book-30.txt");
+    assert_eq!(recents_in(&store)[0], "/book-28.txt");
+}
+
+#[test]
+fn nested_long_list_shows_both_library_hold_actions() {
+    let store = MemoryStorage::new();
+    for i in 0..30 {
+        store.seed(&format!("/Shelf/book-{i:02}.txt"), b"x");
+    }
+    let mut emu = open_library(store.clone());
+    emu.press(Button::Confirm);
+
+    assert!(scene_has_text(&emu, "Hold Up/Down: page | Hold Back: root"));
+    snapshot(&emu, "x4-library-paged-below-root");
+    emu.long_press(Button::Down);
+    select_book(&mut emu);
+    assert_eq!(recents_in(&store)[0], "/Shelf/book-14.txt");
+}
+
+#[test]
+fn longest_library_hold_hint_fits_both_profiles() {
+    const HINT: &str = "Hold Up/Down: page | Hold Back: root";
+    for profile in [DeviceProfile::x3(), DeviceProfile::x4()] {
+        let store = MemoryStorage::new();
+        for i in 0..30 {
+            store.seed(&format!("/Shelf/book-{i:02}.txt"), b"x");
+        }
+        let mut emu = Emulator::with_storage(profile, Box::new(store));
+        emu.finish_boot();
+        emu.press(Button::Confirm);
+        emu.press(Button::Confirm);
+        let (width, height) = emu.screen_size();
+        let (font, weight, x, y) = emu
+            .scene()
+            .iter()
+            .find_map(|element| match element {
+                Element::Text {
+                    text,
+                    font,
+                    weight,
+                    x,
+                    y,
+                    ..
+                } if text == HINT => Some((*font, *weight, *x, *y)),
+                _ => None,
+            })
+            .expect("combined hold hint");
+        let text_width = text_width(font, weight, HINT) as i32;
+        assert!(x - text_width / 2 >= 24);
+        assert!(x + text_width / 2 <= width as i32 - 24);
+        assert!(y < height as i32 - 40, "hint stays above the button tabs");
+    }
+}
+
+#[test]
+fn empty_library_folder_shows_no_hold_hint() {
+    let store = MemoryStorage::new();
+    store.seed_dir("/Empty");
+    let mut emu = open_library(store);
+    emu.press(Button::Confirm);
+
+    assert!(!scene_has_hold_hint(&emu));
+    snapshot(&emu, "x4-library-empty-below-root");
 }
 
 #[test]
@@ -366,6 +446,7 @@ fn recent_books_screen_lists_selects_and_removes() {
     emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
+    assert!(scene_has_text(&emu, "Hold Select: remove"));
     snapshot(&emu, "x4-recent-books");
 
     // Confirm on the second row re-records it as most recent and opens the
@@ -459,6 +540,7 @@ fn empty_recent_books_screen_is_inert_but_renders() {
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
     assert!(emu.ink_coverage() > 0.0);
+    assert!(!scene_has_hold_hint(&emu));
     snapshot(&emu, "x4-recent-books-empty");
     let frames = emu.frames().len();
     emu.press(Button::Confirm);
