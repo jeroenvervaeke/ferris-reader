@@ -11,10 +11,11 @@
 //! why that matters on this hardware).
 
 use alloc::{string::String, vec::Vec};
-use core::fmt::Write as _;
+use core::{fmt::Write as _, marker::PhantomData};
 
 use ferris_hal::{
-    BatteryReading, Button, Clock, DeviceModel, EinkPanel, InputEvent, RefreshMode, Storage,
+    BatteryReading, BusyHook, Button, Clock, DeviceModel, EinkPanel, GrayPlane, InputEvent,
+    RefreshMode, Storage,
 };
 
 use crate::activities::{ActivityState, ReaderActivity};
@@ -71,6 +72,192 @@ impl ReaderPageState {
     #[must_use]
     pub const fn complete(self) -> bool {
         self.readable() && self.missing_images == 0
+    }
+}
+
+/// A prepared presentation whose framebuffer contains its BW base. The
+/// variants make the grayscale path explicit without allocating another
+/// 52-KB frame.
+pub enum PreparedPresent {
+    Bw(BwPresent),
+    Gray(GrayPresent<GrayBaseReady>),
+}
+
+#[derive(Clone, Copy)]
+struct PresentState {
+    mode: RefreshMode,
+    clean: bool,
+    gray: bool,
+    text_antialias: bool,
+    reader_page: Option<ReaderPageState>,
+    images_drawn: bool,
+    base_hash: u32,
+}
+
+/// A BW-only presentation ready for its one hardware push.
+pub struct BwPresent(PresentState);
+
+/// A grayscale presentation at phase `S`. Marker states expose only the next
+/// legal operation, so base/LSB/MSB/refresh/rebase cannot be reordered.
+pub struct GrayPresent<S> {
+    state: PresentState,
+    phase: PhantomData<S>,
+}
+
+pub struct GrayBaseReady;
+pub struct RenderGrayLsb;
+pub struct GrayLsbReady;
+pub struct RenderGrayMsb;
+pub struct GrayMsbReady;
+pub struct RefreshGray;
+pub struct RenderGrayRebase;
+pub struct GrayRebaseReady;
+
+/// Successful hardware completion waiting for the short App-state commit.
+pub struct PresentCommit(PresentState);
+
+impl PreparedPresent {
+    #[must_use]
+    pub fn mode(&self) -> RefreshMode {
+        match self {
+            Self::Bw(job) => job.0.mode,
+            Self::Gray(job) => job.state.mode,
+        }
+    }
+}
+
+impl PresentState {
+    fn gray<S>(self) -> GrayPresent<S> {
+        GrayPresent {
+            state: self,
+            phase: PhantomData,
+        }
+    }
+
+    async fn push_base<P: EinkPanel>(
+        &self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<(), P::Error> {
+        if let Some(frame) = fb.packed() {
+            if self.clean {
+                panel.clean_frame(frame).await?;
+            } else {
+                panel.push_frame(frame, self.mode).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn push_base_overlapping<P: EinkPanel>(
+        &self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+        overlap: BusyHook<'_>,
+    ) -> Result<(), P::Error> {
+        if let Some(frame) = fb.packed() {
+            if self.clean {
+                panel.clean_frame_overlapping(frame, overlap).await?;
+            } else {
+                panel
+                    .push_frame_overlapping(frame, self.mode, overlap)
+                    .await?;
+            }
+        } else {
+            overlap();
+        }
+        Ok(())
+    }
+}
+
+impl BwPresent {
+    pub async fn push<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<PresentCommit, P::Error> {
+        self.0.push_base(fb, panel).await?;
+        Ok(PresentCommit(self.0))
+    }
+
+    pub async fn push_overlapping<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+        overlap: BusyHook<'_>,
+    ) -> Result<PresentCommit, P::Error> {
+        self.0.push_base_overlapping(fb, panel, overlap).await?;
+        Ok(PresentCommit(self.0))
+    }
+}
+
+impl GrayPresent<GrayBaseReady> {
+    pub async fn push_base<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<GrayPresent<RenderGrayLsb>, P::Error> {
+        self.state.push_base(fb, panel).await?;
+        Ok(self.state.gray())
+    }
+
+    pub async fn push_base_overlapping<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+        overlap: BusyHook<'_>,
+    ) -> Result<GrayPresent<RenderGrayLsb>, P::Error> {
+        self.state.push_base_overlapping(fb, panel, overlap).await?;
+        Ok(self.state.gray())
+    }
+}
+
+impl GrayPresent<GrayLsbReady> {
+    pub async fn push_lsb<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<GrayPresent<RenderGrayMsb>, P::Error> {
+        if let Some(frame) = fb.packed() {
+            panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
+        }
+        Ok(self.state.gray())
+    }
+}
+
+impl GrayPresent<GrayMsbReady> {
+    pub async fn push_msb<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<GrayPresent<RefreshGray>, P::Error> {
+        if let Some(frame) = fb.packed() {
+            panel.push_gray_plane(GrayPlane::Msb, frame).await?;
+        }
+        Ok(self.state.gray())
+    }
+}
+
+impl GrayPresent<RefreshGray> {
+    pub async fn refresh<P: EinkPanel>(
+        self,
+        panel: &mut P,
+    ) -> Result<GrayPresent<RenderGrayRebase>, P::Error> {
+        panel.refresh_gray().await?;
+        Ok(self.state.gray())
+    }
+}
+
+impl GrayPresent<GrayRebaseReady> {
+    pub async fn rebase<P: EinkPanel>(
+        self,
+        fb: &FrameBuffer,
+        panel: &mut P,
+    ) -> Result<PresentCommit, P::Error> {
+        if let Some(frame) = fb.packed() {
+            panel.rebase_gray(frame).await?;
+        }
+        Ok(PresentCommit(self.state))
     }
 }
 
@@ -800,6 +987,16 @@ impl App {
         self.pending_reader.is_some() || self.top().has_background_work()
     }
 
+    /// Compact progress fingerprint for proving a decode machine advanced
+    /// while a hardware presentation future owned no App lock.
+    #[must_use]
+    pub fn background_progress_token(&self) -> u64 {
+        match self.top() {
+            ActivityState::Reader(reader) => reader.machine_progress_token(),
+            _ => 0,
+        }
+    }
+
     /// Advance the top activity's background work by one bounded slice (the shell
     /// calls this during idle time). A repaint request is a Fast differential —
     /// background work never forces a Full flash; the refresh-frequency policy
@@ -973,113 +1170,55 @@ impl App {
         self.top().scene(ctx)
     }
 
-    /// Render the top activity and present it on the panel, if anything
-    /// requested it. Returns the refresh mode used, if any; errors are the
-    /// panel's transport errors. `storage` is read at paint time only for
-    /// banded images (a large picture streams from its `.fim` per pass —
-    /// #57); every other element paints from the scene alone.
-    pub async fn render_if_needed<P: EinkPanel>(
+    fn begin_present_snapshot(&mut self) {
+        if let ActivityState::Reader(reader) = self.top_mut() {
+            reader.begin_present();
+        }
+    }
+
+    fn end_present_snapshot(&mut self) {
+        if let ActivityState::Reader(reader) = self.top_mut() {
+            reader.end_present();
+        }
+    }
+
+    /// Render the BW base and return an owned hardware job. The job borrows
+    /// neither App nor Storage, so firmware can release both locks before
+    /// awaiting the panel.
+    pub fn prepare_present(
         &mut self,
         fb: &mut FrameBuffer,
-        panel: &mut P,
         storage: &mut dyn Storage,
-    ) -> Result<Option<RefreshMode>, P::Error> {
-        // Note on sleep: the sleep-entry event queues the badge paint *and*
-        // sets `sleeping`, so rendering is legal while the flag is up — the
-        // shells order the panel typestate around this call (wake before
-        // rendering, deep-sleep after), which is what keeps a frame push on
-        // a slept controller unrepresentable.
-        // The policy consumes the pending request before the panel push (a
-        // failed push is a transport error the shell must handle — currently
-        // log + panic with backtrace during bring-up — not a state to retry
-        // from here) and escalates a ghosting Fast streak to a Full flash.
-        let Some(mode) = self.refresh.take(self.settings.refresh_frequency.updates()) else {
-            return Ok(None);
-        };
-        // Apply the app-owned rotation before laying out: `fb.size()` then
-        // reports the logical dimensions for this orientation, so the scene
-        // lays out to fit (a rotation change queued this Full flash).
+    ) -> Option<PreparedPresent> {
+        let mode = self
+            .refresh
+            .take(self.settings.refresh_frequency.updates())?;
         fb.set_rotation(self.rotation);
-        // The whole frame is one element list: the activity's own scene, then
-        // the button-sheet chrome on top. `execute` is the only place it
-        // touches pixels.
         let (width, height) = fb.size();
         let dimensions = Dimensions { width, height };
-        // The element list borrows `self` for the whole present, so the band
-        // scratch is taken out first (a plain move — no allocation) and put
-        // back after the last pass.
         let restored = match self.top() {
             ActivityState::Reader(reader) => Some(!reader.restore_pending()),
             _ => None,
         };
+        self.begin_present_snapshot();
         let mut scratch = core::mem::take(&mut self.band_scratch);
         let elements = self.scene(dimensions);
         if elements.is_empty() {
-            // Scene assembly could not allocate (see `scene`): put the
-            // consumed refresh back and paint nothing — the next turn
-            // retries, when the decode slice that owned the heap has ended.
             drop(elements);
             self.band_scratch = scratch;
+            self.end_present_snapshot();
             self.refresh.request(Some(mode));
-            return Ok(None);
+            return None;
         }
-        // Direct TTFR fixes every presentation setting to its default; the
-        // user's AA toggle must not silently add a gray refresh to the run.
-        let clean_refresh = self.clean_refresh_pending;
+        let clean = self.clean_refresh_pending;
         let text_antialias = self.benchmark_rotation_original.is_none()
             && self.model != DeviceModel::X3
             && self.settings.text_antialias
-            && !clean_refresh;
-        let mut images_drawn =
+            && !clean;
+        let images_drawn =
             execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
-        if let Some(frame) = fb.packed() {
-            if clean_refresh {
-                panel.clean_frame(frame).await?;
-            } else {
-                panel.push_frame(frame, mode).await?;
-            }
-        }
-        // A scene with gray ink gets the grayscale pass on top of the BW base
-        // just pushed: the two nudge planes are rendered *into the same
-        // framebuffer* one after the other (no second buffer on a 400KB MCU),
-        // then the gray refresh lifts the flagged pixels. The final BW
-        // re-render restores the framebuffer to what the base frame showed, so
-        // `content_hash`/`shot` keep describing the pushed base, and hands the
-        // panel the bits it needs to re-sync its RAM (`rebase_gray`) for the
-        // next differential.
-        let render_gray = crate::render::uses_gray_with_text_aa(&elements, text_antialias);
-        if render_gray {
-            use crate::render::{execute_pass_with_text_aa, RenderPass};
-            use ferris_hal::GrayPlane;
-            images_drawn &= execute_pass_with_text_aa(
-                &elements,
-                fb,
-                RenderPass::GrayLsb,
-                storage,
-                &mut scratch,
-                text_antialias,
-            );
-            if let Some(frame) = fb.packed() {
-                panel.push_gray_plane(GrayPlane::Lsb, frame).await?;
-            }
-            images_drawn &= execute_pass_with_text_aa(
-                &elements,
-                fb,
-                RenderPass::GrayMsb,
-                storage,
-                &mut scratch,
-                text_antialias,
-            );
-            if let Some(frame) = fb.packed() {
-                panel.push_gray_plane(GrayPlane::Msb, frame).await?;
-            }
-            panel.refresh_gray().await?;
-            let _ = execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
-            if let Some(frame) = fb.packed() {
-                panel.rebase_gray(frame).await?;
-            }
-        }
-        let presented_reader_page = restored.map(|restored| {
+        let gray = crate::render::uses_gray_with_text_aa(&elements, text_antialias);
+        let reader_page = restored.map(|restored| {
             let mut state = ReaderPageState {
                 restored,
                 text_present: false,
@@ -1101,21 +1240,222 @@ impl App {
                     _ => {}
                 }
             }
-            if !images_drawn && state.missing_images == 0 {
-                state.missing_images = 1;
-            }
             state
         });
         drop(elements);
         self.band_scratch = scratch;
-        self.presented_reader_page = presented_reader_page;
-        if clean_refresh {
+        let state = PresentState {
+            mode,
+            clean,
+            gray,
+            text_antialias,
+            reader_page,
+            images_drawn,
+            base_hash: if gray { fb.content_hash() } else { 0 },
+        };
+        Some(if gray {
+            PreparedPresent::Gray(state.gray())
+        } else {
+            PreparedPresent::Bw(BwPresent(state))
+        })
+    }
+
+    fn render_present_pass(
+        &mut self,
+        fb: &mut FrameBuffer,
+        storage: &mut dyn Storage,
+        pass: crate::render::RenderPass,
+        text_antialias: bool,
+    ) -> Option<bool> {
+        let (width, height) = fb.size();
+        let mut scratch = core::mem::take(&mut self.band_scratch);
+        let elements = self.scene(Dimensions { width, height });
+        if elements.is_empty() {
+            drop(elements);
+            self.band_scratch = scratch;
+            return None;
+        }
+        let images_drawn = crate::render::execute_pass_with_text_aa(
+            &elements,
+            fb,
+            pass,
+            storage,
+            &mut scratch,
+            text_antialias,
+        );
+        drop(elements);
+        self.band_scratch = scratch;
+        Some(images_drawn)
+    }
+
+    pub fn render_gray_lsb(
+        &mut self,
+        mut job: GrayPresent<RenderGrayLsb>,
+        fb: &mut FrameBuffer,
+        storage: &mut dyn Storage,
+    ) -> Result<GrayPresent<GrayLsbReady>, GrayPresent<RenderGrayLsb>> {
+        let Some(images_drawn) = self.render_present_pass(
+            fb,
+            storage,
+            crate::render::RenderPass::GrayLsb,
+            job.state.text_antialias,
+        ) else {
+            return Err(job);
+        };
+        job.state.images_drawn &= images_drawn;
+        Ok(job.state.gray())
+    }
+
+    pub fn render_gray_msb(
+        &mut self,
+        mut job: GrayPresent<RenderGrayMsb>,
+        fb: &mut FrameBuffer,
+        storage: &mut dyn Storage,
+    ) -> Result<GrayPresent<GrayMsbReady>, GrayPresent<RenderGrayMsb>> {
+        let Some(images_drawn) = self.render_present_pass(
+            fb,
+            storage,
+            crate::render::RenderPass::GrayMsb,
+            job.state.text_antialias,
+        ) else {
+            return Err(job);
+        };
+        job.state.images_drawn &= images_drawn;
+        Ok(job.state.gray())
+    }
+
+    pub fn render_gray_rebase(
+        &mut self,
+        job: GrayPresent<RenderGrayRebase>,
+        fb: &mut FrameBuffer,
+        storage: &mut dyn Storage,
+    ) -> Result<GrayPresent<GrayRebaseReady>, GrayPresent<RenderGrayRebase>> {
+        if self
+            .render_present_pass(
+                fb,
+                storage,
+                crate::render::RenderPass::Bw,
+                job.state.text_antialias,
+            )
+            .is_none()
+            || fb.content_hash() != job.state.base_hash
+        {
+            return Err(job);
+        }
+        Ok(job.state.gray())
+    }
+
+    /// Requeue a prepared presentation whose later scene pass could not be
+    /// rebuilt. No presented-state fields are committed.
+    pub fn cancel_present(&mut self, mode: RefreshMode) {
+        self.end_present_snapshot();
+        self.refresh.request(Some(mode));
+    }
+
+    /// Commit only after every required hardware phase acknowledged success.
+    pub fn commit_present(&mut self, commit: PresentCommit) -> RefreshMode {
+        let PresentCommit(mut state) = commit;
+        if !state.images_drawn {
+            if let Some(reader) = &mut state.reader_page {
+                if reader.missing_images == 0 {
+                    reader.missing_images = 1;
+                }
+            }
+        }
+        self.presented_reader_page = state.reader_page;
+        if state.clean {
             self.clean_refresh_pending = false;
         }
-        if render_gray {
+        if state.gray {
             self.refresh.note_gray_presented();
         }
-        Ok(Some(mode))
+        self.end_present_snapshot();
+        state.mode
+    }
+
+    /// Compatibility wrapper for synchronous shells and host tests. Firmware
+    /// drives the same typed job a phase at a time so its locks are released
+    /// during panel waits.
+    pub async fn render_if_needed<P: EinkPanel>(
+        &mut self,
+        fb: &mut FrameBuffer,
+        panel: &mut P,
+        storage: &mut dyn Storage,
+    ) -> Result<Option<RefreshMode>, P::Error> {
+        let Some(job) = self.prepare_present(fb, storage) else {
+            return Ok(None);
+        };
+        match job {
+            PreparedPresent::Bw(job) => {
+                let mode = job.0.mode;
+                match job.push(fb, panel).await {
+                    Ok(commit) => Ok(Some(self.commit_present(commit))),
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        Err(error)
+                    }
+                }
+            }
+            PreparedPresent::Gray(job) => {
+                let mode = job.state.mode;
+                let job = match job.push_base(fb, panel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        return Err(error);
+                    }
+                };
+                let job = match self.render_gray_lsb(job, fb, storage) {
+                    Ok(job) => job,
+                    Err(_) => {
+                        self.cancel_present(mode);
+                        return Ok(None);
+                    }
+                };
+                let job = match job.push_lsb(fb, panel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        return Err(error);
+                    }
+                };
+                let job = match self.render_gray_msb(job, fb, storage) {
+                    Ok(job) => job,
+                    Err(_) => {
+                        self.cancel_present(mode);
+                        return Ok(None);
+                    }
+                };
+                let job = match job.push_msb(fb, panel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        return Err(error);
+                    }
+                };
+                let job = match job.refresh(panel).await {
+                    Ok(job) => job,
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        return Err(error);
+                    }
+                };
+                let job = match self.render_gray_rebase(job, fb, storage) {
+                    Ok(job) => job,
+                    Err(_) => {
+                        self.cancel_present(mode);
+                        return Ok(None);
+                    }
+                };
+                match job.rebase(fb, panel).await {
+                    Ok(commit) => Ok(Some(self.commit_present(commit))),
+                    Err(error) => {
+                        self.cancel_present(mode);
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     /// Button-sheet chrome: the activity declares logical labels, the app
@@ -1166,10 +1506,194 @@ impl App {
 mod tests {
     extern crate std;
 
-    use ferris_hal::StorageError;
+    use core::future::Future;
+    use core::task::{Context as TaskContext, Poll, Waker};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    use ferris_hal::{PackedFrame, PanelGeometry, SleepingPanel, StorageError};
 
     use super::*;
     use crate::test_support::MemStorage;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PanelOp {
+        Base,
+        Lsb,
+        Msb,
+        Refresh,
+        Rebase,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BoundaryOp {
+        Transport,
+        Busy,
+        Overlap,
+        PostTransport,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct PanelError;
+
+    struct RecordingPanel {
+        ops: std::vec::Vec<PanelOp>,
+        fail_at: Option<usize>,
+        pending_base_once: bool,
+        boundary: Option<Rc<RefCell<std::vec::Vec<BoundaryOp>>>>,
+        base_fingerprint: Option<u64>,
+        rebase_fingerprint: Option<u64>,
+    }
+
+    impl RecordingPanel {
+        fn new(fail_at: Option<usize>) -> Self {
+            Self {
+                ops: std::vec::Vec::new(),
+                fail_at,
+                pending_base_once: false,
+                boundary: None,
+                base_fingerprint: None,
+                rebase_fingerprint: None,
+            }
+        }
+
+        fn pending() -> Self {
+            Self {
+                ops: std::vec::Vec::new(),
+                fail_at: None,
+                pending_base_once: true,
+                boundary: None,
+                base_fingerprint: None,
+                rebase_fingerprint: None,
+            }
+        }
+
+        fn at_boundary(order: Rc<RefCell<std::vec::Vec<BoundaryOp>>>) -> Self {
+            let mut panel = Self::pending();
+            panel.boundary = Some(order);
+            panel
+        }
+
+        async fn wait_base(&mut self) {
+            if self.pending_base_once {
+                core::future::poll_fn(|cx| {
+                    if core::mem::take(&mut self.pending_base_once) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+            }
+        }
+
+        fn finish_base(&mut self, frame: PackedFrame<'_>) -> Result<(), PanelError> {
+            self.base_fingerprint = Some(frame_fingerprint(frame));
+            self.record(PanelOp::Base)
+        }
+
+        fn record(&mut self, op: PanelOp) -> Result<(), PanelError> {
+            let index = self.ops.len();
+            self.ops.push(op);
+            if self.fail_at == Some(index) {
+                Err(PanelError)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct SleepingRecordingPanel(RecordingPanel);
+
+    impl SleepingPanel for SleepingRecordingPanel {
+        type Error = PanelError;
+        type Awake = RecordingPanel;
+
+        async fn wake(self) -> Result<Self::Awake, Self::Error> {
+            Ok(self.0)
+        }
+    }
+
+    impl EinkPanel for RecordingPanel {
+        type Error = PanelError;
+        type Sleeping = SleepingRecordingPanel;
+
+        fn geometry(&self) -> PanelGeometry {
+            DeviceModel::X3.geometry()
+        }
+
+        async fn push_frame(
+            &mut self,
+            frame: PackedFrame<'_>,
+            _mode: RefreshMode,
+        ) -> Result<(), Self::Error> {
+            self.wait_base().await;
+            self.finish_base(frame)
+        }
+
+        async fn push_frame_overlapping(
+            &mut self,
+            frame: PackedFrame<'_>,
+            mode: RefreshMode,
+            overlap: BusyHook<'_>,
+        ) -> Result<(), Self::Error> {
+            let Some(order) = self.boundary.clone() else {
+                let result = self.push_frame(frame, mode).await;
+                overlap();
+                return result;
+            };
+            order.borrow_mut().push(BoundaryOp::Transport);
+            order.borrow_mut().push(BoundaryOp::Busy);
+            overlap();
+            self.wait_base().await;
+            order.borrow_mut().push(BoundaryOp::PostTransport);
+            self.finish_base(frame)
+        }
+
+        async fn push_gray_plane(
+            &mut self,
+            plane: GrayPlane,
+            _frame: PackedFrame<'_>,
+        ) -> Result<(), Self::Error> {
+            self.record(match plane {
+                GrayPlane::Lsb => PanelOp::Lsb,
+                GrayPlane::Msb => PanelOp::Msb,
+            })
+        }
+
+        async fn refresh_gray(&mut self) -> Result<(), Self::Error> {
+            self.record(PanelOp::Refresh)
+        }
+
+        async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error> {
+            self.rebase_fingerprint = Some(frame_fingerprint(frame));
+            self.record(PanelOp::Rebase)
+        }
+
+        async fn deep_sleep(self) -> Result<Self::Sleeping, Self::Error> {
+            Ok(SleepingRecordingPanel(self))
+        }
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = core::pin::pin!(future);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("test future unexpectedly pending"),
+        }
+    }
+
+    fn frame_fingerprint(frame: PackedFrame<'_>) -> u64 {
+        frame
+            .bits()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    }
 
     fn handle(app: &mut App, event: Event, storage: &mut crate::book::SyncEnv<MemStorage>) {
         let env = storage.clone();
@@ -1189,6 +1713,14 @@ mod tests {
             },
             Settings::default(),
         )
+    }
+
+    fn gray_app(storage: &mut crate::book::SyncEnv<MemStorage>) -> App {
+        let mut app = app(storage);
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        app.open_gray_card(storage, &mut pool, &env);
+        app
     }
 
     #[test]
@@ -1366,6 +1898,45 @@ mod tests {
     }
 
     #[test]
+    fn completed_reader_cancel_still_schedules_close_finalizer() {
+        let body = "<p>one two three four five six seven eight nine ten</p>".repeat(1_000);
+        let epub = crate::book::build_test_epub(&[("chapter", &body)]);
+        let mut memory = MemStorage::default();
+        memory.seed("/closing.epub", &epub);
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let mut app = app(&mut storage);
+
+        assert!(app.open_book_for_benchmark(
+            "/closing.epub",
+            Position::default(),
+            true,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+        app.close_benchmark();
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert_eq!(app.poll_machines(&mut cx), Poll::Ready(true));
+        assert!(
+            app.has_background_work(),
+            "completed cancellation still needs one finalizer slice"
+        );
+
+        app.run_background(&mut storage, &mut pool);
+        assert!(app.closing_reader.is_none());
+        assert!(app.open_book_for_benchmark(
+            "/closing.epub",
+            Position::default(),
+            true,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+    }
+
+    #[test]
     fn failed_rtc_write_stays_pending_and_latest_request_wins() {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let mut app = app(&mut storage);
@@ -1387,5 +1958,161 @@ mod tests {
         );
         app.ack_clock_write(newer);
         assert_eq!(app.pending_clock_write(), None);
+    }
+
+    #[test]
+    fn grayscale_present_has_one_legal_hardware_order_and_rebases_the_base() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let mut app = gray_app(&mut storage);
+        let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+        let mut panel = RecordingPanel::new(None);
+
+        assert_eq!(
+            ready(app.render_if_needed(&mut fb, &mut panel, &mut storage)),
+            Ok(Some(RefreshMode::Full))
+        );
+        assert_eq!(
+            panel.ops,
+            [
+                PanelOp::Base,
+                PanelOp::Lsb,
+                PanelOp::Msb,
+                PanelOp::Refresh,
+                PanelOp::Rebase,
+            ]
+        );
+        assert_eq!(
+            panel.base_fingerprint, panel.rebase_fingerprint,
+            "the final RAM rebase must reproduce the exact BW base"
+        );
+    }
+
+    #[test]
+    fn a_failure_at_any_grayscale_hardware_phase_never_commits() {
+        const PREVIOUS_FRAME: ReaderPageState = ReaderPageState {
+            restored: true,
+            text_present: true,
+            images: 2,
+            missing_images: 0,
+        };
+        let expected = [
+            PanelOp::Base,
+            PanelOp::Lsb,
+            PanelOp::Msb,
+            PanelOp::Refresh,
+            PanelOp::Rebase,
+        ];
+
+        for fail_at in 0..expected.len() {
+            let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+            let mut app = gray_app(&mut storage);
+            app.presented_reader_page = Some(PREVIOUS_FRAME);
+            let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+            let mut panel = RecordingPanel::new(Some(fail_at));
+
+            assert_eq!(
+                ready(app.render_if_needed(&mut fb, &mut panel, &mut storage)),
+                Err(PanelError),
+                "failure {fail_at} must propagate"
+            );
+            assert_eq!(panel.ops, expected[..=fail_at]);
+            assert_eq!(
+                app.presented_reader_page,
+                Some(PREVIOUS_FRAME),
+                "failure {fail_at} committed pending presentation state"
+            );
+            assert!(
+                app.needs_render(),
+                "failure {fail_at} must requeue the uncommitted frame"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_advances_only_inside_the_panel_busy_boundary() {
+        let body = "<p>one two three four five six seven eight nine ten</p>".repeat(1_000);
+        let epub = crate::book::build_test_epub(&[("chapter", &body)]);
+        let mut memory = MemStorage::default();
+        memory.seed("/busy.epub", &epub);
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let mut app = app(&mut storage);
+        assert!(app.open_book_for_benchmark(
+            "/busy.epub",
+            Position::default(),
+            true,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+        assert!(app.has_background_work());
+
+        let app = Mutex::new(app);
+        let mut fb = FrameBuffer::new(DeviceModel::X3.geometry(), Rotation::Portrait);
+        let job = {
+            let mut app = app.lock().expect("app lock");
+            app.prepare_present(&mut fb, &mut storage)
+                .expect("prepared frame")
+        };
+        let PreparedPresent::Bw(job) = job else {
+            panic!("the X3 decode banner is BW");
+        };
+        let order = Rc::new(RefCell::new(std::vec::Vec::new()));
+        let mut panel = RecordingPanel::at_boundary(order.clone());
+        let mut overlap = || {
+            assert_eq!(
+                *order.borrow(),
+                [BoundaryOp::Transport, BoundaryOp::Busy],
+                "overlap ran outside the panel BUSY boundary"
+            );
+            order.borrow_mut().push(BoundaryOp::Overlap);
+            let before = {
+                let app = app.try_lock().expect("panel future must not own App");
+                app.background_progress_token()
+            };
+            let after = {
+                let mut app = app.try_lock().expect("decode can take App during BUSY");
+                let mut decode_cx = TaskContext::from_waker(Waker::noop());
+                for _ in 0..128 {
+                    let _ = app.poll_machines(&mut decode_cx);
+                    let token = app.background_progress_token();
+                    if token != before {
+                        break;
+                    }
+                }
+                app.background_progress_token()
+            };
+            assert_ne!(after, before, "decode machine made no progress during BUSY");
+        };
+        let mut push = std::boxed::Box::pin(job.push_overlapping(&fb, &mut panel, &mut overlap));
+        let mut panel_cx = TaskContext::from_waker(Waker::noop());
+        assert!(matches!(push.as_mut().poll(&mut panel_cx), Poll::Pending));
+        assert_eq!(
+            *order.borrow(),
+            [BoundaryOp::Transport, BoundaryOp::Busy, BoundaryOp::Overlap],
+            "post-BUSY transport started before the panel wait completed"
+        );
+
+        let commit = match push.as_mut().poll(&mut panel_cx) {
+            Poll::Ready(Ok(commit)) => commit,
+            Poll::Ready(Err(error)) => panic!("panel error: {error:?}"),
+            Poll::Pending => panic!("panel stayed busy after its one pending poll"),
+        };
+        drop(push);
+        assert_eq!(
+            *order.borrow(),
+            [
+                BoundaryOp::Transport,
+                BoundaryOp::Busy,
+                BoundaryOp::Overlap,
+                BoundaryOp::PostTransport
+            ],
+            "panel transport did not resume after overlap completed"
+        );
+        assert_eq!(
+            app.lock().expect("app lock").commit_present(commit),
+            RefreshMode::Fast
+        );
     }
 }
