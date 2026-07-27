@@ -1,4 +1,4 @@
-//! Settings screen: the closed list of user-configurable options.
+//! Settings screens: end-user controls and a separate developer page.
 //!
 //! Compact list: one line per setting, name left, current
 //! value right, thin rounded highlight on the selected row. Up/Down (and
@@ -18,8 +18,14 @@ use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome,
 use crate::layout::Widget;
 use crate::render::RenderCtx;
 use crate::settings::{cycle, ImageTones, RefreshFrequency, Settings};
-use crate::typography::ReadSize;
+use crate::typography::{Align, Font, ReadSize};
 use crate::ui::{widgets, METRICS};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Developer,
+}
 
 /// The rows of the settings list. "Set clock" is present only on RTC-capable
 /// models, so the applicable set is built per device (see
@@ -31,6 +37,7 @@ enum Item {
     TextAntialias,
     ImageTones,
     RefreshFrequency,
+    Developer,
     DisableCache,
     SetClock,
 }
@@ -43,6 +50,7 @@ impl Item {
             Item::TextAntialias => "Text antialias",
             Item::ImageTones => "Image tones",
             Item::RefreshFrequency => "Full refresh",
+            Item::Developer => "Developer",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
         }
@@ -65,6 +73,7 @@ fn role_short(role: Button) -> &'static str {
 /// just keeps `render` a pure function of activity state). Returning from
 /// the wizard re-syncs the copy through `on_settings_changed`.
 pub struct SettingsActivity {
+    page: Page,
     settings: Settings,
     /// The device model — fixes which rows apply (the clock row needs an RTC).
     model: DeviceModel,
@@ -81,6 +90,7 @@ pub struct SettingsActivity {
 impl SettingsActivity {
     pub fn new(settings: Settings, model: DeviceModel, clock: Option<Clock>) -> Self {
         let mut activity = Self {
+            page: Page::Main,
             settings,
             model,
             clock,
@@ -91,16 +101,33 @@ impl SettingsActivity {
         activity
     }
 
+    pub fn developer(settings: Settings, model: DeviceModel, clock: Option<Clock>) -> Self {
+        let mut activity = Self {
+            page: Page::Developer,
+            settings,
+            model,
+            clock,
+            selected: Item::DisableCache,
+            values: Vec::new(),
+        };
+        activity.refresh_values();
+        activity
+    }
+
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
     fn items(&self) -> heapless::Vec<Item, 7> {
         let mut items = heapless::Vec::new();
+        if self.page == Page::Developer {
+            let _ = items.push(Item::DisableCache);
+            return items;
+        }
         let _ = items.push(Item::FrontButtons);
         let _ = items.push(Item::FontSize);
         let _ = items.push(Item::TextAntialias);
         let _ = items.push(Item::ImageTones);
         let _ = items.push(Item::RefreshFrequency);
-        let _ = items.push(Item::DisableCache);
+        let _ = items.push(Item::Developer);
         if self.model.caps().rtc {
             let _ = items.push(Item::SetClock);
         }
@@ -150,6 +177,7 @@ impl SettingsActivity {
             Item::RefreshFrequency => {
                 let _ = write!(value, "{}", self.settings.refresh_frequency.label());
             }
+            Item::Developer => {}
             Item::DisableCache => {
                 let _ = value.push_str(if self.settings.disable_cache {
                     "On"
@@ -211,6 +239,7 @@ impl SettingsActivity {
                 );
                 Outcome::UpdateSettings(self.settings)
             }
+            Item::Developer => Outcome::Push(ActivityKind::DeveloperSettings),
             Item::DisableCache => {
                 self.settings.disable_cache = !self.settings.disable_cache;
                 Outcome::UpdateSettings(self.settings)
@@ -222,7 +251,10 @@ impl SettingsActivity {
 
 impl Activity for SettingsActivity {
     fn name(&self) -> &'static str {
-        "settings"
+        match self.page {
+            Page::Main => "settings",
+            Page::Developer => "developer",
+        }
     }
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
@@ -245,9 +277,23 @@ impl Activity for SettingsActivity {
         if self.values.len() != items.len() {
             return Widget::Skip;
         }
+        let extra = usize::from(self.page == Page::Developer) * 3;
         let mut rows = Vec::new();
-        if rows.try_reserve_exact(items.len()).is_err() {
+        if rows.try_reserve_exact(items.len() + extra).is_err() {
             return Widget::Skip;
+        }
+        if self.page == Page::Developer {
+            rows.push(widgets::text(
+                Cow::Borrowed("Warning: diagnostics only."),
+                Font::Small,
+                Align::Left,
+            ));
+            rows.push(widgets::text(
+                Cow::Borrowed("Disable cache forces EPUB re-decoding."),
+                Font::Small,
+                Align::Left,
+            ));
+            rows.push(Widget::Spacer { height: 16 });
         }
         for (item, value) in items.iter().zip(&self.values) {
             rows.push(widgets::list_row(
@@ -257,7 +303,13 @@ impl Activity for SettingsActivity {
                 content_w,
             ));
         }
-        widgets::screen("Settings", rows)
+        widgets::screen(
+            match self.page {
+                Page::Main => "Settings",
+                Page::Developer => "Developer",
+            },
+            rows,
+        )
     }
 
     fn button_labels(&self) -> ButtonLabels {
@@ -266,6 +318,7 @@ impl Activity for SettingsActivity {
             confirm: Some(match self.selected {
                 Item::FrontButtons => "Remap",
                 Item::FontSize | Item::ImageTones | Item::RefreshFrequency => "Change",
+                Item::Developer => "Open",
                 Item::TextAntialias | Item::DisableCache => "Toggle",
                 Item::SetClock => "Set",
             }),

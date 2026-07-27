@@ -88,6 +88,7 @@ pub enum ActivityKind {
     /// The recently-opened-books list.
     RecentBooks,
     Settings,
+    DeveloperSettings,
     /// Front-button remap wizard (raw physical input, like the C++
     /// `ButtonRemapActivity`).
     ButtonRemap,

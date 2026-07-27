@@ -83,6 +83,9 @@ impl ActivityState {
             ActivityKind::Settings => {
                 ActivityState::Settings(SettingsActivity::new(*settings, model, clock))
             }
+            ActivityKind::DeveloperSettings => {
+                ActivityState::Settings(SettingsActivity::developer(*settings, model, clock))
+            }
             ActivityKind::ButtonRemap => {
                 ActivityState::ButtonRemap(ButtonRemapActivity::new(*settings))
             }

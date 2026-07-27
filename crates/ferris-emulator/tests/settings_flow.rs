@@ -38,6 +38,16 @@ fn open_wizard(emu: &mut Emulator) {
     assert_eq!(emu.activity(), "remap");
 }
 
+/// From Settings, open the final Developer row.
+fn open_developer(emu: &mut Emulator) {
+    open_settings(emu);
+    for _ in 0..5 {
+        emu.press(Button::Down);
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "developer");
+}
+
 /// An X4 emulator booted on the given (cloneable) memory storage.
 fn boot_on(storage: MemoryStorage) -> Emulator {
     Emulator::with_storage(DeviceProfile::x4(), Box::new(storage))
@@ -224,26 +234,49 @@ fn confirm_toggles_text_antialias_and_it_persists() {
 }
 
 #[test]
-fn confirm_toggles_disable_cache_and_it_persists() {
-    let store = MemoryStorage::new();
-    let mut emu = boot_on(store.clone());
+fn main_settings_moves_cache_control_into_developer_screen() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
     open_settings(&mut emu);
-    emu.press(Button::Down); // Font size
-    emu.press(Button::Down); // Text antialias
-    emu.press(Button::Down); // Image tones
-    emu.press(Button::Down); // Full refresh
-    emu.press(Button::Down); // Disable cache
-    assert!(!emu.settings().disable_cache, "off by default");
-    emu.press(Button::Confirm); // toggle on
+    assert!(scene_has_text(&emu, "Developer"));
+    assert!(!scene_has_text(&emu, "Disable cache"));
+
+    for _ in 0..5 {
+        emu.press(Button::Down);
+    }
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "developer");
+    assert!(scene_has_text(&emu, "Warning: diagnostics only."));
+    assert!(scene_has_text(
+        &emu,
+        "Disable cache forces EPUB re-decoding."
+    ));
+    assert!(scene_has_text(&emu, "Disable cache"));
+    snapshot(&emu, "x4-developer-settings");
+}
+
+#[test]
+fn existing_disable_cache_value_is_visible_and_still_persists() {
+    let store = MemoryStorage::new();
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            disable_cache: true,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    let mut emu = boot_on(store.clone());
     assert!(emu.settings().disable_cache);
-    emu.press(Button::Confirm); // toggle back off
+    open_developer(&mut emu);
+    assert!(scene_has_text(&emu, "On"));
+    emu.press(Button::Confirm);
     assert!(!emu.settings().disable_cache);
-    emu.press(Button::Confirm); // on again, to persist
     drop(emu);
 
-    // Reboot: the flag survives through the store.
-    let rebooted = boot_on(store);
-    assert!(rebooted.settings().disable_cache, "toggle survives reboot");
+    let mut rebooted = boot_on(store);
+    assert!(!rebooted.settings().disable_cache, "toggle survives reboot");
+    open_developer(&mut rebooted);
+    assert!(scene_has_text(&rebooted, "Off"));
 }
 
 #[test]
