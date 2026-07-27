@@ -41,7 +41,7 @@ pub struct Ctx<'a> {
 /// mappings.
 /// [`Event::Battery`], [`Event::Clock`], and [`Event::ClockWritten`] are
 /// ambient shell state handled by [`crate::App`] and never reach an activity.
-/// A physical Power short-press is likewise app-owned (the sleep/wake toggle).
+/// Sleep requests and physical Power short-presses are likewise app-owned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A hardware-position event from a driver, emulator, or serial injection.
@@ -53,6 +53,9 @@ pub enum Event {
     /// decides *when* ticks happen; activities only decide what they mean.
     /// This keeps time out of the core so tests stay deterministic.
     Tick,
+    /// The shell's configured inactivity deadline elapsed. This only enters
+    /// sleep; waking remains a physical Power press.
+    InactivityTimeout,
     /// Latest fuel-gauge sample, polled by the shell (firmware BQ27220 task /
     /// emulator). The app stores it for the battery indicator; it does not
     /// repaint on its own (see [`crate::App::set_battery`]).

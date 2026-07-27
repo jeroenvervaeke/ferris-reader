@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 
 use ferris_core::render::Element;
-use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
+use ferris_core::settings::{
+    FrontButtonMap, ImageTones, InactivityTimeout, RefreshFrequency, FRONT_POSITIONS,
+};
 use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_core::typography::{text_width, Align, ReadSize};
 use ferris_core::{Rotation, Settings};
@@ -41,7 +43,7 @@ fn open_wizard(emu: &mut Emulator) {
 /// From Settings, open the final Developer row.
 fn open_developer(emu: &mut Emulator) {
     open_settings(emu);
-    for _ in 0..5 {
+    for _ in 0..6 {
         emu.press(Button::Down);
     }
     emu.press(Button::Confirm);
@@ -164,6 +166,34 @@ fn left_right_adjust_refresh_frequency_in_both_directions_and_wrap() {
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every30);
     emu.press(Button::Left);
     assert_eq!(emu.settings().refresh_frequency, RefreshFrequency::Every15);
+}
+
+#[test]
+fn inactivity_timeout_cycles_and_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    for _ in 0..5 {
+        emu.press(Button::Down);
+    }
+    assert_eq!(emu.settings().inactivity_timeout, InactivityTimeout::Off);
+    emu.press(Button::Right);
+    assert_eq!(
+        emu.settings().inactivity_timeout,
+        InactivityTimeout::Minutes5
+    );
+    emu.press(Button::Left);
+    assert_eq!(emu.settings().inactivity_timeout, InactivityTimeout::Off);
+    emu.press(Button::Left);
+    assert_eq!(
+        emu.settings().inactivity_timeout,
+        InactivityTimeout::Minutes30
+    );
+    drop(emu);
+    assert_eq!(
+        boot_on(store).settings().inactivity_timeout,
+        InactivityTimeout::Minutes30
+    );
 }
 
 #[test]
@@ -334,6 +364,10 @@ fn settings_sheet_labels_only_the_selected_rows_actions() {
     assert!(scene_has_sheet_text(&emu, "Previous"));
     assert!(scene_has_sheet_text(&emu, "Next"));
 
+    emu.press(Button::Down); // Auto sleep
+    assert!(scene_has_sheet_text(&emu, "Previous"));
+    assert!(scene_has_sheet_text(&emu, "Next"));
+
     emu.press(Button::Down); // Developer
     assert!(scene_has_sheet_text(&emu, "Open"));
     assert!(!scene_has_sheet_text(&emu, "Previous"));
@@ -396,6 +430,17 @@ fn display_control_labels_fit_both_profiles_and_orientations() {
             refresh_frequency.label(),
         ));
     }
+    for inactivity_timeout in InactivityTimeout::ALL {
+        cases.push((
+            Settings {
+                inactivity_timeout,
+                ..Settings::default()
+            },
+            5,
+            "Auto sleep",
+            inactivity_timeout.label(),
+        ));
+    }
     for text_antialias in [false, true] {
         cases.push((
             Settings {
@@ -441,7 +486,7 @@ fn main_settings_moves_cache_control_into_developer_screen() {
     assert!(scene_has_text(&emu, "Developer"));
     assert!(!scene_has_text(&emu, "Disable cache"));
 
-    for _ in 0..5 {
+    for _ in 0..6 {
         emu.press(Button::Down);
     }
     emu.press(Button::Confirm);

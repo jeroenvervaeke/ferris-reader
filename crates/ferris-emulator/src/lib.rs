@@ -215,6 +215,12 @@ impl Emulator {
         self.dispatch(Event::Tick);
     }
 
+    /// Enter the normal sleep state because the shell's inactivity deadline
+    /// elapsed. Timekeeping stays outside the deterministic app core.
+    pub fn sleep_for_inactivity(&mut self) {
+        self.dispatch(Event::InactivityTimeout);
+    }
+
     /// Press and release a button.
     pub fn press(&mut self, button: Button) {
         self.dispatch(InputEvent::Press(button).into());

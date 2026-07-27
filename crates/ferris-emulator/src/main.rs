@@ -8,13 +8,13 @@
 //! cargo run -p ferris-emulator -- --device x4 --port 3456
 //! ```
 //!
-//! Time lives here in the shell, not in the core: the boot splash advances
-//! after a real delay, exactly like firmware would do with an Embassy timer.
+//! Time lives here in the shell, not in the core: the boot splash and
+//! inactivity sleep advance from real deadlines, like the firmware timers.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator};
@@ -156,7 +156,17 @@ fn main() {
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
+    let mut last_input = Instant::now();
     loop {
+        if !emulator.is_sleeping()
+            && emulator
+                .settings()
+                .inactivity_timeout
+                .milliseconds()
+                .is_some_and(|timeout| last_input.elapsed().as_millis() >= u128::from(timeout))
+        {
+            emulator.sleep_for_inactivity();
+        }
         while let Ok(pulse) = pulse_rx.try_recv() {
             match pulse {
                 Pulse::FinishBoot => {
@@ -178,7 +188,7 @@ fn main() {
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Err(e) = handle(stream, &mut emulator) {
+                if let Err(e) = handle(stream, &mut emulator, &mut last_input) {
                     // Client disconnects land here too; log rather than die so
                     // real bugs (encoding failures) stay visible.
                     eprintln!("connection error: {e}");
@@ -198,7 +208,11 @@ fn service_idle(emulator: &mut Emulator) -> bool {
     emulator.step_background()
 }
 
-fn handle(mut stream: TcpStream, emulator: &mut Emulator) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    emulator: &mut Emulator,
+    last_input: &mut Instant,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -266,6 +280,7 @@ fn handle(mut stream: TcpStream, emulator: &mut Emulator) -> std::io::Result<()>
                 apply_input(emu, key)
             };
             if ok {
+                *last_input = Instant::now();
                 respond(&mut stream, "200 OK", "text/plain", b"ok")
             } else {
                 respond(
