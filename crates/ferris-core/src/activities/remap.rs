@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use ferris_hal::{Button, InputEvent};
 
-use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
+use crate::activity::{Activity, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons};
 use crate::layout::Widget;
 use crate::render::RenderCtx;
 use crate::settings::{FrontButtonMap, Settings, FRONT_POSITIONS};
@@ -132,9 +132,13 @@ impl Activity for ButtonRemapActivity {
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+        let side_inset = METRICS.side_button_depth as i32;
+        let content_w = ctx
+            .dimensions
+            .width
+            .saturating_sub(2 * (METRICS.margin as u32 + METRICS.side_button_depth));
         let mut body: Vec<Widget<'_>> = Vec::new();
-        if body.try_reserve_exact(8).is_err() {
+        if body.try_reserve_exact(6).is_err() {
             return Widget::Skip;
         }
 
@@ -167,11 +171,18 @@ impl Activity for ButtonRemapActivity {
         };
         body.push(Widget::Spacer { height: 20 });
         body.push(widgets::note(prompt));
-        // Side-button help below.
-        body.push(Widget::Spacer { height: 16 });
-        body.push(widgets::footer_hint("[Side Up] reset   [Side Down] cancel"));
 
-        widgets::screen("Remap Front Buttons", body)
+        let mut framed = Vec::new();
+        if framed.try_reserve_exact(1).is_err() {
+            return Widget::Skip;
+        }
+        framed.push(Widget::Column {
+            spacing: 0,
+            main_align: crate::layout::MainAlign::Start,
+            inset: side_inset,
+            children: body,
+        });
+        widgets::screen("Remap Front Buttons", framed)
     }
 
     /// Live preview: in physical mode these fields are read as physical
@@ -183,6 +194,13 @@ impl Activity for ButtonRemapActivity {
             confirm: label(Button::Confirm),
             left: label(Button::Left),
             right: label(Button::Right),
+        }
+    }
+
+    fn side_buttons(&self) -> SideButtons {
+        SideButtons {
+            left: Some("Reset"),
+            right: Some("Cancel"),
         }
     }
 }

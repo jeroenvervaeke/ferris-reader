@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::settings::{FrontButtonMap, ImageTones, RefreshFrequency, FRONT_POSITIONS};
 use ferris_core::state_paths::SETTINGS_PATH;
-use ferris_core::typography::ReadSize;
-use ferris_core::Settings;
+use ferris_core::typography::{text_width, ReadSize};
+use ferris_core::{Rotation, Settings};
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 
@@ -251,17 +251,71 @@ fn wizard_assigns_all_roles_and_saves() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     open_wizard(&mut emu);
     snapshot(&emu, "x4-remap-start");
+    assert!(scene_has_text(&emu, "Reset"));
+    assert!(scene_has_text(&emu, "Cancel"));
     // Assign roles Back, Confirm, Left, Right to physical presses in
     // reverse physical order: Right, Left, Confirm, Back.
     emu.press(Button::Right);
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    snapshot(&emu, "x4-remap-confirm");
     emu.press(Button::Left);
-    snapshot(&emu, "x4-remap-mid");
+    assert!(scene_has_sheet_text(&emu, "Confirm"));
+    snapshot(&emu, "x4-remap-left");
     emu.press(Button::Confirm);
+    assert!(scene_has_sheet_text(&emu, "Left"));
+    snapshot(&emu, "x4-remap-right");
     emu.press(Button::Back);
     // Wizard commits and pops back to Settings.
     assert_eq!(emu.activity(), "settings");
     assert_eq!(emu.settings().front_buttons, reversed());
     snapshot(&emu, "x4-settings-remapped");
+}
+
+fn scene_has_text(emu: &Emulator, needle: &str) -> bool {
+    emu.scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text == needle))
+}
+
+fn scene_has_sheet_text(emu: &Emulator, needle: &str) -> bool {
+    let (_, height) = emu.screen_size();
+    emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, y, .. } if text == needle && *y > height as i32 - 100),
+    )
+}
+
+#[test]
+fn remap_side_actions_fit_both_profiles_and_orientations() {
+    for mut emu in [
+        Emulator::new(DeviceProfile::x3()),
+        Emulator::new(DeviceProfile::x4()),
+    ] {
+        open_wizard(&mut emu);
+        for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
+            emu.set_rotation(rotation);
+            let (width, height) = emu.screen_size();
+            for label in ["Reset", "Cancel"] {
+                let (font, weight, x, y) = emu
+                    .scene()
+                    .iter()
+                    .find_map(|element| match element {
+                        Element::Text {
+                            text,
+                            font,
+                            weight,
+                            x,
+                            y,
+                            ..
+                        } if text == label => Some((*font, *weight, *x, *y)),
+                        _ => None,
+                    })
+                    .expect("side action label");
+                let half = text_width(font, weight, label) as i32 / 2;
+                assert!(x - half >= 0 && x + half < width as i32);
+                assert!(y >= 0 && y < height as i32);
+            }
+        }
+    }
 }
 
 #[test]

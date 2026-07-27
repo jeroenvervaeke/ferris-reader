@@ -1,5 +1,5 @@
-//! The sleep badge: the filled bar with a crescent and "sleeping" label the
-//! panel holds while the device sleeps.
+//! The sleep badge: the filled bar with a crescent and wake hint the panel
+//! holds while the device sleeps.
 
 use alloc::borrow::Cow;
 
@@ -10,7 +10,7 @@ use crate::typography::{text_width, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 
 /// The sleep badge: a full-width filled bar over the button-sheet strip with
-/// a knocked-out crescent and "sleeping" label. Drawn *instead of* the sheet
+/// a knocked-out crescent and "Power to wake" label. Drawn *instead of* the sheet
 /// while the device sleeps — the tabs' labels would lie (buttons do nothing
 /// asleep), so the strip explains why instead. The panel then holds this
 /// frame at zero power for the whole sleep. Twice the sheet's height so the
@@ -35,9 +35,9 @@ pub fn sleep_badge(elements: &mut crate::layout::ElementSink<'_>, dims: Dimensio
     // Crescent + label centered as one group (the moon sits left of the
     // text), on the bar's centerline. Both center on the text anchor (the
     // u8g2 vertical center) — measured against the rendered `Medium` face,
-    // that anchor coincides with the visual center of "sleeping"'s x-height
+    // that anchor coincides with the visual center of the label's x-height
     // body, so moon and word share one centerline with no fudge offset.
-    const LABEL: &str = "sleeping";
+    const LABEL: &str = "Power to wake";
     const GAP: i32 = 10;
     let text_w = text_width(Font::Medium, Weight::Regular, LABEL) as i32;
     let group_x = (dims.width as i32 - (MOON_D + GAP + text_w)) / 2;
