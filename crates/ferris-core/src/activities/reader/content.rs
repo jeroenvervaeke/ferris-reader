@@ -8,7 +8,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::book::{EpubError, InflatePool, OpenOptions, Prepared, ZipError};
 
-/// A book's readable content: a plain-text file to page directly, or a prepared
+/// A book's readable content: a directly paged text/Markdown file, or a prepared
 /// EPUB (its section-cache paths plus the resumable background build). The EPUB
 /// variant is boxed — it carries the sizeable [`Builder`] — so the enum stays
 /// small (it is a transient, moved straight into [`ReaderActivity::open`]).
@@ -17,6 +17,7 @@ use crate::book::{EpubError, InflatePool, OpenOptions, Prepared, ZipError};
 /// [`ReaderActivity::open`]: super::ReaderActivity::open
 pub(super) enum Content {
     Text(String),
+    Markdown(String),
     Epub(Box<Prepared>),
 }
 
@@ -45,10 +46,7 @@ pub(super) fn resolve_content(
     crate::profile_scope!("content.resolve");
     match format_of(path) {
         Format::Text => ResolvedContent::Readable(Content::Text(path.to_string())),
-        Format::Markdown => ResolvedContent::Notice {
-            message: "Markdown support coming soon",
-            retryable: false,
-        },
+        Format::Markdown => ResolvedContent::Readable(Content::Markdown(path.to_string())),
         Format::Epub => {
             match env.open_epub(path, storage, options, pool) {
                 Ok(prepared) => ResolvedContent::Readable(Content::Epub(Box::new(prepared))),
@@ -87,7 +85,7 @@ pub(super) fn display_name(path: &str) -> &str {
 enum Format {
     /// Plain text (`.txt` and anything unrecognised): read directly.
     Text,
-    /// Markdown: still awaits a real styling pass, so it shows a notice.
+    /// Markdown: parsed directly into the shared document IR.
     Markdown,
     /// EPUB: decoded to a structured block cache, then paged from it.
     Epub,
@@ -152,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_content_shows_a_notice_for_markdown() {
+    fn resolve_content_pages_markdown_directly() {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let env = storage.clone();
         let mut pool = InflatePool::new();
@@ -172,10 +170,7 @@ mod tests {
         );
         assert!(matches!(
             resolved,
-            ResolvedContent::Notice {
-                message: "Markdown support coming soon",
-                retryable: false
-            }
+            ResolvedContent::Readable(Content::Markdown(path)) if path == "/Books/a.md"
         ));
     }
 

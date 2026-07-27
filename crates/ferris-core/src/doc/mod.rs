@@ -4,9 +4,9 @@
 //! inline *runs*, read one block at a time from storage so a large book never
 //! sits in RAM. Parsing is per-format ([`Document`](crate::doc::Document)
 //! implementors — [`TextDocument`](crate::doc::text::TextDocument) for a `.txt`,
+//! [`MarkdownDocument`](crate::doc::markdown::MarkdownDocument) for a `.md`, and
 //! [`StructuredDocument`](crate::doc::structured::StructuredDocument) for an
-//! EPUB's block cache); the paginator and the reader activity only ever see this
-//! IR, never a file format.
+//! EPUB's block cache); the paginator and reader only see this IR.
 //!
 //! Memory discipline drives the shape: the IR **borrows** — a
 //! [`Run`](crate::doc::Run)'s text is a `&str` into the caller's read buffer,
@@ -14,6 +14,7 @@
 //! [`heapless::Vec`], so streaming and wrapping a page allocate nothing. See
 //! [`paginate`](crate::doc::paginate).
 
+pub mod markdown;
 pub mod paginate;
 pub mod structured;
 pub mod text;

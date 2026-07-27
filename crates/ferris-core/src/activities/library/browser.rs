@@ -11,9 +11,7 @@ use alloc::vec::Vec;
 use ferris_hal::{DirEntry, Storage, StorageError};
 
 /// File extensions the browser shows (case-insensitive), matching the
-/// formats the reader roadmap targets. Only `.txt` renders today; `.epub`
-/// and `.md` are listed but open to a "coming soon" notice until their
-/// stages land.
+/// formats the reader supports.
 pub(super) const BOOK_EXTENSIONS: [&str; 3] = ["epub", "txt", "md"];
 
 /// Listing cap per directory (200 entries). Beyond it a directory is marked

@@ -58,6 +58,12 @@ fn scene_has_sheet_text(emu: &Emulator, expected: &str) -> bool {
     )
 }
 
+fn scene_has_text(emu: &Emulator, expected: &str) -> bool {
+    emu.scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text.contains(expected)))
+}
+
 /// Boot X4 on `store`, open the Library, and select the single book at the
 /// root (index 0), landing in the reader — settled to its first content, as
 /// the device's idle slices do right after the sliced open (#48). Tests that
@@ -918,30 +924,50 @@ fn a_broken_epub_shows_a_notice_and_saves_no_position() {
 }
 
 #[test]
-fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
+fn markdown_renders_structure_pages_and_resumes() {
     let store = MemoryStorage::new();
-    // Even valid text content is not rendered: .md waits for real markdown
-    // styling, so it gets the notice like .epub rather than raw source.
-    store.seed("/notes.md", b"# A Heading\n\nSome **bold** body text.\n");
-    let mut emu = open_book(store.clone());
-    assert!(emu.ink_coverage() > 0.0, "the notice must render");
-    assert!(scene_has_sheet_text(&emu, "Back"));
-    for dead in ["Retry", "Menu", "Prev", "Next"] {
-        assert!(!scene_has_sheet_text(&emu, dead));
-    }
-    snapshot(&emu, "x4-reader-md-unsupported");
+    let chapter = "# A Heading\n\nSome **bold** and *italic* body with [a link](https://example.com).\n\n- A bullet\n2. An ordered item\n> A quotation\n\n```\nlet answer = 42;\n```\n\n";
+    let markdown = chapter.repeat(40);
+    store.seed("/notes.md", markdown.as_bytes());
+    let resumed_page = {
+        let mut emu = open_book(store.clone());
+        assert!(!scene_has_text(&emu, "Markdown support coming soon"));
+        assert!(scene_has_text(&emu, "A Heading"));
+        assert!(scene_has_text(&emu, "A bullet"));
+        assert!(scene_has_sheet_text(&emu, "Menu"));
+        assert!(scene_has_sheet_text(&emu, "Next"));
+        snapshot(&emu, "x4-reader-markdown");
 
-    let frames = emu.frames().len();
-    emu.press(Button::Down); // inert — nothing to page
-    emu.press(Button::Confirm); // an informational notice has no menu
-    assert_eq!(emu.frames().len(), frames);
+        for _ in 0..3 {
+            emu.press(Button::Down);
+        }
+        let page = frame(&emu);
+        emu.press(Button::Power);
+        page
+    };
 
-    emu.press(Button::Back);
-    assert_eq!(emu.activity(), "library");
-    assert!(
-        store.file(PROGRESS_PATH).is_none(),
-        "markdown must not write a saved position"
+    let reopened = open_book(store.clone());
+    assert_eq!(
+        frame(&reopened),
+        resumed_page,
+        "Markdown uses the normal persisted source-offset bookmark"
     );
+    assert!(
+        store.file(PROGRESS_PATH).is_some(),
+        "readable Markdown writes progress"
+    );
+
+    let malformed = MemoryStorage::new();
+    malformed.seed(
+        "/rough.md",
+        "**unclosed emphasis and [broken](link\n\nUnicode Ελληνικά — still readable.".as_bytes(),
+    );
+    let emu = open_book(malformed);
+    assert!(scene_has_text(&emu, "unclosed emphasis"));
+    assert!(scene_has_text(&emu, "Unicode"));
+    for action in ["Menu", "Prev", "Next"] {
+        assert!(scene_has_sheet_text(&emu, action));
+    }
 }
 
 #[test]

@@ -73,7 +73,7 @@ impl Document for TextDocument {
 /// The valid UTF-8 prefix of `bytes` (everything up to the first invalid byte,
 /// e.g. a window cut mid-character), or `""` if the first byte is already
 /// invalid.
-fn valid_prefix(bytes: &[u8]) -> &str {
+pub(super) fn valid_prefix(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or_else(|e| {
         // `valid_up_to()` is always <= `bytes.len()`, and that prefix is valid UTF-8.
         bytes
