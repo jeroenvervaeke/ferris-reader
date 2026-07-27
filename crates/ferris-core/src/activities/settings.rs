@@ -1,11 +1,9 @@
 //! Settings screens: end-user controls and a separate developer page.
 //!
 //! Compact list: one line per setting, name left, current
-//! value right, thin rounded highlight on the selected row. Up/Down (and
-//! Left/Right) move the selection; Confirm acts on the row — opening the
-//! remap wizard for "Front buttons", cycling the value in place for plain
-//! enums. Values never change from mere navigation, which is what made the
-//! first design remap buttons by accident.
+//! value right, thin rounded highlight on the selected row. Up/Down move the
+//! selection, Left/Right adjust enum values, and Confirm opens actions or
+//! toggles booleans.
 
 use core::fmt::Write;
 
@@ -60,6 +58,13 @@ impl Item {
         matches!(
             self,
             Item::FontSize | Item::TextAntialias | Item::ImageTones
+        )
+    }
+
+    fn is_enum(self) -> bool {
+        matches!(
+            self,
+            Item::FontSize | Item::ImageTones | Item::RefreshFrequency
         )
     }
 
@@ -229,29 +234,35 @@ impl SettingsActivity {
         Outcome::Stay(RenderRequest::Fast)
     }
 
-    /// Confirm on the selected row.
-    fn activate(&mut self) -> Outcome {
+    fn adjust(&mut self, forward: bool) -> Outcome {
         match self.selected {
-            Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
             Item::FontSize => {
-                self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, true);
-                Outcome::UpdateSettings(self.settings)
-            }
-            Item::TextAntialias => {
-                self.settings.text_antialias = !self.settings.text_antialias;
+                self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, forward);
                 Outcome::UpdateSettings(self.settings)
             }
             Item::ImageTones => {
                 self.settings.image_tones =
-                    cycle(&ImageTones::ALL, self.settings.image_tones, true);
+                    cycle(&ImageTones::ALL, self.settings.image_tones, forward);
                 Outcome::UpdateSettings(self.settings)
             }
             Item::RefreshFrequency => {
                 self.settings.refresh_frequency = cycle(
                     &RefreshFrequency::ALL,
                     self.settings.refresh_frequency,
-                    true,
+                    forward,
                 );
+                Outcome::UpdateSettings(self.settings)
+            }
+            _ => Outcome::Stay(RenderRequest::None),
+        }
+    }
+
+    /// Confirm on actions and boolean rows.
+    fn activate(&mut self) -> Outcome {
+        match self.selected {
+            Item::FrontButtons => Outcome::Push(ActivityKind::ButtonRemap),
+            Item::TextAntialias => {
+                self.settings.text_antialias = !self.settings.text_antialias;
                 Outcome::UpdateSettings(self.settings)
             }
             Item::Developer => Outcome::Push(ActivityKind::DeveloperSettings),
@@ -260,6 +271,9 @@ impl SettingsActivity {
                 Outcome::UpdateSettings(self.settings)
             }
             Item::SetClock => Outcome::Push(ActivityKind::SetClock),
+            Item::FontSize | Item::ImageTones | Item::RefreshFrequency => {
+                Outcome::Stay(RenderRequest::None)
+            }
         }
     }
 }
@@ -274,12 +288,14 @@ impl Activity for SettingsActivity {
 
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
-            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
+            Event::Action(InputEvent::Press(Button::Down)) => {
                 self.select(cycle(&self.items(), self.selected, true))
             }
-            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
+            Event::Action(InputEvent::Press(Button::Up)) => {
                 self.select(cycle(&self.items(), self.selected, false))
             }
+            Event::Action(InputEvent::Press(Button::Left)) => self.adjust(false),
+            Event::Action(InputEvent::Press(Button::Right)) => self.adjust(true),
             Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),
@@ -347,15 +363,15 @@ impl Activity for SettingsActivity {
     fn button_labels(&self) -> ButtonLabels {
         ButtonLabels {
             back: Some("Back"),
-            confirm: Some(match self.selected {
-                Item::FrontButtons => "Remap",
-                Item::FontSize | Item::ImageTones | Item::RefreshFrequency => "Change",
-                Item::Developer => "Open",
-                Item::TextAntialias | Item::DisableCache => "Toggle",
-                Item::SetClock => "Set",
-            }),
-            left: Some("Up"),
-            right: Some("Down"),
+            confirm: match self.selected {
+                Item::FrontButtons => Some("Remap"),
+                Item::Developer => Some("Open"),
+                Item::TextAntialias | Item::DisableCache => Some("Toggle"),
+                Item::SetClock => Some("Set"),
+                Item::FontSize | Item::ImageTones | Item::RefreshFrequency => None,
+            },
+            left: self.selected.is_enum().then_some("Previous"),
+            right: self.selected.is_enum().then_some("Next"),
         }
     }
 }
