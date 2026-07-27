@@ -308,8 +308,8 @@ fn set_clock_row_is_absent_without_an_rtc() {
 fn setting_the_clock_from_settings_updates_the_indicator() {
     let mut emu = Emulator::new(DeviceProfile::x3());
     emu.finish_boot();
-    // A prior poll seeds the picker (and the Settings row) with 10:30 AM.
-    emu.set_clock(clk(10, 30)).unwrap();
+    // A prior poll seeds the picker (and the Settings row) with 10:55 AM.
+    emu.set_clock(clk(10, 55)).unwrap();
     open_settings(&mut emu);
     assert!(
         scene_has_text(&emu, "Set clock"),
@@ -324,11 +324,15 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "set-clock");
 
-    // Seeded from 10:30. `+` (Down) steps the hour up to 11, then `-` (Up)
-    // drops the minute to 29.
+    // Seeded from 10:55. `+` steps the hour up to 11. On minutes, +10 wraps
+    // 55 -> 05 and -10 wraps back to 55; a final +10 is committed as 11:05.
     emu.press(Button::Down); // + : hour 10 -> 11
     emu.press(Button::Confirm); // advance to the minute field
-    emu.press(Button::Up); // - : minute 30 -> 29
+    emu.press(Button::Right); // +10m : 55 -> 05
+    emu.press(Button::Left); // -10m : 05 -> 55
+    emu.press(Button::Right); // +10m : 55 -> 05
+    assert!(scene_has_text(&emu, "-10m"));
+    assert!(scene_has_text(&emu, "+10m"));
     snapshot(&emu, "x3-set-clock");
     emu.press(Button::Confirm); // commit
 
@@ -339,7 +343,7 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
     );
     assert_eq!(
         emu.clock(),
-        Clock::new(11, 29),
+        Clock::new(11, 5),
         "the indicator now shows the set time (24-hour)"
     );
     assert!(
@@ -348,8 +352,8 @@ fn setting_the_clock_from_settings_updates_the_indicator() {
     );
     // The revealed Settings row shows the new time, not its opening snapshot.
     assert!(
-        !scene_has_text(&emu, "10:30"),
-        "the 'Set clock' row refreshed off its stale 10:30 snapshot"
+        !scene_has_text(&emu, "10:55"),
+        "the 'Set clock' row refreshed off its stale 10:55 snapshot"
     );
 }
 

@@ -7,7 +7,7 @@
 //! - **Side `-` / `+`** — step the highlighted field by one, wrapping (the `+`
 //!   button steps up, `-` steps down; see `on_event` for the physical mapping).
 //! - **Left / Right** — big step on the highlighted field: ∓12h on the hour,
-//!   ∓30m on the minute (wrapping), so a target is a few presses away.
+//!   ∓10m on the minute (wrapping), so a target is a few presses away.
 //! - **Confirm** — step Hour → Minute, then commit (the tab reads "Next" then
 //!   "Set"). The app updates the indicator and hands the value to the shell to
 //!   write to the RTC.
@@ -72,9 +72,9 @@ impl SetClockActivity {
         Outcome::Stay(RenderRequest::Fast)
     }
 
-    /// Big step on the highlighted field — ±12 hours or ±30 minutes, wrapping
+    /// Big step on the highlighted field — ±12 hours or ±10 minutes, wrapping
     /// within the field so fewer presses reach a target (e.g. `04:00 - 12h =
-    /// 16:00`, `00:50 + 30m = 00:20`). `forward` = `+`, else `-`.
+    /// 16:00`, `00:50 + 10m = 00:00`). `forward` = `+`, else `-`.
     fn big_step(&mut self, forward: bool) -> Outcome {
         match self.field {
             Field::Hour => {
@@ -82,7 +82,7 @@ impl SetClockActivity {
                 self.hour = (self.hour as i16 + delta).rem_euclid(24) as u8;
             }
             Field::Minute => {
-                let delta: i16 = if forward { 30 } else { -30 };
+                let delta: i16 = if forward { 10 } else { -10 };
                 self.minute = (self.minute as i16 + delta).rem_euclid(60) as u8;
             }
         }
@@ -116,7 +116,7 @@ impl Activity for SetClockActivity {
             // `-` (which reports `Up`) steps down.
             Event::PhysicalInput(InputEvent::Press(Button::Down)) => self.adjust(1),
             Event::PhysicalInput(InputEvent::Press(Button::Up)) => self.adjust(-1),
-            // Front Left/Right are the big-step buttons (±12h / ±30m).
+            // Front Left/Right are the big-step buttons (±12h / ±10m).
             Event::Action(InputEvent::Press(Button::Left)) => self.big_step(false),
             Event::Action(InputEvent::Press(Button::Right)) => self.big_step(true),
             Event::Action(InputEvent::Press(Button::Confirm)) => self.confirm(),
@@ -132,11 +132,11 @@ impl Activity for SetClockActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        // The big-step labels track the field: ±12h on the hour, ±30m on the
+        // The big-step labels track the field: ±12h on the hour, ±10m on the
         // minute.
         let (left, right) = match self.field {
             Field::Hour => ("-12h", "+12h"),
-            Field::Minute => ("-30m", "+30m"),
+            Field::Minute => ("-10m", "+10m"),
         };
         ButtonLabels {
             back: Some("Cancel"),
@@ -385,14 +385,14 @@ mod tests {
     }
 
     #[test]
-    fn left_right_big_step_the_minute_by_thirty_wrapping() {
-        // On the minute field, Left/Right are -30m / +30m, wrapping in-field
-        // (no carry into the hour).
+    fn left_right_big_step_the_minute_by_ten_wrapping() {
+        // On the minute field, Left/Right are -10m / +10m, wrapping in-field
+        // (no carry into the hour) in both directions.
         let mut activity = SetClockActivity::new(Clock::new(0, 50));
         press(&mut activity, Button::Confirm); // -> minute field
-        press(&mut activity, Button::Right); // +30m : 00:50 -> 00:20
-        assert_eq!((activity.hour, activity.minute), (0, 20));
-        press(&mut activity, Button::Left); // -30m : 00:20 -> 00:50
+        press(&mut activity, Button::Right); // +10m : 00:50 -> 00:00
+        assert_eq!((activity.hour, activity.minute), (0, 0));
+        press(&mut activity, Button::Left); // -10m : 00:00 -> 00:50
         assert_eq!((activity.hour, activity.minute), (0, 50));
     }
 
