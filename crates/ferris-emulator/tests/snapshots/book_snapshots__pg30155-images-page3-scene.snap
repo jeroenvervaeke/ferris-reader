@@ -2,26 +2,27 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=21
+[SCENE] begin count=22
 [SCENE] 0 Text { text: "Relativity: The Special and General Theory", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
 [SCENE] 1 Text { text: "Credits", font: Reading(Large), weight: Bold, slant: Regular, align: Left, x: 24, y: 89, color: Black }
 [SCENE] 2 Text { text: ": Robert Hux", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 115, y: 89, color: Black }
 [SCENE] 3 Text { text: "*** START OF THE PROJECT", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
 [SCENE] 4 Text { text: "GUTENBERG EBOOK RELATIVITY: THE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
 [SCENE] 5 Text { text: "SPECIAL AND GENERAL THEORY ***", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
-[SCENE] 6 Text { text: "Relativity: The Special and", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 299, color: Black }
-[SCENE] 7 Text { text: "General Theory", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 345, color: Black }
-[SCENE] 8 Text { text: "by Albert Einstein", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 425, color: Black }
-[SCENE] 9 Text { text: "Authorised Translation by", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 505, color: Black }
-[SCENE] 10 Text { text: "Robert W. Lawson", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 551, color: Black }
-[SCENE] 11 Fill { x: 24, y: 608, w: 480, h: 2, color: Black }
-[SCENE] 12 Text { text: "ALBERT EINSTEIN REFERENCE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 661, color: Black }
-[SCENE] 13 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 14 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 15 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 16 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 17 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 18 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 19 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 20 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 6 Text { text: "Relativity: The Special and", font: ReadingTitle(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 299, color: Black }
+[SCENE] 7 Text { text: "General Theory", font: ReadingTitle(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 345, color: Black }
+[SCENE] 8 Text { text: "by Albert Einstein", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 419, color: Black }
+[SCENE] 9 Text { text: "Authorised Translation by Robert W. Lawson", font: ReadingSubheading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 484, color: Black }
+[SCENE] 10 Fill { x: 24, y: 532, w: 480, h: 2, color: Black }
+[SCENE] 11 Text { text: "ALBERT EINSTEIN REFERENCE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 585, color: Black }
+[SCENE] 12 Text { text: "ARCHIVE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 619, color: Black }
+[SCENE] 13 Text { text: "RELATIVITY: THE SPECIAL AND", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 687, color: Black }
+[SCENE] 14 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 15 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 16 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 17 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 18 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 19 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 20 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 21 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

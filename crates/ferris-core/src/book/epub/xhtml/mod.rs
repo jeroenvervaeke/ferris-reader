@@ -26,11 +26,11 @@
 //! [`MAX_BLOCK_TEXT`] is emitted as several `continues`-flagged records rather
 //! than accumulated whole, so a giant `<p>` costs fixed scratch.
 //!
-//! Whitespace is normalised the way a browser collapses it: any run of source
-//! whitespace becomes a single space, structure comes only from block-element
-//! boundaries, and a `<br>` is a hard line break kept inside the block's text
-//! (exactly what the paginator expects of a run). The tag/entity lexing lives
-//! in [`tokenize`].
+//! Outside `<pre>`, whitespace is normalised the way a browser collapses it:
+//! any run of source whitespace becomes a single space, structure comes only
+//! from block-element boundaries, and a `<br>` is a hard line break kept inside
+//! the block's text. `<pre>` retains spaces and line breaks, expanding tabs to
+//! four spaces. The tag/entity lexing lives in [`tokenize`].
 
 mod datauri;
 mod inline;
@@ -133,6 +133,10 @@ pub struct BlockEmitter {
     /// Open `<blockquote>` nesting. Wider than the cache byte so malformed
     /// markup can saturate each emitted depth without losing close-tag balance.
     quote_depth: u16,
+    /// Open `<pre>` nesting. Text is emitted byte-faithfully while non-zero.
+    pre_depth: u16,
+    /// A retained CR in preformatted text, used to normalize CRLF to one newline.
+    pre_cr: bool,
     /// Streaming `data:` payload state and bounded decoded-byte handoff.
     data: datauri::Stream,
 }
@@ -203,6 +207,8 @@ impl BlockEmitter {
             records: 0,
             mode: 0,
             quote_depth: 0,
+            pre_depth: 0,
+            pre_cr: false,
             data: datauri::Stream::default(),
         }
     }
@@ -897,6 +903,16 @@ impl BlockEmitter {
                     }
                 }
             }
+            Structure::Pre(closing) => {
+                self.flush_block(out);
+                self.styles.clear();
+                if closing {
+                    self.pre_depth = self.pre_depth.saturating_sub(1);
+                } else if !self_closing {
+                    self.pre_depth = self.pre_depth.saturating_add(1);
+                }
+                self.cur.kind = self.active_block_kind();
+            }
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
@@ -928,8 +944,12 @@ impl BlockEmitter {
                 self.cur.kind = self.active_block_kind();
             }
             Structure::LineBreak => {
-                self.cur.newline = true;
-                self.cur.pending_style = self.styles.current();
+                if self.pre_depth > 0 {
+                    self.push_pre_char('\n', out);
+                } else {
+                    self.cur.newline = true;
+                    self.cur.pending_style = self.styles.current();
+                }
             }
             // An inline (or unknown) element: each open pushes an element slot
             // carrying its emphasis — semantic (`<em>`) unioned with any CSS
@@ -1047,6 +1067,9 @@ impl BlockEmitter {
     }
 
     fn active_block_kind(&self) -> BlockKind {
+        if self.pre_depth > 0 {
+            return BlockKind::Pre;
+        }
         // ponytail: a quote nested inside an open list item keeps the list's
         // hanging indent instead of combining two decorations. Add orthogonal
         // block decorations only if real books need both at once.
@@ -1233,6 +1256,10 @@ impl BlockEmitter {
     }
 
     fn push_char(&mut self, ch: char, out: &mut Vec<u8>) {
+        if self.pre_depth > 0 {
+            self.push_pre_char(ch, out);
+            return;
+        }
         if ch.is_whitespace() {
             // A pending hard break wins over a collapsed space. Remember the
             // emphasis in force *here*, so the separator stays in the run it
@@ -1245,6 +1272,24 @@ impl BlockEmitter {
         }
         self.flush_pending_separator(out);
         self.append(ch, self.styles.current(), out);
+        self.cur.started = true;
+    }
+
+    fn push_pre_char(&mut self, ch: char, out: &mut Vec<u8>) {
+        if ch == '\n' && self.pre_cr {
+            self.pre_cr = false;
+            return;
+        }
+        self.pre_cr = ch == '\r';
+        match ch {
+            '\r' => self.append('\n', self.styles.current(), out),
+            '\t' => {
+                for _ in 0..4 {
+                    self.append(' ', self.styles.current(), out);
+                }
+            }
+            _ => self.append(ch, self.styles.current(), out),
+        }
         self.cur.started = true;
     }
 
@@ -1416,6 +1461,13 @@ impl BlockEmitter {
     /// broken, or a hard char-boundary cut for a single over-long word.
     fn split_point(&self) -> (usize, usize) {
         let text = &self.cur.text;
+        if self.pre_depth > 0 {
+            let mut cut = MAX_BLOCK_TEXT.min(text.len());
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return (cut, cut);
+        }
         match text.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
             Some((i, c)) if i > 0 => (i, i + c.len_utf8()),
             _ => {
@@ -1439,6 +1491,7 @@ impl BlockEmitter {
         self.cur.started = false;
         self.cur.space = false;
         self.cur.newline = false;
+        self.pre_cr = false;
     }
 
     fn emit_current(&mut self, continues: bool, out: &mut Vec<u8>) {
@@ -1465,6 +1518,9 @@ impl BlockEmitter {
                 &inline,
                 continues,
             ),
+            BlockKind::Pre => {
+                structured::write_pre(out, &self.cur.text, &self.cur.marks, &inline, continues)
+            }
             BlockKind::Heading(level) => structured::write_heading(
                 out,
                 level,
@@ -1755,6 +1811,7 @@ mod tests {
             let (kind, text, marker, depth): (&'static str, String, Option<ListMarker>, u8) =
                 match &read.block {
                     Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect(), None, 0),
+                    Block::Pre(t) => ("pre", t.runs.iter().map(|r| r.text).collect(), None, 0),
                     Block::Heading { level, text } => {
                         let k = match level {
                             1 => "h1",
@@ -1873,6 +1930,29 @@ mod tests {
         assert_eq!(
             blocks("<p>lots\n   of\t\twhitespace</p>"),
             std::vec![blk("p", "lots of whitespace")]
+        );
+    }
+
+    #[test]
+    fn pre_preserves_spaces_lines_and_tabs() {
+        assert_eq!(
+            blocks("<pre>  one\r\n\ttwo\n    three</pre><p>after</p>"),
+            std::vec![blk("pre", "  one\n    two\n    three"), blk("p", "after"),]
+        );
+    }
+
+    #[test]
+    fn a_pre_longer_than_one_record_loses_no_whitespace() {
+        let source = std::format!("  start\n{}\n  end", " ".repeat(MAX_BLOCK_TEXT + 20));
+        let html = std::format!("<pre>{source}</pre>");
+        let got = blocks(&html);
+        assert!(got.len() > 1, "the pre must cross a record boundary");
+        assert!(got.iter().all(|block| block.kind == "pre"));
+        assert_eq!(
+            got.iter()
+                .map(|block| block.text.as_str())
+                .collect::<String>(),
+            source
         );
     }
 

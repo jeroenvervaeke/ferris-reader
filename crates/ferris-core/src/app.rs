@@ -1228,7 +1228,12 @@ impl App {
             for element in &elements {
                 match element {
                     Element::Text {
-                        font: Font::Reading(_) | Font::ReadingHeading(_),
+                        font:
+                            Font::Reading(_)
+                            | Font::ReadingTitle(_)
+                            | Font::ReadingHeading(_)
+                            | Font::ReadingSubheading(_)
+                            | Font::ReadingCode,
                         ..
                     } => state.text_present = true,
                     Element::Image { data, .. } => {

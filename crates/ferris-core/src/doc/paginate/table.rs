@@ -232,8 +232,16 @@ impl CellCursor {
             Weight::Regular
         };
         let inner = (self.width as u32).saturating_sub(2 * TABLE_CELL_PADDING);
-        let (visible, consumed, _) =
-            measure_line(text, inner.max(1), font, font.line_advance(), &[], weight);
+        let (visible, consumed, _) = measure_line(
+            text,
+            inner.max(1),
+            font,
+            font.line_advance(),
+            &[],
+            weight,
+            false,
+            None,
+        );
         let start = self.pos;
         self.pos = (self.pos + consumed).min(self.end);
         (start, visible)

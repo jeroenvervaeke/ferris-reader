@@ -885,7 +885,7 @@ fn draw_text(
         }
     }
     let color = color.for_pass(pass);
-    if font == Font::Mono {
+    if matches!(font, Font::Mono | Font::ReadingCode) {
         let style = MonoTextStyle::new(&FONT_10X20, color);
         let _ = Text::with_alignment(text, Point::new(x, y), style, mono_align(align)).draw(fb);
         return;

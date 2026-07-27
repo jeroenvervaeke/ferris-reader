@@ -30,6 +30,8 @@ use ferris_core::render::Element;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::Button;
 
+mod common;
+
 /// How many pages of each book are snapshot, starting at the first.
 const PAGES: usize = 4;
 
@@ -213,6 +215,43 @@ fn einstein_relativity_pg30155_greek_symbol_page_matches_golden() {
     snapshot_page(&emu, "pg30155-images-greek");
 }
 
+#[test]
+fn epub_heading_and_code_typography_matches_golden() {
+    use ferris_core::typography::{Font, ReadSize};
+
+    let bytes = common::epub_bytes(&[(
+        "formatting",
+        "<h1>Primary heading</h1>\
+         <h2>Secondary heading</h2>\
+         <h3>Tertiary heading</h3>\
+         <p>Use <code>let answer = 42;</code> inside ordinary prose.</p>\
+         <pre>fn main() {\n    let first = 10;\n    let wrapped_value = first + 234567890123456789;\n}</pre>",
+    )]);
+    let emu = open_book("formatting.epub", &bytes);
+    let scene = emu.scene();
+
+    for (text, font) in [
+        ("Primary heading", Font::ReadingTitle(ReadSize::Large)),
+        ("Secondary heading", Font::ReadingHeading(ReadSize::Large)),
+        ("Tertiary heading", Font::ReadingSubheading(ReadSize::Large)),
+        ("let answer = 42;", Font::ReadingCode),
+    ] {
+        assert!(
+            scene
+                .iter()
+                .any(|element| matches!(element, Element::Text { text: got, font: got_font, .. } if got == text && *got_font == font)),
+            "{text:?} did not render in {font:?}"
+        );
+    }
+    assert!(
+        scene.iter().any(
+            |element| matches!(element, Element::Text { text, font: Font::ReadingCode, .. } if text.starts_with("    let first"))
+        ),
+        "pre indentation did not reach the monospace renderer"
+    );
+    snapshot_page(&emu, "epub-heading-code");
+}
+
 /// Snapshot each of the first [`PAGES`] pages of `file`, plus the
 /// [`DEEP_PAGE`] body-text page.
 fn snapshot_book(file: &str) {
@@ -272,9 +311,12 @@ fn scene_text(scene: &[Element<'_>]) -> String {
 fn open_corpus_book(file: &str) -> Emulator {
     let bytes = std::fs::read(corpus_dir().join(file))
         .unwrap_or_else(|e| panic!("read corpus book {file}: {e}"));
+    open_book(file, &bytes)
+}
 
+fn open_book(file: &str, bytes: &[u8]) -> Emulator {
     let store = MemoryStorage::new();
-    store.seed(&format!("/{file}"), &bytes);
+    store.seed(&format!("/{file}"), bytes);
     let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store));
     emu.finish_boot();
     emu.press(Button::Confirm); // Home -> Library

@@ -5,7 +5,7 @@
 //! ```text
 //! u8 kind: 0 Paragraph | 1 Heading | 2 Rule | 3 Image |
 //!          4 TableRow | 5 TableCell | 6 TableEnd | 7 Caption |
-//!          8 ListItem | 9 ListEnd | 10 Quote
+//!          8 ListItem | 9 ListEnd | 10 Quote | 11 Pre
 //! u8 flags: bit0 = continues
 //! kind-specific header
 //! text: u8 run_count; run × { u8 style, u16 len, [u8; len] utf8 }
@@ -29,6 +29,9 @@
 //! plus an outer-list boundary.
 //!
 //! **v11 (`CACHE_FORMAT` 11):** blockquotes gained their nesting depth.
+//!
+//! **v12 (`CACHE_FORMAT` 12):** preformatted text gained an independent record
+//! kind so whitespace-preserving layout survives cache reads and resume.
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -62,6 +65,25 @@ pub fn write_paragraph(
     write_text_block(
         out,
         KIND_PARAGRAPH,
+        &[],
+        text,
+        marks,
+        inline,
+        u8::from(continues) * FLAG_CONTINUES,
+    )
+}
+
+/// Append a whitespace-preserving preformatted text record.
+pub fn write_pre(
+    out: &mut Vec<u8>,
+    text: &str,
+    marks: &[(u32, InlineStyle)],
+    inline: &[InlineImage],
+    continues: bool,
+) -> Result<(), TryReserveError> {
+    write_text_block(
+        out,
+        KIND_PRE,
         &[],
         text,
         marks,
@@ -310,6 +332,8 @@ const KIND_LIST_ITEM: u8 = 8;
 const KIND_LIST_END: u8 = 9;
 /// Indented blockquote text with its nesting depth.
 const KIND_QUOTE: u8 = 10;
+/// Whitespace-preserving preformatted text.
+const KIND_PRE: u8 = 11;
 
 /// `flags` bit 0: this record does not end its paragraph — the next record
 /// continues the same block (a block split because its text outran one record).
@@ -418,6 +442,11 @@ pub(super) fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
             let (text, next) = decode_text(buf, pos)?;
             pos = next;
             Block::Paragraph(text)
+        }
+        KIND_PRE => {
+            let (text, next) = decode_text(buf, pos)?;
+            pos = next;
+            Block::Pre(text)
         }
         KIND_HEADING => {
             let level = *buf.get(pos)?;
@@ -644,6 +673,7 @@ mod tests {
         while let Some(read) = doc.block_at(at, &mut storage, &mut buf).unwrap() {
             let (kind, text) = match &read.block {
                 Block::Paragraph(t) => ("p", t.runs.iter().map(|r| r.text).collect()),
+                Block::Pre(t) => ("pre", t.runs.iter().map(|r| r.text).collect()),
                 Block::Heading { level, text } => (
                     heading_kind(*level),
                     text.runs.iter().map(|r| r.text).collect(),
@@ -1038,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn every_record_kind_matches_the_v11_golden_bytes() {
+    fn every_record_kind_matches_the_v12_golden_bytes() {
         let mut out = Vec::new();
         write_paragraph(
             &mut out,
@@ -1080,6 +1110,7 @@ mod tests {
         .unwrap();
         write_list_end(&mut out).unwrap();
         write_quote(&mut out, 2, "Q", &[], &[], false).unwrap();
+        write_pre(&mut out, "P", &[], &[], false).unwrap();
 
         assert_eq!(
             out,
@@ -1088,7 +1119,7 @@ mod tests {
                 0x55, 0x88, 0x77, 1, 0, 2, 1, 0, 1, 0, b'H', 0, 2, 0, 3, 0, 0xD4, 0xC3, 0xB2, 0xA1,
                 0x40, 0x01, 0xC8, 0x00, 4, 0, 1, 7, 0, 1, 2, 1, 1, 0, b'T', 5, 1, 1, 0, 1, 0, b'C',
                 0, 6, 0, 7, 0, 1, 0, 1, 0, b'K', 0, 8, 0, 3, 2, 0xFE, 0xFF, 0xFF, 0xFF, 1, 0, 1, 0,
-                b'L', 0, 9, 0, 10, 0, 2, 1, 0, 1, 0, b'Q', 0,
+                b'L', 0, 9, 0, 10, 0, 2, 1, 0, 1, 0, b'Q', 0, 11, 0, 1, 0, 1, 0, b'P', 0,
             ]
         );
     }

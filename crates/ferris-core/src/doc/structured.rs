@@ -17,7 +17,8 @@ use codec::decode_block;
 pub(crate) use codec::{inline_id_field_offset, patch_inline_dims, record_boundary};
 pub use codec::{
     write_caption, write_heading, write_image, write_list_end, write_list_item, write_paragraph,
-    write_quote, write_rule, write_table_cell, write_table_end, write_table_row, MAX_BLOCK_TEXT,
+    write_pre, write_quote, write_rule, write_table_cell, write_table_end, write_table_row,
+    MAX_BLOCK_TEXT,
 };
 
 /// A book stored as a stream of block records (the EPUB block cache). Stateless

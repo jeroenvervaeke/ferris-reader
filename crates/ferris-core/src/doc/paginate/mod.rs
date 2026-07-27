@@ -485,6 +485,7 @@ impl Pager {
             if matches!(
                 read.block,
                 Block::Paragraph(_)
+                    | Block::Pre(_)
                     | Block::Heading { .. }
                     | Block::ListItem { .. }
                     | Block::Quote { .. }
@@ -1877,6 +1878,46 @@ mod tests {
 
         assert_eq!(page(&pager), expected);
         assert_eq!(pager.position(), resume);
+    }
+
+    #[test]
+    fn pre_wraps_in_mono_and_resumes_at_the_exact_byte() {
+        use crate::doc::structured::{write_pre, StructuredDocument};
+
+        let mut records = std::vec::Vec::new();
+        write_pre(&mut records, "    0123456789\n  tail", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/pre.fbk", &records);
+        let doc = Box::new(StructuredDocument::new("/pre.fbk".to_string()));
+        let mut pager = Pager::open(
+            doc,
+            60,
+            Font::ReadingCode.line_advance(),
+            Font::Body,
+            &mut storage,
+        );
+
+        assert!(matches!(
+            pager.item(0),
+            Some(PageItem::Line {
+                text: "    01",
+                font: Font::ReadingCode,
+                ..
+            })
+        ));
+        let resume = pager.next.expect("the pre wraps");
+        assert_eq!(
+            resume.within, 6,
+            "the next page starts after six source bytes"
+        );
+        assert!(pager.next_page(&mut storage));
+        let expected = page(&pager);
+
+        pager.seek(&mut storage, resume);
+
+        assert_eq!(page(&pager), expected);
+        assert_eq!(pager.position(), resume);
+        assert_eq!(pager.line(0), Some("234567"));
     }
 
     #[test]
