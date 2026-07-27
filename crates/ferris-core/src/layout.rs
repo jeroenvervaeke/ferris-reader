@@ -83,8 +83,8 @@ pub enum Widget<'a> {
         depth: u8,
     },
     /// A single reading line of horizontally-flowed fragments — styled text runs
-    /// and any inline images — within body/heading text. Every fragment shares
-    /// the row's `font` and baseline; text carries its own weight, an inline
+    /// and any inline images — within body/heading text. Text carries its own
+    /// face and weight, an inline
     /// image flows at its stored size and grows the line's height. Left-aligned,
     /// black ink. (Uniformly-plain lines use [`Widget::Text`] instead — this is
     /// only for mixed, emphasised, or picture-bearing lines.)
@@ -206,11 +206,12 @@ pub struct TableLineCell<'a> {
     pub header: bool,
 }
 
-/// One styled piece of a [`Widget::Line`]: a run of text and the weight/slant it
+/// One styled piece of a [`Widget::Line`]: a run of text and the face/weight/slant it
 /// draws in. Borrowed (`Cow`) so a run copies no text — the same zero-copy the
 /// pager keeps end to end.
 pub struct Segment<'a> {
     pub text: Cow<'a, str>,
+    pub font: Font,
     pub weight: Weight,
     pub slant: Slant,
 }
@@ -309,9 +310,9 @@ impl<'a> Widget<'a> {
                 font, fragments, ..
             } => fragments
                 .iter()
-                .filter_map(|f| match f {
-                    LineFrag::Image { h, .. } => Some(*h),
-                    LineFrag::Text(_) => None,
+                .map(|f| match f {
+                    LineFrag::Image { h, .. } => *h,
+                    LineFrag::Text(segment) => segment.font.line_advance(),
                 })
                 .max()
                 .unwrap_or(0)
@@ -411,19 +412,19 @@ impl<'a> Widget<'a> {
                     match frag {
                         LineFrag::Text(segment) => {
                             let advance = text_width_styled(
-                                font,
+                                segment.font,
                                 segment.weight,
                                 segment.slant,
                                 &segment.text,
                             ) as i32;
                             out.push(Element::Text {
                                 text: segment.text,
-                                font,
+                                font: segment.font,
                                 weight: segment.weight,
                                 slant: segment.slant,
                                 align: Align::Left,
                                 x,
-                                y,
+                                y: anchor_y(rect, segment.font),
                                 color: Ink::Black,
                             });
                             x += advance;
@@ -769,12 +770,12 @@ fn anchor_x(rect: Rect, align: Align) -> i32 {
 }
 
 /// Vertical draw anchor for a font: u8g2 roles anchor at the rect's vertical
-/// center; [`Font::Mono`] anchors at a baseline, offset so its 20px cell centers
-/// in the rect too.
+/// center; the monospace roles anchor at a baseline, offset so their 20px cells
+/// center in the rect too.
 fn anchor_y(rect: Rect, font: Font) -> i32 {
     let center = rect.y + rect.h as i32 / 2;
     match font {
-        Font::Mono => center + 5,
+        Font::Mono | Font::ReadingCode => center + 5,
         _ => center,
     }
 }
@@ -1018,11 +1019,13 @@ mod tests {
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("plain "),
+                    font: Font::Body,
                     weight: Weight::Regular,
                     slant: Slant::Regular,
                 }),
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("bold"),
+                    font: Font::Body,
                     weight: Weight::Bold,
                     slant: Slant::Regular,
                 }),
@@ -1087,6 +1090,7 @@ mod tests {
             fragments: vec![
                 LineFrag::Text(Segment {
                     text: Cow::Borrowed("x"),
+                    font,
                     weight: Weight::Regular,
                     slant: Slant::Regular,
                 }),

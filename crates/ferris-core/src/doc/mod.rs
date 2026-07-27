@@ -143,6 +143,9 @@ impl From<StorageError> for DocError {
 /// without matching every variant. `Image`/`Rule` carry no text.
 pub enum Block<'a> {
     Paragraph(Text<'a>),
+    /// Preformatted text: source whitespace is retained and lines render in the
+    /// built-in monospace face.
+    Pre(Text<'a>),
     Heading {
         level: u8,
         text: Text<'a>,
@@ -177,7 +180,7 @@ pub enum Block<'a> {
     ListEnd,
     Image(ImageRef),
     Rule,
-    // Reserved for later stages: Pre (preformatted, wraps differently), Math.
+    // Reserved for later stages: Math.
 }
 
 impl<'a> Block<'a> {
@@ -186,6 +189,7 @@ impl<'a> Block<'a> {
     pub fn text(&self) -> Option<&Text<'a>> {
         match self {
             Block::Paragraph(t)
+            | Block::Pre(t)
             | Block::Heading { text: t, .. }
             | Block::ListItem { text: t, .. }
             | Block::Quote { text: t, .. }
@@ -304,6 +308,34 @@ impl InlineStyle {
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits & Self::KNOWN)
     }
+
+    /// The face this inline span uses within a prose line.
+    #[must_use]
+    pub(crate) const fn font(self, prose: crate::typography::Font) -> crate::typography::Font {
+        if self.has(Self::CODE) {
+            crate::typography::Font::ReadingCode
+        } else {
+            prose
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn weight(self) -> crate::typography::Weight {
+        if self.has(Self::BOLD) {
+            crate::typography::Weight::Bold
+        } else {
+            crate::typography::Weight::Regular
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn slant(self) -> crate::typography::Slant {
+        if self.has(Self::ITALIC) {
+            crate::typography::Slant::Italic
+        } else {
+            crate::typography::Slant::Regular
+        }
+    }
 }
 
 /// A list item's leading marker.
@@ -374,5 +406,9 @@ mod tests {
         assert!(bi.has(InlineStyle::ITALIC));
         assert!(!bi.has(InlineStyle::CODE));
         assert!(!InlineStyle::PLAIN.has(InlineStyle::BOLD));
+        assert_eq!(
+            InlineStyle::CODE.font(crate::typography::Font::Body),
+            crate::typography::Font::ReadingCode
+        );
     }
 }

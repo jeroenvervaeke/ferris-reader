@@ -11,7 +11,14 @@ use ferris_emulator::Emulator;
 pub fn page_has_content(emu: &Emulator) -> bool {
     emu.scene().iter().any(|e| match e {
         Element::Text { font, .. } => {
-            matches!(font, Font::Reading(_) | Font::ReadingHeading(_))
+            matches!(
+                font,
+                Font::Reading(_)
+                    | Font::ReadingTitle(_)
+                    | Font::ReadingHeading(_)
+                    | Font::ReadingSubheading(_)
+                    | Font::ReadingCode
+            )
         }
         Element::Image { .. } => true,
         _ => false,

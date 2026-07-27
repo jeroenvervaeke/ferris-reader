@@ -33,9 +33,15 @@ pub enum Font {
     Mono,
     /// Book body text (Luxi serif) at the chosen reading size.
     Reading(ReadSize),
-    /// Book section heading (Luxi serif bold), a step larger than the body at
-    /// the same reading size.
+    /// Preformatted and inline code, drawn with the built-in monospace face.
+    ReadingCode,
+    /// Primary book heading (`h1`), in the largest readable tier for the body
+    /// size.
+    ReadingTitle(ReadSize),
+    /// Secondary book heading (`h2`).
     ReadingHeading(ReadSize),
+    /// Lower book heading (`h3`–`h6`).
+    ReadingSubheading(ReadSize),
 }
 
 /// The user's reading text size — a small preset ladder rather than a continuous
@@ -97,15 +103,13 @@ impl Font {
             Font::Body => 28,
             Font::Medium => 24,
             Font::Small => 20,
-            Font::Mono => 24,
+            Font::Mono | Font::ReadingCode => 24,
             // Reading ladder — calibration knobs against the real panel, tuned
             // on glass; the Luxi cap heights differ from the Integral body face.
-            Font::Reading(ReadSize::Small) => 24,
-            Font::Reading(ReadSize::Medium) => 28,
-            Font::Reading(ReadSize::Large) => 34,
-            Font::Reading(ReadSize::ExtraLarge) => 44,
-            Font::ReadingHeading(ReadSize::Small | ReadSize::Medium) => 34,
-            Font::ReadingHeading(ReadSize::Large | ReadSize::ExtraLarge) => 46,
+            Font::Reading(size) => reading_line_advance(size),
+            Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
+                heading_line_advance(reading_heading_size(self))
+            }
         }
     }
 
@@ -119,25 +123,24 @@ impl Font {
     #[must_use]
     pub fn baseline_drop(self) -> i32 {
         match self {
-            Font::Reading(ReadSize::Small) => 3,
-            Font::Reading(ReadSize::Medium) => 4,
-            Font::Reading(ReadSize::Large) => 5,
-            Font::Reading(ReadSize::ExtraLarge) => 6,
-            Font::ReadingHeading(ReadSize::Small | ReadSize::Medium) => 5,
-            Font::ReadingHeading(ReadSize::Large | ReadSize::ExtraLarge) => 7,
+            Font::Reading(size) => reading_baseline_drop(size),
+            Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
+                heading_baseline_drop(reading_heading_size(self))
+            }
             _ => 0,
         }
     }
 
-    /// The heading role that pairs with this body role: [`Font::Reading`] →
-    /// [`Font::ReadingHeading`] at the same size, so a book's headings share the
-    /// body's typeface a step larger. Any non-reading body falls back to the UI
-    /// [`Font::Heading`] (the plain-text and test paths that page at
-    /// [`Font::Body`]).
+    /// The three-level heading role paired with this body role. Any non-reading
+    /// body falls back to the UI [`Font::Heading`].
     #[must_use]
-    pub fn reading_heading(self) -> Font {
+    pub fn reading_heading(self, level: u8) -> Font {
         match self {
-            Font::Reading(size) => Font::ReadingHeading(size),
+            Font::Reading(size) => match level {
+                1 => Font::ReadingTitle(size),
+                2 => Font::ReadingHeading(size),
+                _ => Font::ReadingSubheading(size),
+            },
             _ => Font::Heading,
         }
     }
@@ -153,8 +156,8 @@ pub enum Weight {
 }
 
 /// Text slant — the italic axis, orthogonal to [`Weight`] so a run can be bold,
-/// italic, or both. Only the [`Font::Reading`]/[`Font::ReadingHeading`] roles
-/// have italic faces (Luxi); the UI roles ignore it and draw upright, so a
+/// italic, or both. Only the book-reading roles have italic faces (Luxi); the
+/// UI roles ignore it and draw upright, so a
 /// caller may set it freely and non-reading text simply stays regular.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slant {
@@ -191,7 +194,7 @@ pub fn text_width(font: Font, weight: Weight, s: &str) -> u32 {
 /// and both equal what [`crate::render`] paints.
 #[must_use]
 pub fn text_width_styled(font: Font, weight: Weight, slant: Slant, s: &str) -> u32 {
-    if font == Font::Mono {
+    if matches!(font, Font::Mono | Font::ReadingCode) {
         // FONT_10X20: a fixed 10px advance per character.
         return s.chars().count() as u32 * 10;
     }
@@ -214,7 +217,7 @@ pub fn text_width_styled(font: Font, weight: Weight, slant: Slant, s: &str) -> u
 /// which skips it.
 #[must_use]
 pub fn char_width(font: Font, weight: Weight, slant: Slant, ch: char) -> u32 {
-    if font == Font::Mono {
+    if matches!(font, Font::Mono | Font::ReadingCode) {
         return 10;
     }
     let primary = font_renderer(font, weight, slant);
@@ -254,8 +257,12 @@ pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRen
         Font::Small if bold => small_bold_font(),
         Font::Small => small_font(),
         Font::Reading(size) => reading_font(size, weight, slant),
-        Font::ReadingHeading(size) => reading_heading_font(size, slant),
-        Font::Mono => unreachable!("Mono has no u8g2 face; caller handles it"),
+        Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
+            reading_heading_font(reading_heading_size(font), slant)
+        }
+        Font::Mono | Font::ReadingCode => {
+            unreachable!("monospace roles have no u8g2 face; caller handles them")
+        }
     };
     // A glyph missing from the face must not kill the whole line.
     // `render_aligned` sizes the string before drawing, so without this one
@@ -288,13 +295,16 @@ pub(crate) fn supplement_renderer(
         Font::Reading(size) => (size, weight == Weight::Bold),
         // Headings draw in the bold face a step larger (see
         // `reading_heading_font`); the supplement follows the same ladder.
-        Font::ReadingHeading(size) => {
-            let big = matches!(size, ReadSize::Large | ReadSize::ExtraLarge);
-            return Some(match (big, italic) {
-                (false, false) => FontRenderer::new::<FerrisSupB18>(),
-                (false, true) => FontRenderer::new::<FerrisSupBI18>(),
-                (true, false) => FontRenderer::new::<FerrisSupB24>(),
-                (true, true) => FontRenderer::new::<FerrisSupBI24>(),
+        Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
+            return Some(match (reading_heading_size(font), italic) {
+                (ReadSize::Small, false) => FontRenderer::new::<FerrisSupB12>(),
+                (ReadSize::Small, true) => FontRenderer::new::<FerrisSupBI12>(),
+                (ReadSize::Medium, false) => FontRenderer::new::<FerrisSupB14>(),
+                (ReadSize::Medium, true) => FontRenderer::new::<FerrisSupBI14>(),
+                (ReadSize::Large, false) => FontRenderer::new::<FerrisSupB18>(),
+                (ReadSize::Large, true) => FontRenderer::new::<FerrisSupBI18>(),
+                (ReadSize::ExtraLarge, false) => FontRenderer::new::<FerrisSupB24>(),
+                (ReadSize::ExtraLarge, true) => FontRenderer::new::<FerrisSupBI24>(),
             });
         }
         _ => return None,
@@ -435,13 +445,16 @@ pub(crate) fn aa_font(font: Font, weight: Weight, slant: Slant) -> Option<AaFont
     let italic = slant == Slant::Italic;
     let (size, bold) = match font {
         Font::Reading(size) => (size, weight == Weight::Bold),
-        Font::ReadingHeading(size) => {
-            let big = matches!(size, ReadSize::Large | ReadSize::ExtraLarge);
-            return Some(match (big, italic) {
-                (false, false) => B18,
-                (false, true) => BI18,
-                (true, false) => B24,
-                (true, true) => BI24,
+        Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
+            return Some(match (reading_heading_size(font), italic) {
+                (ReadSize::Small, false) => B12,
+                (ReadSize::Small, true) => BI12,
+                (ReadSize::Medium, false) => B14,
+                (ReadSize::Medium, true) => BI14,
+                (ReadSize::Large, false) => B18,
+                (ReadSize::Large, true) => BI18,
+                (ReadSize::ExtraLarge, false) => B24,
+                (ReadSize::ExtraLarge, true) => BI24,
             });
         }
         _ => return None,
@@ -604,18 +617,63 @@ fn reading_font(size: ReadSize, weight: Weight, slant: Slant) -> FontRenderer {
     }
 }
 
-/// The book heading face: Luxi serif bold a step larger than the body, so
-/// chapter titles share the reading typeface. Bold always; italic only when an
-/// emphasis span inside a heading calls for it (rare but real).
+/// A concrete book heading face. Bold always; italic only when an emphasis span
+/// inside a heading calls for it.
 fn reading_heading_font(size: ReadSize, slant: Slant) -> FontRenderer {
     use fonts::*;
-    // The two smaller body sizes share an 18px heading; the two larger share 24.
-    let big = matches!(size, ReadSize::Large | ReadSize::ExtraLarge);
-    match (big, slant == Slant::Italic) {
-        (false, false) => FontRenderer::new::<u8g2_font_lubB18_tf>(),
-        (false, true) => FontRenderer::new::<u8g2_font_lubBI18_tf>(),
-        (true, false) => FontRenderer::new::<u8g2_font_lubB24_tf>(),
-        (true, true) => FontRenderer::new::<u8g2_font_lubBI24_tf>(),
+    match (size, slant == Slant::Italic) {
+        (ReadSize::Small, false) => FontRenderer::new::<u8g2_font_lubB12_tf>(),
+        (ReadSize::Small, true) => FontRenderer::new::<u8g2_font_lubBI12_tf>(),
+        (ReadSize::Medium, false) => FontRenderer::new::<u8g2_font_lubB14_tf>(),
+        (ReadSize::Medium, true) => FontRenderer::new::<u8g2_font_lubBI14_tf>(),
+        (ReadSize::Large, false) => FontRenderer::new::<u8g2_font_lubB18_tf>(),
+        (ReadSize::Large, true) => FontRenderer::new::<u8g2_font_lubBI18_tf>(),
+        (ReadSize::ExtraLarge, false) => FontRenderer::new::<u8g2_font_lubB24_tf>(),
+        (ReadSize::ExtraLarge, true) => FontRenderer::new::<u8g2_font_lubBI24_tf>(),
+    }
+}
+
+fn reading_heading_size(font: Font) -> ReadSize {
+    match font {
+        Font::ReadingTitle(ReadSize::Small) => ReadSize::Large,
+        Font::ReadingTitle(_) => ReadSize::ExtraLarge,
+        Font::ReadingHeading(ReadSize::Small) => ReadSize::Medium,
+        Font::ReadingHeading(_) => ReadSize::Large,
+        Font::ReadingSubheading(ReadSize::Small) => ReadSize::Small,
+        Font::ReadingSubheading(_) => ReadSize::Medium,
+        _ => unreachable!("only reading heading roles have a heading size"),
+    }
+}
+
+fn reading_line_advance(size: ReadSize) -> u32 {
+    match size {
+        ReadSize::Small => 24,
+        ReadSize::Medium => 28,
+        ReadSize::Large => 34,
+        ReadSize::ExtraLarge => 44,
+    }
+}
+
+fn heading_line_advance(size: ReadSize) -> u32 {
+    match size {
+        ReadSize::ExtraLarge => 46,
+        _ => reading_line_advance(size),
+    }
+}
+
+fn reading_baseline_drop(size: ReadSize) -> i32 {
+    match size {
+        ReadSize::Small => 3,
+        ReadSize::Medium => 4,
+        ReadSize::Large => 5,
+        ReadSize::ExtraLarge => 6,
+    }
+}
+
+fn heading_baseline_drop(size: ReadSize) -> i32 {
+    match size {
+        ReadSize::ExtraLarge => 7,
+        _ => reading_baseline_drop(size),
     }
 }
 
@@ -665,6 +723,20 @@ mod tests {
         assert_eq!(text_width(Font::Mono, Weight::Regular, "abcd"), 40);
         // A non-empty string measures wider than the empty string in every role.
         assert!(text_width(Font::Title, Weight::Bold, "X") > 0);
+    }
+
+    #[test]
+    fn heading_levels_form_three_readable_tiers_at_every_body_size() {
+        for size in ReadSize::ALL {
+            let body = Font::Reading(size);
+            let h1 = body.reading_heading(1);
+            let h2 = body.reading_heading(2);
+            let h3 = body.reading_heading(3);
+            assert!(h1.line_advance() > h2.line_advance(), "{size:?}: h1 <= h2");
+            assert!(h2.line_advance() > h3.line_advance(), "{size:?}: h2 <= h3");
+            assert_eq!(body.reading_heading(6), h3);
+            assert!(text_width(h3, Weight::Regular, "Heading") > 0);
+        }
     }
 
     #[test]

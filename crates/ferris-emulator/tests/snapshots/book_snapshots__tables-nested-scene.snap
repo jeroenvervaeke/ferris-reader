@@ -2,43 +2,38 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=38
+[SCENE] begin count=33
 [SCENE] 0 Text { text: "Table Layout Torture Test", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 72, h: 38, top: true, bottom: true }
-[SCENE] 2 Text { text: "Outer left", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 96, y: 91, color: Black }
-[SCENE] 3 Text { text: "Outer right", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 336, y: 91, color: Black }
-[SCENE] 4 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 110, h: 38, top: true, bottom: false }
-[SCENE] 5 Text { text: "Plain", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 129, color: Black }
-[SCENE] 6 Text { text: "Nested here: inner A", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 171, y: 129, color: Black }
-[SCENE] 7 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 148, h: 38, top: false, bottom: false }
-[SCENE] 8 Text { text: "outer cell", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 167, color: Black }
-[SCENE] 9 Text { text: "inner B inner C inner D", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 171, y: 167, color: Black }
-[SCENE] 10 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 186, h: 38, top: false, bottom: true }
-[SCENE] 11 Text { text: "text.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 205, color: Black }
-[SCENE] 12 Text { text: "tail text.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 171, y: 205, color: Black }
-[SCENE] 13 Fill { x: 24, y: 258, w: 480, h: 2, color: Black }
-[SCENE] 14 Text { text: "6. Normal grid", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 317, color: Black }
-[SCENE] 15 Text { text: "A plain three-column table baseline.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 391, color: Black }
-[SCENE] 16 TableBorders { xs: [140, 244, 300, 388, 0, 0, 0, 0, 0], count: 4, y: 442, h: 38, top: true, bottom: true }
-[SCENE] 17 Text { text: "Name", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 192, y: 461, color: Black }
-[SCENE] 18 Text { text: "Qty", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 272, y: 461, color: Black }
-[SCENE] 19 Text { text: "Price", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 344, y: 461, color: Black }
-[SCENE] 20 TableBorders { xs: [140, 244, 300, 388, 0, 0, 0, 0, 0], count: 4, y: 480, h: 38, top: true, bottom: true }
-[SCENE] 21 Text { text: "Apples", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 143, y: 499, color: Black }
-[SCENE] 22 Text { text: "3", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 247, y: 499, color: Black }
-[SCENE] 23 Text { text: "$4", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 303, y: 499, color: Black }
-[SCENE] 24 TableBorders { xs: [140, 244, 300, 388, 0, 0, 0, 0, 0], count: 4, y: 518, h: 38, top: true, bottom: true }
-[SCENE] 25 Text { text: "Pears", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 143, y: 537, color: Black }
-[SCENE] 26 Text { text: "12", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 247, y: 537, color: Black }
-[SCENE] 27 Text { text: "$9", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 303, y: 537, color: Black }
-[SCENE] 28 Fill { x: 24, y: 590, w: 480, h: 2, color: Black }
-[SCENE] 29 Text { text: "7. colspan + header row", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 649, color: Black }
-[SCENE] 30 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 31 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 32 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 33 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 34 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 35 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 36 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 37 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 1 Text { text: "deciding when to close, roll, or hold", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 Text { text: "an options position as it moves", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
+[SCENE] 3 Text { text: "through its lifecycle and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 4 Text { text: "underlying price and implied", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
+[SCENE] 5 Text { text: "volatility change around it.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
+[SCENE] 6 Fill { x: 24, y: 242, w: 480, h: 2, color: Black }
+[SCENE] 7 Text { text: "6.1", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 261, color: Black }
+[SCENE] 8 Fill { x: 24, y: 278, w: 480, h: 2, color: Black }
+[SCENE] 9 TableBorders { xs: [152, 320, 376, 0, 0, 0, 0, 0, 0], count: 3, y: 280, h: 38, top: true, bottom: true }
+[SCENE] 10 Text { text: "See above.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 155, y: 299, color: Black }
+[SCENE] 11 Text { text: "6.2", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 323, y: 299, color: Black }
+[SCENE] 12 Fill { x: 24, y: 352, w: 480, h: 2, color: Black }
+[SCENE] 13 Text { text: "5. Nested table", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 405, color: Black }
+[SCENE] 14 Text { text: "The inner table's text must be", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 473, color: Black }
+[SCENE] 15 Text { text: "preserved, flattened into the outer cell.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 507, color: Black }
+[SCENE] 16 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 558, h: 38, top: true, bottom: true }
+[SCENE] 17 Text { text: "Outer left", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 96, y: 577, color: Black }
+[SCENE] 18 Text { text: "Outer right", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 336, y: 577, color: Black }
+[SCENE] 19 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 596, h: 38, top: true, bottom: false }
+[SCENE] 20 Text { text: "Plain", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 615, color: Black }
+[SCENE] 21 Text { text: "Nested here: inner A", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 171, y: 615, color: Black }
+[SCENE] 22 TableBorders { xs: [24, 168, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 634, h: 38, top: false, bottom: true }
+[SCENE] 23 Text { text: "outer cell", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 653, color: Black }
+[SCENE] 24 Text { text: "inner B inner C inner D", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 171, y: 653, color: Black }
+[SCENE] 25 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 26 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 27 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 28 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 29 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 30 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 31 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 32 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

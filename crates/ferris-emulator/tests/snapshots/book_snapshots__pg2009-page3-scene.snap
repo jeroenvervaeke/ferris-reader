@@ -2,38 +2,40 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=33
+[SCENE] begin count=35
 [SCENE] 0 Text { text: "The Origin of Species by Means of Natural Selection / Or, the Preservation...", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Text { text: "*** START OF THE PROJECT", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
-[SCENE] 2 Text { text: "GUTENBERG EBOOK THE ORIGIN OF", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
-[SCENE] 3 Text { text: "SPECIES BY MEANS OF NATURAL", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
-[SCENE] 4 Text { text: "SELECTION ***", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
-[SCENE] 5 Text { text: "There are several editions of this", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
-[SCENE] 6 Text { text: "ebook in the Project Gutenberg", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 293, color: Black }
-[SCENE] 7 Text { text: "collection. Various characteristics of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
-[SCENE] 8 Text { text: "each ebook are listed to aid in", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 361, color: Black }
-[SCENE] 9 Text { text: "selecting the preferred file.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 395, color: Black }
-[SCENE] 10 Text { text: "Click on any of the filenumbers below", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
-[SCENE] 11 Text { text: "to quickly view each ebook.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 463, color: Black }
-[SCENE] 12 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 514, h: 38, top: true, bottom: false }
-[SCENE] 13 Text { text: "122", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 533, color: Black }
-[SCENE] 14 Text { text: "1859, First Edition", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 533, color: Black }
-[SCENE] 15 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 552, h: 38, top: false, bottom: true }
-[SCENE] 16 Text { text: "8", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 571, color: Black }
-[SCENE] 17 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 590, h: 38, top: true, bottom: false }
-[SCENE] 18 Text { text: "227", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 609, color: Black }
-[SCENE] 19 Text { text: "1860, Second Edition", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 609, color: Black }
-[SCENE] 20 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 628, h: 38, top: false, bottom: true }
-[SCENE] 21 Text { text: "64", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 647, color: Black }
-[SCENE] 22 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 666, h: 38, top: true, bottom: true }
-[SCENE] 23 Text { text: "200", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 685, color: Black }
-[SCENE] 24 Text { text: "1872, Sixth Edition, considered", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 685, color: Black }
-[SCENE] 25 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 26 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 27 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 28 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 29 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 30 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 31 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 32 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 1 Text { text: "GUTENBERG EBOOK THE ORIGIN OF", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 Text { text: "SPECIES BY MEANS OF NATURAL", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
+[SCENE] 3 Text { text: "SELECTION ***", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 4 Text { text: "There are several editions of this", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
+[SCENE] 5 Text { text: "ebook in the Project Gutenberg", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
+[SCENE] 6 Text { text: "collection. Various characteristics of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 293, color: Black }
+[SCENE] 7 Text { text: "each ebook are listed to aid in", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
+[SCENE] 8 Text { text: "selecting the preferred file.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 361, color: Black }
+[SCENE] 9 Text { text: "Click on any of the filenumbers below", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 395, color: Black }
+[SCENE] 10 Text { text: "to quickly view each ebook.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
+[SCENE] 11 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 480, h: 38, top: true, bottom: false }
+[SCENE] 12 Text { text: "122", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 499, color: Black }
+[SCENE] 13 Text { text: "1859, First Edition", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 499, color: Black }
+[SCENE] 14 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 518, h: 38, top: false, bottom: true }
+[SCENE] 15 Text { text: "8", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 537, color: Black }
+[SCENE] 16 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 556, h: 38, top: true, bottom: false }
+[SCENE] 17 Text { text: "227", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 575, color: Black }
+[SCENE] 18 Text { text: "1860, Second Edition", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 575, color: Black }
+[SCENE] 19 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 594, h: 38, top: false, bottom: true }
+[SCENE] 20 Text { text: "64", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 613, color: Black }
+[SCENE] 21 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 632, h: 38, top: true, bottom: false }
+[SCENE] 22 Text { text: "200", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 651, color: Black }
+[SCENE] 23 Text { text: "1872, Sixth Edition, considered", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 651, color: Black }
+[SCENE] 24 TableBorders { xs: [24, 77, 504, 0, 0, 0, 0, 0, 0], count: 3, y: 670, h: 38, top: false, bottom: true }
+[SCENE] 25 Text { text: "9", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 689, color: Black }
+[SCENE] 26 Text { text: "the definitive edition.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 80, y: 689, color: Black }
+[SCENE] 27 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 28 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 29 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 30 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 31 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 32 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 33 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 34 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

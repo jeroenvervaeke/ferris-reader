@@ -443,6 +443,7 @@ fn reading_line<'a>(
     lowered.extend(fragments.iter().map(|frag| match frag {
         LineFragment::Text(span) => LineFrag::Text(Segment {
             text: Cow::Borrowed(span.text),
+            font: span.style.font(font),
             weight: emphasis_weight(span.style),
             slant: emphasis_slant(span.style),
         }),
@@ -466,22 +467,14 @@ fn reading_line<'a>(
 /// else (italic, code, plain) keeps its weight regular — italic is a separate
 /// axis now ([`emphasis_slant`]), so bold and italic no longer collapse.
 fn emphasis_weight(style: InlineStyle) -> Weight {
-    if style.has(InlineStyle::BOLD) {
-        Weight::Bold
-    } else {
-        Weight::Regular
-    }
+    style.weight()
 }
 
 /// Map an inline style to the draw slant: italic emphasis draws italic (the
 /// reading face has a true italic), on any role that has one; the UI roles
 /// ignore it. `code` and plain text stay upright.
 fn emphasis_slant(style: InlineStyle) -> Slant {
-    if style.has(InlineStyle::ITALIC) {
-        Slant::Italic
-    } else {
-        Slant::Regular
-    }
+    style.slant()
 }
 
 /// The reader body frame: `children` stacked from the top, inset by the side

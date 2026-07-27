@@ -18,6 +18,8 @@ pub enum Structure {
     /// An opening or closing `<blockquote>` boundary. The emitter owns the
     /// nesting depth because it spans child paragraphs.
     Quote(bool),
+    /// An opening or closing `<pre>` boundary.
+    Pre(bool),
     /// An `<hr>`: a horizontal rule.
     Rule,
     /// A `<br>`: a single hard line break within the current block.
@@ -30,6 +32,7 @@ pub enum Structure {
 #[derive(Clone, Copy)]
 pub enum BlockKind {
     Paragraph,
+    Pre,
     Heading(u8),
     Quote(u8),
     ListItem {
@@ -82,6 +85,9 @@ pub fn classify(name: &str, closing: bool) -> Structure {
     if name.eq_ignore_ascii_case("blockquote") {
         return Structure::Quote(closing);
     }
+    if name.eq_ignore_ascii_case("pre") {
+        return Structure::Pre(closing);
+    }
     if name.eq_ignore_ascii_case("br") {
         return Structure::LineBreak;
     }
@@ -121,7 +127,6 @@ fn is_block(name: &str) -> bool {
         "dl",
         "dd",
         "dt",
-        "pre",
         "table",
         "tr",
         "section",
@@ -182,6 +187,12 @@ mod tests {
             classify("BLOCKQUOTE", true),
             Structure::Quote(true)
         ));
+    }
+
+    #[test]
+    fn pre_keeps_its_open_or_close_direction() {
+        assert!(matches!(classify("pre", false), Structure::Pre(false)));
+        assert!(matches!(classify("PRE", true), Structure::Pre(true)));
     }
 
     #[test]

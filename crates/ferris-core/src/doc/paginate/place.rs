@@ -107,6 +107,8 @@ pub fn place_text(
 ) -> Placement {
     let within = from.within as usize;
     let font = block_font(block, metrics.body);
+    let preformatted = matches!(block, Block::Pre(_));
+    let mut has_code = false;
     let base = page.len();
     let (inset, marker) = block_layout(block, font, metrics.content_width);
     let cw = metrics
@@ -123,6 +125,7 @@ pub fn place_text(
         .unwrap_or_default();
     if let Some(text) = block.text() {
         for run in &text.runs {
+            has_code |= !preformatted && run.style.has(InlineStyle::CODE);
             push_mark(marks, page.len() as u32, run.style);
             for &b in run.text.as_bytes() {
                 page.push(if b == b'\t' || b == b'\r' { b' ' } else { b });
@@ -190,8 +193,17 @@ pub fn place_text(
         else {
             break;
         };
-        let (visible, consumed, height) =
-            measure_line(rest, cw, font, adv, &line_anchors, Weight::Regular);
+        let code_marks = has_code.then_some((marks.as_slice(), (base + pos) as u32));
+        let (visible, consumed, height) = measure_line(
+            rest,
+            cw,
+            font,
+            adv,
+            &line_anchors,
+            Weight::Regular,
+            preformatted,
+            code_marks,
+        );
         if !pack.fits(height) || items_full(items) {
             return Placement::Full(Position {
                 block: from.block,
@@ -296,7 +308,9 @@ fn push_mark(marks: &mut Vec<StyleMark>, at: u32, style: InlineStyle) {
 /// body share a typeface and scale together with the reader's size.
 fn block_font(block: &Block<'_>, body: Font) -> Font {
     match block {
-        Block::Heading { .. } | Block::Caption(_) => body.reading_heading(),
+        Block::Pre(_) => Font::ReadingCode,
+        Block::Heading { level, .. } => body.reading_heading(*level),
+        Block::Caption(_) => body.reading_heading(2),
         _ => body,
     }
 }
@@ -339,6 +353,7 @@ fn block_align(block: &Block<'_>) -> Align {
 /// otherwise). `s` is tab/CR-free; an image sentinel measures its image's width,
 /// not zero. Images that landed on the line are all *before* the break, so the
 /// height is exactly the tallest of them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn measure_line(
     s: &str,
     max_width: u32,
@@ -346,6 +361,56 @@ pub(super) fn measure_line(
     line_advance: u32,
     anchors: &[(usize, u32, u32)],
     weight: Weight,
+    preformatted: bool,
+    code_marks: Option<(&[StyleMark], u32)>,
+) -> (usize, usize, u32) {
+    if let Some((marks, line_at)) = code_marks {
+        let mut mark_index = marks.partition_point(|mark| mark.at <= line_at);
+        let mut style = mark_index
+            .checked_sub(1)
+            .and_then(|index| marks.get(index))
+            .map_or(InlineStyle::PLAIN, |mark| mark.style);
+        return measure_line_with(
+            s,
+            max_width,
+            line_advance,
+            anchors,
+            preformatted,
+            |i, ch| {
+                let at = line_at.saturating_add(i as u32);
+                while let Some(mark) = marks.get(mark_index) {
+                    if mark.at > at {
+                        break;
+                    }
+                    style = mark.style;
+                    mark_index += 1;
+                }
+                let char_font = style.font(font);
+                (
+                    char_width(char_font, weight, Slant::Regular, ch),
+                    char_font.line_advance(),
+                )
+            },
+        );
+    }
+    measure_line_with(
+        s,
+        max_width,
+        line_advance,
+        anchors,
+        preformatted,
+        |_, ch| (char_width(font, weight, Slant::Regular, ch), line_advance),
+    )
+}
+
+#[inline]
+fn measure_line_with(
+    s: &str,
+    max_width: u32,
+    line_advance: u32,
+    anchors: &[(usize, u32, u32)],
+    preformatted: bool,
+    mut measure_char: impl FnMut(usize, char) -> (u32, u32),
 ) -> (usize, usize, u32) {
     // Last soft break: (visible bytes to keep, bytes to consume through the space
     // or past the image).
@@ -378,14 +443,15 @@ pub(super) fn measure_line(
         if ch == '\n' {
             return (i, i + 1, height);
         }
-        let advance = char_width(font, weight, Slant::Regular, ch);
+        let (advance, char_height) = measure_char(i, ch);
+        height = height.max(char_height);
         // The first unit always fits (guarantees forward progress); after that,
         // break before a char that would overflow.
         if i > 0 && width + advance > max_width {
             return with_height(soft.unwrap_or((i, i)), height);
         }
         width += advance;
-        if ch == ' ' {
+        if ch == ' ' && !preformatted {
             soft = Some((i, i + ch.len_utf8()));
         }
         i += ch.len_utf8();
