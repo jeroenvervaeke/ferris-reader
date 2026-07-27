@@ -114,7 +114,13 @@ fn contents_opens_while_the_book_is_still_decoding_and_then_resumes_it() {
     );
 
     emu.press(Button::Confirm);
+    let before_loading = emu.display_busy_ms();
     emu.press(Button::Confirm);
+    assert_eq!(
+        emu.display_busy_ms(),
+        before_loading,
+        "the transient loading state must not spend a panel refresh"
+    );
     assert!(emu
         .scene()
         .iter()

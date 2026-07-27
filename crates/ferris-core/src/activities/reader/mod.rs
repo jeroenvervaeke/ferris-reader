@@ -945,11 +945,11 @@ impl ReaderActivity {
                         if self.map_build.take().is_some() {
                             self.map_done = false;
                             self.contents = ContentsState::LoadingMap;
-                            return Outcome::Stay(RenderRequest::Fast);
+                            return Outcome::Stay(RenderRequest::None);
                         }
                         if self.build.is_some() {
                             self.contents = ContentsState::LoadingDecode;
-                            return Outcome::Stay(RenderRequest::Fast);
+                            return Outcome::Stay(RenderRequest::None);
                         }
                         self.park_page_images(storage);
                     }
