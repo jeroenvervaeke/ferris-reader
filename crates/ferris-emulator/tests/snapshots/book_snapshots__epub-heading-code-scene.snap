@@ -2,27 +2,28 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=22
+[SCENE] begin count=23
 [SCENE] 0 Text { text: "formatting", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Text { text: "Primary heading", font: ReadingTitle(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 95, color: Black }
-[SCENE] 2 Text { text: "Secondary heading", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 169, color: Black }
-[SCENE] 3 Text { text: "Tertiary heading", font: ReadingSubheading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 234, color: Black }
-[SCENE] 4 Text { text: "Use ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 299, color: Black }
-[SCENE] 5 Text { text: "let answer = 42;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 76, y: 304, color: Black }
-[SCENE] 6 Text { text: " inside ordinary", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 236, y: 299, color: Black }
-[SCENE] 7 Text { text: "prose.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 333, color: Black }
-[SCENE] 8 Text { text: "fn main() {", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 401, color: Black }
-[SCENE] 9 Text { text: "    let first = 10;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 425, color: Black }
-[SCENE] 10 Text { text: "    let wrapped_value = first + 2345678901234567", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 449, color: Black }
-[SCENE] 11 Text { text: "89;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 473, color: Black }
-[SCENE] 12 Text { text: "}", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
-[SCENE] 13 Text { text: "· End ·", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 522, color: Black }
-[SCENE] 14 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 15 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 16 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 17 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 18 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 19 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 20 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 21 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 1 Text { text: "100%", font: Small, weight: Regular, slant: Regular, align: Right, x: 504, y: 38, color: Black }
+[SCENE] 2 Text { text: "Primary heading", font: ReadingTitle(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 95, color: Black }
+[SCENE] 3 Text { text: "Secondary heading", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 169, color: Black }
+[SCENE] 4 Text { text: "Tertiary heading", font: ReadingSubheading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 234, color: Black }
+[SCENE] 5 Text { text: "Use ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 299, color: Black }
+[SCENE] 6 Text { text: "let answer = 42;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 76, y: 304, color: Black }
+[SCENE] 7 Text { text: " inside ordinary", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 236, y: 299, color: Black }
+[SCENE] 8 Text { text: "prose.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 333, color: Black }
+[SCENE] 9 Text { text: "fn main() {", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 401, color: Black }
+[SCENE] 10 Text { text: "    let first = 10;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 425, color: Black }
+[SCENE] 11 Text { text: "    let wrapped_value = first + 2345678901234567", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 449, color: Black }
+[SCENE] 12 Text { text: "89;", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 473, color: Black }
+[SCENE] 13 Text { text: "}", font: ReadingCode, weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
+[SCENE] 14 Text { text: "· End ·", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 522, color: Black }
+[SCENE] 15 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 16 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 17 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 18 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 19 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 20 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 21 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 22 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

@@ -22,6 +22,8 @@ use ferris_hal::Button;
 mod common;
 #[path = "reader_flow/contents.rs"]
 mod contents;
+#[path = "reader_flow/progress.rs"]
+mod progress;
 #[path = "reader_flow/restore.rs"]
 mod restore;
 use common::{epub_bytes, epub_bytes_titled, epub_bytes_with_nav, epub_bytes_with_toc};
@@ -46,9 +48,15 @@ fn multi_page_book() -> String {
         .collect()
 }
 
-/// The rendered screen pixels — a page fingerprint for equality checks.
+/// The rendered reading-body pixels — a page fingerprint for equality checks.
+/// Reader chrome is intentionally ignored: progress in the title strip can
+/// become more precise while an EPUB page itself stays put.
 fn frame(emu: &Emulator) -> Vec<u8> {
-    emu.gray_frame().pixels
+    let (width, _) = emu.screen_size();
+    let mut pixels = emu.gray_frame().pixels;
+    let strip = pixels.len().min(width as usize * 64);
+    pixels[..strip].fill(255);
+    pixels
 }
 
 fn scene_has_sheet_text(emu: &Emulator, expected: &str) -> bool {
@@ -1247,7 +1255,7 @@ fn recent_books_lists_the_opf_title_and_author() {
         "the row is labelled with the OPF title: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t == "Ada Fixture"),
+        texts.iter().any(|t| t.starts_with("Ada Fixture")),
         "the row's value shows the author: {texts:?}"
     );
 }

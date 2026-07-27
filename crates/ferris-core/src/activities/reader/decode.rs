@@ -190,6 +190,7 @@ impl ReaderActivity {
         // show before its images finish decoding (the placeholder box), and
         // the moment the pixels land the page deserves a repaint.
         repaint |= self.sync_page_images(storage);
+        self.refresh_reading_progress();
         Background {
             repaint,
             more: self.build.is_some() || self.map_build.is_some(),
@@ -259,6 +260,7 @@ impl ReaderActivity {
                     // complete on card, the page showed an empty box until a
                     // manual turn forced a reload.
                     let _ = self.sync_page_images(storage);
+                    self.refresh_reading_progress();
                 }
                 // Repaint unconditionally: the "Storage hiccup" banner was
                 // painted at the death, and the panel holds it forever unless

@@ -20,7 +20,7 @@ use ferris_hal::DeviceModel;
 
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
 use crate::doc::{InlineStyle, ListMarker};
-use crate::layout::{LineFrag, MainAlign, Segment, TableLineCell, Widget};
+use crate::layout::{BookThumbnail, LineFrag, MainAlign, Segment, TableLineCell, Widget};
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
@@ -43,7 +43,10 @@ const END_ROOM: u32 = 28;
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
-const MENU_HEIGHT: u32 = 200;
+const MENU_HEIGHT: u32 = 268;
+const MENU_HEIGHT_WITH_COVER: u32 = 340;
+const DETAILS_HEIGHT: u32 = 72;
+const DETAILS_HEIGHT_WITH_COVER: u32 = 136;
 const CONTENTS_HEIGHT: u32 = 480;
 const BREADCRUMB_BOTTOM: u32 = 9;
 
@@ -67,7 +70,11 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     // widgets). The pushes below then never allocate.
     let mut children = Vec::new();
     children.try_reserve_exact(2 + item_count + 2).ok()?;
-    children.push(widgets::title_line(&reader.title, content_w));
+    children.push(widgets::title_value(
+        reader.book_title(),
+        reader.reading_progress.text(),
+        content_w,
+    ));
     children.push(Widget::Spacer { height: TITLE_GAP });
 
     let pager = match &reader.body {
@@ -218,14 +225,32 @@ fn with_overlay<'a>(
         return Some(page);
     }
 
+    let menu_visible = matches!(
+        reader.contents,
+        ContentsState::Menu { .. }
+            | ContentsState::MenuDecode { .. }
+            | ContentsState::LoadingDecode
+            | ContentsState::LoadingMap
+    );
     let (height, title) = match &reader.contents {
         ContentsState::Open(sheet)
         | ContentsState::OpenDecode(sheet)
-        | ContentsState::OpenMap(sheet) => (CONTENTS_HEIGHT, sheet.status.as_str()),
+        | ContentsState::OpenMap(sheet) => (CONTENTS_HEIGHT, Cow::Borrowed(sheet.status.as_str())),
         ContentsState::Menu { .. }
         | ContentsState::MenuDecode { .. }
         | ContentsState::LoadingDecode
-        | ContentsState::LoadingMap => (MENU_HEIGHT, "Menu"),
+        | ContentsState::LoadingMap => (
+            if reader.menu_cover().is_some() {
+                MENU_HEIGHT_WITH_COVER
+            } else {
+                MENU_HEIGHT
+            },
+            widgets::fit_prefix(
+                Cow::Borrowed(reader.book_title()),
+                Font::Medium,
+                ctx.dimensions.width - 2 * METRICS.margin as u32,
+            ),
+        ),
         ContentsState::Closed(_)
         | ContentsState::ParkedDecode(_)
         | ContentsState::ResumingDecode
@@ -235,6 +260,34 @@ fn with_overlay<'a>(
     children.try_reserve_exact(CONTENTS_ROWS + 10).ok()?;
 
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+    if menu_visible {
+        let cover = reader.menu_cover().map(|cover| BookThumbnail {
+            id: cover.image.id,
+            width: u32::from(cover.image.width),
+            height: u32::from(cover.image.height),
+            data: cover.pixels.data(),
+        });
+        let author_w = content_w.saturating_sub(if cover.is_some() { 112 } else { 8 });
+        children.push(Widget::BookDetails {
+            cover,
+            author: widgets::fit_prefix(
+                Cow::Borrowed(reader.author().unwrap_or("")),
+                Font::Small,
+                author_w,
+            ),
+            progress: if reader.reading_progress.text().is_empty() {
+                "Progress unavailable"
+            } else {
+                reader.reading_progress.text()
+            },
+            page: reader.menu_page_text(),
+            height: if cover.is_some() {
+                DETAILS_HEIGHT_WITH_COVER
+            } else {
+                DETAILS_HEIGHT
+            },
+        });
+    }
     match &reader.contents {
         ContentsState::Menu {
             selected, message, ..
@@ -362,7 +415,7 @@ fn with_overlay<'a>(
         | ContentsState::ResumingMap => {}
     }
 
-    widgets::bottom_sheet(page, Cow::Borrowed(title), height, children, ctx.dimensions)
+    widgets::bottom_sheet(page, title, height, children, ctx.dimensions)
 }
 
 /// Longest banner message the reader composes, with headroom ("Decoding

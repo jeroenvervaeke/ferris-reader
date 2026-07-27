@@ -2,33 +2,34 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=28
+[SCENE] begin count=29
 [SCENE] 0 Text { text: "Table Layout Torture Test", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Text { text: "One cell holds ~1500 words; every", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
-[SCENE] 2 Text { text: "word must render (streamed across", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
-[SCENE] 3 Text { text: "pages).", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
-[SCENE] 4 TableBorders { xs: [152, 320, 376, 0, 0, 0, 0, 0, 0], count: 3, y: 208, h: 38, top: true, bottom: true }
-[SCENE] 5 Text { text: "Discussion", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 236, y: 227, color: Black }
-[SCENE] 6 Text { text: "Ref", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 348, y: 227, color: Black }
-[SCENE] 7 Text { text: "Position management is the discipline", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 263, color: Black }
-[SCENE] 8 Text { text: "of deciding when to close, roll, or", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 297, color: Black }
-[SCENE] 9 Text { text: "hold an options position as it moves", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 331, color: Black }
-[SCENE] 10 Text { text: "through its lifecycle and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 365, color: Black }
-[SCENE] 11 Text { text: "underlying price and implied", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 399, color: Black }
-[SCENE] 12 Text { text: "volatility change around it. Position", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 433, color: Black }
-[SCENE] 13 Text { text: "management is the discipline of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 467, color: Black }
-[SCENE] 14 Text { text: "deciding when to close, roll, or hold", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 501, color: Black }
-[SCENE] 15 Text { text: "an options position as it moves", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 535, color: Black }
-[SCENE] 16 Text { text: "through its lifecycle and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 569, color: Black }
-[SCENE] 17 Text { text: "underlying price and implied", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 603, color: Black }
-[SCENE] 18 Text { text: "volatility change around it. Position", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 637, color: Black }
-[SCENE] 19 Text { text: "management is the discipline of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 671, color: Black }
-[SCENE] 20 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 21 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 22 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 23 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 24 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 25 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 26 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 27 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 1 Text { text: "29%", font: Small, weight: Regular, slant: Regular, align: Right, x: 504, y: 38, color: Black }
+[SCENE] 2 Text { text: "One cell holds ~1500 words; every", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 3 Text { text: "word must render (streamed across", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
+[SCENE] 4 Text { text: "pages).", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 5 TableBorders { xs: [152, 320, 376, 0, 0, 0, 0, 0, 0], count: 3, y: 208, h: 38, top: true, bottom: true }
+[SCENE] 6 Text { text: "Discussion", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 236, y: 227, color: Black }
+[SCENE] 7 Text { text: "Ref", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 348, y: 227, color: Black }
+[SCENE] 8 Text { text: "Position management is the discipline", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 263, color: Black }
+[SCENE] 9 Text { text: "of deciding when to close, roll, or", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 297, color: Black }
+[SCENE] 10 Text { text: "hold an options position as it moves", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 331, color: Black }
+[SCENE] 11 Text { text: "through its lifecycle and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 365, color: Black }
+[SCENE] 12 Text { text: "underlying price and implied", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 399, color: Black }
+[SCENE] 13 Text { text: "volatility change around it. Position", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 433, color: Black }
+[SCENE] 14 Text { text: "management is the discipline of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 467, color: Black }
+[SCENE] 15 Text { text: "deciding when to close, roll, or hold", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 501, color: Black }
+[SCENE] 16 Text { text: "an options position as it moves", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 535, color: Black }
+[SCENE] 17 Text { text: "through its lifecycle and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 569, color: Black }
+[SCENE] 18 Text { text: "underlying price and implied", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 603, color: Black }
+[SCENE] 19 Text { text: "volatility change around it. Position", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 637, color: Black }
+[SCENE] 20 Text { text: "management is the discipline of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 671, color: Black }
+[SCENE] 21 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 22 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 23 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 24 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 25 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 26 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 27 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 28 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

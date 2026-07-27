@@ -6,10 +6,12 @@
 //! different lifetimes (a book can drop out of recents while its saved place
 //! is still worth keeping if it comes back). Same shape as recents though —
 //! a bounded most-recent-first list persisted as plain text, one entry per
-//! line as `<block>.<within>@<cache-format> <path>` (the position first so a
-//! path may contain spaces). Old unstamped entries still load, but only the
-//! stamp lets an EPUB rebuild trust its section-local offset for a fast restore.
-//! A torn write at worst forgets a place, never corrupts a book.
+//! line as `<block>.<within>@<cache-format>[:<percent>] <path>` (the position
+//! first so a path may contain spaces). The optional whole percentage is the
+//! last known display progress for list screens; old unstamped/percent-less
+//! entries still load, but only the stamp lets an EPUB rebuild trust its
+//! section-local offset for a fast restore. A torn write at worst forgets a
+//! place, never corrupts a book.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -30,7 +32,7 @@ const FILE_MAX_BYTES: usize = 8192;
 
 /// Longest serialized prefix before a path: two integer positions, the cache
 /// stamp, separators, and the trailing space.
-const MAX_PREFIX_BYTES: usize = 20 + 1 + 10 + 1 + 3 + 1;
+const MAX_PREFIX_BYTES: usize = 20 + 1 + 10 + 1 + 3 + 1 + 3 + 1;
 
 /// Reading positions, most-recently-touched first. Never longer than
 /// [`MAX_ENTRIES`] by construction.
@@ -47,6 +49,7 @@ struct Entry<'a> {
     path: &'a str,
     pos: Position,
     cache_format: Option<u8>,
+    percent: Option<u8>,
 }
 
 impl Progress {
@@ -118,6 +121,15 @@ impl Progress {
             .map(|entry| entry.pos)
     }
 
+    /// The last known whole-book percentage for `path`, if it was computable
+    /// when the place was saved.
+    #[must_use]
+    pub fn percent_for(&self, path: &str) -> Option<u8> {
+        self.entries()
+            .find(|entry| entry.path == path)
+            .and_then(|entry| entry.percent)
+    }
+
     /// Whether `path`'s saved EPUB offset was written by this cache format.
     /// Unstamped/older bookmarks remain resumable through the safe full-section
     /// rebuild, but must not steer the target-fragment fast path.
@@ -153,18 +165,31 @@ impl Progress {
     /// normally has room for the update; any required growth is attempted
     /// before mutation, so a refusal keeps the old entries intact.
     pub fn set(&mut self, path: &str, pos: Position) {
+        self.set_with_percent(path, pos, None);
+    }
+
+    /// Record a place plus its optional display percentage.
+    pub(crate) fn set_with_percent(&mut self, path: &str, pos: Position, percent: Option<u8>) {
         use core::fmt::Write;
 
         let mut prefix = heapless::String::<48>::new();
         if write!(
             prefix,
-            "{}.{}@{} ",
+            "{}.{}@{}",
             pos.block,
             pos.within,
             crate::book::CACHE_FORMAT
         )
         .is_err()
         {
+            return;
+        }
+        if let Some(percent) = percent.filter(|percent| *percent <= 100) {
+            if write!(prefix, ":{percent}").is_err() {
+                return;
+            }
+        }
+        if prefix.push(' ').is_err() {
             return;
         }
         let Some(record_len) = prefix
@@ -265,18 +290,134 @@ impl Progress {
     }
 }
 
-/// Parse one `<block>.<within>[@<format>] <path>` line; `None` for a malformed
-/// line (unparseable position, no path) so foreign content is skipped, not
-/// guessed. A bare `<offset>` (no dot) from an older file reads as block
-/// `offset`, within 0 — which still resumes on the right page.
+/// A bounded, in-memory percentage index sampled from a complete page map.
+///
+/// The full map can hold thousands of positions and is dropped after resume;
+/// keeping at most one mark per whole percentage preserves bounded jump/turn
+/// lookups without pinning tens of kilobytes of device heap.
+pub(crate) struct PageProgress {
+    marks: Vec<Position>,
+    total_pages: u32,
+    current_page: Option<u32>,
+}
+
+impl PageProgress {
+    const MAX_MARKS: usize = 101;
+
+    /// Sample a complete page map and report the exact 1-based page number of
+    /// `current` when it is one of the canonical starts.
+    pub(crate) fn from_starts(starts: &[Position], current: Position) -> Option<Self> {
+        let total_pages = u32::try_from(starts.len()).ok()?;
+        if total_pages == 0 {
+            return None;
+        }
+        let current_page = starts
+            .binary_search_by(|position| position_key(*position).cmp(&position_key(current)))
+            .ok()
+            .and_then(|index| u32::try_from(index + 1).ok());
+
+        let mark_count = starts.len().min(Self::MAX_MARKS);
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(mark_count).ok()?;
+        for sample in 0..mark_count {
+            let index = if mark_count == 1 {
+                0
+            } else {
+                sample * (starts.len() - 1) / (mark_count - 1)
+            };
+            marks.push(*starts.get(index)?);
+        }
+        Some(Self {
+            marks,
+            total_pages,
+            current_page,
+        })
+    }
+
+    /// Whole percentage at `position`, rounded down to the nearest retained
+    /// map mark. With 101 marks the error is below one percentage point.
+    pub(crate) fn percent_at(&self, position: Position) -> u8 {
+        let index = self
+            .marks
+            .partition_point(|mark| position_key(*mark) <= position_key(position))
+            .saturating_sub(1);
+        let page = self.sampled_page(index).unwrap_or(1);
+        if self.total_pages == 1 {
+            100
+        } else {
+            ((page - 1) * 100 / (self.total_pages - 1)) as u8
+        }
+    }
+
+    /// Exact page number when `position` itself is one of the retained marks.
+    pub(crate) fn marked_page_at(&self, position: Position) -> Option<u32> {
+        self.marks
+            .binary_search_by(|mark| position_key(*mark).cmp(&position_key(position)))
+            .ok()
+            .and_then(|index| self.sampled_page(index))
+    }
+
+    pub(crate) fn total_pages(&self) -> u32 {
+        self.total_pages
+    }
+
+    pub(crate) fn current_page(&self) -> Option<u32> {
+        self.current_page
+    }
+
+    pub(crate) fn refresh_current_page(&mut self, position: Position) -> Option<u32> {
+        self.current_page = self.current_page.or_else(|| self.marked_page_at(position));
+        self.current_page
+    }
+
+    pub(crate) fn turn(&mut self, forward: bool) {
+        let Some(page) = self.current_page else {
+            return;
+        };
+        self.current_page = Some(if forward {
+            page.saturating_add(1).min(self.total_pages)
+        } else {
+            page.saturating_sub(1).max(1)
+        });
+    }
+
+    pub(crate) fn clear_current_page(&mut self) {
+        self.current_page = None;
+    }
+
+    fn sampled_page(&self, sample: usize) -> Option<u32> {
+        let last = self.marks.len().checked_sub(1)?;
+        if last == 0 {
+            return Some(1);
+        }
+        let total = usize::try_from(self.total_pages).ok()?;
+        u32::try_from(sample * (total - 1) / last + 1).ok()
+    }
+}
+
+fn position_key(position: Position) -> (u64, u32) {
+    (position.block, position.within)
+}
+
+/// Parse one `<block>.<within>[@<format>[:<percent>]] <path>` line; `None` for
+/// a malformed line (unparseable position, no path) so foreign content is
+/// skipped, not guessed. A bare `<offset>` (no dot) from an older file reads as
+/// block `offset`, within 0 — which still resumes on the right page.
 fn parse_line(line: &str) -> Option<Entry<'_>> {
     let (pos, path) = line.trim().split_once(' ')?;
     if path.is_empty() {
         return None;
     }
-    let (pos, cache_format) = match pos.rsplit_once('@') {
-        Some((pos, format)) => (pos, Some(format.parse().ok()?)),
-        None => (pos, None),
+    let (pos, cache_format, percent) = match pos.rsplit_once('@') {
+        Some((pos, suffix)) => {
+            let (format, percent) = suffix
+                .split_once(':')
+                .map_or((suffix, None), |(format, percent)| {
+                    (format, percent.parse::<u8>().ok().filter(|p| *p <= 100))
+                });
+            (pos, Some(format.parse().ok()?), percent)
+        }
+        None => (pos, None, None),
     };
     let pos = match pos.split_once('.') {
         Some((block, within)) => Position {
@@ -292,6 +433,7 @@ fn parse_line(line: &str) -> Option<Entry<'_>> {
         path,
         pos,
         cache_format,
+        percent,
     })
 }
 
@@ -314,12 +456,13 @@ mod tests {
         let mut progress = Progress::default();
         progress.set("/a.txt", at(100));
         // A mid-block position round-trips too (block + within).
-        progress.set(
+        progress.set_with_percent(
             "/b.txt",
             Position {
                 block: 2048,
                 within: 37,
             },
+            Some(42),
         );
         progress.save(&mut storage).expect("save");
         let loaded = Progress::load(&mut storage).expect("load");
@@ -331,6 +474,8 @@ mod tests {
             })
         );
         assert_eq!(loaded.position_for("/a.txt"), Some(at(100)));
+        assert_eq!(loaded.percent_for("/b.txt"), Some(42));
+        assert_eq!(loaded.percent_for("/a.txt"), None);
         assert_eq!(loaded.position_for("/missing.txt"), None);
         assert_eq!(
             loaded.current_cache_position_for("/b.txt"),
@@ -398,7 +543,22 @@ mod tests {
         );
         assert_eq!(progress.position_for("/old.txt"), Some(at(7))); // bare offset -> within 0
         assert_eq!(progress.current_cache_position_for("/ok.txt"), None);
+        assert_eq!(progress.percent_for("/ok.txt"), None);
         assert_eq!(progress.entry_count(), 2);
+    }
+
+    #[test]
+    fn invalid_or_out_of_range_percent_degrades_to_unknown() {
+        let mut storage = MemStorage::default();
+        storage.seed(
+            PROGRESS_PATH,
+            b"1.0@12:101 /too-high.txt\n2.0@12:nope /invalid.txt\n",
+        );
+        let progress = Progress::load(&mut storage).expect("load");
+        assert_eq!(progress.position_for("/too-high.txt"), Some(at(1)));
+        assert_eq!(progress.position_for("/invalid.txt"), Some(at(2)));
+        assert_eq!(progress.percent_for("/too-high.txt"), None);
+        assert_eq!(progress.percent_for("/invalid.txt"), None);
     }
 
     #[test]
@@ -467,5 +627,24 @@ mod tests {
                 .position_for("/new.epub"),
             Some(at(3))
         );
+    }
+
+    #[test]
+    fn page_progress_keeps_every_short_book_page_and_bounds_long_books() {
+        let short: std::vec::Vec<_> = (0..5).map(|block| at(block * 10)).collect();
+        let short_progress = PageProgress::from_starts(&short, short[2]).expect("short map");
+        assert_eq!(short_progress.current_page(), Some(3));
+        assert_eq!(short_progress.total_pages(), 5);
+        assert_eq!(short_progress.percent_at(short[0]), 0);
+        assert_eq!(short_progress.percent_at(short[2]), 50);
+        assert_eq!(short_progress.percent_at(short[4]), 100);
+        assert_eq!(short_progress.marked_page_at(short[3]), Some(4));
+
+        let long: std::vec::Vec<_> = (0..4096).map(|block| at(block as u64 * 10)).collect();
+        let long_progress = PageProgress::from_starts(&long, long[2048]).expect("long map");
+        assert_eq!(long_progress.current_page(), Some(2049));
+        assert_eq!(long_progress.marks.len(), PageProgress::MAX_MARKS);
+        assert!((49..=50).contains(&long_progress.percent_at(long[2048])));
+        assert_eq!(long_progress.percent_at(*long.last().unwrap()), 100);
     }
 }

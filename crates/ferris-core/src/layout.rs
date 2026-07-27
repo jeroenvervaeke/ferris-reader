@@ -74,6 +74,19 @@ pub enum Widget<'a> {
         align: Align,
         color: Ink,
     },
+    /// A centered reader title with a small value pinned to the right edge.
+    /// The title is truncated symmetrically by the caller so the value cannot
+    /// displace it from the true screen center.
+    TitleValue { title: Cow<'a, str>, value: &'a str },
+    /// Book metadata shown at the top of the reader menu. The optional cover
+    /// fits beside the text without cropping or stretching.
+    BookDetails {
+        cover: Option<BookThumbnail<'a>>,
+        author: Cow<'a, str>,
+        progress: &'a str,
+        page: &'a str,
+        height: u32,
+    },
     /// A plain borrowed blockquote line. Keeping the common case separate from
     /// [`Widget::Line`] avoids allocating a fragment vector just to add the
     /// quote inset and bars.
@@ -181,6 +194,15 @@ pub enum Widget<'a> {
     /// the composer to skip the repaint and retry when the heap breathes,
     /// exactly like a refused element-list reserve. Never drawn.
     Skip,
+}
+
+/// A draw-time view of the reader menu's cover image.
+#[derive(Clone, Copy)]
+pub struct BookThumbnail<'a> {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data: ImageData<'a>,
 }
 
 /// One piece of a [`Widget::Line`] in reading order: a styled text run or an
@@ -304,6 +326,8 @@ impl<'a> Widget<'a> {
     pub fn measure(&self, width: u32) -> u32 {
         match self {
             Widget::Text { font, .. } | Widget::QuoteLine { font, .. } => font.line_advance(),
+            Widget::TitleValue { .. } => Font::Small.line_advance(),
+            Widget::BookDetails { height, .. } => *height,
             // The line height grows to the tallest inline image (its stored
             // height, capped to the line by the paginator), the font's advance
             // otherwise — matching the paginator's own line-height packing.
@@ -368,6 +392,37 @@ impl<'a> Widget<'a> {
                 y: anchor_y(rect, font),
                 color,
             }),
+            Widget::TitleValue { title, value } => {
+                out.push(Element::Text {
+                    text: title,
+                    font: Font::Small,
+                    weight: Weight::Regular,
+                    slant: Slant::Regular,
+                    align: Align::Center,
+                    x: anchor_x(rect, Align::Center),
+                    y: anchor_y(rect, Font::Small),
+                    color: Ink::Black,
+                });
+                if !value.is_empty() {
+                    out.push(Element::Text {
+                        text: Cow::Borrowed(value),
+                        font: Font::Small,
+                        weight: Weight::Regular,
+                        slant: Slant::Regular,
+                        align: Align::Right,
+                        x: rect.x + rect.w as i32,
+                        y: anchor_y(rect, Font::Small),
+                        color: Ink::Black,
+                    });
+                }
+            }
+            Widget::BookDetails {
+                cover,
+                author,
+                progress,
+                page,
+                ..
+            } => layout_book_details(cover, author, progress, page, rect, out),
             Widget::QuoteLine { text, font, depth } => {
                 let inset = layout_quote_bars(rect, font, depth, out);
                 out.push(Element::Text {
@@ -768,6 +823,120 @@ fn layout_list_row<'a>(
             y: anchor_y(rect, Font::Small),
             color: ink,
         });
+    }
+}
+
+fn layout_book_details<'a>(
+    cover: Option<BookThumbnail<'a>>,
+    author: Cow<'a, str>,
+    progress: &'a str,
+    page: &'a str,
+    rect: Rect,
+    out: &mut ElementSink<'a>,
+) {
+    const COVER_W: u32 = 88;
+    const COVER_H: u32 = 128;
+    const GAP: i32 = 20;
+
+    let text_x = if let Some(cover) = cover {
+        let (w, h) = fit_image(cover.width, cover.height, COVER_W, COVER_H);
+        let x = rect.x + (COVER_W.saturating_sub(w) / 2) as i32;
+        let y = rect.y + (rect.h.saturating_sub(h) / 2) as i32;
+        out.push(Element::Image {
+            x,
+            y,
+            w,
+            h,
+            id: cover.id,
+            data: cover.data,
+        });
+        for border in [
+            Element::Fill {
+                x,
+                y,
+                w,
+                h: 1,
+                color: Ink::Black,
+            },
+            Element::Fill {
+                x,
+                y: y + h.saturating_sub(1) as i32,
+                w,
+                h: 1,
+                color: Ink::Black,
+            },
+            Element::Fill {
+                x,
+                y,
+                w: 1,
+                h,
+                color: Ink::Black,
+            },
+            Element::Fill {
+                x: x + w.saturating_sub(1) as i32,
+                y,
+                w: 1,
+                h,
+                color: Ink::Black,
+            },
+        ] {
+            out.push(border);
+        }
+        rect.x + COVER_W as i32 + GAP
+    } else {
+        rect.x + 4
+    };
+    let text_rect = Rect {
+        x: text_x,
+        w: (rect.x + rect.w as i32).saturating_sub(text_x) as u32,
+        ..rect
+    };
+    let author_h = (!author.is_empty()).then_some(Font::Small.line_advance());
+    let progress_h = (!progress.is_empty()).then_some(Font::Medium.line_advance());
+    let page_h = (!page.is_empty()).then_some(Font::Small.line_advance());
+    let content_h = author_h.unwrap_or(0) + progress_h.unwrap_or(0) + page_h.unwrap_or(0);
+    let mut y = text_rect.y + (text_rect.h.saturating_sub(content_h) / 2) as i32;
+
+    for (text, font, height) in [
+        (author, Font::Small, author_h),
+        (Cow::Borrowed(progress), Font::Medium, progress_h),
+        (Cow::Borrowed(page), Font::Small, page_h),
+    ] {
+        let Some(height) = height else {
+            continue;
+        };
+        out.push(Element::Text {
+            text,
+            font,
+            weight: Weight::Regular,
+            slant: Slant::Regular,
+            align: Align::Left,
+            x: text_rect.x,
+            y: anchor_y(
+                Rect {
+                    y,
+                    h: height,
+                    ..text_rect
+                },
+                font,
+            ),
+            color: Ink::Black,
+        });
+        y += height as i32;
+    }
+}
+
+/// Fit an image inside a box, preserving aspect ratio and never scaling up.
+fn fit_image(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let draw_w = w.min(max_w);
+    let draw_h = ((h as u64 * draw_w as u64) / w as u64) as u32;
+    if draw_h <= max_h {
+        (draw_w, draw_h)
+    } else {
+        (((w as u64 * max_h as u64) / h as u64) as u32, max_h)
     }
 }
 

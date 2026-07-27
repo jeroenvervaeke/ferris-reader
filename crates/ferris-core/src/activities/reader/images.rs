@@ -57,7 +57,7 @@ impl PageImage {
     }
 
     /// The draw-time view of this entry.
-    fn data(&self) -> ImageData<'_> {
+    pub(super) fn data(&self) -> ImageData<'_> {
         match self {
             PageImage::Resident(image) => ImageData::Resident(image),
             PageImage::Banded(band) => ImageData::Banded(band),
@@ -66,6 +66,56 @@ impl PageImage {
 }
 
 impl ReaderActivity {
+    /// Resolve and open a tiny banded handle for the first image on the book's
+    /// front page. Called only when the menu is requested; the pixels stay on
+    /// storage and are collapsed to B&W, so this adds neither TTFR work nor a
+    /// large resident allocation/grayscale pass.
+    pub(super) fn ensure_cover(&mut self, storage: &mut dyn Storage) {
+        use core::fmt::Write as _;
+
+        let page = self.page_numbers();
+        let complete = self.build.is_none() && self.decode_retry.is_none();
+        if self.menu_details.is_none() {
+            self.menu_details = crate::book::try_boxed(super::MenuDetails::default());
+        }
+        let Some(details) = self.menu_details.as_deref_mut() else {
+            return;
+        };
+        details.page_text.clear();
+        if let Some((page, total)) = page {
+            let _ = write!(details.page_text, "Page {page} of {total}");
+        }
+        if details.cover.is_some() || details.cover_checked {
+            return;
+        }
+        let Some(dir) = self.image_dir.as_deref() else {
+            details.cover_checked = true;
+            return;
+        };
+        let image = self
+            .body
+            .pager_mut()
+            .and_then(|pager| pager.front_page_image(storage));
+        let Some(image) = image else {
+            if complete {
+                if let Some(details) = self.menu_details.as_deref_mut() {
+                    details.cover_checked = true;
+                }
+            }
+            return;
+        };
+        if let Some(pixels) = load_page_image(dir, image.id, ImageTones::BwAll, 0, storage) {
+            if let Some(details) = self.menu_details.as_deref_mut() {
+                details.cover = Some(super::CoverImage { image, pixels });
+                details.cover_checked = true;
+            }
+        } else if complete {
+            if let Some(details) = self.menu_details.as_deref_mut() {
+                details.cover_checked = true;
+            }
+        }
+    }
+
     /// Keep visible pictures drawable while bounding their resident pixels for
     /// Contents. Small images stay in RAM; only pages above the decode-safe
     /// budget are converted to tiny banded handles.

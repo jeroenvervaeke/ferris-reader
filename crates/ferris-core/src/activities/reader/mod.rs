@@ -37,9 +37,9 @@ use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
-use crate::doc::{Document, Position};
+use crate::doc::{Document, ImageRef, Position};
 use crate::layout::Widget;
-use crate::progress::Progress;
+use crate::progress::{PageProgress, Progress};
 use crate::render::RenderCtx;
 use crate::settings::ImageTones;
 use crate::typography::{Font, ReadSize};
@@ -81,6 +81,60 @@ impl ReaderBody {
     }
 }
 
+enum ProgressBasis {
+    Unknown,
+    Bytes(u64),
+    Pages(Box<PageProgress>),
+}
+
+#[derive(Default)]
+struct ReadingProgress {
+    percent: Option<u8>,
+    text: [u8; 4],
+    len: u8,
+}
+
+impl ReadingProgress {
+    fn set(&mut self, percent: Option<u8>) {
+        self.percent = percent.filter(|percent| *percent <= 100);
+        self.len = match self.percent {
+            Some(100) => {
+                self.text = *b"100%";
+                4
+            }
+            Some(percent @ 10..=99) => {
+                self.text[..3].copy_from_slice(&[b'0' + percent / 10, b'0' + percent % 10, b'%']);
+                3
+            }
+            Some(percent @ 0..=9) => {
+                self.text[..2].copy_from_slice(&[b'0' + percent, b'%']);
+                2
+            }
+            None => 0,
+            Some(_) => 0,
+        };
+    }
+
+    fn text(&self) -> &str {
+        self.text
+            .get(..usize::from(self.len))
+            .and_then(|text| core::str::from_utf8(text).ok())
+            .unwrap_or("")
+    }
+}
+
+struct CoverImage {
+    image: ImageRef,
+    pixels: images::PageImage,
+}
+
+#[derive(Default)]
+struct MenuDetails {
+    cover: Option<CoverImage>,
+    cover_checked: bool,
+    page_text: heapless::String<24>,
+}
+
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
@@ -91,8 +145,17 @@ pub struct ReaderActivity {
     /// making it impossible to persist a fallback over saved bookmarks.
     progress: Option<Progress>,
     /// Title shown at the top: the book's OPF title when its metadata declares
-    /// one, else the file name without directory or extension.
+    /// one, else the file name without directory or extension. When an author
+    /// exists it follows a NUL in the same allocation; `author_at` points past
+    /// that separator.
     title: String,
+    author_at: u16,
+    /// Bounded location-to-percentage basis plus the exact page, when known.
+    progress_basis: ProgressBasis,
+    reading_progress: ReadingProgress,
+    /// Allocated only on first menu open: its page label and optional cover
+    /// should not consume decode-peak heap or ordinary TTFR.
+    menu_details: Option<Box<MenuDetails>>,
     /// Either the layout engine over readable text or the notice that replaces
     /// it. The two modes cannot overlap or both be absent.
     body: ReaderBody,
@@ -271,6 +334,8 @@ impl ReaderActivity {
     ) -> Self {
         crate::profile_scope!("reader.open");
         let mut title = display_name(&path).to_string();
+        let mut author_at = 0;
+        let mut progress_basis = ProgressBasis::Unknown;
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
         let body_font = Font::Reading(font_size);
@@ -324,8 +389,18 @@ impl ReaderActivity {
             }
             ResolvedContent::Readable(content) => {
                 let doc: Box<dyn Document + Send> = match content {
-                    Content::Text(p) => Box::new(TextDocument::new(p)),
-                    Content::Markdown(p) => Box::new(MarkdownDocument::new(p)),
+                    Content::Text(p) => {
+                        if let Ok(len) = storage.len(&p) {
+                            progress_basis = ProgressBasis::Bytes(len);
+                        }
+                        Box::new(TextDocument::new(p))
+                    }
+                    Content::Markdown(p) => {
+                        if let Ok(len) = storage.len(&p) {
+                            progress_basis = ProgressBasis::Bytes(len);
+                        }
+                        Box::new(MarkdownDocument::new(p))
+                    }
                     Content::Epub(prepared) => {
                         let Prepared {
                             cache_dir,
@@ -339,6 +414,19 @@ impl ReaderActivity {
                         marker_path = Some(marker.clone());
                         if let Some(book_title) = meta.title {
                             title = book_title;
+                        }
+                        if let Some(author) = meta.author {
+                            let packed_len = title
+                                .len()
+                                .checked_add(1)
+                                .and_then(|start| u16::try_from(start).ok());
+                            if let Some(start) = packed_len
+                                .filter(|_| title.try_reserve_exact(author.len() + 1).is_ok())
+                            {
+                                title.push('\0');
+                                title.push_str(&author);
+                                author_at = start;
+                            }
                         }
                         // A legacy saved place (a flat byte offset from a session
                         // before positions became section-encoded) is translated
@@ -443,6 +531,13 @@ impl ReaderActivity {
                         }
                     }
                 }
+                if let Some(map) = &map {
+                    if let Some(pages) = PageProgress::from_starts(map.starts(), pager.position()) {
+                        if let Some(pages) = crate::book::try_boxed(pages) {
+                            progress_basis = ProgressBasis::Pages(pages);
+                        }
+                    }
+                }
                 ReaderBody::Pager(pager)
             }
         };
@@ -465,6 +560,10 @@ impl ReaderActivity {
             path,
             progress,
             title,
+            author_at,
+            progress_basis,
+            reading_progress: ReadingProgress::default(),
+            menu_details: None,
             body,
             build,
             present_progress: None,
@@ -501,6 +600,7 @@ impl ReaderActivity {
         // that normally does is already finished).
         activity.ensure_map_build(storage);
         let _ = activity.sync_page_images(storage);
+        activity.refresh_reading_progress();
         activity
     }
 
@@ -510,6 +610,112 @@ impl ReaderActivity {
 
     fn pager_mut(&mut self) -> Option<&mut Pager> {
         self.body.pager_mut()
+    }
+
+    fn book_title(&self) -> &str {
+        if self.author_at == 0 {
+            return self.title.as_str();
+        }
+        self.title
+            .get(..usize::from(self.author_at - 1))
+            .unwrap_or(self.title.as_str())
+    }
+
+    fn author(&self) -> Option<&str> {
+        (self.author_at != 0)
+            .then(|| self.title.get(usize::from(self.author_at)..))
+            .flatten()
+    }
+
+    fn page_numbers(&self) -> Option<(u32, u32)> {
+        let ProgressBasis::Pages(pages) = &self.progress_basis else {
+            return None;
+        };
+        Some((pages.current_page()?, pages.total_pages()))
+    }
+
+    fn menu_cover(&self) -> Option<&CoverImage> {
+        self.menu_details
+            .as_deref()
+            .and_then(|details| details.cover.as_ref())
+    }
+
+    fn menu_page_text(&self) -> &str {
+        self.menu_details
+            .as_deref()
+            .map_or("", |details| details.page_text.as_str())
+    }
+
+    fn refresh_reading_progress(&mut self) {
+        let Some(pager) = self.pager() else {
+            self.reading_progress.set(None);
+            return;
+        };
+        let position = pager.position();
+        let at_end = pager.at_end();
+        let complete = self.build.is_none() && self.decode_retry.is_none();
+        let percent = match &mut self.progress_basis {
+            ProgressBasis::Unknown => (complete && at_end).then_some(100),
+            ProgressBasis::Bytes(total) => {
+                let percent = if complete && at_end {
+                    100
+                } else if *total == 0 {
+                    0
+                } else {
+                    position
+                        .block
+                        .saturating_add(u64::from(position.within))
+                        .saturating_mul(100)
+                        .checked_div(*total)
+                        .unwrap_or(0)
+                        .min(99) as u8
+                };
+                Some(percent)
+            }
+            ProgressBasis::Pages(pages) => {
+                let _ = pages.refresh_current_page(position);
+                Some(if complete && at_end {
+                    100
+                } else {
+                    pages.percent_at(position)
+                })
+            }
+        };
+        self.reading_progress.set(percent);
+    }
+
+    fn note_page_turn(&mut self, forward: bool) {
+        if let ProgressBasis::Pages(pages) = &mut self.progress_basis {
+            pages.turn(forward);
+        }
+        self.refresh_reading_progress();
+    }
+
+    fn note_jump(&mut self) {
+        if let ProgressBasis::Pages(pages) = &mut self.progress_basis {
+            pages.clear_current_page();
+        }
+        self.refresh_reading_progress();
+    }
+
+    fn install_page_progress(&mut self, starts: &[Position]) -> bool {
+        let Some(position) = self.pager().map(Pager::position) else {
+            return false;
+        };
+        let Some(pages) = PageProgress::from_starts(starts, position) else {
+            return false;
+        };
+        let Some(pages) = crate::book::try_boxed(pages) else {
+            return false;
+        };
+        let previous = self.reading_progress.percent;
+        self.progress_basis = ProgressBasis::Pages(pages);
+        self.refresh_reading_progress();
+        self.reading_progress.percent != previous
+            && !self
+                .page_image_ids
+                .iter()
+                .any(|&id| self.page_image(id).has_gray())
     }
 
     /// The background autosave (and the shell's sleep intercept): persist the
@@ -757,7 +963,11 @@ impl ReaderActivity {
     fn persist_place(&mut self, storage: &mut dyn Storage) {
         let saved = match (&self.body, &mut self.progress) {
             (ReaderBody::Pager(pager), Some(progress)) => {
-                progress.set(&self.path, pager.position());
+                progress.set_with_percent(
+                    &self.path,
+                    pager.position(),
+                    self.reading_progress.percent,
+                );
                 progress.save(storage).is_ok()
             }
             (ReaderBody::Notice { .. }, _) => true,
@@ -943,6 +1153,7 @@ impl ReaderActivity {
         if changed {
             self.save_retry_wait = false;
             self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            self.note_jump();
         }
         let _ = self.sync_page_images(storage);
         if changed {
@@ -1177,6 +1388,7 @@ impl Activity for ReaderActivity {
             };
         }
         if matches!(event, Event::Action(InputEvent::Press(Button::Confirm))) {
+            self.ensure_cover(storage);
             let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
             self.contents = match state {
                 ContentsState::Closed(toc) => ContentsState::Menu {
@@ -1203,16 +1415,18 @@ impl Activity for ReaderActivity {
             };
         };
 
-        let turned = match event {
+        let (turned, forward) = match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
                     pager.refresh_tail(storage);
                 }
-                pager.advance_if_complete(storage, decoding)
+                (pager.advance_if_complete(storage, decoding), true)
             }
-            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => pager.prev_page(storage),
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
+                (pager.prev_page(storage), false)
+            }
             // The shell's dwell heartbeat: the user has settled on this page —
             // let the next background slice persist it even while storage is
             // busy with the decode.
@@ -1240,6 +1454,7 @@ impl Activity for ReaderActivity {
                 self.save_due = true;
             }
             let _ = self.sync_page_images(storage);
+            self.note_page_turn(forward);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
         // real turn swaps the whole page — a Navigate, so page turns are what
@@ -1499,8 +1714,8 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 4 — build and persist the page-map. Invisible (no repaint): it only
-        // accelerates the *next* open, so the live session is untouched.
+        // Phase 4 — build and persist the page-map, then retain its bounded
+        // progress index for this session.
         if self.map_build.is_some() {
             let done = core::mem::take(&mut self.map_done);
             if !done {
@@ -1509,21 +1724,24 @@ impl Activity for ReaderActivity {
                     more: true,
                 };
             }
-            {
-                if let (Some(builder), Some(ctx)) = (&self.map_build, &self.map_ctx) {
-                    if builder.is_complete() {
-                        // Best-effort: a storage failure just leaves no map, so the
-                        // next open falls back to the (correct, slower) plain resume.
+            let mut repaint = false;
+            if let Some(builder) = self.map_build.take() {
+                if builder.is_complete() {
+                    // Best-effort: a storage failure just leaves no map, so the
+                    // next open falls back to the (correct, slower) plain resume.
+                    if let Some(ctx) = &self.map_ctx {
                         self.have_map =
                             pagemap::save(&ctx.cache_dir, ctx.key(), builder.starts(), storage)
                                 .is_ok();
                     }
+                    repaint = self.install_page_progress(builder.starts());
                 }
-                self.map_build = None;
             }
             return Background {
-                repaint: false,
-                more: self.map_build.is_some(),
+                // Gray image pages wait until the next interaction: repainting
+                // them here would repeat an otherwise-settled gray pass.
+                repaint,
+                more: false,
             };
         }
 

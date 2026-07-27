@@ -458,6 +458,37 @@ impl Pager {
         self.position
     }
 
+    /// The first image laid out on the book's front page, without changing the
+    /// visible page or its Prev/Next history. Used lazily by the reader menu so
+    /// normal opens never pay to revisit the front page.
+    pub(crate) fn front_page_image(&mut self, storage: &mut dyn Storage) -> Option<ImageRef> {
+        let visible = self.position;
+        let visible_next = self.next;
+        if visible != Position::default() {
+            self.layout(storage, Position::default());
+        }
+        let image = (0..self.item_count()).find_map(|index| match self.item(index) {
+            Some(PageItem::Image(image)) => Some(image),
+            Some(PageItem::Line { .. }) => {
+                self.line_fragments(index)
+                    .iter()
+                    .find_map(|fragment| match fragment {
+                        LineFragment::Image(image) => Some(*image),
+                        LineFragment::Text(_) => None,
+                    })
+            }
+            _ => None,
+        });
+        if visible != Position::default() {
+            self.layout(storage, visible);
+            // A previous-page turn may deliberately pin this boundary to the
+            // exact page it came from; a re-layout computes a natural boundary
+            // that can differ while an EPUB is still decoding.
+            self.next = visible_next;
+        }
+        image
+    }
+
     /// Visit the ordinary XHTML records in one cached spine section, reusing
     /// the pager's existing read window. The on-demand TOC resolver uses the
     /// ordinal emitted by the XHTML parser, deliberately ignoring image and
