@@ -344,7 +344,7 @@ fn dir_storage_browses_and_persists_on_the_host_filesystem() {
     emu.press(Button::Down);
     emu.press(Button::Confirm); // Settings
     emu.press(Button::Down);
-    emu.press(Button::Confirm); // cycle refresh frequency
+    emu.press(Button::Right); // adjust font size
     let settings_file = root.join(SETTINGS_PATH.trim_start_matches('/'));
     assert!(
         settings_file.is_file(),
