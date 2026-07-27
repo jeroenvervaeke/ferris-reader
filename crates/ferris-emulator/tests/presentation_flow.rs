@@ -9,12 +9,16 @@
 //! debounce window.
 
 use ferris_core::present::RENDER_DEBOUNCE_MS;
-use ferris_core::state_paths::PROGRESS_PATH;
+use ferris_core::settings::InactivityTimeout;
+use ferris_core::state_paths::{PROGRESS_PATH, SETTINGS_PATH};
+use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage, PacedEmulator};
 use ferris_hal::Button;
 
 mod common;
 use common::epub_bytes;
+
+const AUTO_SLEEP_MS: u64 = 5 * 60 * 1_000;
 
 /// A .txt long enough to page through (mirrors reader_flow's fixture).
 fn multi_page_book() -> String {
@@ -45,6 +49,17 @@ fn open_book_paced(store: MemoryStorage) -> PacedEmulator {
         "route changes must present immediately, with no time advanced"
     );
     paced
+}
+
+fn enable_auto_sleep(store: &MemoryStorage) {
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            inactivity_timeout: InactivityTimeout::Minutes5,
+            ..Settings::default()
+        }
+        .encode(),
+    );
 }
 
 #[test]
@@ -224,5 +239,74 @@ fn sleep_and_wake_bypass_the_debounce() {
         paced.frames().len(),
         frames + 2,
         "the wake repaint must present immediately on the woken panel"
+    );
+}
+
+#[test]
+fn real_input_resets_the_inactivity_deadline() {
+    let store = MemoryStorage::new();
+    enable_auto_sleep(&store);
+    let mut paced =
+        PacedEmulator::new(Emulator::with_storage(DeviceProfile::x4(), Box::new(store)));
+    paced.finish_boot();
+
+    paced.advance_ms(AUTO_SLEEP_MS - 1);
+    assert!(!paced.is_sleeping());
+    paced.press(Button::Down);
+    paced.advance_ms(AUTO_SLEEP_MS - 1);
+    assert!(!paced.is_sleeping(), "the Down press reset the deadline");
+    paced.advance_ms(1);
+    assert!(paced.is_sleeping());
+}
+
+#[test]
+fn inactivity_sleep_saves_reader_place_and_power_wakes_the_same_screen() {
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    enable_auto_sleep(&store);
+    let mut paced = open_book_paced(store.clone());
+    paced.press(Button::Down);
+    assert!(
+        store.file(PROGRESS_PATH).is_none(),
+        "page turn alone is not yet durable"
+    );
+
+    paced.advance_ms(AUTO_SLEEP_MS);
+    assert!(paced.is_sleeping());
+    assert!(
+        store.file(PROGRESS_PATH).is_some(),
+        "automatic sleep uses the normal reader-save path"
+    );
+
+    paced.press(Button::Power);
+    assert!(!paced.is_sleeping());
+    assert_eq!(paced.activity(), "reader");
+}
+
+#[test]
+fn background_decode_does_not_postpone_inactivity_sleep() {
+    let store = MemoryStorage::new();
+    let body = format!("<p>{}</p>", "Long decoding body. ".repeat(4_000));
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("cover", "<p>Cover.</p>"), ("body", &body)]),
+    );
+    enable_auto_sleep(&store);
+    let mut paced = open_book_paced(store);
+    assert!(paced.has_background_work());
+    paced.step_background();
+    assert!(
+        paced.has_background_work(),
+        "fixture must still be decoding"
+    );
+
+    paced.advance_ms(AUTO_SLEEP_MS);
+    assert!(
+        paced.is_sleeping(),
+        "background work and its repaint must not reset user inactivity"
+    );
+    assert!(
+        !paced.has_background_work(),
+        "the normal sleep path pauses decode"
     );
 }

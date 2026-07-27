@@ -778,7 +778,11 @@ impl App {
             }
             return;
         }
-        if event == Event::PhysicalInput(InputEvent::Press(Button::Power)) && !self.is_booting() {
+        if matches!(
+            event,
+            Event::PhysicalInput(InputEvent::Press(Button::Power)) | Event::InactivityTimeout
+        ) && !self.is_booting()
+        {
             // Sleeping is "I put the book down": persist the reader's place
             // first, so a battery that dies (or a reflash) while asleep can't
             // roll the book back to its last Back-exit.

@@ -15,7 +15,7 @@ use ferris_hal::{Button, Clock, DeviceModel, InputEvent};
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::layout::Widget;
 use crate::render::RenderCtx;
-use crate::settings::{cycle, ImageTones, RefreshFrequency, Settings};
+use crate::settings::{cycle, ImageTones, InactivityTimeout, RefreshFrequency, Settings};
 use crate::typography::{Align, Font, ReadSize};
 use crate::ui::{widgets, METRICS};
 
@@ -35,6 +35,7 @@ enum Item {
     TextAntialias,
     ImageTones,
     RefreshFrequency,
+    InactivityTimeout,
     Developer,
     DisableCache,
     SetClock,
@@ -48,6 +49,7 @@ impl Item {
             Item::TextAntialias => "Text smoothing",
             Item::ImageTones => "Images",
             Item::RefreshFrequency => "Clean screen",
+            Item::InactivityTimeout => "Auto sleep",
             Item::Developer => "Developer",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
@@ -64,7 +66,7 @@ impl Item {
     fn is_enum(self) -> bool {
         matches!(
             self,
-            Item::FontSize | Item::ImageTones | Item::RefreshFrequency
+            Item::FontSize | Item::ImageTones | Item::RefreshFrequency | Item::InactivityTimeout
         )
     }
 
@@ -136,7 +138,7 @@ impl SettingsActivity {
 
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 7> {
+    fn items(&self) -> heapless::Vec<Item, 8> {
         let mut items = heapless::Vec::new();
         if self.page == Page::Developer {
             let _ = items.push(Item::DisableCache);
@@ -147,6 +149,7 @@ impl SettingsActivity {
         let _ = items.push(Item::TextAntialias);
         let _ = items.push(Item::ImageTones);
         let _ = items.push(Item::RefreshFrequency);
+        let _ = items.push(Item::InactivityTimeout);
         let _ = items.push(Item::Developer);
         if self.model.caps().rtc {
             let _ = items.push(Item::SetClock);
@@ -196,6 +199,9 @@ impl SettingsActivity {
             }
             Item::RefreshFrequency => {
                 let _ = write!(value, "{}", self.settings.refresh_frequency.label());
+            }
+            Item::InactivityTimeout => {
+                let _ = value.push_str(self.settings.inactivity_timeout.label());
             }
             Item::Developer => {}
             Item::DisableCache => {
@@ -253,6 +259,14 @@ impl SettingsActivity {
                 );
                 Outcome::UpdateSettings(self.settings)
             }
+            Item::InactivityTimeout => {
+                self.settings.inactivity_timeout = cycle(
+                    &InactivityTimeout::ALL,
+                    self.settings.inactivity_timeout,
+                    forward,
+                );
+                Outcome::UpdateSettings(self.settings)
+            }
             _ => Outcome::Stay(RenderRequest::None),
         }
     }
@@ -271,9 +285,10 @@ impl SettingsActivity {
                 Outcome::UpdateSettings(self.settings)
             }
             Item::SetClock => Outcome::Push(ActivityKind::SetClock),
-            Item::FontSize | Item::ImageTones | Item::RefreshFrequency => {
-                Outcome::Stay(RenderRequest::None)
-            }
+            Item::FontSize
+            | Item::ImageTones
+            | Item::RefreshFrequency
+            | Item::InactivityTimeout => Outcome::Stay(RenderRequest::None),
         }
     }
 }
@@ -368,7 +383,10 @@ impl Activity for SettingsActivity {
                 Item::Developer => Some("Open"),
                 Item::TextAntialias | Item::DisableCache => Some("Toggle"),
                 Item::SetClock => Some("Set"),
-                Item::FontSize | Item::ImageTones | Item::RefreshFrequency => None,
+                Item::FontSize
+                | Item::ImageTones
+                | Item::RefreshFrequency
+                | Item::InactivityTimeout => None,
             },
             left: self.selected.is_enum().then_some("Previous"),
             right: self.selected.is_enum().then_some("Next"),

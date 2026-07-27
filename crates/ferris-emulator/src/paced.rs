@@ -11,6 +11,7 @@
 
 use ferris_core::activity::Event;
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
+use ferris_core::settings::InactivityTimeout;
 use ferris_hal::{Button, InputEvent};
 
 use crate::Emulator;
@@ -24,15 +25,20 @@ pub struct PacedEmulator {
     emu: Emulator,
     presenter: Presenter<u64>,
     now_ms: u64,
+    last_input_ms: u64,
+    inactivity_setting: InactivityTimeout,
 }
 
 impl PacedEmulator {
     #[must_use]
     pub fn new(emu: Emulator) -> Self {
+        let inactivity_setting = emu.settings().inactivity_timeout;
         Self {
             emu,
             presenter: Presenter::new(),
             now_ms: 0,
+            last_input_ms: 0,
+            inactivity_setting,
         }
     }
 
@@ -75,14 +81,33 @@ impl PacedEmulator {
     /// debounce deadline elapses inside the window — the paced equivalent of
     /// the firmware loop waking on its render timer.
     pub fn advance_ms(&mut self, ms: u64) {
-        let target = self.now_ms + ms;
-        if let Some(deadline) = self
-            .presenter
-            .pending_since()
-            .map(|since| since + RENDER_DEBOUNCE_MS)
-        {
-            if deadline <= target {
-                self.now_ms = deadline;
+        let target = self.now_ms.saturating_add(ms);
+        loop {
+            let render_deadline = self
+                .presenter
+                .pending_since()
+                .map(|since| since.saturating_add(RENDER_DEBOUNCE_MS));
+            let inactivity_deadline = (!self.emu.is_sleeping())
+                .then(|| {
+                    self.inactivity_setting
+                        .milliseconds()
+                        .map(|timeout| self.last_input_ms.saturating_add(timeout))
+                })
+                .flatten();
+            let next = match (render_deadline, inactivity_deadline) {
+                (Some(render), Some(inactivity)) => Some(render.min(inactivity)),
+                (Some(render), None) => Some(render),
+                (None, Some(inactivity)) => Some(inactivity),
+                (None, None) => None,
+            };
+            let Some(next) = next.filter(|next| *next <= target) else {
+                break;
+            };
+            self.now_ms = next;
+            if inactivity_deadline == Some(next) {
+                self.last_input_ms = self.now_ms;
+                self.wake(Wake::Event, |emu| emu.feed(Event::InactivityTimeout));
+            } else {
                 self.wake(Wake::Deadline, |_| {});
             }
         }
@@ -90,6 +115,9 @@ impl PacedEmulator {
     }
 
     fn handle(&mut self, event: Event) {
+        if matches!(event, Event::PhysicalInput(_)) {
+            self.last_input_ms = self.now_ms;
+        }
         self.wake(Wake::Event, |emu| emu.feed(event));
     }
 
@@ -106,6 +134,11 @@ impl PacedEmulator {
         };
         if self.presenter.decide(wake, observed, self.now_ms) == Decision::Present {
             self.emu.settle();
+        }
+        let current = self.emu.settings().inactivity_timeout;
+        if current != self.inactivity_setting {
+            self.inactivity_setting = current;
+            self.last_input_ms = self.now_ms;
         }
     }
 }

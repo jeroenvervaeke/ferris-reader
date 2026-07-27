@@ -169,6 +169,48 @@ impl ImageTones {
     }
 }
 
+/// How long the device may receive no user input before entering the normal
+/// sleep state. Timing stays in the firmware/emulator shells; the core stores
+/// only the user's policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum InactivityTimeout {
+    #[default]
+    Off = 0,
+    Minutes5 = 1,
+    Minutes15 = 2,
+    Minutes30 = 3,
+}
+
+impl InactivityTimeout {
+    pub const ALL: [InactivityTimeout; 4] = [
+        InactivityTimeout::Off,
+        InactivityTimeout::Minutes5,
+        InactivityTimeout::Minutes15,
+        InactivityTimeout::Minutes30,
+    ];
+
+    #[must_use]
+    pub fn milliseconds(self) -> Option<u64> {
+        match self {
+            InactivityTimeout::Off => None,
+            InactivityTimeout::Minutes5 => Some(5 * 60 * 1_000),
+            InactivityTimeout::Minutes15 => Some(15 * 60 * 1_000),
+            InactivityTimeout::Minutes30 => Some(30 * 60 * 1_000),
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            InactivityTimeout::Off => "Off",
+            InactivityTimeout::Minutes5 => "5 min",
+            InactivityTimeout::Minutes15 => "15 min",
+            InactivityTimeout::Minutes30 => "30 min",
+        }
+    }
+}
+
 /// Cycle to the next value in `all`, wrapping. Shared by the settings UI so
 /// every enum cycles the same way and can't skip variants.
 pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -> T {
@@ -206,6 +248,8 @@ pub struct Settings {
     /// Render book text with four-level anti-aliased glyphs. Off by default:
     /// an enabled text page pays the panel's grayscale refresh on every turn.
     pub text_antialias: bool,
+    /// Automatic sleep after this much time without physical user input.
+    pub inactivity_timeout: InactivityTimeout,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -218,8 +262,9 @@ const VERSION: u8 = 2;
 /// magic(2) + version(1) + payload_len(1)
 const HEADER_LEN: usize = 4;
 /// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
-/// font-size index + image-tones index + text-antialias flag.
-const PAYLOAD_LEN: usize = 9;
+/// font-size index + image-tones index + text-antialias flag + inactivity
+/// timeout index.
+const PAYLOAD_LEN: usize = 10;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -282,6 +327,7 @@ impl Settings {
             read_size_index(self.font_size),
             self.image_tones as u8,
             self.text_antialias as u8,
+            self.inactivity_timeout as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -379,6 +425,13 @@ impl Settings {
         if let Some(&raw) = payload.get(8) {
             settings.text_antialias = raw != 0;
         }
+        // inactivity_timeout appends after text_antialias; old blobs default
+        // to Off so an upgrade never starts sleeping unexpectedly.
+        if let Some(&raw) = payload.get(9) {
+            if let Some(&timeout) = InactivityTimeout::ALL.get(raw as usize) {
+                settings.inactivity_timeout = timeout;
+            }
+        }
         Some(settings)
     }
 
@@ -434,15 +487,21 @@ mod tests {
                     for &font_size in &ReadSize::ALL {
                         for &image_tones in &ImageTones::ALL {
                             for text_antialias in [false, true] {
-                                let settings = Settings {
-                                    front_buttons: map,
-                                    refresh_frequency: freq,
-                                    disable_cache,
-                                    font_size,
-                                    image_tones,
-                                    text_antialias,
-                                };
-                                assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                                for &inactivity_timeout in &InactivityTimeout::ALL {
+                                    let settings = Settings {
+                                        front_buttons: map,
+                                        refresh_frequency: freq,
+                                        disable_cache,
+                                        font_size,
+                                        image_tones,
+                                        text_antialias,
+                                        inactivity_timeout,
+                                    };
+                                    assert_eq!(
+                                        Settings::decode(&settings.encode()),
+                                        Some(settings)
+                                    );
+                                }
                             }
                         }
                     }
@@ -524,18 +583,24 @@ mod tests {
             "missing size defaults"
         );
         assert!(!settings.text_antialias, "missing AA flag defaults off");
+        assert_eq!(
+            settings.inactivity_timeout,
+            InactivityTimeout::Off,
+            "missing timeout defaults off"
+        );
     }
 
     #[test]
     fn future_longer_payload_still_decodes_known_fields() {
         let roles = FrontButtonMap::default().roles();
-        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 10];
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 11];
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
         blob.push(1); // disable_cache = on
         blob.push(read_size_index(ReadSize::ExtraLarge)); // font size
         blob.push(ImageTones::BwAll as u8);
         blob.push(1); // text antialias = on
+        blob.push(InactivityTimeout::Minutes15 as u8);
         blob.push(9); // a trailing field this firmware doesn't know
         blob.push(crc8(&blob));
         let settings = Settings::decode(&blob).expect("valid longer blob");
@@ -544,6 +609,7 @@ mod tests {
         assert_eq!(settings.font_size, ReadSize::ExtraLarge);
         assert_eq!(settings.image_tones, ImageTones::BwAll);
         assert!(settings.text_antialias);
+        assert_eq!(settings.inactivity_timeout, InactivityTimeout::Minutes15);
     }
 
     #[test]
@@ -591,6 +657,7 @@ mod tests {
             font_size: ReadSize::Small,
             image_tones: ImageTones::BwSmall,
             text_antialias: true,
+            inactivity_timeout: InactivityTimeout::Minutes30,
         }
     }
 

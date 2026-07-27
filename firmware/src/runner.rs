@@ -17,7 +17,7 @@
 
 use core::fmt::Write;
 
-use embassy_futures::select::{select, select4, Either, Either4};
+use embassy_futures::select::{select, select5, Either, Either5};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -450,9 +450,8 @@ pub async fn sensor_task(
 /// virtual-time mode so both pace identically.
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(RENDER_DEBOUNCE_MS);
 
-/// What one iteration of the main loop resolved to: an input event, a serial
-/// command, an idle-time background decode slice, or the render-debounce
-/// deadline firing (present the coalesced frame now).
+/// What one iteration of the main loop resolved to: input, a serial command,
+/// background decode, or one of the shell's deadlines.
 #[allow(clippy::large_enum_variant)] // one bounded command; boxing would add hot-path heap use
 enum LoopAction {
     Event(Event),
@@ -460,6 +459,7 @@ enum LoopAction {
     Background,
     Benchmark,
     Render,
+    InactivityTimeout,
 }
 
 #[derive(Clone, Copy)]
@@ -587,13 +587,33 @@ pub async fn run_app<'d, P: EinkPanel>(
     // [`Presenter`] (see `ferris_core::present` for the policy and its
     // regression tests); this loop only feeds it real instants and obeys.
     let mut presenter: Presenter<Instant> = Presenter::new();
+    let mut last_input = Instant::now();
+    let mut inactivity_setting = app_mutex.lock().await.settings().inactivity_timeout;
     loop {
         // Snapshot the two state-dependent wake sources as plain `Copy` locals
         // so the select futures below borrow neither `app` nor `presenter`.
         let deadline = presenter
             .pending_since()
             .map(|since| since + RENDER_DEBOUNCE);
-        let has_background = app_mutex.lock().await.has_background_work();
+        let (has_background, sleeping, current_inactivity_setting) = {
+            let app = app_mutex.lock().await;
+            (
+                app.has_background_work(),
+                app.is_sleeping(),
+                app.settings().inactivity_timeout,
+            )
+        };
+        if current_inactivity_setting != inactivity_setting {
+            inactivity_setting = current_inactivity_setting;
+            last_input = Instant::now();
+        }
+        let inactivity_deadline = if sleeping {
+            None
+        } else {
+            inactivity_setting
+                .milliseconds()
+                .map(|ms| last_input + Duration::from_millis(ms))
+        };
         let background_request = if has_background {
             // Keep the decode task chewing while the loop parks on input.
             decode_request = decode_request.wrapping_add(1);
@@ -602,12 +622,13 @@ pub async fn run_app<'d, P: EinkPanel>(
         } else {
             None
         };
-        // Four racing wake sources, highest priority first:
+        // Five racing wake sources, highest priority first:
         //  1. an input event (button or sensor sample) off the channel,
         //  2. a typed serial debug command,
         //  3. the render-debounce deadline — present the coalesced frame,
-        //  4. a bounded background decode slice, only while work is pending.
-        // Branches 3 and 4 collapse to a never-ready `pending()` future when
+        //  4. the configured user-inactivity deadline,
+        //  5. a bounded background decode slice, only while work is pending.
+        // Timed/conditional branches collapse to a never-ready future when
         // inactive, so the select simply ignores them. `yield_now` (not a ready
         // future) keeps decoding strictly below input: it only wins after the
         // producer tasks have had a turn, so decoding never starves input.
@@ -627,21 +648,29 @@ pub async fn run_app<'d, P: EinkPanel>(
                 core::future::pending::<()>().await
             }
         };
+        let inactivity_due = async {
+            match inactivity_deadline {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending::<()>().await,
+            }
+        };
         let action = if tocbench.as_ref().is_some_and(TocBenchRun::needs_step) {
             LoopAction::Benchmark
         } else {
-            match select4(
+            match select5(
                 events.receive(),
                 debug_wire::next_command(&mut rx, &mut line),
                 render_due,
+                inactivity_due,
                 background,
             )
             .await
             {
-                Either4::First(event) => LoopAction::Event(event),
-                Either4::Second(command) => LoopAction::Command(command),
-                Either4::Third(()) => LoopAction::Render,
-                Either4::Fourth(()) => LoopAction::Background,
+                Either5::First(event) => LoopAction::Event(event),
+                Either5::Second(command) => LoopAction::Command(command),
+                Either5::Third(()) => LoopAction::Render,
+                Either5::Fourth(()) => LoopAction::InactivityTimeout,
+                Either5::Fifth(()) => LoopAction::Background,
             }
         };
         if matches!(&action, LoopAction::Background) {
@@ -667,6 +696,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Background => Wake::Background,
             LoopAction::Benchmark => Wake::Command,
             LoopAction::Render => Wake::Deadline,
+            LoopAction::InactivityTimeout => Wake::Event,
         };
         // A failed settings write stays pending. Retry on the coarse heartbeat
         // even when it produces no repaint; background decode slices must not
@@ -682,6 +712,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Background => "bg",
             LoopAction::Benchmark => "tocbench",
             LoopAction::Render => "render",
+            LoopAction::InactivityTimeout => "inactivity",
         };
         let was_background = matches!(&action, LoopAction::Background);
         // Fold in work the decode task completed between main-loop actions
@@ -699,6 +730,9 @@ pub async fn run_app<'d, P: EinkPanel>(
         let mut toc_setup_failed = false;
         match action {
             LoopAction::Event(event) => {
+                if matches!(event, Event::PhysicalInput(_)) {
+                    last_input = Instant::now();
+                }
                 app.handle_event(event, storage, pool, &factory);
                 // Drain any presses that piled up in the channel while the last
                 // repaint was in flight and fold them into this same debounce,
@@ -707,6 +741,9 @@ pub async fn run_app<'d, P: EinkPanel>(
                 // `try_receive` is non-blocking, so this stops the instant the
                 // channel is empty.
                 while let Ok(event) = events.try_receive() {
+                    if matches!(event, Event::PhysicalInput(_)) {
+                        last_input = Instant::now();
+                    }
                     app.handle_event(event, storage, pool, &factory);
                 }
             }
@@ -857,6 +894,10 @@ pub async fn run_app<'d, P: EinkPanel>(
             }
             LoopAction::Background => app.run_background(storage, pool),
             LoopAction::Render => {}
+            LoopAction::InactivityTimeout => {
+                last_input = Instant::now();
+                app.handle_event(Event::InactivityTimeout, storage, pool, &factory);
+            }
         }
         let perf_ms = perf_t0.elapsed().as_millis();
         let action_sd = crate::sdstats::take_stats();
