@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_core::typography::{text_width, Align, Font, Slant, Weight};
+use ferris_core::typography::{text_width, Align, Slant, Weight};
 use ferris_core::Rotation;
 use ferris_emulator::{
     CountingStorage, DeviceProfile, DirStorage, Emulator, LatencyModel, MemoryStorage,
@@ -75,17 +75,6 @@ fn open_book(store: MemoryStorage) -> Emulator {
 fn open_book_on(profile: DeviceProfile, store: MemoryStorage) -> Emulator {
     let mut emu = Emulator::with_storage(profile, Box::new(store));
     emu.finish_boot();
-    if emu.scene().iter().any(|element| {
-        matches!(
-            element,
-            Element::Text {
-                font: Font::Heading,
-                ..
-            }
-        )
-    }) {
-        emu.press(Button::Down); // preview -> Library
-    }
     emu.press(Button::Confirm); // Library
     assert_eq!(emu.activity(), "library");
     emu.press(Button::Confirm); // the one book -> reader
@@ -985,8 +974,11 @@ fn recoverable_reader_error_retries_in_place() {
     let mut emu =
         Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root.clone())));
     emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
 
-    // Home retained Continue reading in memory; removing the card now makes
+    // Recent Books retained the path in memory; removing the card now makes
     // the Reader's first page read fail after navigation.
     std::fs::remove_dir_all(&root).expect("remove card");
     emu.press(Button::Confirm);
@@ -1246,7 +1238,6 @@ fn recent_books_lists_the_opf_title_and_author() {
     emu.press(Button::Back); // reader -> library
     emu.press(Button::Back); // library -> home
     emu.press(Button::Down); // Home order: Library, Recent Books, …
-    emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
 

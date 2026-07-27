@@ -541,17 +541,6 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
         } => {
             writeln!(w, "MenuRow h={h} selected={selected} label={label:?}")
         }
-        Widget::BookPreview {
-            title,
-            author,
-            cover,
-            selected,
-            ..
-        } => writeln!(
-            w,
-            "BookPreview h={h} selected={selected} title={title:?} author={author:?} cover={}",
-            cover.is_some()
-        ),
         Widget::Skip => writeln!(w, "Skip (scene assembly out of memory)"),
     }
 }

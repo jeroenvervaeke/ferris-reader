@@ -13,7 +13,6 @@
 
 mod banner;
 mod battery;
-mod book_preview;
 mod bottom_sheet;
 mod clock;
 mod frame;
@@ -27,7 +26,6 @@ mod text;
 
 pub use banner::progress_banner;
 pub use battery::battery_indicator;
-pub use book_preview::book_preview;
 pub use bottom_sheet::{bottom_sheet, bottom_sheet_content_top};
 pub use clock::clock_indicator;
 pub use frame::{centered_screen, screen};

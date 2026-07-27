@@ -97,7 +97,7 @@ fn resumes_across_a_reboot() {
 }
 
 #[test]
-fn continue_reading_resumes_the_saved_page_after_a_reboot() {
+fn recent_books_resumes_the_saved_page_after_a_reboot() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());
     let saved_page = {
@@ -111,20 +111,16 @@ fn continue_reading_resumes_the_saved_page_after_a_reboot() {
 
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
     emu.finish_boot();
-    assert!(emu.scene().iter().any(|element| matches!(
-        element,
-        Element::Text {
-            font: Font::Heading,
-            ..
-        }
-    )));
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "reader");
     common::settle_open(&mut emu);
     assert_eq!(
         frame(&emu),
         saved_page,
-        "one Confirm from Home resumes the saved page"
+        "Recent Books resumes the saved page"
     );
 }
 
@@ -572,7 +568,6 @@ fn back_during_a_cold_open_cancels_promptly_and_keeps_the_place() {
     // Open, and press Back before a single background slice has run.
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
     emu.finish_boot();
-    emu.press(Button::Down); // Continue reading -> Library
     emu.press(Button::Confirm);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "reader");

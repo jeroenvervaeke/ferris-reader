@@ -258,7 +258,6 @@ fn page_turns_during_a_cold_decode_survive_a_heap_that_refuses_allocations() {
     // inside an armed window.
     emu.open_gray_card();
     emu.press(Button::Back);
-    emu.press(Button::Down); // Continue reading -> Library
     emu.press(Button::Confirm); // Home -> Library
 
     emu.press(Button::Confirm); // book -> reader, cold decode starts

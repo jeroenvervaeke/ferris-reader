@@ -543,16 +543,6 @@ pub fn book_meta(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
     read_meta_file(&cache_file(&cache_key(path, len), "met"), storage)
 }
 
-/// The first cached image for a previously-opened EPUB, streamed from disk in
-/// bounded bands. List screens use it as the book-cover preview without
-/// reopening the archive or allocating a bitmap-sized buffer.
-pub fn book_cover(path: &str, storage: &mut dyn Storage) -> Option<image::BandImage> {
-    let len = storage.len(path).ok()?;
-    let dir = cache_dir(&cache_key(path, len));
-    let id = image::first_manifest_id(&dir, storage)?;
-    image::BandImage::open(&dir, id, storage, |_, _| crate::render::ToneMap::Keep)
-}
-
 /// How many record bytes to accumulate before flushing to a section file.
 /// The first flush opens the FAT path; later appends resume a closed write
 /// context without another path or cluster walk. The 12 KB cap is now set by
