@@ -4,9 +4,9 @@
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 
-use ferris_hal::Storage;
+use ferris_hal::{Storage, StorageError};
 
-use crate::book::{InflatePool, OpenOptions, Prepared};
+use crate::book::{EpubError, InflatePool, OpenOptions, Prepared, ZipError};
 
 /// A book's readable content: a plain-text file to page directly, or a prepared
 /// EPUB (its section-cache paths plus the resumable background build). The EPUB
@@ -25,7 +25,10 @@ pub(super) enum Content {
 /// neither).
 pub(super) enum ResolvedContent {
     Readable(Content),
-    Notice(&'static str),
+    Notice {
+        message: &'static str,
+        retryable: bool,
+    },
 }
 
 /// Decide where a book's readable content lives and whether it can be rendered.
@@ -42,16 +45,33 @@ pub(super) fn resolve_content(
     crate::profile_scope!("content.resolve");
     match format_of(path) {
         Format::Text => ResolvedContent::Readable(Content::Text(path.to_string())),
-        Format::Markdown => ResolvedContent::Notice("Markdown support coming soon"),
+        Format::Markdown => ResolvedContent::Notice {
+            message: "Markdown support coming soon",
+            retryable: false,
+        },
         Format::Epub => {
             match env.open_epub(path, storage, options, pool) {
                 Ok(prepared) => ResolvedContent::Readable(Content::Epub(Box::new(prepared))),
+                Err(EpubError::Zip(ZipError::Storage(StorageError::NotAvailable))) => {
+                    ResolvedContent::Notice {
+                        message: "No SD card",
+                        retryable: true,
+                    }
+                }
+                Err(EpubError::Zip(ZipError::Storage(_))) => ResolvedContent::Notice {
+                    message: "Storage error",
+                    retryable: true,
+                },
                 // A decode that ran out of heap gets its own message; everything
                 // else (bad zip, malformed EPUB) is one generic notice.
-                Err(crate::book::EpubError::OutOfMemory) => {
-                    ResolvedContent::Notice("Book too large to open")
-                }
-                Err(_) => ResolvedContent::Notice("Can't open this EPUB"),
+                Err(EpubError::OutOfMemory) => ResolvedContent::Notice {
+                    message: "Book too large to open",
+                    retryable: false,
+                },
+                Err(_) => ResolvedContent::Notice {
+                    message: "Can't open this EPUB",
+                    retryable: false,
+                },
             }
         }
     }
@@ -152,7 +172,10 @@ mod tests {
         );
         assert!(matches!(
             resolved,
-            ResolvedContent::Notice("Markdown support coming soon")
+            ResolvedContent::Notice {
+                message: "Markdown support coming soon",
+                retryable: false
+            }
         ));
     }
 
@@ -178,7 +201,42 @@ mod tests {
         );
         assert!(matches!(
             resolved,
-            ResolvedContent::Notice("Can't open this EPUB")
+            ResolvedContent::Notice {
+                message: "Can't open this EPUB",
+                retryable: false
+            }
+        ));
+    }
+
+    #[test]
+    fn resolve_content_makes_storage_errors_retryable() {
+        let memory = MemStorage {
+            broken: true,
+            ..MemStorage::default()
+        };
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let env = storage.clone();
+        let mut pool = InflatePool::new();
+        let resolved = resolve_content(
+            "/Books/book.epub",
+            OpenOptions {
+                cache: crate::book::CachePolicy::Reuse,
+                image_width: 480,
+                target: None,
+                fast_target: false,
+                index_images: true,
+                restore_window: crate::book::RestoreWindow::default(),
+            },
+            &mut storage,
+            &mut pool,
+            &env,
+        );
+        assert!(matches!(
+            resolved,
+            ResolvedContent::Notice {
+                message: "No SD card",
+                retryable: true
+            }
         ));
     }
 }

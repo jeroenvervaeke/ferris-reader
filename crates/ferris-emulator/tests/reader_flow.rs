@@ -14,7 +14,8 @@ use ferris_core::state_paths::PROGRESS_PATH;
 use ferris_core::typography::{text_width, Align, Slant, Weight};
 use ferris_core::Rotation;
 use ferris_emulator::{
-    CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
+    CountingStorage, DeviceProfile, DirStorage, Emulator, LatencyModel, MemoryStorage,
+    StorageMetrics,
 };
 use ferris_hal::Button;
 
@@ -48,6 +49,13 @@ fn multi_page_book() -> String {
 /// The rendered screen pixels — a page fingerprint for equality checks.
 fn frame(emu: &Emulator) -> Vec<u8> {
     emu.gray_frame().pixels
+}
+
+fn scene_has_sheet_text(emu: &Emulator, expected: &str) -> bool {
+    let (_, height) = emu.screen_size();
+    emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, y, .. } if text == expected && *y > height as i32 - 100),
+    )
 }
 
 /// Boot X4 on `store`, open the Library, and select the single book at the
@@ -890,10 +898,15 @@ fn a_broken_epub_shows_a_notice_and_saves_no_position() {
     store.seed("/book.epub", b"PK\x03\x04 not really a valid zip archive");
     let mut emu = open_book(store.clone());
     assert!(emu.ink_coverage() > 0.0, "the notice must render");
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    for dead in ["Retry", "Menu", "Prev", "Next"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
     snapshot(&emu, "x4-reader-epub-broken");
 
     let frames = emu.frames().len();
     emu.press(Button::Down); // paging a notice is inert
+    emu.press(Button::Confirm); // an unrecoverable notice has no menu
     assert_eq!(emu.frames().len(), frames);
 
     emu.press(Button::Back);
@@ -912,10 +925,15 @@ fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
     store.seed("/notes.md", b"# A Heading\n\nSome **bold** body text.\n");
     let mut emu = open_book(store.clone());
     assert!(emu.ink_coverage() > 0.0, "the notice must render");
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    for dead in ["Retry", "Menu", "Prev", "Next"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
     snapshot(&emu, "x4-reader-md-unsupported");
 
     let frames = emu.frames().len();
     emu.press(Button::Down); // inert — nothing to page
+    emu.press(Button::Confirm); // an informational notice has no menu
     assert_eq!(emu.frames().len(), frames);
 
     emu.press(Button::Back);
@@ -924,6 +942,50 @@ fn markdown_shows_the_coming_soon_notice_and_is_not_rendered() {
         store.file(PROGRESS_PATH).is_none(),
         "markdown must not write a saved position"
     );
+}
+
+#[test]
+fn recoverable_reader_error_retries_in_place() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reader-retry-card");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("ferris")).expect("seed card");
+    std::fs::write(root.join("book.txt"), b"Readable after retry.").expect("seed book");
+    std::fs::write(root.join("ferris/recent.txt"), b"/book.txt\n").expect("seed recents");
+    let mut emu =
+        Emulator::with_storage(DeviceProfile::x4(), Box::new(DirStorage::new(root.clone())));
+    emu.finish_boot();
+
+    // Home retained Continue reading in memory; removing the card now makes
+    // the Reader's first page read fail after navigation.
+    std::fs::remove_dir_all(&root).expect("remove card");
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    assert!(emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, .. } if text == "Storage error reading book")
+    ));
+    assert!(scene_has_sheet_text(&emu, "Back"));
+    assert!(scene_has_sheet_text(&emu, "Retry"));
+    for dead in ["Menu", "Prev", "Next"] {
+        assert!(!scene_has_sheet_text(&emu, dead));
+    }
+    snapshot(&emu, "x4-reader-storage-error");
+
+    // Failure preserves the same error and action.
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    assert!(scene_has_sheet_text(&emu, "Retry"));
+
+    // Reinsert the card and Retry without leaving the Reader.
+    std::fs::create_dir_all(&root).expect("reinsert card");
+    std::fs::write(root.join("book.txt"), b"Readable after retry.").expect("restore book");
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    assert!(emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, .. } if text == "Readable after retry.")
+    ));
+    assert!(!scene_has_sheet_text(&emu, "Retry"));
+    drop(emu);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

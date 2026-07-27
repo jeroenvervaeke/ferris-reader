@@ -907,6 +907,7 @@ impl App {
                 }
             }
             Outcome::Replace(kind) => {
+                let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 *self.top_mut() = ActivityState::create(
                     kind,
                     self.model,
@@ -917,7 +918,18 @@ impl App {
                     env,
                 );
                 self.navigated = true;
-                self.refresh.request(Some(RefreshMode::Fast));
+                if opening_book {
+                    self.reader_open_pending = true;
+                    if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready())
+                    {
+                        self.reader_open_pending = false;
+                        self.refresh.request(Some(RefreshMode::Full));
+                    } else {
+                        self.refresh.request_quiet();
+                    }
+                } else {
+                    self.refresh.request(Some(RefreshMode::Fast));
+                }
             }
             Outcome::UpdateSettings(settings) => {
                 self.settings = settings;

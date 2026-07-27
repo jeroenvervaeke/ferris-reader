@@ -120,7 +120,14 @@ impl Activity for LibraryActivity {
             Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
                 stay_if(self.browser.page(self.page_and_hint(model).0, false))
             }
-            Event::Action(InputEvent::Press(Button::Confirm)) => self.open_selected(storage),
+            Event::Action(InputEvent::Press(Button::Confirm)) => {
+                if self.browser.error().is_some() {
+                    self.browser.reload(storage);
+                    Outcome::Stay(RenderRequest::Navigate)
+                } else {
+                    self.open_selected(storage)
+                }
+            }
             Event::Action(InputEvent::Press(Button::Back)) => match self.browser.ascend(storage) {
                 // Ascending swaps the whole list like a descent — a Navigate
                 // (counts); leaving the root pops out of the Library entirely.
@@ -205,14 +212,24 @@ impl Activity for LibraryActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
+        let has_entries = !self.browser.entries().is_empty();
         ButtonLabels {
             back: Some("Back"),
-            confirm: Some(match self.browser.selected_entry() {
-                Some(entry) if entry.is_dir => "Open",
-                _ => "Select",
-            }),
-            left: Some("Up"),
-            right: Some("Down"),
+            confirm: if self.browser.error().is_some() {
+                Some("Retry")
+            } else {
+                self.browser.selected_entry().map(
+                    |entry| {
+                        if entry.is_dir {
+                            "Open"
+                        } else {
+                            "Select"
+                        }
+                    },
+                )
+            },
+            left: has_entries.then_some("Up"),
+            right: has_entries.then_some("Down"),
         }
     }
 }

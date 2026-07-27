@@ -159,11 +159,12 @@ impl Activity for RecentBooksActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
+        let has_entries = !self.recents.paths().is_empty();
         ButtonLabels {
             back: Some("Back"),
-            confirm: Some("Select"),
-            left: Some("Up"),
-            right: Some("Down"),
+            confirm: has_entries.then_some("Select"),
+            left: has_entries.then_some("Up"),
+            right: has_entries.then_some("Down"),
         }
     }
 }

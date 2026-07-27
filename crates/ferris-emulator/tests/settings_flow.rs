@@ -709,6 +709,37 @@ fn library_hold_hint_remains_truthful_after_remapping() {
 }
 
 #[test]
+fn retry_label_and_action_follow_button_remapping() {
+    let store = MemoryStorage::new();
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            front_buttons: reversed(),
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    store.seed("/book.txt", b"Readable after retry.");
+    let mut emu = boot_on(store.clone());
+    emu.finish_boot();
+    emu.press(Button::Left); // mapped Confirm -> Library
+    store.delete("/book.txt");
+    emu.press(Button::Left); // mapped Confirm -> stale listed book
+
+    assert_eq!(emu.activity(), "reader");
+    assert!(scene_has_sheet_text(&emu, "Retry"));
+    assert!(!scene_has_sheet_text(&emu, "Menu"));
+    assert!(!scene_has_sheet_text(&emu, "Prev"));
+    assert!(!scene_has_sheet_text(&emu, "Next"));
+
+    store.seed("/book.txt", b"Readable after retry.");
+    emu.press(Button::Left); // mapped Confirm -> Retry
+    assert_eq!(emu.activity(), "reader");
+    assert!(scene_has_text(&emu, "Readable after retry."));
+    assert!(!scene_has_sheet_text(&emu, "Retry"));
+}
+
+#[test]
 fn settings_survive_a_reboot_through_the_store() {
     let store = MemoryStorage::new();
 
