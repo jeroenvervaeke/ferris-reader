@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::state_paths::PROGRESS_PATH;
-use ferris_core::typography::{Align, Slant, Weight};
+use ferris_core::typography::{text_width, Align, Slant, Weight};
+use ferris_core::Rotation;
 use ferris_emulator::{
     CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
 };
@@ -54,7 +55,11 @@ fn frame(emu: &Emulator) -> Vec<u8> {
 /// the device's idle slices do right after the sliced open (#48). Tests that
 /// need the unsettled just-opened state drive the emulator by hand.
 fn open_book(store: MemoryStorage) -> Emulator {
-    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+    open_book_on(DeviceProfile::x4(), store)
+}
+
+fn open_book_on(profile: DeviceProfile, store: MemoryStorage) -> Emulator {
+    let mut emu = Emulator::with_storage(profile, Box::new(store));
     emu.finish_boot();
     emu.press(Button::Confirm); // Library
     assert_eq!(emu.activity(), "library");
@@ -85,21 +90,51 @@ fn reader_refresh_button_scrubs_white_without_turning_the_page() {
     let page = frame(&emu);
     let timings = DeviceProfile::x4().timings;
 
-    emu.press(Button::Confirm); // Menu; TXT has only Refresh
+    emu.press(Button::Confirm); // Menu; TXT has only Clean screen
     assert!(emu
         .scene()
         .iter()
-        .any(|e| matches!(e, Element::Text { text, .. } if text == "Refresh")));
+        .any(|e| matches!(e, Element::Text { text, .. } if text == "Clean screen")));
     let before = emu.display_busy_ms();
-    emu.press(Button::Confirm); // Refresh
+    emu.press(Button::Confirm); // Clean screen
 
     assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
     assert_eq!(
         emu.display_busy_ms() - before,
         timings.half_ms * 2,
-        "manual Refresh scrubs white before driving every pixel to target"
+        "manual screen cleaning scrubs white before driving every pixel to target"
     );
     assert_eq!(frame(&emu), page);
+}
+
+#[test]
+fn clean_screen_label_fits_both_profiles_and_orientations() {
+    for profile in [DeviceProfile::x3(), DeviceProfile::x4()] {
+        let store = MemoryStorage::new();
+        store.seed("/book.txt", multi_page_book().as_bytes());
+        let mut emu = open_book_on(profile, store);
+        for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
+            emu.set_rotation(rotation);
+            emu.press(Button::Confirm);
+            let (width, _) = emu.screen_size();
+            let (font, weight, x) = emu
+                .scene()
+                .iter()
+                .find_map(|element| match element {
+                    Element::Text {
+                        text,
+                        font,
+                        weight,
+                        x,
+                        ..
+                    } if text == "Clean screen" => Some((*font, *weight, *x)),
+                    _ => None,
+                })
+                .expect("clean-screen action");
+            assert!(x >= 0 && x + text_width(font, weight, "Clean screen") as i32 <= width as i32);
+            emu.press(Button::Back);
+        }
+    }
 }
 
 #[test]
@@ -145,18 +180,18 @@ fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
 
     emu.press(Button::Confirm); // Menu
     let gray_before_refresh = emu.gray_refreshes();
-    emu.press(Button::Confirm); // Refresh
+    emu.press(Button::Confirm); // Clean screen
     assert_eq!(
         emu.gray_refreshes(),
         gray_before_refresh,
-        "manual Refresh stops after the clean black/white repaint"
+        "manual screen cleaning stops after the clean black/white repaint"
     );
     assert!(
         emu.gray_frame()
             .pixels
             .iter()
             .all(|pixel| matches!(*pixel, 0 | 255)),
-        "manual Refresh leaves no grayscale pass on the glass"
+        "manual screen cleaning leaves no grayscale pass on the glass"
     );
 }
 

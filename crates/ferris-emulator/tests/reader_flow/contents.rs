@@ -38,7 +38,7 @@ fn epub_contents_bottom_sheet_jumps_between_spine_sections() {
         .any(|e| matches!(e, Element::Text { text, .. } if text == "Contents")));
     assert!(menu
         .iter()
-        .any(|e| matches!(e, Element::Text { text, .. } if text == "Refresh")));
+        .any(|e| matches!(e, Element::Text { text, .. } if text == "Clean screen")));
     assert_ne!(
         frame(&emu),
         page,
@@ -73,13 +73,13 @@ fn epub_contents_bottom_sheet_jumps_between_spine_sections() {
         .iter()
         .any(|e| matches!(e, Element::Text { text, .. } if text.contains("FINALE LANDMARK"))));
 
-    emu.press(Button::Confirm); // Menu still keeps manual Refresh
+    emu.press(Button::Confirm); // Menu still keeps manual screen cleaning
     emu.press(Button::Right);
     let before = emu.display_busy_ms();
     emu.press(Button::Confirm);
     assert!(
         emu.display_busy_ms() > before,
-        "Refresh remains actionable from the menu"
+        "screen cleaning remains actionable from the menu"
     );
 }
 

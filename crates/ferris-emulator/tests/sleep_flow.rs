@@ -1,12 +1,14 @@
 //! Sleep/wake flow tests: a Power short-press toggles device sleep. Sleep
 //! entry paints once — the button sheet is replaced by the full-width
-//! "sleeping" badge over the untouched body — then the panel holds that
+//! wake badge over the untouched body — then the panel holds that
 //! frame at zero power: input is swallowed, nothing else repaints, and the
 //! wake press repaints with a Full flash on the freshly woken panel.
 
 use std::path::PathBuf;
 
 use ferris_core::render::Element;
+use ferris_core::typography::text_width;
+use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, Emulator};
 use ferris_hal::{BatteryReading, Button, RefreshMode};
 
@@ -35,10 +37,10 @@ fn scene_has_text(emu: &Emulator, needle: &str) -> bool {
         .any(|e| matches!(e, Element::Text { text, .. } if text.contains(needle)))
 }
 
-/// The sleep badge: its "sleeping" label plus the full-width filled bar.
+/// The sleep badge: its wake hint plus the full-width filled bar.
 fn has_sleep_badge(emu: &Emulator) -> bool {
     let (width, _) = emu.screen_size();
-    scene_has_text(emu, "sleeping")
+    scene_has_text(emu, "Power to wake")
         && emu
             .scene()
             .iter()
@@ -71,6 +73,40 @@ fn power_press_paints_the_sleep_badge_once() {
         "the body stays on screen — a reader keeps their page"
     );
     snapshot(&emu, "x4-sleep-badge");
+}
+
+#[test]
+fn wake_hint_fits_both_profiles_and_orientations() {
+    for mut emu in [
+        Emulator::new(DeviceProfile::x3()),
+        Emulator::new(DeviceProfile::x4()),
+    ] {
+        emu.finish_boot();
+        for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
+            emu.set_rotation(rotation);
+            emu.press(Button::Power);
+            let (width, height) = emu.screen_size();
+            let (font, weight, x, y) = emu
+                .scene()
+                .iter()
+                .find_map(|element| match element {
+                    Element::Text {
+                        text,
+                        font,
+                        weight,
+                        x,
+                        y,
+                        ..
+                    } if text == "Power to wake" => Some((*font, *weight, *x, *y)),
+                    _ => None,
+                })
+                .expect("wake hint");
+            let half = text_width(font, weight, "Power to wake") as i32 / 2;
+            assert!(x - half >= 0 && x + half < width as i32);
+            assert!(y >= 0 && y < height as i32);
+            emu.press(Button::Power);
+        }
+    }
 }
 
 #[test]

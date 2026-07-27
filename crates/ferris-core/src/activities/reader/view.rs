@@ -253,7 +253,7 @@ fn with_overlay<'a>(
             }
             let refresh_index = usize::from(reader.has_contents());
             children.push(widgets::list_row(
-                Cow::Borrowed("Refresh"),
+                Cow::Borrowed("Clean screen"),
                 "",
                 *selected == refresh_index,
                 content_w,
@@ -274,7 +274,7 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
-                Cow::Borrowed("Refresh"),
+                Cow::Borrowed("Clean screen"),
                 "",
                 *selected == 1,
                 content_w,
@@ -292,7 +292,7 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
-                Cow::Borrowed("Refresh"),
+                Cow::Borrowed("Clean screen"),
                 "",
                 false,
                 content_w,

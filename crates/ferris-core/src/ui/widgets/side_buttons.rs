@@ -13,7 +13,7 @@ use crate::render::Ink;
 
 use crate::activity::SideButtons;
 use crate::render::{Dimensions, Element, RoundedCorners};
-use crate::typography::{Align, Font, Slant, Weight};
+use crate::typography::{text_width, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 
 /// Draw the side-button tabs a screen declared (each side independently
@@ -53,7 +53,12 @@ fn tab<'a>(
     edge: Edge,
     label: &'a str,
 ) {
-    let depth = METRICS.side_button_depth as i32;
+    let word = label.len() > 1;
+    let font = if word { Font::Small } else { Font::Body };
+    let weight = if word { Weight::Regular } else { Weight::Bold };
+    let depth = METRICS
+        .side_button_depth
+        .max(text_width(font, weight, label).saturating_add(8)) as i32;
     let (x, corners, symbol_cx) = match edge {
         // Flush left: extend 1px off the left edge, round the right (inner) side.
         Edge::Left => (-1, RoundedCorners::Right, depth / 2),
@@ -70,8 +75,8 @@ fn tab<'a>(
     });
     elements.push(Element::Text {
         text: Cow::Borrowed(label),
-        font: Font::Body,
-        weight: Weight::Bold,
+        font,
+        weight,
         slant: Slant::Regular,
         align: Align::Center,
         x: symbol_cx,
@@ -135,5 +140,34 @@ mod tests {
             .collect();
         // Left tab's cap faces right (inward); right tab's faces left.
         assert_eq!(corners, [RoundedCorners::Right, RoundedCorners::Left]);
+    }
+
+    #[test]
+    fn word_labels_use_the_small_face_and_fit_the_tabs() {
+        for width in [480, 528, 792, 800] {
+            let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
+            side_buttons(
+                &mut out,
+                SideButtons {
+                    left: Some("Reset"),
+                    right: Some("Cancel"),
+                },
+                Dimensions { width, height: 800 },
+            );
+            for element in out.iter() {
+                if let Element::Text {
+                    text,
+                    font,
+                    weight,
+                    x,
+                    ..
+                } = element
+                {
+                    assert_eq!(*font, Font::Small);
+                    let half = text_width(*font, *weight, text) as i32 / 2;
+                    assert!(*x - half >= 0 && *x + half < width as i32);
+                }
+            }
+        }
     }
 }

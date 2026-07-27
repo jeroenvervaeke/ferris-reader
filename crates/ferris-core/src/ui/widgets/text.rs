@@ -1,5 +1,5 @@
-//! Text lines: the base single-line text widgets and the note/footer
-//! conveniences built on them.
+//! Text lines: the base single-line text widgets and conveniences built on
+//! them.
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -16,12 +16,6 @@ const ELLIPSIS: &str = "...";
 #[must_use]
 pub fn note(message: &str) -> Widget<'_> {
     text(Cow::Borrowed(message), Font::Medium, Align::Center)
-}
-
-/// Centered small print, for a hint line above the sheet.
-#[must_use]
-pub fn footer_hint(message: &str) -> Widget<'_> {
-    text(Cow::Borrowed(message), Font::Small, Align::Center)
 }
 
 /// A file path as centered small print, left-truncated with `...` so the deepest
