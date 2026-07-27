@@ -142,7 +142,7 @@ impl ReaderActivity {
         // Next is already readable.
         if done_after != done_before && !step.finished {
             if self.pending_resume.is_none() {
-                if let Some(pager) = &mut self.pager {
+                if let Some(pager) = self.body.pager_mut() {
                     if pager.at_end() {
                         repaint |= pager.refresh_tail(storage);
                     }
@@ -150,8 +150,8 @@ impl ReaderActivity {
             }
             // Keep a real wait visibly moving: either the saved place has not
             // landed, or the refreshed cache still has no following page.
-            repaint |=
-                self.pending_resume.is_some() || self.pager.as_ref().is_some_and(|p| p.at_end());
+            repaint |= self.pending_resume.is_some()
+                || self.body.pager().is_some_and(|pager| pager.at_end());
         }
         // Within the awaited section, the restore banner's percentage is
         // byte-granular — repaint when its displayed 5% bucket moves, so
@@ -177,7 +177,7 @@ impl ReaderActivity {
             let refresh_tail = self.pending_resume.is_none();
             self.pending_resume = None;
             if refresh_tail {
-                if let Some(pager) = &mut self.pager {
+                if let Some(pager) = self.body.pager_mut() {
                     if pager.at_end() {
                         pager.refresh_tail(storage);
                         repaint = true;

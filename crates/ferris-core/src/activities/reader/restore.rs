@@ -44,7 +44,7 @@ impl ReaderActivity {
     /// slice reveals real text, exactly like the old eager open. Returns
     /// whether content appeared.
     pub(super) fn land_first_content(&mut self, storage: &mut dyn Storage) -> bool {
-        let Some(pager) = &mut self.pager else {
+        let Some(pager) = self.body.pager_mut() else {
             return false;
         };
         if pager.item_count() > 0 {
@@ -81,7 +81,7 @@ impl ReaderActivity {
         let Some(target) = self.pending_resume else {
             return false;
         };
-        let Some(pager) = &mut self.pager else {
+        let Some(pager) = self.body.pager_mut() else {
             return false;
         };
         let showing = pager.position();

@@ -26,7 +26,8 @@ use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
 use super::decode::DecodeRetry;
-use super::{toc_branch_entry, toc_branch_len, toc_has_children, ReaderActivity, ReaderOverlay};
+use super::toc::{self, ContentsState, CONTENTS_ROWS};
+use super::{ReaderActivity, ReaderBody};
 
 /// Height of the title strip (the centered book name plus the gap under it),
 /// above the page content.
@@ -45,7 +46,6 @@ const BOTTOM_GAP: u32 = 8;
 const MENU_HEIGHT: u32 = 200;
 const CONTENTS_HEIGHT: u32 = 480;
 const BREADCRUMB_BOTTOM: u32 = 9;
-pub(super) const CONTENTS_ROWS: usize = 9;
 
 /// The reader's scene: title strip, then the current page's lines and images,
 /// then whichever marker the state deserves (progress banner, retry banner, or
@@ -61,7 +61,7 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     // Title strip: the book name, centered, small print, truncated so an
     // overlong OPF title (subtitle and all) never overruns the margins.
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-    let item_count = reader.pager.as_ref().map_or(0, Pager::item_count);
+    let item_count = reader.pager().map_or(0, Pager::item_count);
     // One reserve up front for the worst case this scene can push: title +
     // gap, every page item, and the banner (or the end marker's two
     // widgets). The pushes below then never allocate.
@@ -70,15 +70,12 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     children.push(widgets::title_line(&reader.title, content_w));
     children.push(Widget::Spacer { height: TITLE_GAP });
 
-    if let Some(message) = reader.notice {
-        children.push(widgets::note(message));
-        return with_overlay(reader, ctx, body(children));
-    }
-    let Some(pager) = reader.pager.as_ref() else {
-        // `notice.is_none()` implies a pager; fall back to a notice rather
-        // than panic if that invariant is ever broken.
-        children.push(widgets::note("Can't read book"));
-        return with_overlay(reader, ctx, body(children));
+    let pager = match &reader.body {
+        ReaderBody::Notice(message) => {
+            children.push(widgets::note(message));
+            return with_overlay(reader, ctx, body(children));
+        }
+        ReaderBody::Pager(pager) => pager,
     };
     if pager.errored() {
         children.push(widgets::note("Can't read book"));
@@ -217,21 +214,31 @@ fn with_overlay<'a>(
     ctx: RenderCtx,
     page: Widget<'a>,
 ) -> Option<Widget<'a>> {
-    if matches!(&reader.overlay, ReaderOverlay::Closed) {
+    if !reader.contents.is_overlay_visible() {
         return Some(page);
     }
 
-    let (height, title) = match &reader.overlay {
-        ReaderOverlay::Menu { .. } => (MENU_HEIGHT, "Menu"),
-        ReaderOverlay::Contents { status, .. } => (CONTENTS_HEIGHT, status.as_str()),
-        ReaderOverlay::Closed => unreachable!(),
+    let (height, title) = match &reader.contents {
+        ContentsState::Open(sheet)
+        | ContentsState::OpenDecode(sheet)
+        | ContentsState::OpenMap(sheet) => (CONTENTS_HEIGHT, sheet.status.as_str()),
+        ContentsState::Menu { .. }
+        | ContentsState::MenuDecode { .. }
+        | ContentsState::LoadingDecode
+        | ContentsState::LoadingMap => (MENU_HEIGHT, "Menu"),
+        ContentsState::Closed(_)
+        | ContentsState::ParkedDecode(_)
+        | ContentsState::ResumingDecode
+        | ContentsState::ResumingMap => unreachable!(),
     };
     let mut children = Vec::new();
     children.try_reserve_exact(CONTENTS_ROWS + 10).ok()?;
 
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
-    match &reader.overlay {
-        ReaderOverlay::Menu { selected, message } => {
+    match &reader.contents {
+        ContentsState::Menu {
+            selected, message, ..
+        } => {
             if reader.has_contents() {
                 children.push(widgets::list_row(
                     Cow::Borrowed("Contents"),
@@ -259,32 +266,65 @@ fn with_overlay<'a>(
                 ));
             }
         }
-        ReaderOverlay::Contents {
-            branch,
-            selected,
-            current,
-            breadcrumb,
-            ..
-        } => {
-            let toc = reader.toc.as_ref()?;
-            let entries = toc.entries();
-            let total = toc_branch_len(toc, *branch);
+        ContentsState::MenuDecode { selected, .. } => {
+            children.push(widgets::list_row(
+                Cow::Borrowed("Contents"),
+                "",
+                *selected == 0,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Refresh"),
+                "",
+                *selected == 1,
+                content_w,
+            ));
+        }
+        ContentsState::LoadingDecode | ContentsState::LoadingMap => {
+            children.push(widgets::list_row(
+                Cow::Borrowed("Contents"),
+                if reader.build.is_some() {
+                    "Decoding"
+                } else {
+                    ""
+                },
+                true,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Refresh"),
+                "",
+                false,
+                content_w,
+            ));
             children.push(widgets::text(
-                Cow::Borrowed(breadcrumb.as_str()),
+                Cow::Borrowed("Loading contents"),
+                Font::Small,
+                Align::Center,
+            ));
+        }
+        ContentsState::Open(sheet)
+        | ContentsState::OpenDecode(sheet)
+        | ContentsState::OpenMap(sheet) => {
+            let toc = &sheet.toc;
+            let entries = toc.entries();
+            let total = toc::branch_len(toc, sheet.branch);
+            children.push(widgets::text(
+                Cow::Borrowed(sheet.breadcrumb.as_str()),
                 Font::Small,
                 Align::Left,
             ));
             children.push(Widget::Spacer { height: 4 });
             children.push(Widget::Rule { weight: 1 });
             children.push(Widget::Spacer { height: 4 });
-            let first = selected / CONTENTS_ROWS * CONTENTS_ROWS;
+            let first = sheet.selected / CONTENTS_ROWS * CONTENTS_ROWS;
             for row in first..(first + CONTENTS_ROWS).min(total) {
-                let index = toc_branch_entry(toc, *branch, row)?;
+                let index = toc::branch_entry(toc, sheet.branch, row)?;
                 let entry = entries.get(index)?;
-                let goes_up = branch.is_some() && row == 0;
-                let opens_current_branch = *branch == Some(index) && row == 1;
+                let goes_up = sheet.branch.is_some() && row == 0;
+                let opens_current_branch = sheet.branch == Some(index) && row == 1;
                 let has_children =
-                    !goes_up && !opens_current_branch && toc_has_children(toc, index);
+                    !goes_up && !opens_current_branch && toc::has_children(toc, index);
                 children.push(widgets::list_row(
                     if goes_up {
                         Cow::Borrowed("Up one level")
@@ -296,14 +336,14 @@ fn with_overlay<'a>(
                     if goes_up {
                         ""
                     } else {
-                        match (index == *current, has_children) {
+                        match (index == sheet.current, has_children) {
                             (true, true) => "Here >",
                             (true, false) => "Here",
                             (false, true) => ">",
                             (false, false) => "",
                         }
                     },
-                    row == *selected,
+                    row == sheet.selected,
                     content_w,
                 ));
             }
@@ -316,7 +356,10 @@ fn with_overlay<'a>(
                 children.push(bar);
             }
         }
-        ReaderOverlay::Closed => {}
+        ContentsState::Closed(_)
+        | ContentsState::ParkedDecode(_)
+        | ContentsState::ResumingDecode
+        | ContentsState::ResumingMap => {}
     }
 
     widgets::bottom_sheet(page, Cow::Borrowed(title), height, children, ctx.dimensions)

@@ -114,7 +114,13 @@ fn contents_opens_while_the_book_is_still_decoding_and_then_resumes_it() {
     );
 
     emu.press(Button::Confirm);
+    let before_loading = emu.display_busy_ms();
     emu.press(Button::Confirm);
+    assert_eq!(
+        emu.display_busy_ms(),
+        before_loading,
+        "the transient loading state must not spend a panel refresh"
+    );
     assert!(emu
         .scene()
         .iter()
@@ -157,6 +163,61 @@ fn contents_opens_while_the_book_is_still_decoding_and_then_resumes_it() {
         .scene()
         .iter()
         .any(|e| matches!(e, Element::Text { text, .. } if text.contains("FINALE"))));
+}
+
+#[test]
+fn paused_decode_contents_resolves_same_section_fragments() {
+    use ferris_core::state_paths::SETTINGS_PATH;
+    use ferris_core::Settings;
+
+    let store = MemoryStorage::new();
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            disable_cache: true,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+    let filler = "Enough prose to put each heading on a distinct page. ".repeat(60);
+    let mut opening = String::new();
+    let mut links = String::new();
+    for index in 0..4 {
+        opening.push_str(&format!(
+            "<h1 id=\"anchor-{index}\">ANCHOR {index}</h1><p>{filler}</p>"
+        ));
+        links.push_str(&format!(
+            "<li><a href=\"s0.xhtml#anchor-{index}\">Jump {index}</a></li>"
+        ));
+    }
+    let tail = "Keep the decoder active while Contents borrows its heap. ".repeat(400);
+    links.push_str("<li><a href=\"s1.xhtml\">Tail</a></li>");
+    store.seed(
+        "/book.epub",
+        &epub_bytes_with_nav(&[("opening", &opening), ("tail", &tail)], &links),
+    );
+
+    let mut emu = open_book(store);
+    assert!(
+        emu.has_background_work(),
+        "the fixture must still be decoding"
+    );
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    emu.run_background_to_idle();
+
+    for _ in 0..3 {
+        emu.press(Button::Right);
+    }
+    emu.press(Button::Confirm);
+    assert!(emu
+        .scene()
+        .iter()
+        .any(|element| matches!(element, Element::Text { text, .. } if text.contains("ANCHOR 3"))));
+    assert!(
+        emu.has_background_work(),
+        "jumping from paused Contents must resume the decoder"
+    );
 }
 
 #[test]
