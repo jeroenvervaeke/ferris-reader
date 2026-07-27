@@ -33,6 +33,7 @@ use crate::activity::{
 };
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
+use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
@@ -250,10 +251,10 @@ impl ReaderActivity {
     /// here (#48) — an EPUB's whole decode, first page included, streams via
     /// [`run_background`] slices, and on a cold cache the reader briefly shows
     /// the progress banner until the first slice reveals content. The reader
-    /// pages the cache through a [`SectionedDocument`], a `.txt` through a
-    /// [`TextDocument`]. `disable_cache` (the debug setting) forces the EPUB to
-    /// re-decode instead of reusing its cache; `image_tones` picks between the
-    /// panel's four tones and B&W-collapsed images (see [`ImageTones`]).
+    /// pages the cache through a [`SectionedDocument`], and direct text formats
+    /// through their streaming documents. `disable_cache` (the debug setting)
+    /// forces the EPUB to re-decode instead of reusing its cache; `image_tones`
+    /// picks between panel gray and B&W-collapsed images (see [`ImageTones`]).
     ///
     /// [`run_background`]: Activity::run_background
     #[allow(clippy::too_many_arguments)] // the open-time facts arrive together
@@ -324,6 +325,7 @@ impl ReaderActivity {
             ResolvedContent::Readable(content) => {
                 let doc: Box<dyn Document + Send> = match content {
                     Content::Text(p) => Box::new(TextDocument::new(p)),
+                    Content::Markdown(p) => Box::new(MarkdownDocument::new(p)),
                     Content::Epub(prepared) => {
                         let Prepared {
                             cache_dir,
