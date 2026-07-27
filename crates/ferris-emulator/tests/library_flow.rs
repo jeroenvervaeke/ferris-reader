@@ -282,6 +282,7 @@ fn recent_books_truncates_a_long_title() {
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
     emu.finish_boot();
     emu.press(Button::Down);
+    emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
     // The label row sits at METRICS.list_top (110) .. +row_height; assert no
@@ -342,6 +343,7 @@ fn dir_storage_browses_and_persists_on_the_host_filesystem() {
     emu.press(Button::Back); // home
     emu.press(Button::Down);
     emu.press(Button::Down);
+    emu.press(Button::Down);
     emu.press(Button::Confirm); // Settings
     emu.press(Button::Down);
     emu.press(Button::Right); // adjust font size
@@ -360,6 +362,7 @@ fn recent_books_screen_lists_selects_and_removes() {
     store.seed(RECENT_PATH, b"/one.epub\n/two.txt\n");
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
     emu.finish_boot();
+    emu.press(Button::Down);
     emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
@@ -390,9 +393,62 @@ fn recent_books_screen_prunes_vanished_books_on_entry() {
     let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
     emu.finish_boot();
     emu.press(Button::Down);
+    emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert_eq!(emu.activity(), "recent-books");
     assert_eq!(recents_in(&store), ["/kept.epub"]);
+}
+
+#[test]
+fn home_continue_skips_missing_books_and_prunes_them() {
+    let store = MemoryStorage::new();
+    store.seed("/kept.txt", b"Readable fallback.");
+    store.seed(RECENT_PATH, b"/vanished.epub\n/kept.txt\n");
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
+    emu.finish_boot();
+
+    let texts: Vec<String> = emu
+        .scene()
+        .iter()
+        .filter_map(|element| match element {
+            ferris_core::render::Element::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|text| text == "Continue reading"));
+    assert!(texts.iter().any(|text| text == "kept"));
+    assert_eq!(recents_in(&store), ["/kept.txt"]);
+
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+}
+
+#[test]
+fn home_without_recents_keeps_library_as_the_first_action() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.finish_boot();
+    assert!(!emu.scene().iter().any(
+        |element| matches!(element, ferris_core::render::Element::Text { text, .. } if text == "Continue reading")
+    ));
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "library");
+}
+
+#[test]
+fn home_refreshes_continue_reading_after_the_first_book_open() {
+    let store = MemoryStorage::new();
+    store.seed("/book.txt", b"Readable book.");
+    let mut emu = open_library(store);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
+    emu.press(Button::Back);
+    emu.press(Button::Back);
+    assert_eq!(emu.activity(), "home");
+    assert!(emu.scene().iter().any(
+        |element| matches!(element, ferris_core::render::Element::Text { text, .. } if text == "Continue reading")
+    ));
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "reader");
 }
 
 #[test]
@@ -425,6 +481,7 @@ fn browser_survives_a_reboot_with_recents_intact() {
     // "Reboot": recents list is still there for the new session.
     let mut second = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.clone()));
     second.finish_boot();
+    second.press(Button::Down);
     second.press(Button::Down);
     second.press(Button::Confirm);
     assert_eq!(second.activity(), "recent-books");

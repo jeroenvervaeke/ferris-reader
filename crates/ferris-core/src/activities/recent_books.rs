@@ -172,7 +172,7 @@ fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<Bo
 
 /// Fallback row label for a book without a metadata sidecar: file name
 /// without directory or extension.
-fn display_name(path: &str) -> &str {
+pub(super) fn display_name(path: &str) -> &str {
     let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
 }

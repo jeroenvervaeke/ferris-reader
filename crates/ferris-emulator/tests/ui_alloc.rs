@@ -119,6 +119,7 @@ fn common_repaints_have_two_bounded_allocations_and_no_live_growth() {
     let mut screens = Vec::new();
     screens.push(("home", measure_scenes(&emu, SAMPLES)));
 
+    emu.press(Button::Down);
     emu.press(Button::Confirm);
     screens.push(("library", measure_scenes(&emu, SAMPLES)));
     emu.press(Button::Back);
