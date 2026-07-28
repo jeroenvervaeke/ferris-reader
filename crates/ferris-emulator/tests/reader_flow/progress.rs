@@ -185,11 +185,29 @@ fn menu_uses_the_front_page_image_as_an_aspect_correct_bw_cover() {
         .scene()
         .iter()
         .find_map(|element| match element {
-            Element::Image { w, h, data, .. } => Some((*w, *h, data.has_gray())),
+            Element::Image {
+                x, y, w, h, data, ..
+            } => Some((*x, *y, *w, *h, data.has_gray())),
             _ => None,
         })
         .expect("menu cover");
-    assert_eq!(cover, (85, 128, false));
+    assert_eq!((cover.2, cover.3, cover.4), (85, 128, false));
+    let title = emu
+        .scene()
+        .iter()
+        .find_map(|element| match element {
+            Element::Text {
+                text,
+                align: Align::Left,
+                x,
+                y,
+                ..
+            } if text == "pictures" => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("menu title");
+    assert!(title.0 > cover.0 + cover.2 as i32);
+    assert!((cover.1..cover.1 + cover.3 as i32).contains(&title.1));
     assert_eq!(
         emu.gray_refreshes(),
         gray_before,

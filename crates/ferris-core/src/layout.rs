@@ -82,6 +82,7 @@ pub enum Widget<'a> {
     /// fits beside the text without cropping or stretching.
     BookDetails {
         cover: Option<BookThumbnail<'a>>,
+        title: Cow<'a, str>,
         author: Cow<'a, str>,
         progress: &'a str,
         page: &'a str,
@@ -418,11 +419,12 @@ impl<'a> Widget<'a> {
             }
             Widget::BookDetails {
                 cover,
+                title,
                 author,
                 progress,
                 page,
                 ..
-            } => layout_book_details(cover, author, progress, page, rect, out),
+            } => layout_book_details(cover, title, author, progress, page, rect, out),
             Widget::QuoteLine { text, font, depth } => {
                 let inset = layout_quote_bars(rect, font, depth, out);
                 out.push(Element::Text {
@@ -828,6 +830,7 @@ fn layout_list_row<'a>(
 
 fn layout_book_details<'a>(
     cover: Option<BookThumbnail<'a>>,
+    title: Cow<'a, str>,
     author: Cow<'a, str>,
     progress: &'a str,
     page: &'a str,
@@ -891,13 +894,18 @@ fn layout_book_details<'a>(
         w: (rect.x + rect.w as i32).saturating_sub(text_x) as u32,
         ..rect
     };
+    let title_h = (!title.is_empty()).then_some(Font::Medium.line_advance());
     let author_h = (!author.is_empty()).then_some(Font::Small.line_advance());
     let progress_h = (!progress.is_empty()).then_some(Font::Medium.line_advance());
     let page_h = (!page.is_empty()).then_some(Font::Small.line_advance());
-    let content_h = author_h.unwrap_or(0) + progress_h.unwrap_or(0) + page_h.unwrap_or(0);
+    let content_h = title_h.unwrap_or(0)
+        + author_h.unwrap_or(0)
+        + progress_h.unwrap_or(0)
+        + page_h.unwrap_or(0);
     let mut y = text_rect.y + (text_rect.h.saturating_sub(content_h) / 2) as i32;
 
     for (text, font, height) in [
+        (title, Font::Medium, title_h),
         (author, Font::Small, author_h),
         (Cow::Borrowed(progress), Font::Medium, progress_h),
         (Cow::Borrowed(page), Font::Small, page_h),

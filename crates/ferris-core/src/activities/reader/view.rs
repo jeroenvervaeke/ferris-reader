@@ -43,9 +43,9 @@ const END_ROOM: u32 = 28;
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
-const MENU_HEIGHT: u32 = 268;
-const MENU_HEIGHT_WITH_COVER: u32 = 340;
-const DETAILS_HEIGHT: u32 = 72;
+const MENU_HEIGHT: u32 = 260;
+const MENU_HEIGHT_WITH_COVER: u32 = 304;
+const DETAILS_HEIGHT: u32 = 100;
 const DETAILS_HEIGHT_WITH_COVER: u32 = 136;
 const CONTENTS_HEIGHT: u32 = 480;
 const BREADCRUMB_BOTTOM: u32 = 9;
@@ -245,11 +245,7 @@ fn with_overlay<'a>(
             } else {
                 MENU_HEIGHT
             },
-            widgets::fit_prefix(
-                Cow::Borrowed(reader.book_title()),
-                Font::Medium,
-                ctx.dimensions.width - 2 * METRICS.margin as u32,
-            ),
+            Cow::Borrowed(""),
         ),
         ContentsState::Closed(_)
         | ContentsState::ParkedDecode(_)
@@ -267,13 +263,14 @@ fn with_overlay<'a>(
             height: u32::from(cover.image.height),
             data: cover.pixels.data(),
         });
-        let author_w = content_w.saturating_sub(if cover.is_some() { 112 } else { 8 });
+        let text_w = content_w.saturating_sub(if cover.is_some() { 112 } else { 8 });
         children.push(Widget::BookDetails {
             cover,
+            title: widgets::fit_prefix(Cow::Borrowed(reader.book_title()), Font::Medium, text_w),
             author: widgets::fit_prefix(
                 Cow::Borrowed(reader.author().unwrap_or("")),
                 Font::Small,
-                author_w,
+                text_w,
             ),
             progress: if reader.reading_progress.text().is_empty() {
                 "Progress unavailable"

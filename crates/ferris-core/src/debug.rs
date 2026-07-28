@@ -415,13 +415,14 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
         }
         Widget::BookDetails {
             cover,
+            title,
             author,
             progress,
             page,
             ..
         } => writeln!(
             w,
-            "BookDetails h={h} cover={} author={author:?} progress={progress:?} page={page:?}",
+            "BookDetails h={h} cover={} title={title:?} author={author:?} progress={progress:?} page={page:?}",
             cover.is_some()
         ),
         Widget::QuoteLine { text, font, depth } => {
