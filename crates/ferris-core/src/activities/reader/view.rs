@@ -43,8 +43,9 @@ const END_ROOM: u32 = 28;
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
-const MENU_HEIGHT: u32 = 260;
-const MENU_HEIGHT_WITH_COVER: u32 = 304;
+const MENU_DETAILS_GAP: u32 = 8;
+const MENU_HEIGHT: u32 = 260 + MENU_DETAILS_GAP;
+const MENU_HEIGHT_WITH_COVER: u32 = 304 + MENU_DETAILS_GAP;
 const DETAILS_HEIGHT: u32 = 100;
 const DETAILS_HEIGHT_WITH_COVER: u32 = 136;
 const CONTENTS_HEIGHT: u32 = 480;
@@ -263,6 +264,7 @@ fn with_overlay<'a>(
             data: cover.pixels.data(),
         });
         let text_w = content_w.saturating_sub(if cover.is_some() { 112 } else { 8 });
+        let page = reader.menu_page_text();
         children.push(Widget::BookDetails {
             cover,
             title: widgets::fit_prefix(Cow::Borrowed(reader.book_title()), Font::Medium, text_w),
@@ -271,17 +273,22 @@ fn with_overlay<'a>(
                 Font::Small,
                 text_w,
             ),
-            progress: if reader.reading_progress.text().is_empty() {
+            progress: if !page.is_empty() {
+                page
+            } else if reader.reading_progress.text().is_empty() {
                 "Progress unavailable"
             } else {
                 reader.reading_progress.text()
             },
-            page: reader.menu_page_text(),
+            page: "",
             height: if cover.is_some() {
                 DETAILS_HEIGHT_WITH_COVER
             } else {
                 DETAILS_HEIGHT
             },
+        });
+        children.push(Widget::Spacer {
+            height: MENU_DETAILS_GAP,
         });
     }
     match &reader.contents {
