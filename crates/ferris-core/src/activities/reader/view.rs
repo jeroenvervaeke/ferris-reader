@@ -41,7 +41,7 @@ const TITLE_GAP: u32 = 24;
 const END_ROOM: u32 = 28;
 
 /// Gap between the page content and the button-sheet strip.
-const BOTTOM_GAP: u32 = 8;
+const BOTTOM_GAP: u32 = 6;
 
 const MENU_DETAILS_GAP: u32 = 8;
 const MENU_HEIGHT: u32 = 260 + MENU_DETAILS_GAP;
@@ -583,6 +583,13 @@ mod tests {
                 "budget leaves no chrome room"
             );
         }
+    }
+
+    #[test]
+    fn x3_default_page_fits_nineteen_lines() {
+        let body_font = Font::Reading(ReadSize::default());
+        let (_, page_height) = geometry(DeviceModel::X3, body_font);
+        assert_eq!(page_height / body_font.line_advance(), 19);
     }
 
     #[test]

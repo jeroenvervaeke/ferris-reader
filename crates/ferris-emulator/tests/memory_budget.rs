@@ -79,9 +79,10 @@ static ALLOCATOR: Tracking = Tracking;
 /// box has no hole once the heap fragments, so the alternative is a book that
 /// shows *no* images (see `book::image::warm_jpeg_build`). This fixture is
 /// PNG-only, so it pays the box's standing cost without using it — the honest
-/// worst case. Calibrated just above the measured peak so any further growth
-/// fails this test before it reaches the glass.
-const MAX_DECODE_HEAP_DELTA: usize = 171 * 1000;
+/// worst case. The 19-line X3 page keeps one more tiny inline image resident in
+/// this fixture (~0.5 KB). Calibrated just above the measured peak so any
+/// further growth fails this test before it reaches the glass.
+const MAX_DECODE_HEAP_DELTA: usize = 172 * 1000;
 
 #[test]
 fn decoding_a_chart_heavy_book_stays_within_the_device_heap_budget() {
