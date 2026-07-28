@@ -148,6 +148,8 @@ fn partial_epub_does_not_claim_reading_progress() {
 
 #[test]
 fn menu_uses_the_front_page_image_as_an_aspect_correct_bw_cover() {
+    use ferris_core::typography::Font;
+
     let store = MemoryStorage::new();
     let tail: String = (0..80)
         .map(|i| format!("<p>Text-only paragraph {i} fills later pages.</p>"))
@@ -207,7 +209,7 @@ fn menu_uses_the_front_page_image_as_an_aspect_correct_bw_cover() {
         })
         .expect("menu title");
     assert!(title.0 > cover.0 + cover.2 as i32);
-    assert!((cover.1..cover.1 + cover.3 as i32).contains(&title.1));
+    assert_eq!(title.1, cover.1 + (Font::Medium.line_advance() / 2) as i32);
     assert_eq!(
         emu.gray_refreshes(),
         gray_before,

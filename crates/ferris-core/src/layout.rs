@@ -841,7 +841,7 @@ fn layout_book_details<'a>(
     const COVER_H: u32 = 128;
     const GAP: i32 = 20;
 
-    let text_x = if let Some(cover) = cover {
+    let (text_x, cover_y) = if let Some(cover) = cover {
         let (w, h) = fit_image(cover.width, cover.height, COVER_W, COVER_H);
         let x = rect.x + (COVER_W.saturating_sub(w) / 2) as i32;
         let y = rect.y + (rect.h.saturating_sub(h) / 2) as i32;
@@ -885,9 +885,9 @@ fn layout_book_details<'a>(
         ] {
             out.push(border);
         }
-        rect.x + COVER_W as i32 + GAP
+        (rect.x + COVER_W as i32 + GAP, Some(y))
     } else {
-        rect.x + 4
+        (rect.x + 4, None)
     };
     let text_rect = Rect {
         x: text_x,
@@ -902,7 +902,7 @@ fn layout_book_details<'a>(
         + author_h.unwrap_or(0)
         + progress_h.unwrap_or(0)
         + page_h.unwrap_or(0);
-    let mut y = text_rect.y + (text_rect.h.saturating_sub(content_h) / 2) as i32;
+    let mut y = cover_y.unwrap_or(text_rect.y + (text_rect.h.saturating_sub(content_h) / 2) as i32);
 
     for (text, font, height) in [
         (title, Font::Medium, title_h),
