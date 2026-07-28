@@ -2,38 +2,32 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=33
+[SCENE] begin count=27
 [SCENE] 0 Text { text: "The Origin of Species by Means of Natural Selection / Or, the Preservation...", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Text { text: "1851), briefly gives his reason for", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
-[SCENE] 2 Text { text: "believing that specific characters", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
-[SCENE] 3 Text { text: "“sont fixés, pour chaque espèce, tant", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
-[SCENE] 4 Text { text: "qu’elle se perpétue au milieu des", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
-[SCENE] 5 Text { text: "mêmes circonstances: ils se", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
-[SCENE] 6 Text { text: "modifient, si les circonstances", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
-[SCENE] 7 Text { text: "ambiantes viennent à changer. En", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 293, color: Black }
-[SCENE] 8 Text { text: "résumé, ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
-[SCENE] 9 Text { text: "l’observation", font: Reading(Large), weight: Regular, slant: Italic, align: Left, x: 129, y: 327, color: Black }
-[SCENE] 10 Text { text: " des animaux", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 285, y: 327, color: Black }
-[SCENE] 11 Text { text: "sauvages démontre deja la variabilité", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 361, color: Black }
-[SCENE] 12 Text { text: "limitée", font: Reading(Large), weight: Regular, slant: Italic, align: Left, x: 24, y: 395, color: Black }
-[SCENE] 13 Text { text: " des espèces. Les ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 104, y: 395, color: Black }
-[SCENE] 14 Text { text: "expériences", font: Reading(Large), weight: Regular, slant: Italic, align: Left, x: 319, y: 395, color: Black }
-[SCENE] 15 Text { text: "sur les animaux sauvages devenus", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
-[SCENE] 16 Text { text: "domestiques, et sur les animaux", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 463, color: Black }
-[SCENE] 17 Text { text: "domestiques redevenus sauvages, la", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
-[SCENE] 18 Text { text: "démontrent plus clairment encore.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 531, color: Black }
-[SCENE] 19 Text { text: "Ces mêmes expériences prouvent, de", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 565, color: Black }
-[SCENE] 20 Text { text: "plus, que les différences produites", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 599, color: Black }
-[SCENE] 21 Text { text: "peuvent être de ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 633, color: Black }
-[SCENE] 22 Text { text: "valeur générique", font: Reading(Large), weight: Regular, slant: Italic, align: Left, x: 222, y: 633, color: Black }
-[SCENE] 23 Text { text: ".” In", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 426, y: 633, color: Black }
-[SCENE] 24 Text { text: "his “Hist. Nat. Générale” (tom. ii, page", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 667, color: Black }
-[SCENE] 25 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 26 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 27 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 28 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 29 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 30 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 31 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 32 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 1 Text { text: "belief and treatment of the subject", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 Text { text: "are wholly different from mine; but as", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 123, color: Black }
+[SCENE] 3 Text { text: "Dr. Freke has now (1861) published", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 4 Text { text: "his Essay on the “Origin of Species by", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
+[SCENE] 5 Text { text: "means of Organic Affinity”, the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 225, color: Black }
+[SCENE] 6 Text { text: "difficult attempt to give any idea of", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 259, color: Black }
+[SCENE] 7 Text { text: "his views would be superfluous on my", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 293, color: Black }
+[SCENE] 8 Text { text: "part.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 327, color: Black }
+[SCENE] 9 Text { text: "Mr. Herbert Spencer, in an Essay", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 395, color: Black }
+[SCENE] 10 Text { text: "(originally published in the “Leader”,", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 429, color: Black }
+[SCENE] 11 Text { text: "March, 1852, and republished in his", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 463, color: Black }
+[SCENE] 12 Text { text: "“Essays”, in 1858), has contrasted the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 497, color: Black }
+[SCENE] 13 Text { text: "theories of the Creation and the", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 531, color: Black }
+[SCENE] 14 Text { text: "Development of organic beings with", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 565, color: Black }
+[SCENE] 15 Text { text: "remarkable skill and force. He argues", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 599, color: Black }
+[SCENE] 16 Text { text: "from the analogy of domestic", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 633, color: Black }
+[SCENE] 17 Text { text: "productions, from the changes which", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 667, color: Black }
+[SCENE] 18 Text { text: "the embryos of many species", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 701, color: Black }
+[SCENE] 19 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 20 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 21 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 22 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 23 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 24 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 25 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 26 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end
