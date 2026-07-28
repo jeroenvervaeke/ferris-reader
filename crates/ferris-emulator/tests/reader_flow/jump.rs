@@ -71,6 +71,10 @@ fn page_jump_adjusts_confirms_persists_and_keeps_prev_working() {
     let jumped = frame(&emu);
     assert_ne!(jumped, first, "confirm replaces the visible page");
 
+    emu.press(Button::Confirm);
+    assert!(exact_text(&emu, &format!("Page 12 of {total}")));
+    emu.press(Button::Back);
+
     emu.press(Button::Up);
     assert_ne!(frame(&emu), jumped, "Prev works after a direct jump");
     emu.press(Button::Down);

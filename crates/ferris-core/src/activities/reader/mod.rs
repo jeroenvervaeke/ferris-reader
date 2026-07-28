@@ -790,9 +790,13 @@ impl ReaderActivity {
         self.refresh_reading_progress();
     }
 
-    fn note_jump(&mut self) {
+    fn note_jump(&mut self, page: Option<u32>) {
         if let ProgressBasis::Pages(pages) = &mut self.progress_basis {
-            pages.clear_current_page();
+            if let Some(page) = page {
+                pages.set_current_page(page);
+            } else {
+                pages.clear_current_page();
+            }
         }
         self.refresh_reading_progress();
     }
@@ -1236,7 +1240,12 @@ impl ReaderActivity {
         };
     }
 
-    fn jump_to(&mut self, target: Position, storage: &mut dyn Storage) -> RenderRequest {
+    fn jump_to(
+        &mut self,
+        target: Position,
+        page: Option<u32>,
+        storage: &mut dyn Storage,
+    ) -> RenderRequest {
         let Some(pager) = self.body.pager_mut() else {
             return RenderRequest::None;
         };
@@ -1254,7 +1263,9 @@ impl ReaderActivity {
         if changed {
             self.save_retry_wait = false;
             self.unsaved_turns = self.unsaved_turns.saturating_add(1);
-            self.note_jump();
+        }
+        if changed || page.is_some() {
+            self.note_jump(page);
         }
         let _ = self.sync_page_images(storage);
         if changed {
@@ -1290,12 +1301,12 @@ impl ReaderActivity {
             Event::Action(InputEvent::Press(Button::Left)) => self.adjust_jump(-10),
             Event::Action(InputEvent::Press(Button::Right)) => self.adjust_jump(10),
             Event::Action(InputEvent::Press(Button::Confirm)) => {
-                let Some(target) = self.jump_dialog().and_then(JumpDialog::target) else {
+                let Some((target, page)) = self.jump_dialog().and_then(JumpDialog::target) else {
                     return Outcome::Stay(RenderRequest::None);
                 };
                 self.close_jump();
                 self.close_contents();
-                Outcome::Stay(self.jump_to(target, storage))
+                Outcome::Stay(self.jump_to(target, Some(page), storage))
             }
             _ => Outcome::Stay(RenderRequest::None),
         }
@@ -1458,7 +1469,7 @@ impl ReaderActivity {
                         Outcome::Stay(request)
                     }
                     SheetAction::Jump(target) => {
-                        let request = self.jump_to(target, storage);
+                        let request = self.jump_to(target, None, storage);
                         self.contents = ContentsState::Closed(Some(sheet.toc));
                         Outcome::Stay(request)
                     }
@@ -1472,7 +1483,7 @@ impl ReaderActivity {
                         Outcome::Stay(request)
                     }
                     SheetAction::Jump(target) => {
-                        let request = self.jump_to(target, storage);
+                        let request = self.jump_to(target, None, storage);
                         drop(sheet);
                         self.contents = ContentsState::ResumingDecode;
                         Outcome::Stay(request)
@@ -1487,7 +1498,7 @@ impl ReaderActivity {
                         Outcome::Stay(request)
                     }
                     SheetAction::Jump(target) => {
-                        let request = self.jump_to(target, storage);
+                        let request = self.jump_to(target, None, storage);
                         drop(sheet);
                         self.contents = ContentsState::ResumingMap;
                         Outcome::Stay(request)

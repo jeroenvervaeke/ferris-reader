@@ -93,13 +93,14 @@ impl JumpDialog {
         let _ = write!(total_label, "of {total}");
     }
 
-    pub(super) fn target(&self) -> Option<Position> {
+    pub(super) fn target(&self) -> Option<(Position, u32)> {
         let Self::Ready { map, draft, .. } = self else {
             return None;
         };
         map.starts()
             .get((*draft).saturating_sub(1) as usize)
             .copied()
+            .map(|position| (position, *draft))
     }
 
     pub(super) fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
