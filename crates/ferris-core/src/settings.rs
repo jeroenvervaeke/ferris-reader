@@ -5,7 +5,7 @@
 //! the current feature set can act on — new fields arrive with the features
 //! that consume them (a stored setting nothing reads is dead weight and a
 //! forward-compat hazard). Persistence is a small self-validating blob:
-//! `ferris-hal`'s `SettingsStore` moves the bytes, this module owns what
+//! `ferris-hal`'s `Storage` moves the bytes, this module owns what
 //! they mean.
 
 use ferris_hal::{Button, InputEvent, Storage, StorageError, SETTINGS_MAX_BYTES};
@@ -309,7 +309,7 @@ fn v1_preset_roles(preset: u8) -> Option<[Button; 4]> {
 }
 
 impl Settings {
-    /// Serialize for a `SettingsStore`:
+    /// Serialize for storage:
     /// `magic(2) | version(1) | payload_len(1) | payload | crc8(1)`,
     /// crc over everything before it. New fields append to the payload;
     /// `VERSION` bumps only if existing bytes change meaning.

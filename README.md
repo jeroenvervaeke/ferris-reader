@@ -113,6 +113,14 @@ cd firmware
 cargo build --release
 ```
 
+Build the app-only image for
+[CrossPoint Flash Tools](https://crosspointreader.com/#flash-tools):
+
+```bash
+just bin
+# target/ferris-reader-x3.bin
+```
+
 See [firmware/README.md](firmware/README.md) for flashing, serial control, screen
 captures, and on-device file management.
 

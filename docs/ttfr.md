@@ -101,7 +101,10 @@ wrapper:
 
 ```bash
 cd firmware
-cargo espflash flash --release --features bench-profile
+cargo espflash flash --release --features bench-profile \
+  --flash-size 16mb --partition-table partitions.csv \
+  --target-app-partition app0 \
+  --erase-parts otadata
 cd ..
 scripts/profile-ttfr.sh --cache disabled
 scripts/profile-ttfr.sh --cache enabled
