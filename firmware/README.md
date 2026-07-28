@@ -13,7 +13,6 @@ File map:
 | `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
 | `input.rs` | ADC-ladder buttons: band tables + sampling (gesture logic lives in ferris-hal `InputTracker`) |
 | `probe.rs` | X3 I2C fingerprint (BQ27220/DS3231/QMI8658) + battery readout |
-| `store.rs` | settings persistence: raw flash blob at the espflash `nvs` partition offset |
 | `hw.rs` | pin/register constants (pins are documentation; I2C constants are consumed) |
 
 ```bash
@@ -24,8 +23,21 @@ cargo build --release
 cargo run --release
 
 # diagnostic-only fixed-memory profiler build
-cargo espflash flash --release --features bench-profile
+cargo espflash flash --release --features bench-profile \
+  --flash-size 16mb --partition-table partitions.csv \
+  --target-app-partition app0 \
+  --erase-parts otadata
 ```
+
+From the repository root, `just bin` builds
+`target/ferris-reader-x3.bin`, an app-only release image accepted by
+[CrossPoint Flash Tools](https://crosspointreader.com/#flash-tools). The recipe
+fails if the image exceeds CrossPoint's `0x640000`-byte app slot.
+
+Cable flashing explicitly configures the X3's 16 MB flash, uses
+[`partitions.csv`](partitions.csv), writes `app0`, and clears only `otadata`
+so the bootloader selects that slot. NVS and the other data partitions are
+preserved.
 
 This build is hardcoded for the **Xteink X3** (UC8253 792x528).
 
@@ -103,12 +115,10 @@ What it does on real hardware:
   awaits Embassy timers instead of blocking. Debounce + press/long-press
   classification live in ferris-hal's host-tested `InputTracker`: a tap
   emits `Press` on release, a 500ms hold emits `LongPress` while still held.
-- **Settings** persisted as a self-validating blob (magic/version/CRC) in
-  raw flash at 0x9000 — the `nvs` partition of espflash's default partition
-  table, which nothing else uses in this firmware. Loaded at boot (corrupt
-  or erased → defaults), written by the app loop only when a setting
-  actually changes. The Settings screen (front button layout, full-refresh
-  frequency) is reachable from the home menu.
+- **Settings** persisted as a self-validating blob (magic/version/CRC) at
+  `/ferris/settings.bin` on the SD card. Loaded at boot (missing or corrupt →
+  defaults), written by the app loop only when a setting actually changes.
+  The Settings screen is reachable from the home menu.
 - **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz): BQ27220 / DS3231 /
   QMI8658 signatures logged at boot, battery %/mV/mA readout.
 - **SD card + TXT/EPUB reader** via embedded-sdmmc over the shared SPI bus. The

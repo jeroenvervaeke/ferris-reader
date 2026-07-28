@@ -24,7 +24,7 @@
 //!   logical drawing, `embedded-graphics` integration.
 //! - [`settings`] — the user settings schema, the physical→logical front
 //!   button remap, and the self-validating persistence blob (a
-//!   `ferris-hal::SettingsStore` moves the bytes; shells persist when
+//!   `ferris_hal::Storage` moves the bytes; shells persist when
 //!   [`app::App::pending_settings`] reports a change).
 
 #![no_std]

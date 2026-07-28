@@ -148,8 +148,8 @@ scope, not a checklist to replicate one-to-one.
    activities consume semantic `Press`/`LongPress`),
    centralized logical remapping (physical→logical front
    button map applied centrally in `App`), settings store (self-validating
-   blob via the `SettingsStore` trait: raw flash at the espflash `nvs`
-   partition offset on device, file/memory in the emulator), Settings
+   blob via the `Storage` trait: `/ferris/settings.bin` on the SD card,
+   file/memory in the emulator), Settings
    screen, and a refresh-frequency policy (every Nth consecutive Fast
    update escalates to a Half scrub), plus reading size/image tone and
    opt-in text anti-alias controls.

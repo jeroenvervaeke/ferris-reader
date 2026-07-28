@@ -35,7 +35,10 @@ in `crates/ferris-emulator/tests/`. Interactive front-end:
 ```bash
 cd firmware
 cargo build --release
-espflash flash --port /dev/ttyACM1 target/riscv32imc-unknown-none-elf/release/ferris-firmware
+espflash flash --port /dev/ttyACM1 --flash-size 16mb \
+  --partition-table partitions.csv \
+  --target-app-partition app0 --erase-parts otadata \
+  target/riscv32imc-unknown-none-elf/release/ferris-firmware
 ```
 
 (`espflash reset` can strand the board in download mode — "waiting for
@@ -127,7 +130,10 @@ profile workflow:
 
 ```bash
 cd firmware
-cargo espflash flash --release --features bench-profile
+cargo espflash flash --release --features bench-profile \
+  --flash-size 16mb --partition-table partitions.csv \
+  --target-app-partition app0 \
+  --erase-parts otadata
 cd ..
 scripts/profile-ttfr.sh --cache disabled
 scripts/profile-ttfr.sh --cache enabled
