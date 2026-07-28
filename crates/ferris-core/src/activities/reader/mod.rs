@@ -665,17 +665,7 @@ impl ReaderActivity {
         self.build.is_some()
             || self.decode_retry.is_some()
             || self.map_build.is_some()
-            || matches!(
-                &self.contents,
-                ContentsState::LoadingDecode
-                    | ContentsState::LoadingMap
-                    | ContentsState::OpenDecode(_)
-                    | ContentsState::OpenMap(_)
-                    | ContentsState::ParkedDecode(_)
-                    | ContentsState::MenuDecode { .. }
-                    | ContentsState::ResumingDecode
-                    | ContentsState::ResumingMap
-            )
+            || matches!(&self.contents, ContentsState::MenuDecode { .. })
     }
 
     fn jump_menu_status(&self) -> &'static str {
@@ -697,27 +687,13 @@ impl ReaderActivity {
             .unwrap_or_else(|| {
                 if self.build.is_some()
                     || self.decode_retry.is_some()
-                    || matches!(
-                        &self.contents,
-                        ContentsState::LoadingDecode
-                            | ContentsState::OpenDecode(_)
-                            | ContentsState::ParkedDecode(_)
-                            | ContentsState::MenuDecode { .. }
-                            | ContentsState::ResumingDecode
-                    )
+                    || matches!(&self.contents, ContentsState::MenuDecode { .. })
                 {
                     JumpDialog::unavailable(
                         "Book decoding is still in progress",
                         "Keep reading and try again shortly",
                     )
-                } else if self.map_build.is_some()
-                    || matches!(
-                        &self.contents,
-                        ContentsState::LoadingMap
-                            | ContentsState::OpenMap(_)
-                            | ContentsState::ResumingMap
-                    )
-                {
+                } else if self.map_build.is_some() {
                     JumpDialog::unavailable(
                         "Book pagination is still in progress",
                         "Keep reading and try again shortly",
