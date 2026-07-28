@@ -43,8 +43,9 @@ const END_ROOM: u32 = 28;
 /// Gap between the page content and the button-sheet strip.
 const BOTTOM_GAP: u32 = 8;
 
-const MENU_HEIGHT: u32 = 260;
-const MENU_HEIGHT_WITH_COVER: u32 = 304;
+const MENU_DETAILS_GAP: u32 = 8;
+const MENU_HEIGHT: u32 = 260 + MENU_DETAILS_GAP;
+const MENU_HEIGHT_WITH_COVER: u32 = 304 + MENU_DETAILS_GAP;
 const DETAILS_HEIGHT: u32 = 100;
 const DETAILS_HEIGHT_WITH_COVER: u32 = 136;
 const CONTENTS_HEIGHT: u32 = 480;
@@ -61,6 +62,9 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
 /// The fallible assembly behind [`scene`]: `None` exactly when an allocation
 /// was refused.
 fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a>> {
+    if let Some(jump) = reader.jump_dialog() {
+        return Some(jump.scene(ctx));
+    }
     // Title strip: the book name, centered, small print, truncated so an
     // overlong OPF title (subtitle and all) never overruns the margins.
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
@@ -260,6 +264,7 @@ fn with_overlay<'a>(
             data: cover.pixels.data(),
         });
         let text_w = content_w.saturating_sub(if cover.is_some() { 112 } else { 8 });
+        let page = reader.menu_page_text();
         children.push(Widget::BookDetails {
             cover,
             title: widgets::fit_prefix(Cow::Borrowed(reader.book_title()), Font::Medium, text_w),
@@ -268,17 +273,22 @@ fn with_overlay<'a>(
                 Font::Small,
                 text_w,
             ),
-            progress: if reader.reading_progress.text().is_empty() {
+            progress: if !page.is_empty() {
+                ""
+            } else if reader.reading_progress.text().is_empty() {
                 "Progress unavailable"
             } else {
                 reader.reading_progress.text()
             },
-            page: reader.menu_page_text(),
+            page,
             height: if cover.is_some() {
                 DETAILS_HEIGHT_WITH_COVER
             } else {
                 DETAILS_HEIGHT
             },
+        });
+        children.push(Widget::Spacer {
+            height: MENU_DETAILS_GAP,
         });
     }
     match &reader.contents {
@@ -297,7 +307,14 @@ fn with_overlay<'a>(
                     content_w,
                 ));
             }
-            let refresh_index = usize::from(reader.has_contents());
+            let jump_index = usize::from(reader.has_contents());
+            children.push(widgets::list_row(
+                Cow::Borrowed("Jump to page"),
+                reader.jump_menu_status(),
+                *selected == jump_index,
+                content_w,
+            ));
+            let refresh_index = jump_index + 1;
             children.push(widgets::list_row(
                 Cow::Borrowed("Clean screen"),
                 "",
@@ -320,9 +337,15 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
+                Cow::Borrowed("Jump to page"),
+                reader.jump_menu_status(),
+                *selected == 1,
+                content_w,
+            ));
+            children.push(widgets::list_row(
                 Cow::Borrowed("Clean screen"),
                 "",
-                *selected == 1,
+                *selected == 2,
                 content_w,
             ));
         }
@@ -335,6 +358,12 @@ fn with_overlay<'a>(
                     ""
                 },
                 true,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Jump to page"),
+                reader.jump_menu_status(),
+                false,
                 content_w,
             ));
             children.push(widgets::list_row(

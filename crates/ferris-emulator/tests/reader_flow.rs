@@ -22,6 +22,8 @@ use ferris_hal::Button;
 mod common;
 #[path = "reader_flow/contents.rs"]
 mod contents;
+#[path = "reader_flow/jump.rs"]
+mod jump;
 #[path = "reader_flow/progress.rs"]
 mod progress;
 #[path = "reader_flow/restore.rs"]
@@ -112,11 +114,12 @@ fn reader_refresh_button_scrubs_white_without_turning_the_page() {
     let page = frame(&emu);
     let timings = DeviceProfile::x4().timings;
 
-    emu.press(Button::Confirm); // Menu; TXT has only Clean screen
+    emu.press(Button::Confirm); // Menu
     assert!(emu
         .scene()
         .iter()
         .any(|e| matches!(e, Element::Text { text, .. } if text == "Clean screen")));
+    emu.press(Button::Down); // Clean screen
     let before = emu.display_busy_ms();
     emu.press(Button::Confirm); // Clean screen
 
@@ -201,6 +204,7 @@ fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
     );
 
     emu.press(Button::Confirm); // Menu
+    emu.press(Button::Down); // Clean screen
     let gray_before_refresh = emu.gray_refreshes();
     emu.press(Button::Confirm); // Clean screen
     assert_eq!(

@@ -365,6 +365,10 @@ impl PageProgress {
         self.current_page
     }
 
+    pub(crate) fn set_current_page(&mut self, page: u32) {
+        self.current_page = Some(page.clamp(1, self.total_pages));
+    }
+
     pub(crate) fn refresh_current_page(&mut self, position: Position) -> Option<u32> {
         self.current_page = self.current_page.or_else(|| self.marked_page_at(position));
         self.current_page
@@ -639,6 +643,9 @@ mod tests {
         assert_eq!(short_progress.percent_at(short[2]), 50);
         assert_eq!(short_progress.percent_at(short[4]), 100);
         assert_eq!(short_progress.marked_page_at(short[3]), Some(4));
+        let mut short_progress = short_progress;
+        short_progress.set_current_page(4);
+        assert_eq!(short_progress.current_page(), Some(4));
 
         let long: std::vec::Vec<_> = (0..4096).map(|block| at(block as u64 * 10)).collect();
         let long_progress = PageProgress::from_starts(&long, long[2048]).expect("long map");

@@ -82,7 +82,9 @@ fn txt_progress_updates_persists_and_refreshes_recent_books() {
 }
 
 #[test]
-fn complete_epub_menu_shows_metadata_percent_and_exact_page() {
+fn complete_epub_menu_shows_metadata_and_small_exact_page() {
+    use ferris_core::typography::Font;
+
     let store = MemoryStorage::new();
     let prose = "A mapped paragraph with enough words to wrap across the screen. ".repeat(160);
     store.seed(
@@ -99,19 +101,28 @@ fn complete_epub_menu_shows_metadata_percent_and_exact_page() {
 
     emu.press(Button::Confirm);
     assert_eq!(header_percent(&emu), None);
-    let page = scene_texts(&emu)
-        .into_iter()
-        .find(|text| text.starts_with("Page 1 of "))
-        .expect("exact page count in the menu");
+    let page = emu
+        .scene()
+        .iter()
+        .find_map(|element| match element {
+            Element::Text {
+                text,
+                font: Font::Small,
+                ..
+            } if text.starts_with("Page 1 of ") => Some(text.to_string()),
+            _ => None,
+        })
+        .expect("small exact page count in the menu");
     let total: u32 = page
         .strip_prefix("Page 1 of ")
         .expect("page prefix")
         .parse()
         .expect("page total");
     assert!(total > 1);
-    for expected in ["Mapped Garden", "Ada Fixture", "0%"] {
+    for expected in ["Mapped Garden", "Ada Fixture"] {
         assert!(exact_text(&emu, expected), "menu contains {expected:?}");
     }
+    assert!(!exact_text(&emu, "0%"), "exact pages replace percentage");
     snapshot(&emu, "x4-reader-details-menu");
 
     emu.press(Button::Back);
