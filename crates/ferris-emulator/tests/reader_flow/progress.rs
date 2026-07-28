@@ -1,14 +1,29 @@
 use super::*;
 
-fn reader_percent(emu: &Emulator) -> Option<u8> {
+fn header_percent(emu: &Emulator) -> Option<u8> {
     emu.scene().iter().find_map(|element| match element {
         Element::Text {
             text,
             align: Align::Right,
+            y,
+            ..
+        } if (20..60).contains(y) => text.strip_suffix('%')?.parse().ok(),
+        _ => None,
+    })
+}
+
+fn menu_percent(emu: &mut Emulator) -> Option<u8> {
+    emu.press(Button::Confirm);
+    let percent = emu.scene().iter().find_map(|element| match element {
+        Element::Text {
+            text,
+            align: Align::Left,
             ..
         } => text.strip_suffix('%')?.parse().ok(),
         _ => None,
-    })
+    });
+    emu.press(Button::Back);
+    percent
 }
 
 fn exact_text(emu: &Emulator, expected: &str) -> bool {
@@ -22,20 +37,22 @@ fn txt_progress_updates_persists_and_refreshes_recent_books() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());
     let mut emu = open_book(store);
-    assert_eq!(reader_percent(&emu), Some(0));
+    assert_eq!(header_percent(&emu), None);
+    assert_eq!(menu_percent(&mut emu), Some(0));
 
     for _ in 0..3 {
         emu.press(Button::Down);
     }
-    let middle = reader_percent(&emu).expect("middle percentage");
+    let middle = menu_percent(&mut emu).expect("middle percentage");
     assert!((1..100).contains(&middle), "{middle}% is a middle place");
 
     emu.press(Button::Back); // Reader -> Library; save.
     emu.press(Button::Confirm); // Reopen.
+    assert_eq!(header_percent(&emu), None);
     assert_eq!(
-        reader_percent(&emu),
+        menu_percent(&mut emu),
         Some(middle),
-        "reopen restores the displayed percentage"
+        "reopen restores the menu percentage"
     );
 
     emu.press(Button::Back); // Library.
@@ -53,7 +70,8 @@ fn txt_progress_updates_persists_and_refreshes_recent_books() {
         emu.press(Button::Down);
     }
     assert!(scene_has_text(&emu, "· End ·"), "fixture reaches its end");
-    assert_eq!(reader_percent(&emu), Some(100));
+    assert_eq!(header_percent(&emu), None);
+    assert_eq!(menu_percent(&mut emu), Some(100));
 
     emu.press(Button::Back); // Reveal the existing Recent Books activity.
     assert_eq!(emu.activity(), "recent-books");
@@ -77,10 +95,10 @@ fn complete_epub_menu_shows_metadata_percent_and_exact_page() {
     );
     let mut emu = open_book(store);
     emu.run_background_to_idle();
-    assert_eq!(reader_percent(&emu), Some(0));
+    assert_eq!(header_percent(&emu), None);
 
     emu.press(Button::Confirm);
-    assert_eq!(reader_percent(&emu), Some(0));
+    assert_eq!(header_percent(&emu), None);
     let page = scene_texts(&emu)
         .into_iter()
         .find(|text| text.starts_with("Page 1 of "))
@@ -97,7 +115,7 @@ fn complete_epub_menu_shows_metadata_percent_and_exact_page() {
     snapshot(&emu, "x4-reader-details-menu");
 
     emu.press(Button::Back);
-    assert_eq!(reader_percent(&emu), Some(0));
+    assert_eq!(header_percent(&emu), None);
     emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert!(
@@ -130,11 +148,7 @@ fn partial_epub_does_not_claim_reading_progress() {
     );
     let mut emu = open_book(store);
     assert!(emu.has_background_work(), "fixture is still partial");
-    assert_eq!(
-        reader_percent(&emu),
-        None,
-        "the title corner stays empty while page count is unknown"
-    );
+    assert_eq!(header_percent(&emu), None, "the title corner stays empty");
 
     emu.press(Button::Confirm);
     assert!(exact_text(&emu, "Progress unavailable"));

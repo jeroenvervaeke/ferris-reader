@@ -49,8 +49,8 @@ fn multi_page_book() -> String {
 }
 
 /// The rendered reading-body pixels — a page fingerprint for equality checks.
-/// Reader chrome is intentionally ignored: progress in the title strip can
-/// become more precise while an EPUB page itself stays put.
+/// Reader chrome is intentionally ignored: its status can change while an EPUB
+/// page itself stays put.
 fn frame(emu: &Emulator) -> Vec<u8> {
     let (width, _) = emu.screen_size();
     let mut pixels = emu.gray_frame().pixels;

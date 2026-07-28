@@ -70,11 +70,7 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     // widgets). The pushes below then never allocate.
     let mut children = Vec::new();
     children.try_reserve_exact(2 + item_count + 2).ok()?;
-    children.push(widgets::title_value(
-        reader.book_title(),
-        reader.reading_progress.text(),
-        content_w,
-    ));
+    children.push(widgets::title_value(reader.book_title(), "", content_w));
     children.push(Widget::Spacer { height: TITLE_GAP });
 
     let pager = match &reader.body {
