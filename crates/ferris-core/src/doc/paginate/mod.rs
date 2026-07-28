@@ -452,28 +452,6 @@ impl Pager {
         self.layout(storage, target);
     }
 
-    /// Jump from an approximate document offset in one bounded turn. Source
-    /// formats first snap the offset to a nearby readable boundary using the
-    /// pager's existing scratch; structured page-map positions pass through
-    /// unchanged.
-    pub fn jump(&mut self, storage: &mut dyn Storage, target: Position) -> bool {
-        let block = match self
-            .doc
-            .jump_target(target.block, storage, &mut self.scratch)
-        {
-            Ok(block) => block,
-            Err(_) => return false,
-        };
-        self.seek(
-            storage,
-            Position {
-                block,
-                within: target.within,
-            },
-        );
-        true
-    }
-
     /// The current page's start (persist this to resume here later).
     #[must_use]
     pub fn position(&self) -> Position {

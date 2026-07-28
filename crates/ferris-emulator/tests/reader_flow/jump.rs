@@ -6,26 +6,67 @@ fn exact_text(emu: &Emulator, expected: &str) -> bool {
         .any(|element| matches!(element, Element::Text { text, .. } if text == expected))
 }
 
-#[test]
-fn txt_jump_adjusts_confirms_persists_and_keeps_prev_working() {
+fn mapped_epub_on(profile: DeviceProfile) -> (MemoryStorage, Emulator) {
     let store = MemoryStorage::new();
-    store.seed("/book.txt", multi_page_book().as_bytes());
-    let mut emu = open_book_on(DeviceProfile::x3(), store.clone());
+    let prose = "Mapped jump prose fills enough lines to make many pages. ".repeat(400);
+    store.seed(
+        "/mapped.epub",
+        &epub_bytes(&[("chapter", &format!("<h1>Mapped</h1><p>{prose}</p>"))]),
+    );
+    let mut emu = open_book_on(profile, store.clone());
+    emu.run_background_to_idle();
+    (store, emu)
+}
+
+fn open_jump(emu: &mut Emulator) {
+    emu.press(Button::Confirm); // Menu.
+    emu.press(Button::Down); // Contents -> Jump to.
+    emu.press(Button::Confirm);
+}
+
+fn destination_page(emu: &Emulator) -> u32 {
+    scene_texts(emu)
+        .iter()
+        .find_map(|text| text.strip_prefix("Page ")?.parse().ok())
+        .expect("destination page label")
+}
+
+fn total_pages(emu: &Emulator) -> u32 {
+    scene_texts(emu)
+        .iter()
+        .find_map(|text| text.strip_prefix("of ")?.parse().ok())
+        .expect("total page label")
+}
+
+#[test]
+fn page_jump_adjusts_confirms_persists_and_keeps_prev_working() {
+    let (store, mut emu) = mapped_epub_on(DeviceProfile::x3());
     let first = frame(&emu);
 
-    emu.press(Button::Confirm); // Menu; Jump to is first for TXT.
-    assert!(exact_text(&emu, "Jump to"));
-    emu.press(Button::Confirm);
-    assert!(exact_text(&emu, "Current: 0%"));
-    assert!(exact_text(&emu, "0%"));
-    for label in ["Cancel", "Jump", "-10%", "+10%", "-1%", "+1%"] {
+    open_jump(&mut emu);
+    let total = total_pages(&emu);
+    assert!(exact_text(&emu, "Jump to page"));
+    assert!(exact_text(&emu, &format!("Current: Page 1 of {total}")));
+    assert_eq!(destination_page(&emu), 1);
+    assert!(
+        scene_texts(&emu).iter().all(|text| !text.contains('%')),
+        "the page picker contains no percentage controls"
+    );
+    for label in [
+        "Cancel",
+        "Jump",
+        "-10 pages",
+        "+10 pages",
+        "-1 page",
+        "+1 page",
+    ] {
         assert!(scene_has_text(&emu, label), "dialog contains {label:?}");
     }
-    snapshot(&emu, "x3-reader-jump");
+    snapshot(&emu, "x3-reader-jump-page");
 
     emu.press(Button::Right);
     emu.press(Button::Down);
-    assert!(exact_text(&emu, "11%"), "coarse + fine adjustment");
+    assert_eq!(destination_page(&emu), 12, "coarse + fine page adjustment");
     emu.press(Button::Confirm);
     let jumped = frame(&emu);
     assert_ne!(jumped, first, "confirm replaces the visible page");
@@ -44,24 +85,21 @@ fn txt_jump_adjusts_confirms_persists_and_keeps_prev_working() {
         "the persisted block is no longer the start"
     );
     emu.press(Button::Confirm);
-    assert_eq!(frame(&emu), jumped, "reopening restores the jumped place");
+    assert_eq!(frame(&emu), jumped, "reopening restores the jumped page");
 }
 
 #[test]
-fn jump_cancel_preserves_the_page_and_saved_progress() {
-    let store = MemoryStorage::new();
-    store.seed("/book.txt", multi_page_book().as_bytes());
-    let mut emu = open_book(store.clone());
+fn page_jump_cancel_preserves_the_page_and_saved_progress() {
+    let (store, mut emu) = mapped_epub_on(DeviceProfile::x4());
     emu.press(Button::Down);
     let page = frame(&emu);
     let progress = store.file(PROGRESS_PATH);
 
-    emu.press(Button::Confirm);
-    emu.press(Button::Confirm);
+    open_jump(&mut emu);
     emu.press(Button::Right);
     emu.press(Button::Down);
     emu.press(Button::Back); // Dialog -> menu.
-    assert!(exact_text(&emu, "Jump to"));
+    assert!(exact_text(&emu, "Jump to page"));
     emu.press(Button::Back); // Menu -> unchanged page.
 
     assert_eq!(frame(&emu), page);
@@ -73,60 +111,48 @@ fn jump_cancel_preserves_the_page_and_saved_progress() {
 }
 
 #[test]
-fn txt_jump_clamps_at_both_boundaries() {
-    let store = MemoryStorage::new();
-    store.seed("/book.txt", multi_page_book().as_bytes());
-    let mut emu = open_book(store);
+fn page_jump_clamps_at_both_boundaries() {
+    let (_, mut emu) = mapped_epub_on(DeviceProfile::x4());
 
-    emu.press(Button::Confirm);
-    emu.press(Button::Confirm);
+    open_jump(&mut emu);
     emu.press(Button::Left);
     emu.press(Button::Up);
-    assert!(exact_text(&emu, "0%"), "lower adjustments clamp");
+    assert_eq!(destination_page(&emu), 1, "lower adjustments clamp");
 
-    for _ in 0..10 {
+    let total = total_pages(&emu);
+    for _ in 0..total.div_ceil(10) {
         emu.press(Button::Right);
     }
     emu.press(Button::Right);
     emu.press(Button::Down);
-    assert!(exact_text(&emu, "100%"), "upper adjustments clamp");
+    assert_eq!(destination_page(&emu), total, "upper adjustments clamp");
     emu.press(Button::Confirm);
     assert!(scene_has_text(&emu, "· End ·"));
 }
 
 #[test]
-fn complete_epub_jump_shows_pages_and_lands_on_a_mapped_page() {
+fn text_book_explains_that_page_jump_needs_a_page_map() {
     let store = MemoryStorage::new();
-    let prose = "Mapped jump prose fills enough lines to make many pages. ".repeat(400);
-    store.seed(
-        "/mapped.epub",
-        &epub_bytes(&[("chapter", &format!("<h1>Mapped</h1><p>{prose}</p>"))]),
-    );
-    let mut emu = open_book(store);
-    emu.run_background_to_idle();
-    let first = frame(&emu);
+    store.seed("/book.txt", multi_page_book().as_bytes());
+    let mut emu = open_book_on(DeviceProfile::x3(), store);
+    let page = frame(&emu);
 
     emu.press(Button::Confirm);
-    emu.press(Button::Down); // Contents -> Jump to.
+    assert!(exact_text(&emu, "Jump to page"));
+    assert!(exact_text(&emu, "Unavailable"));
     emu.press(Button::Confirm);
-    assert!(scene_texts(&emu)
-        .iter()
-        .any(|text| text.starts_with("Current: 0% - Page 1 of ")));
-    assert!(scene_texts(&emu)
-        .iter()
-        .any(|text| text.starts_with("Page 1 of ")));
-    snapshot(&emu, "x4-reader-jump-pages");
+    assert!(exact_text(&emu, "Page numbers are unavailable"));
+    assert!(exact_text(&emu, "This book has no completed page map"));
+    assert!(!scene_has_sheet_text(&emu, "Jump"));
+    snapshot(&emu, "x3-reader-jump-unavailable");
 
-    emu.press(Button::Right);
-    emu.press(Button::Confirm);
-    let jumped = frame(&emu);
-    assert_ne!(jumped, first);
-    emu.press(Button::Up);
-    assert_ne!(frame(&emu), jumped, "mapped EPUB retains Prev");
+    emu.press(Button::Back);
+    emu.press(Button::Back);
+    assert_eq!(frame(&emu), page);
 }
 
 #[test]
-fn incomplete_epub_explains_why_jump_is_not_ready() {
+fn incomplete_epub_explains_why_page_jump_is_not_ready() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;
 
@@ -153,7 +179,7 @@ fn incomplete_epub_explains_why_jump_is_not_ready() {
     let progress = store.file(PROGRESS_PATH);
 
     emu.press(Button::Confirm);
-    assert!(exact_text(&emu, "Jump to"));
+    assert!(exact_text(&emu, "Jump to page"));
     assert!(exact_text(&emu, "Preparing"));
     emu.press(Button::Down);
     emu.press(Button::Confirm);

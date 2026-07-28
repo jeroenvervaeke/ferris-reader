@@ -1,9 +1,11 @@
-//! Button-only jump-to-position dialog.
+//! Button-only jump-to-page dialog.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use crate::book::pagemap::PageMap;
+use crate::doc::Position;
 use crate::layout::Widget;
 use crate::render::{Dimensions, Element, Ink, RenderCtx};
 use crate::typography::{Align, Font, Slant, Weight};
@@ -11,10 +13,12 @@ use crate::ui::{widgets, METRICS};
 
 pub(super) enum JumpDialog {
     Ready {
-        draft: u8,
+        map: PageMap,
+        draft: u32,
+        total: u32,
         current_label: heapless::String<48>,
-        draft_label: heapless::String<4>,
-        page_label: heapless::String<32>,
+        draft_label: heapless::String<16>,
+        total_label: heapless::String<16>,
     },
     Unavailable {
         message: &'static str,
@@ -23,21 +27,30 @@ pub(super) enum JumpDialog {
 }
 
 impl JumpDialog {
-    pub(super) fn ready(current: u8, page: Option<(u32, u32)>) -> Self {
+    pub(super) fn ready(map: PageMap, position: Position) -> Option<Self> {
+        let total = u32::try_from(map.starts().len()).ok()?;
+        if total == 0 {
+            return None;
+        }
+        let key = |position: Position| (position.block, position.within);
+        let current = map
+            .starts()
+            .partition_point(|start| key(*start) <= key(position))
+            .saturating_sub(1) as u32
+            + 1;
         let mut dialog = Self::Ready {
+            map,
             draft: current,
+            total,
             current_label: heapless::String::new(),
             draft_label: heapless::String::new(),
-            page_label: heapless::String::new(),
+            total_label: heapless::String::new(),
         };
         if let Self::Ready { current_label, .. } = &mut dialog {
-            let _ = write!(current_label, "Current: {current}%");
-            if let Some((page, total)) = page {
-                let _ = write!(current_label, " - Page {page} of {total}");
-            }
+            let _ = write!(current_label, "Current: Page {current} of {total}");
         }
-        dialog.set_draft(current, page);
-        dialog
+        dialog.set_draft(current);
+        Some(dialog)
     }
 
     pub(super) fn unavailable(message: &'static str, hint: &'static str) -> Self {
@@ -48,22 +61,26 @@ impl JumpDialog {
         matches!(self, Self::Ready { .. })
     }
 
-    pub(super) fn draft(&self) -> Option<u8> {
+    pub(super) fn draft(&self) -> Option<u32> {
         match self {
             Self::Ready { draft, .. } => Some(*draft),
             Self::Unavailable { .. } => None,
         }
     }
 
-    pub(super) fn adjusted(&self, delta: i16) -> Option<u8> {
-        Some((i16::from(self.draft()?) + delta).clamp(0, 100) as u8)
+    pub(super) fn adjusted(&self, delta: i32) -> Option<u32> {
+        let Self::Ready { draft, total, .. } = self else {
+            return None;
+        };
+        Some((i64::from(*draft) + i64::from(delta)).clamp(1, i64::from(*total)) as u32)
     }
 
-    pub(super) fn set_draft(&mut self, draft: u8, page: Option<(u32, u32)>) {
+    pub(super) fn set_draft(&mut self, draft: u32) {
         let Self::Ready {
             draft: value,
             draft_label,
-            page_label,
+            total_label,
+            total,
             ..
         } = self
         else {
@@ -71,11 +88,18 @@ impl JumpDialog {
         };
         *value = draft;
         draft_label.clear();
-        page_label.clear();
-        let _ = write!(draft_label, "{draft}%");
-        if let Some((page, total)) = page {
-            let _ = write!(page_label, "Page {page} of {total}");
-        }
+        total_label.clear();
+        let _ = write!(draft_label, "Page {draft}");
+        let _ = write!(total_label, "of {total}");
+    }
+
+    pub(super) fn target(&self) -> Option<Position> {
+        let Self::Ready { map, draft, .. } = self else {
+            return None;
+        };
+        map.starts()
+            .get((*draft).saturating_sub(1) as usize)
+            .copied()
     }
 
     pub(super) fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
@@ -96,7 +120,7 @@ impl JumpDialog {
         out.try_reserve_exact(8).ok()?;
 
         out.push(text(
-            Cow::Borrowed("Jump to"),
+            Cow::Borrowed("Jump to page"),
             Font::Title,
             Weight::Regular,
             Align::Left,
@@ -118,7 +142,7 @@ impl JumpDialog {
             Self::Ready {
                 current_label,
                 draft_label,
-                page_label,
+                total_label,
                 ..
             } => {
                 out.push(text(
@@ -155,17 +179,15 @@ impl JumpDialog {
                     center_y,
                     Ink::White,
                 ));
-                if !page_label.is_empty() {
-                    out.push(text(
-                        Cow::Borrowed(page_label.as_str()),
-                        Font::Small,
-                        Weight::Regular,
-                        Align::Center,
-                        center_x,
-                        center_y + 63,
-                        Ink::Black,
-                    ));
-                }
+                out.push(text(
+                    Cow::Borrowed(total_label.as_str()),
+                    Font::Small,
+                    Weight::Regular,
+                    Align::Center,
+                    center_x,
+                    center_y + 63,
+                    Ink::Black,
+                ));
             }
             Self::Unavailable { message, hint } => {
                 out.push(text(

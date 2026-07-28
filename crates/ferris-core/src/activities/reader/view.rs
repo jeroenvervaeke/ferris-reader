@@ -302,7 +302,7 @@ fn with_overlay<'a>(
             }
             let jump_index = usize::from(reader.has_contents());
             children.push(widgets::list_row(
-                Cow::Borrowed("Jump to"),
+                Cow::Borrowed("Jump to page"),
                 reader.jump_menu_status(),
                 *selected == jump_index,
                 content_w,
@@ -330,7 +330,7 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
-                Cow::Borrowed("Jump to"),
+                Cow::Borrowed("Jump to page"),
                 reader.jump_menu_status(),
                 *selected == 1,
                 content_w,
@@ -354,7 +354,7 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
-                Cow::Borrowed("Jump to"),
+                Cow::Borrowed("Jump to page"),
                 reader.jump_menu_status(),
                 false,
                 content_w,

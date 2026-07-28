@@ -638,29 +638,6 @@ impl ReaderActivity {
         Some((pages.current_page()?, pages.total_pages()))
     }
 
-    fn position_for_jump(&self, percent: u8) -> Option<(Position, Option<(u32, u32)>)> {
-        match &self.progress_basis {
-            ProgressBasis::Unknown => None,
-            ProgressBasis::Bytes(total) if *total > 0 => {
-                let last = total.saturating_sub(1);
-                let percent = u64::from(percent.min(100));
-                let block = last / 100 * percent + (last % 100) * percent / 100;
-                Some((Position { block, within: 0 }, None))
-            }
-            ProgressBasis::Bytes(_) => None,
-            ProgressBasis::Pages(pages) => {
-                let (position, page) = pages.target(percent)?;
-                Some((position, Some((page, pages.total_pages()))))
-            }
-        }
-    }
-
-    fn jump_ready(&self) -> bool {
-        self.reading_progress
-            .percent
-            .is_some_and(|percent| self.position_for_jump(percent).is_some())
-    }
-
     fn jump_preparing(&self) -> bool {
         self.build.is_some()
             || self.decode_retry.is_some()
@@ -669,7 +646,7 @@ impl ReaderActivity {
     }
 
     fn jump_menu_status(&self) -> &'static str {
-        if self.jump_ready() {
+        if self.have_map {
             ""
         } else if self.jump_preparing() {
             "Preparing"
@@ -678,12 +655,16 @@ impl ReaderActivity {
         }
     }
 
-    fn open_jump(&mut self) {
-        let dialog = self
-            .reading_progress
-            .percent
-            .filter(|percent| self.position_for_jump(*percent).is_some())
-            .map(|percent| JumpDialog::ready(percent, self.page_numbers()))
+    fn open_jump(&mut self, storage: &mut dyn Storage) {
+        let position = self.pager().map(Pager::position);
+        let map = self
+            .map_ctx
+            .as_ref()
+            .filter(|_| self.have_map)
+            .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
+        let dialog = map
+            .zip(position)
+            .and_then(|(map, position)| JumpDialog::ready(map, position))
             .unwrap_or_else(|| {
                 if self.build.is_some()
                     || self.decode_retry.is_some()
@@ -698,10 +679,15 @@ impl ReaderActivity {
                         "Book pagination is still in progress",
                         "Keep reading and try again shortly",
                     )
+                } else if self.have_map {
+                    JumpDialog::unavailable(
+                        "Page map could not be loaded",
+                        "Back returns to the reader menu",
+                    )
                 } else {
                     JumpDialog::unavailable(
-                        "Position data is unavailable",
-                        "Back returns to the reader menu",
+                        "Page numbers are unavailable",
+                        "This book has no completed page map",
                     )
                 }
             });
@@ -713,7 +699,7 @@ impl ReaderActivity {
         }
     }
 
-    fn adjust_jump(&mut self, delta: i16) -> Outcome {
+    fn adjust_jump(&mut self, delta: i32) -> Outcome {
         let Some(before) = self.jump_dialog().and_then(JumpDialog::draft) else {
             return Outcome::Stay(RenderRequest::None);
         };
@@ -723,9 +709,8 @@ impl ReaderActivity {
         if draft == before {
             return Outcome::Stay(RenderRequest::None);
         }
-        let page = self.position_for_jump(draft).and_then(|(_, page)| page);
         if let Some(dialog) = self.jump_dialog_mut() {
-            dialog.set_draft(draft, page);
+            dialog.set_draft(draft);
         }
         Outcome::Stay(RenderRequest::Fast)
     }
@@ -1256,9 +1241,7 @@ impl ReaderActivity {
             return RenderRequest::None;
         };
         let before = pager.position();
-        if !pager.jump(storage, target) {
-            return RenderRequest::None;
-        }
+        pager.seek(storage, target);
         if pager.item_count() == 0 {
             pager.seek(storage, before);
             if self.build.is_some() {
@@ -1307,11 +1290,7 @@ impl ReaderActivity {
             Event::Action(InputEvent::Press(Button::Left)) => self.adjust_jump(-10),
             Event::Action(InputEvent::Press(Button::Right)) => self.adjust_jump(10),
             Event::Action(InputEvent::Press(Button::Confirm)) => {
-                let Some((target, _)) = self
-                    .jump_dialog()
-                    .and_then(JumpDialog::draft)
-                    .and_then(|percent| self.position_for_jump(percent))
-                else {
+                let Some(target) = self.jump_dialog().and_then(JumpDialog::target) else {
                     return Outcome::Stay(RenderRequest::None);
                 };
                 self.close_jump();
@@ -1383,7 +1362,7 @@ impl ReaderActivity {
                             message,
                             toc,
                         };
-                        self.open_jump();
+                        self.open_jump(storage);
                         return Outcome::Stay(RenderRequest::Fast);
                     }
                     if selected == clean_index {
@@ -1459,7 +1438,7 @@ impl ReaderActivity {
                 }
                 Event::Action(InputEvent::Press(Button::Confirm)) if selected == jump_index => {
                     self.contents = ContentsState::MenuDecode { selected, toc };
-                    self.open_jump();
+                    self.open_jump(storage);
                     Outcome::Stay(RenderRequest::Fast)
                 }
                 Event::Action(InputEvent::Press(Button::Confirm)) if selected == clean_index => {
@@ -1663,8 +1642,8 @@ impl Activity for ReaderActivity {
                 ButtonLabels {
                     back: Some("Cancel"),
                     confirm: Some("Jump"),
-                    left: Some("-10%"),
-                    right: Some("+10%"),
+                    left: Some("-10 pages"),
+                    right: Some("+10 pages"),
                 }
             } else {
                 ButtonLabels {
@@ -1708,8 +1687,8 @@ impl Activity for ReaderActivity {
     fn side_buttons(&self) -> SideButtons {
         if self.jump_dialog().is_some_and(JumpDialog::is_ready) {
             SideButtons {
-                left: Some("-1%"),
-                right: Some("+1%"),
+                left: Some("-1 page"),
+                right: Some("+1 page"),
             }
         } else {
             SideButtons::NONE
