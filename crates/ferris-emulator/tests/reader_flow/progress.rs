@@ -82,7 +82,7 @@ fn txt_progress_updates_persists_and_refreshes_recent_books() {
 }
 
 #[test]
-fn complete_epub_menu_shows_metadata_and_large_exact_page() {
+fn complete_epub_menu_shows_metadata_and_small_exact_page() {
     use ferris_core::typography::Font;
 
     let store = MemoryStorage::new();
@@ -107,12 +107,12 @@ fn complete_epub_menu_shows_metadata_and_large_exact_page() {
         .find_map(|element| match element {
             Element::Text {
                 text,
-                font: Font::Medium,
+                font: Font::Small,
                 ..
             } if text.starts_with("Page 1 of ") => Some(text.to_string()),
             _ => None,
         })
-        .expect("large exact page count in the menu");
+        .expect("small exact page count in the menu");
     let total: u32 = page
         .strip_prefix("Page 1 of ")
         .expect("page prefix")

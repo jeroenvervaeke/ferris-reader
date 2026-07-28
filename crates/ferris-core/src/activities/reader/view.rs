@@ -274,13 +274,13 @@ fn with_overlay<'a>(
                 text_w,
             ),
             progress: if !page.is_empty() {
-                page
+                ""
             } else if reader.reading_progress.text().is_empty() {
                 "Progress unavailable"
             } else {
                 reader.reading_progress.text()
             },
-            page: "",
+            page,
             height: if cover.is_some() {
                 DETAILS_HEIGHT_WITH_COVER
             } else {
