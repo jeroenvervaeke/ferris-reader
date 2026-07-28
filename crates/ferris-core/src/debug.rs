@@ -410,6 +410,21 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             w,
             "Text h={h} {font:?} {weight:?} {align:?} {color:?} {text:?}"
         ),
+        Widget::TitleValue { title, value } => {
+            writeln!(w, "TitleValue h={h} title={title:?} value={value:?}")
+        }
+        Widget::BookDetails {
+            cover,
+            title,
+            author,
+            progress,
+            page,
+            ..
+        } => writeln!(
+            w,
+            "BookDetails h={h} cover={} title={title:?} author={author:?} progress={progress:?} page={page:?}",
+            cover.is_some()
+        ),
         Widget::QuoteLine { text, font, depth } => {
             writeln!(w, "QuoteLine h={h} {font:?} depth={depth} {text:?}")
         }

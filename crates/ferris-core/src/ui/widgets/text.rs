@@ -75,6 +75,7 @@ pub fn path_footer<'a>(path: Cow<'a, str>, content_w: u32) -> Widget<'a> {
 /// overlong title (OPF titles often carry a subtitle) stays within
 /// `content_w`. Borrows straight through when it already fits.
 #[must_use]
+#[cfg(test)]
 pub fn title_line(title: &str, content_w: u32) -> Widget<'_> {
     text(
         fit_prefix(Cow::Borrowed(title), Font::Small, content_w),
@@ -83,9 +84,23 @@ pub fn title_line(title: &str, content_w: u32) -> Widget<'_> {
     )
 }
 
+/// A centered reader title with an optional value at the right edge. Reserve
+/// the same width on both sides so the title stays centered and never collides
+/// with the value.
+#[must_use]
+pub fn title_value<'a>(title: &'a str, value: &'a str, content_w: u32) -> Widget<'a> {
+    let value_w = text_width(Font::Small, Weight::Regular, value);
+    let side_w = if value.is_empty() { 0 } else { value_w + 16 };
+    let title_w = content_w.saturating_sub(2 * side_w);
+    Widget::TitleValue {
+        title: fit_prefix(Cow::Borrowed(title), Font::Small, title_w),
+        value,
+    }
+}
+
 /// Right-truncate one line, reusing an owned input or allocating one exact
 /// output buffer. If that allocation is refused, borrow the fitting prefix.
-pub(super) fn fit_prefix<'a>(content: Cow<'a, str>, font: Font, available: u32) -> Cow<'a, str> {
+pub(crate) fn fit_prefix<'a>(content: Cow<'a, str>, font: Font, available: u32) -> Cow<'a, str> {
     if text_width(font, Weight::Regular, &content) <= available {
         return content;
     }
@@ -154,6 +169,7 @@ mod tests {
     use super::*;
     use crate::book::{count_allocations, with_refused_next};
     use crate::ui::widgets::test_util::{lay, texts, CONTENT_W};
+    use crate::ui::METRICS;
     use alloc::string::ToString;
 
     fn content<'a>(widget: &'a Widget<'_>) -> &'a str {
@@ -200,6 +216,32 @@ mod tests {
             assert!(text.is_char_boundary(text.len()));
             assert!(text_width(Font::Small, Weight::Regular, text) <= 120);
         }
+    }
+
+    #[test]
+    fn title_value_keeps_the_title_centered_and_value_at_the_edge() {
+        let widget = title_value("A Book", "42%", CONTENT_W);
+        let elements = lay(widget);
+        let positions: alloc::vec::Vec<_> = elements
+            .iter()
+            .filter_map(|element| match element {
+                crate::render::Element::Text { text, align, x, .. } => {
+                    Some((text.as_ref(), *align, *x))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (
+                    "A Book",
+                    Align::Center,
+                    METRICS.margin + (CONTENT_W / 2) as i32
+                ),
+                ("42%", Align::Right, METRICS.margin + CONTENT_W as i32)
+            ]
+        );
     }
 
     #[test]

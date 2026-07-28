@@ -12,7 +12,8 @@ use crate::ui::METRICS;
 const HEADER_TOP: u32 = 32;
 const HEADER_GAP: u32 = 8;
 
-/// Place `content` in a titled bottom sheet over `page`.
+/// Place `content` in a bottom sheet over `page`. An empty title leaves only
+/// the drag-handle header.
 ///
 /// `height` is the sheet body above the app's physical-button strip. Returns
 /// `None` when the small chrome/layer allocations are refused.
@@ -49,8 +50,10 @@ pub fn bottom_sheet<'a>(
     });
 
     content.try_reserve_exact(5).ok()?;
-    content.insert(0, Widget::Spacer { height: HEADER_GAP });
-    content.insert(0, super::text(title, Font::Medium, Align::Center));
+    if !title.is_empty() {
+        content.insert(0, Widget::Spacer { height: HEADER_GAP });
+        content.insert(0, super::text(title, Font::Medium, Align::Center));
+    }
     content.insert(0, Widget::Spacer { height: HEADER_TOP });
     content.insert(0, Widget::Absolute(background));
     content.insert(

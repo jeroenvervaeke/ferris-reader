@@ -215,8 +215,10 @@ impl ActivityState {
 
     /// Refresh storage-backed state when navigation reveals an existing parent.
     pub fn on_revealed(&mut self, storage: &mut dyn Storage) {
-        if let ActivityState::Home(a) = self {
-            a.reload(storage);
+        match self {
+            ActivityState::Home(a) => a.reload(storage),
+            ActivityState::RecentBooks(a) => a.reload(storage),
+            _ => {}
         }
     }
 }

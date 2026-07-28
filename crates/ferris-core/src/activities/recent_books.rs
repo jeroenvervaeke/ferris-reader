@@ -8,13 +8,16 @@
 //! along the footer.
 
 use alloc::borrow::Cow;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
 use crate::book::{book_meta, BookMeta};
 use crate::layout::Widget;
+use crate::progress::Progress;
 use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font};
@@ -61,6 +64,12 @@ impl RecentBooksActivity {
             (false, i) => i - 1,
         };
         Outcome::Stay(RenderRequest::Fast)
+    }
+
+    /// Refresh the display metadata after a reader child saves its latest
+    /// place and this existing activity is revealed again.
+    pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
+        self.metas = load_metas(&self.recents, storage);
     }
 
     /// Confirm: bump the selection to most-recent and open it in the reader.
@@ -171,11 +180,49 @@ impl Activity for RecentBooksActivity {
 
 /// The metadata sidecar for each entry, aligned with `recents.paths()`.
 fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<BookMeta>> {
+    let progress = Progress::load(storage).ok();
     recents
         .paths()
         .iter()
-        .map(|path| book_meta(path, storage))
+        .map(|path| {
+            let meta = book_meta(path, storage);
+            let percent = progress
+                .as_ref()
+                .and_then(|progress| progress.percent_for(path));
+            decorate_meta(meta, percent)
+        })
         .collect()
+}
+
+/// Reuse the author string as the row's secondary label, appending the saved
+/// percentage without keeping a second aligned allocation per recent book.
+fn decorate_meta(mut meta: Option<BookMeta>, percent: Option<u8>) -> Option<BookMeta> {
+    let Some(percent) = percent else {
+        return meta;
+    };
+    let row = meta.get_or_insert_with(BookMeta::default);
+    let mut suffix = heapless::String::<4>::new();
+    let _ = write!(suffix, "{percent}%");
+    match &mut row.author {
+        Some(author) => {
+            const SEPARATOR: &str = " · ";
+            if author
+                .try_reserve_exact(SEPARATOR.len() + suffix.len())
+                .is_ok()
+            {
+                author.push_str(SEPARATOR);
+                author.push_str(&suffix);
+            }
+        }
+        None => {
+            let mut value = String::new();
+            if value.try_reserve_exact(suffix.len()).is_ok() {
+                value.push_str(&suffix);
+                row.author = Some(value);
+            }
+        }
+    }
+    meta
 }
 
 /// Fallback row label for a book without a metadata sidecar: file name
@@ -207,5 +254,19 @@ mod tests {
 
         assert!(activity.recents.paths().is_empty());
         assert_eq!(storage.files.get(RECENT_PATH).cloned(), saved);
+    }
+
+    #[test]
+    fn row_metadata_combines_author_and_saved_progress() {
+        let meta = BookMeta {
+            title: Some(String::from("The Book")),
+            author: Some(String::from("A. Reader")),
+        };
+        let decorated = decorate_meta(Some(meta), Some(42)).expect("metadata");
+        assert_eq!(decorated.author.as_deref(), Some("A. Reader · 42%"));
+
+        let decorated = decorate_meta(None, Some(7)).expect("progress-only metadata");
+        assert_eq!(decorated.title, None);
+        assert_eq!(decorated.author.as_deref(), Some("7%"));
     }
 }
