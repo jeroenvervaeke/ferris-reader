@@ -18,6 +18,7 @@
 mod content;
 mod decode;
 mod images;
+mod jump;
 mod restore;
 mod toc;
 mod view;
@@ -30,6 +31,7 @@ use ferris_hal::{Button, DeviceModel, InputEvent, Storage};
 
 use crate::activity::{
     Activity, ActivityKind, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest,
+    SideButtons,
 };
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
@@ -46,6 +48,7 @@ use crate::typography::{Font, ReadSize};
 
 use content::{display_name, resolve_content, Content, ResolvedContent};
 use decode::DecodeRetry;
+use jump::JumpDialog;
 use toc::{ContentsSheet, ContentsState, SheetAction};
 use view::geometry;
 
@@ -133,6 +136,7 @@ struct MenuDetails {
     cover: Option<CoverImage>,
     cover_checked: bool,
     page_text: heapless::String<24>,
+    jump: Option<JumpDialog>,
 }
 
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
@@ -634,10 +638,144 @@ impl ReaderActivity {
         Some((pages.current_page()?, pages.total_pages()))
     }
 
+    fn position_for_jump(&self, percent: u8) -> Option<(Position, Option<(u32, u32)>)> {
+        match &self.progress_basis {
+            ProgressBasis::Unknown => None,
+            ProgressBasis::Bytes(total) if *total > 0 => {
+                let last = total.saturating_sub(1);
+                let percent = u64::from(percent.min(100));
+                let block = last / 100 * percent + (last % 100) * percent / 100;
+                Some((Position { block, within: 0 }, None))
+            }
+            ProgressBasis::Bytes(_) => None,
+            ProgressBasis::Pages(pages) => {
+                let (position, page) = pages.target(percent)?;
+                Some((position, Some((page, pages.total_pages()))))
+            }
+        }
+    }
+
+    fn jump_ready(&self) -> bool {
+        self.reading_progress
+            .percent
+            .is_some_and(|percent| self.position_for_jump(percent).is_some())
+    }
+
+    fn jump_preparing(&self) -> bool {
+        self.build.is_some()
+            || self.decode_retry.is_some()
+            || self.map_build.is_some()
+            || matches!(
+                &self.contents,
+                ContentsState::LoadingDecode
+                    | ContentsState::LoadingMap
+                    | ContentsState::OpenDecode(_)
+                    | ContentsState::OpenMap(_)
+                    | ContentsState::ParkedDecode(_)
+                    | ContentsState::MenuDecode { .. }
+                    | ContentsState::ResumingDecode
+                    | ContentsState::ResumingMap
+            )
+    }
+
+    fn jump_menu_status(&self) -> &'static str {
+        if self.jump_ready() {
+            ""
+        } else if self.jump_preparing() {
+            "Preparing"
+        } else {
+            "Unavailable"
+        }
+    }
+
+    fn open_jump(&mut self) {
+        let dialog = self
+            .reading_progress
+            .percent
+            .filter(|percent| self.position_for_jump(*percent).is_some())
+            .map(|percent| JumpDialog::ready(percent, self.page_numbers()))
+            .unwrap_or_else(|| {
+                if self.build.is_some()
+                    || self.decode_retry.is_some()
+                    || matches!(
+                        &self.contents,
+                        ContentsState::LoadingDecode
+                            | ContentsState::OpenDecode(_)
+                            | ContentsState::ParkedDecode(_)
+                            | ContentsState::MenuDecode { .. }
+                            | ContentsState::ResumingDecode
+                    )
+                {
+                    JumpDialog::unavailable(
+                        "Book decoding is still in progress",
+                        "Keep reading and try again shortly",
+                    )
+                } else if self.map_build.is_some()
+                    || matches!(
+                        &self.contents,
+                        ContentsState::LoadingMap
+                            | ContentsState::OpenMap(_)
+                            | ContentsState::ResumingMap
+                    )
+                {
+                    JumpDialog::unavailable(
+                        "Book pagination is still in progress",
+                        "Keep reading and try again shortly",
+                    )
+                } else {
+                    JumpDialog::unavailable(
+                        "Position data is unavailable",
+                        "Back returns to the reader menu",
+                    )
+                }
+            });
+        if self.menu_details.is_none() {
+            self.menu_details = crate::book::try_boxed(MenuDetails::default());
+        }
+        if let Some(details) = self.menu_details.as_deref_mut() {
+            details.jump = Some(dialog);
+        }
+    }
+
+    fn adjust_jump(&mut self, delta: i16) -> Outcome {
+        let Some(before) = self.jump_dialog().and_then(JumpDialog::draft) else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        let Some(draft) = self.jump_dialog().and_then(|dialog| dialog.adjusted(delta)) else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        if draft == before {
+            return Outcome::Stay(RenderRequest::None);
+        }
+        let page = self.position_for_jump(draft).and_then(|(_, page)| page);
+        if let Some(dialog) = self.jump_dialog_mut() {
+            dialog.set_draft(draft, page);
+        }
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
     fn menu_cover(&self) -> Option<&CoverImage> {
         self.menu_details
             .as_deref()
             .and_then(|details| details.cover.as_ref())
+    }
+
+    fn jump_dialog(&self) -> Option<&JumpDialog> {
+        self.menu_details
+            .as_deref()
+            .and_then(|details| details.jump.as_ref())
+    }
+
+    fn jump_dialog_mut(&mut self) -> Option<&mut JumpDialog> {
+        self.menu_details
+            .as_deref_mut()
+            .and_then(|details| details.jump.as_mut())
+    }
+
+    fn close_jump(&mut self) {
+        if let Some(details) = self.menu_details.as_deref_mut() {
+            details.jump = None;
+        }
     }
 
     fn menu_page_text(&self) -> &str {
@@ -1067,7 +1205,7 @@ impl ReaderActivity {
     }
 
     fn menu_item_count(&self) -> usize {
-        1 + usize::from(self.has_contents())
+        2 + usize::from(self.has_contents())
     }
 
     fn load_contents(
@@ -1142,10 +1280,14 @@ impl ReaderActivity {
             return RenderRequest::None;
         };
         let before = pager.position();
-        pager.seek(storage, target);
+        if !pager.jump(storage, target) {
+            return RenderRequest::None;
+        }
         if pager.item_count() == 0 {
             pager.seek(storage, before);
-            self.pending_resume = Some(target);
+            if self.build.is_some() {
+                self.pending_resume = Some(target);
+            }
             return RenderRequest::Fast;
         }
         self.pending_resume = None;
@@ -1160,6 +1302,47 @@ impl ReaderActivity {
             RenderRequest::Navigate
         } else {
             RenderRequest::Fast
+        }
+    }
+
+    fn handle_jump(&mut self, event: Event, storage: &mut dyn Storage) -> Outcome {
+        if matches!(
+            event,
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+        ) {
+            self.close_jump();
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+        if matches!(event, Event::Tick) {
+            if self.unsaved_turns > 0 {
+                self.save_retry_wait = false;
+                self.save_due = true;
+            }
+            if let Some(retry) = &mut self.decode_retry {
+                retry.tick();
+            }
+            return Outcome::Stay(RenderRequest::None);
+        }
+        match event {
+            Event::PhysicalInput(InputEvent::Press(Button::Up))
+            | Event::Action(InputEvent::Press(Button::Up)) => self.adjust_jump(-1),
+            Event::PhysicalInput(InputEvent::Press(Button::Down))
+            | Event::Action(InputEvent::Press(Button::Down)) => self.adjust_jump(1),
+            Event::Action(InputEvent::Press(Button::Left)) => self.adjust_jump(-10),
+            Event::Action(InputEvent::Press(Button::Right)) => self.adjust_jump(10),
+            Event::Action(InputEvent::Press(Button::Confirm)) => {
+                let Some((target, _)) = self
+                    .jump_dialog()
+                    .and_then(JumpDialog::draft)
+                    .and_then(|percent| self.position_for_jump(percent))
+                else {
+                    return Outcome::Stay(RenderRequest::None);
+                };
+                self.close_jump();
+                self.close_contents();
+                Outcome::Stay(self.jump_to(target, storage))
+            }
+            _ => Outcome::Stay(RenderRequest::None),
         }
     }
 
@@ -1190,6 +1373,8 @@ impl ReaderActivity {
 
         let has_contents = self.has_contents();
         let menu_item_count = self.menu_item_count();
+        let jump_index = usize::from(has_contents);
+        let clean_index = jump_index + 1;
         let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
         match state {
             ContentsState::Menu {
@@ -1216,9 +1401,26 @@ impl ReaderActivity {
                     Outcome::Stay(RenderRequest::Fast)
                 }
                 Event::Action(InputEvent::Press(Button::Confirm)) => {
-                    if !has_contents || selected != 0 {
+                    if selected == jump_index {
+                        self.contents = ContentsState::Menu {
+                            selected,
+                            message,
+                            toc,
+                        };
+                        self.open_jump();
+                        return Outcome::Stay(RenderRequest::Fast);
+                    }
+                    if selected == clean_index {
                         self.contents = ContentsState::Closed(toc);
                         return Outcome::Stay(RenderRequest::Full);
+                    }
+                    if !has_contents || selected != 0 {
+                        self.contents = ContentsState::Menu {
+                            selected,
+                            message,
+                            toc,
+                        };
+                        return Outcome::Stay(RenderRequest::None);
                     }
                     if toc.is_none() {
                         // A page map is only a future-open accelerator. Drop it
@@ -1279,7 +1481,12 @@ impl ReaderActivity {
                     };
                     Outcome::Stay(RenderRequest::Fast)
                 }
-                Event::Action(InputEvent::Press(Button::Confirm)) => {
+                Event::Action(InputEvent::Press(Button::Confirm)) if selected == jump_index => {
+                    self.contents = ContentsState::MenuDecode { selected, toc };
+                    self.open_jump();
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Action(InputEvent::Press(Button::Confirm)) if selected == clean_index => {
                     self.contents = ContentsState::ParkedDecode(toc);
                     Outcome::Stay(RenderRequest::Full)
                 }
@@ -1356,6 +1563,9 @@ impl Activity for ReaderActivity {
             event,
             Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
+        if self.jump_dialog().is_some() {
+            return self.handle_jump(event, storage);
+        }
         if self.contents.is_overlay_visible() {
             return self.handle_contents(event, storage, pool);
         }
@@ -1472,7 +1682,23 @@ impl Activity for ReaderActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        if self.contents.is_overlay_visible() {
+        if let Some(jump) = self.jump_dialog() {
+            if jump.is_ready() {
+                ButtonLabels {
+                    back: Some("Cancel"),
+                    confirm: Some("Jump"),
+                    left: Some("-10%"),
+                    right: Some("+10%"),
+                }
+            } else {
+                ButtonLabels {
+                    back: Some("Back"),
+                    confirm: None,
+                    left: None,
+                    right: None,
+                }
+            }
+        } else if self.contents.is_overlay_visible() {
             ButtonLabels {
                 back: Some("Back"),
                 confirm: Some("Select"),
@@ -1500,6 +1726,17 @@ impl Activity for ReaderActivity {
                 left: Some("Prev"),
                 right: Some("Next"),
             }
+        }
+    }
+
+    fn side_buttons(&self) -> SideButtons {
+        if self.jump_dialog().is_some_and(JumpDialog::is_ready) {
+            SideButtons {
+                left: Some("-1%"),
+                right: Some("+1%"),
+            }
+        } else {
+            SideButtons::NONE
         }
     }
 

@@ -113,6 +113,15 @@ impl Document for MarkdownDocument {
             }));
         }
     }
+
+    fn jump_target(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        scratch: &mut [u8],
+    ) -> Result<u64, DocError> {
+        super::text::readable_jump_target(&self.path, at, storage, scratch)
+    }
 }
 
 #[derive(Clone, Copy)]

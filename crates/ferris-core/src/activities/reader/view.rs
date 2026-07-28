@@ -61,6 +61,9 @@ pub(super) fn scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Widget<'a
 /// The fallible assembly behind [`scene`]: `None` exactly when an allocation
 /// was refused.
 fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a>> {
+    if let Some(jump) = reader.jump_dialog() {
+        return Some(jump.scene(ctx));
+    }
     // Title strip: the book name, centered, small print, truncated so an
     // overlong OPF title (subtitle and all) never overruns the margins.
     let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
@@ -297,7 +300,14 @@ fn with_overlay<'a>(
                     content_w,
                 ));
             }
-            let refresh_index = usize::from(reader.has_contents());
+            let jump_index = usize::from(reader.has_contents());
+            children.push(widgets::list_row(
+                Cow::Borrowed("Jump to"),
+                reader.jump_menu_status(),
+                *selected == jump_index,
+                content_w,
+            ));
+            let refresh_index = jump_index + 1;
             children.push(widgets::list_row(
                 Cow::Borrowed("Clean screen"),
                 "",
@@ -320,9 +330,15 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
+                Cow::Borrowed("Jump to"),
+                reader.jump_menu_status(),
+                *selected == 1,
+                content_w,
+            ));
+            children.push(widgets::list_row(
                 Cow::Borrowed("Clean screen"),
                 "",
-                *selected == 1,
+                *selected == 2,
                 content_w,
             ));
         }
@@ -335,6 +351,12 @@ fn with_overlay<'a>(
                     ""
                 },
                 true,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Jump to"),
+                reader.jump_menu_status(),
+                false,
                 content_w,
             ));
             children.push(widgets::list_row(

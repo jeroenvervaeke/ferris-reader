@@ -365,6 +365,13 @@ impl PageProgress {
         self.current_page
     }
 
+    /// The retained page nearest a drafted whole-document percentage.
+    pub(crate) fn target(&self, percent: u8) -> Option<(Position, u32)> {
+        let last = self.marks.len().checked_sub(1)?;
+        let sample = (usize::from(percent.min(100)) * last + 50) / 100;
+        Some((*self.marks.get(sample)?, self.sampled_page(sample)?))
+    }
+
     pub(crate) fn refresh_current_page(&mut self, position: Position) -> Option<u32> {
         self.current_page = self.current_page.or_else(|| self.marked_page_at(position));
         self.current_page
@@ -638,6 +645,9 @@ mod tests {
         assert_eq!(short_progress.percent_at(short[0]), 0);
         assert_eq!(short_progress.percent_at(short[2]), 50);
         assert_eq!(short_progress.percent_at(short[4]), 100);
+        assert_eq!(short_progress.target(0), Some((short[0], 1)));
+        assert_eq!(short_progress.target(50), Some((short[2], 3)));
+        assert_eq!(short_progress.target(100), Some((short[4], 5)));
         assert_eq!(short_progress.marked_page_at(short[3]), Some(4));
 
         let long: std::vec::Vec<_> = (0..4096).map(|block| at(block as u64 * 10)).collect();

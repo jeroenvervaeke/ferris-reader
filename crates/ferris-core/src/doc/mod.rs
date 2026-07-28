@@ -99,6 +99,19 @@ pub trait Document {
     fn walk_origin(&mut self, _at: u64, _storage: &mut dyn Storage) -> u64 {
         0
     }
+
+    /// Turn an approximate document offset into a readable place for a direct
+    /// jump. Structured documents already receive exact page-map positions;
+    /// source-text formats override this to avoid beginning on a partial UTF-8
+    /// code point. The caller supplies its existing page scratch.
+    fn jump_target(
+        &mut self,
+        at: u64,
+        _storage: &mut dyn Storage,
+        _scratch: &mut [u8],
+    ) -> Result<u64, DocError> {
+        Ok(at)
+    }
 }
 
 /// One block read from a [`Document`]: the block plus where reading continues.

@@ -68,6 +68,63 @@ impl Document for TextDocument {
             ends_paragraph,
         }))
     }
+
+    fn jump_target(
+        &mut self,
+        at: u64,
+        storage: &mut dyn Storage,
+        scratch: &mut [u8],
+    ) -> Result<u64, DocError> {
+        readable_jump_target(&self.path, at, storage, scratch)
+    }
+}
+
+/// Find a nearby ASCII boundary in one bounded read. Starting a source-backed
+/// page on whitespace is safe even when the requested percentage falls in the
+/// middle of a UTF-8 code point or a very long paragraph.
+pub(super) fn readable_jump_target(
+    path: &str,
+    at: u64,
+    storage: &mut dyn Storage,
+    scratch: &mut [u8],
+) -> Result<u64, DocError> {
+    if at == 0 || scratch.is_empty() {
+        return Ok(0);
+    }
+    let start = at.saturating_sub((scratch.len() / 2) as u64);
+    let n = storage.read_at(path, start, scratch)?;
+    let Some(bytes) = scratch.get(..n).filter(|bytes| !bytes.is_empty()) else {
+        return Ok(0);
+    };
+    let wanted = usize::try_from(at.saturating_sub(start))
+        .unwrap_or(usize::MAX)
+        .min(bytes.len() - 1);
+    let boundary = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| byte.is_ascii_whitespace())
+        .min_by_key(|(index, _)| index.abs_diff(wanted))
+        .map(|(index, _)| index)
+        .or_else(|| {
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| byte.is_ascii())
+                .min_by_key(|(index, _)| index.abs_diff(wanted))
+                .map(|(index, _)| index)
+        })
+        .unwrap_or_else(|| {
+            let mut index = wanted;
+            while index > 0
+                && bytes
+                    .get(index)
+                    .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
+            {
+                index -= 1;
+            }
+            index
+        });
+    Ok(start.saturating_add(boundary as u64))
 }
 
 /// The valid UTF-8 prefix of `bytes` (everything up to the first invalid byte,
@@ -160,5 +217,21 @@ mod tests {
         storage.seed("/b.txt", b"");
         let mut doc = TextDocument::new("/b.txt".to_string());
         assert!(blocks(&mut doc, &mut storage, 4096).is_empty());
+    }
+
+    #[test]
+    fn jump_target_snaps_a_partial_utf8_offset_to_readable_text() {
+        let mut storage = MemStorage::default();
+        let body = "before words αβγ after words";
+        storage.seed("/b.txt", body.as_bytes());
+        let alpha = body.find('α').unwrap() as u64;
+        let mut scratch = [0; 32];
+        let target = readable_jump_target("/b.txt", alpha + 1, &mut storage, &mut scratch).unwrap();
+        let mut doc = TextDocument::new("/b.txt".to_string());
+        let read = doc
+            .block_at(target, &mut storage, &mut scratch)
+            .unwrap()
+            .expect("readable target");
+        assert!(read.next > target);
     }
 }
