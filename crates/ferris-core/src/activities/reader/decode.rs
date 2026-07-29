@@ -230,7 +230,7 @@ impl ReaderActivity {
             &self.path,
             storage,
             crate::book::OpenOptions {
-                cache: if self.disable_cache {
+                cache: if self.settings.disable_cache {
                     crate::book::CachePolicy::Rebuild
                 } else {
                     crate::book::CachePolicy::Reuse
@@ -295,7 +295,7 @@ impl ReaderActivity {
             &self.path,
             storage,
             crate::book::OpenOptions {
-                cache: if self.disable_cache {
+                cache: if self.settings.disable_cache {
                     crate::book::CachePolicy::Rebuild
                 } else {
                     crate::book::CachePolicy::Reuse

@@ -93,15 +93,7 @@ impl ActivityState {
             ActivityKind::GrayCard => ActivityState::GrayCard(GrayCardActivity),
             ActivityKind::SetClock => ActivityState::SetClock(SetClockActivity::new(clock)),
             ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
-                path,
-                model,
-                settings.disable_cache,
-                settings.font_size,
-                settings.image_tones,
-                None,
-                storage,
-                pool,
-                env,
+                path, model, settings, None, storage, pool, env,
             ))),
         }
     }
@@ -173,6 +165,13 @@ impl ActivityState {
 
     pub(crate) fn benchmark_decode_active(&self) -> bool {
         matches!(self, ActivityState::Reader(reader) if reader.decode_active())
+    }
+
+    pub(crate) fn reader_text_antialias(&self) -> Option<bool> {
+        match self {
+            ActivityState::Reader(reader) => Some(reader.text_antialias()),
+            _ => None,
+        }
     }
 
     pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {

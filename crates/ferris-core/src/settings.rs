@@ -146,8 +146,8 @@ impl RefreshFrequency {
 /// pixels, so switching costs no re-decode), and a collapsed page presents in
 /// a single refresh. `BwSmall` collapses only small images — inline equation
 /// strips, whose grays are just antialiasing fuzz — while real figures keep
-/// the four tones; `BwAll` collapses everything. Applies on the next book
-/// open, like the font size.
+/// the four tones; `BwAll` collapses everything. The reader sheet applies it
+/// immediately; changing it elsewhere takes effect on the next book open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageTones {
     #[default]
@@ -160,6 +160,7 @@ impl ImageTones {
     pub const ALL: [ImageTones; 3] = [ImageTones::Gray, ImageTones::BwSmall, ImageTones::BwAll];
 
     #[must_use]
+    #[inline(never)] // share one flash/RAM label table across both settings UIs
     pub fn label(self) -> &'static str {
         match self {
             ImageTones::Gray => "Grayscale",
@@ -238,12 +239,11 @@ pub struct Settings {
     /// block format takes effect without bumping `CACHE_FORMAT` or clearing the
     /// card. Off by default; costs a full re-decode per open.
     pub disable_cache: bool,
-    /// Reading text size for the book surface (the Luxi serif face). Applies on
-    /// the next book open — pagination re-flows, but the block-anchored reading
-    /// position is size-independent, so the reader lands on the same place.
+    /// Reading text size for the book surface (the Luxi serif face). The reader
+    /// sheet re-flows immediately; block-anchored positions keep the same place.
     pub font_size: ReadSize,
     /// How images render: the panel's four tones, or collapsed to pure
-    /// black/white (see [`ImageTones`]). Applies on the next book open.
+    /// black/white (see [`ImageTones`]).
     pub image_tones: ImageTones,
     /// Render book text with four-level anti-aliased glyphs. Off by default:
     /// an enabled text page pays the panel's grayscale refresh on every turn.

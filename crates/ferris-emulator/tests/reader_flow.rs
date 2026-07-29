@@ -26,6 +26,8 @@ mod contents;
 mod jump;
 #[path = "reader_flow/progress.rs"]
 mod progress;
+#[path = "reader_flow/reading_settings.rs"]
+mod reading_settings;
 #[path = "reader_flow/restore.rs"]
 mod restore;
 use common::{epub_bytes, epub_bytes_titled, epub_bytes_with_nav, epub_bytes_with_toc};
@@ -119,6 +121,7 @@ fn reader_refresh_button_scrubs_white_without_turning_the_page() {
         .scene()
         .iter()
         .any(|e| matches!(e, Element::Text { text, .. } if text == "Clean screen")));
+    emu.press(Button::Down); // Reading settings
     emu.press(Button::Down); // Clean screen
     let before = emu.display_busy_ms();
     emu.press(Button::Confirm); // Clean screen
@@ -204,6 +207,7 @@ fn text_antialias_uses_gray_edges_and_the_existing_scrub_cadence() {
     );
 
     emu.press(Button::Confirm); // Menu
+    emu.press(Button::Down); // Reading settings
     emu.press(Button::Down); // Clean screen
     let gray_before_refresh = emu.gray_refreshes();
     emu.press(Button::Confirm); // Clean screen

@@ -43,7 +43,7 @@ use crate::doc::{Document, ImageRef, Position};
 use crate::layout::Widget;
 use crate::progress::{PageProgress, Progress};
 use crate::render::RenderCtx;
-use crate::settings::ImageTones;
+use crate::settings::{cycle, ImageTones, Settings};
 use crate::typography::{Font, ReadSize};
 
 use content::{display_name, resolve_content, Content, ResolvedContent};
@@ -139,12 +139,77 @@ struct MenuDetails {
     jump: Option<JumpDialog>,
 }
 
+struct ReadingSettingsSheet {
+    original: Settings,
+    // Keep the Vec header off the always-live X3 ReaderActivity allocation.
+    #[allow(clippy::box_collection)]
+    original_page_images: Option<Box<Vec<(u32, images::PageImage)>>>,
+    draft_font: ReadSize,
+    draft_tones: ImageTones,
+    selected: u8,
+    failure: ReadingSettingsFailure,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadingSettingsFailure {
+    None,
+    Preview,
+    Cancel,
+}
+
+impl ReadingSettingsSheet {
+    fn new(settings: Settings) -> Self {
+        Self {
+            original: settings,
+            original_page_images: None,
+            draft_font: settings.font_size,
+            draft_tones: settings.image_tones,
+            selected: 0,
+            failure: ReadingSettingsFailure::None,
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.failure != ReadingSettingsFailure::None
+    }
+
+    fn select(&mut self, model: DeviceModel, forward: bool) {
+        let count = if model == DeviceModel::X3 { 2 } else { 3 };
+        self.selected = if forward {
+            (self.selected + 1) % count
+        } else {
+            (self.selected + count - 1) % count
+        };
+        self.failure = ReadingSettingsFailure::None;
+    }
+
+    fn adjust(&mut self, model: DeviceModel, mut settings: Settings, forward: bool) -> Settings {
+        match (model, self.selected) {
+            (_, 0) => {
+                self.draft_font = cycle(&ReadSize::ALL, self.draft_font, forward);
+                settings.font_size = self.draft_font;
+            }
+            (DeviceModel::X4, 1) => {
+                settings.text_antialias = !settings.text_antialias;
+            }
+            _ => {
+                self.draft_tones = cycle(&ImageTones::ALL, self.draft_tones, forward);
+                settings.image_tones = self.draft_tones;
+            }
+        }
+        self.failure = ReadingSettingsFailure::None;
+        settings
+    }
+}
+
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
     /// Absolute book path — the title and the saved reading place key off it
     /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
+    /// Device geometry used when a font-size change reflows this reader.
+    model: DeviceModel,
     /// Session-owned progress database. `None` when loading was unavailable,
     /// making it impossible to persist a fallback over saved bookmarks.
     progress: Option<Progress>,
@@ -194,6 +259,9 @@ pub struct ReaderActivity {
     /// Menu visibility, TOC ownership, and the exact background phase Contents
     /// interrupted. The TOC is parsed only when selected, never during open.
     contents: ContentsState,
+    /// Book-scoped presentation draft and rollback values. The reader previews
+    /// changes immediately; Apply alone hands them back to the app for saving.
+    reading_settings: Option<ReadingSettingsSheet>,
     /// Decoded pixels for the images on the *visible* page — plus the
     /// neighbouring pages' images kept warm around them, all sharing the
     /// [`MAX_PAGE_IMAGE_BYTES`](images::MAX_PAGE_IMAGE_BYTES) budget. On the
@@ -235,10 +303,9 @@ pub struct ReaderActivity {
     /// The pending EPUB offset carries this cache format's stamp (or is an
     /// explicit benchmark override), so retries may rebuild its target fragment.
     fast_target: bool,
-    /// How images render this session (see [`ImageTones`]): the B&W modes
-    /// collapse grays as each image loads, so affected pages present in a
-    /// single refresh instead of paying the second (grayscale) pass.
-    image_tones: ImageTones,
+    /// Effective settings for this reader session, including any live sheet
+    /// preview. The app's persisted copy changes only on Apply.
+    settings: Settings,
     /// Page turns since the place was last persisted. Non-zero = the on-disk
     /// bookmark is stale; the background autosave brings it current (see
     /// [`owes_save`](Self::owes_save)) so a reboot, a dead battery, or a
@@ -258,9 +325,6 @@ pub struct ReaderActivity {
     /// never has to re-carve it from a first-fit-shattered heap (the exact
     /// OutOfMemory that exhausted five straight retry attempts on device).
     env: alloc::boxed::Box<dyn crate::book::EnvFactory>,
-    /// Preserve the open's cache policy across decoder rebuilds. A forced
-    /// debug decode must keep writing forced markers after Contents pauses it.
-    disable_cache: bool,
     /// The wrap width images and rebuilt decoders use — the decode retry's
     /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
     /// absent under the disable-cache debug mode, and the retry borrowing it
@@ -319,24 +383,24 @@ impl ReaderActivity {
     /// [`run_background`] slices, and on a cold cache the reader briefly shows
     /// the progress banner until the first slice reveals content. The reader
     /// pages the cache through a [`SectionedDocument`], and direct text formats
-    /// through their streaming documents. `disable_cache` (the debug setting)
-    /// forces the EPUB to re-decode instead of reusing its cache; `image_tones`
-    /// picks between panel gray and B&W-collapsed images (see [`ImageTones`]).
+    /// through their streaming documents. The reading fields in `settings`
+    /// choose the layout, image tones, and cache policy for this session.
     ///
     /// [`run_background`]: Activity::run_background
     #[allow(clippy::too_many_arguments)] // the open-time facts arrive together
     pub fn open(
         path: String,
         model: DeviceModel,
-        disable_cache: bool,
-        font_size: ReadSize,
-        image_tones: ImageTones,
+        settings: &Settings,
         resume_override: Option<Position>,
         storage: &mut dyn Storage,
         pool: &mut InflatePool,
         env: &dyn crate::book::EnvFactory,
     ) -> Self {
         crate::profile_scope!("reader.open");
+        let settings = *settings;
+        let disable_cache = settings.disable_cache;
+        let font_size = settings.font_size;
         let mut title = display_name(&path).to_string();
         let mut author_at = 0;
         let mut progress_basis = ProgressBasis::Unknown;
@@ -562,6 +626,7 @@ impl ReaderActivity {
         });
         let mut activity = Self {
             path,
+            model,
             progress,
             title,
             author_at,
@@ -577,17 +642,17 @@ impl ReaderActivity {
             image_dir,
             marker: marker_path,
             contents: ContentsState::Closed(None),
+            reading_settings: None,
             page_images: Vec::new(),
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
             pending_resume,
             fast_target,
-            image_tones,
+            settings,
             unsaved_turns: 0,
             save_due: false,
             save_retry_wait: false,
             env: env.clone_box(),
-            disable_cache,
             content_width,
             last_decode_error: None,
             restore_bucket_shown: None,
@@ -1020,6 +1085,10 @@ impl ReaderActivity {
         self.build.is_some()
     }
 
+    pub(crate) fn text_antialias(&self) -> bool {
+        self.settings.text_antialias
+    }
+
     /// Close a loaded Contents sheet without dropping its TOC or restarting
     /// the decoder. The serial benchmark uses this one parked state to measure
     /// the real retained-TOC reopen path before a normal Back resumes decoding.
@@ -1044,7 +1113,19 @@ impl ReaderActivity {
     fn ensure_map_build(&mut self, storage: &mut dyn Storage) {
         // (constructed through the erased env so the machine can reach
         // storage on its own once the shell polls it)
-        if self.have_map || self.build.is_some() || self.map_build.is_some() {
+        if self.have_map
+            || self.build.is_some()
+            || self.map_build.is_some()
+            || self.decode_retry.is_some()
+            || matches!(
+                &self.contents,
+                ContentsState::LoadingDecode
+                    | ContentsState::OpenDecode(_)
+                    | ContentsState::ParkedDecode(_)
+                    | ContentsState::MenuDecode { .. }
+                    | ContentsState::ResumingDecode
+            )
+        {
             return;
         }
         let Some(ctx) = &self.map_ctx else {
@@ -1170,7 +1251,299 @@ impl ReaderActivity {
     }
 
     fn menu_item_count(&self) -> usize {
-        2 + usize::from(self.has_contents())
+        3 + usize::from(self.has_contents())
+    }
+
+    fn open_reading_settings(&mut self) {
+        self.reading_settings = Some(ReadingSettingsSheet::new(self.settings));
+    }
+
+    fn close_reading_settings(&mut self) {
+        self.reading_settings = None;
+        if matches!(&self.contents, ContentsState::ParkedDecode(_)) {
+            self.close_contents();
+        }
+    }
+
+    fn handle_reading_settings(&mut self, event: Event, storage: &mut dyn Storage) -> Outcome {
+        match event {
+            Event::Action(InputEvent::Press(
+                Button::Back | Button::Left | Button::Right | Button::Up | Button::Down,
+            ))
+            | Event::Action(InputEvent::LongPress(Button::Back)) => {}
+            Event::Action(InputEvent::Press(Button::Confirm)) => {
+                if self
+                    .reading_settings
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.failure == ReadingSettingsFailure::Cancel)
+                {
+                    return self.cancel_reading_settings(storage);
+                }
+                return self.apply_reading_settings(storage);
+            }
+            Event::Tick => {
+                if self.unsaved_turns > 0 {
+                    self.save_retry_wait = false;
+                    self.save_due = true;
+                }
+                if let Some(retry) = &mut self.decode_retry {
+                    retry.tick();
+                }
+                return Outcome::Stay(RenderRequest::None);
+            }
+            _ => return Outcome::Stay(RenderRequest::None),
+        }
+
+        if matches!(
+            event,
+            Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
+        ) {
+            return self.cancel_reading_settings(storage);
+        }
+        let Some(sheet) = &self.reading_settings else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        if sheet.failed() {
+            return Outcome::Stay(RenderRequest::None);
+        }
+        match event {
+            Event::Action(InputEvent::Press(Button::Left | Button::Right)) => {
+                if let Some(sheet) = &mut self.reading_settings {
+                    sheet.select(
+                        self.model,
+                        matches!(event, Event::Action(InputEvent::Press(Button::Right))),
+                    );
+                }
+            }
+            Event::Action(InputEvent::Press(Button::Up | Button::Down)) => {
+                let forward = matches!(event, Event::Action(InputEvent::Press(Button::Down)));
+                let target = self
+                    .reading_settings
+                    .as_mut()
+                    .map(|sheet| sheet.adjust(self.model, self.settings, forward))
+                    .unwrap_or(self.settings);
+                let _ =
+                    self.preview_reading_settings(target, storage, ReadingSettingsFailure::Preview);
+            }
+            _ => return Outcome::Stay(RenderRequest::None),
+        }
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
+    fn snapshot_reading_page_images(&mut self, storage: &mut dyn Storage) -> bool {
+        let Some(sheet) = &self.reading_settings else {
+            return false;
+        };
+        if sheet.original_page_images.is_some() {
+            return true;
+        }
+        let Some(snapshot) = self.banded_visible_page_images(storage) else {
+            return false;
+        };
+        let Some(mut original) = crate::book::try_boxed(Vec::new()) else {
+            return false;
+        };
+        *original = snapshot;
+
+        self.page_images.clear();
+        let _ = self.sync_page_images(storage);
+        if original.iter().any(|(id, _)| !self.has_page_image(*id)) {
+            self.page_images = *original;
+            return false;
+        }
+        if let Some(sheet) = &mut self.reading_settings {
+            sheet.original_page_images = Some(original);
+        }
+        true
+    }
+
+    fn restore_reading_page_images(&mut self, storage: &mut dyn Storage) {
+        if let Some(images) = self
+            .reading_settings
+            .as_mut()
+            .and_then(|sheet| sheet.original_page_images.take())
+        {
+            self.page_images = *images;
+        }
+        self.prefetched_at = None;
+        self.backfilled_at = None;
+        self.backfill_failed.clear();
+        let _ = self.sync_page_images(storage);
+    }
+
+    fn cancel_reading_settings(&mut self, storage: &mut dyn Storage) -> Outcome {
+        let Some(original) = self.reading_settings.as_ref().map(|sheet| sheet.original) else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        let images_available = self
+            .reading_settings
+            .as_ref()
+            .and_then(|sheet| sheet.original_page_images.as_deref())
+            .is_none_or(|images| {
+                self.page_image_cache_available(images, original.image_tones, storage)
+            });
+        if !images_available {
+            if let Some(sheet) = &mut self.reading_settings {
+                sheet.failure = ReadingSettingsFailure::Cancel;
+            }
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+
+        if self.settings.font_size != original.font_size {
+            let _ = self.map_build.take();
+            self.map_done = false;
+            let font = Font::Reading(original.font_size);
+            let geometry = geometry(self.model, font);
+            let position = self.pager().map(Pager::position);
+            let reflowed = position.is_some_and(|position| {
+                self.pager_mut().is_some_and(|pager| {
+                    pager.reflow(storage, geometry.0, geometry.1, font, position)
+                })
+            });
+            if !reflowed {
+                if let Some(sheet) = &mut self.reading_settings {
+                    sheet.failure = ReadingSettingsFailure::Cancel;
+                }
+                return Outcome::Stay(RenderRequest::Fast);
+            }
+            self.content_width = geometry.0;
+        }
+
+        self.settings = original;
+        self.restore_reading_page_images(storage);
+        self.close_reading_settings();
+        self.ensure_map_build(storage);
+        Outcome::Stay(RenderRequest::Fast)
+    }
+
+    fn preview_reading_settings(
+        &mut self,
+        target: Settings,
+        storage: &mut dyn Storage,
+        failure: ReadingSettingsFailure,
+    ) -> bool {
+        let current = self.settings;
+        let font_changed = target.font_size != current.font_size;
+        let tones_changed = target.image_tones != current.image_tones;
+
+        if (font_changed || tones_changed) && !self.snapshot_reading_page_images(storage) {
+            if let Some(sheet) = &mut self.reading_settings {
+                sheet.failure = failure;
+            }
+            return false;
+        }
+
+        let previous_images = if tones_changed {
+            let previous = core::mem::take(&mut self.page_images);
+            self.settings.image_tones = target.image_tones;
+            let _ = self.sync_page_images(storage);
+            if previous.iter().any(|(id, _)| !self.has_page_image(*id)) {
+                self.page_images = previous;
+                self.settings = current;
+                if let Some(sheet) = &mut self.reading_settings {
+                    sheet.failure = failure;
+                }
+                return false;
+            }
+            Some(previous)
+        } else {
+            None
+        };
+
+        if font_changed {
+            // Bound the fallible page snapshot exactly as Apply did: visible
+            // images stay drawable, while off-page residents leave room for
+            // the transactional reflow.
+            let _ = self.map_build.take();
+            self.map_done = false;
+            self.park_page_images(storage);
+            let new_font = Font::Reading(target.font_size);
+            let new_geometry = geometry(self.model, new_font);
+            let position = self.pager().map(Pager::position);
+            let reflowed = position.is_some_and(|position| {
+                self.pager_mut().is_some_and(|pager| {
+                    pager.reflow(storage, new_geometry.0, new_geometry.1, new_font, position)
+                })
+            });
+            if !reflowed {
+                if let Some(previous) = previous_images {
+                    self.page_images = previous;
+                }
+                self.settings = current;
+                if let Some(sheet) = &mut self.reading_settings {
+                    sheet.failure = failure;
+                }
+                return false;
+            }
+            self.content_width = new_geometry.0;
+        }
+
+        self.settings = target;
+        if let Some(sheet) = &mut self.reading_settings {
+            sheet.draft_font = target.font_size;
+            sheet.draft_tones = target.image_tones;
+            sheet.failure = ReadingSettingsFailure::None;
+        }
+        if font_changed || tones_changed {
+            self.prefetched_at = None;
+            self.backfilled_at = None;
+            self.backfill_failed.clear();
+            let _ = self.sync_page_images(storage);
+        }
+        true
+    }
+
+    fn apply_reading_settings(&mut self, storage: &mut dyn Storage) -> Outcome {
+        let Some((original, draft_font, draft_tones)) = self
+            .reading_settings
+            .as_ref()
+            .map(|sheet| (sheet.original, sheet.draft_font, sheet.draft_tones))
+        else {
+            return Outcome::Stay(RenderRequest::None);
+        };
+        let draft = Settings {
+            font_size: draft_font,
+            image_tones: draft_tones,
+            ..self.settings
+        };
+        if !self.preview_reading_settings(draft, storage, ReadingSettingsFailure::Preview) {
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+        if draft == original {
+            self.restore_reading_page_images(storage);
+            self.close_reading_settings();
+            self.ensure_map_build(storage);
+            return Outcome::Stay(RenderRequest::Fast);
+        }
+
+        let font_changed = draft.font_size != original.font_size;
+
+        if self.pending_resume.is_none() {
+            self.persist_place(storage);
+        }
+        if font_changed {
+            let _ = self.map_build.take();
+            self.map_done = false;
+            let new_geometry = geometry(self.model, Font::Reading(draft.font_size));
+            if matches!(&self.progress_basis, ProgressBasis::Pages(_)) {
+                self.progress_basis = ProgressBasis::Unknown;
+            }
+            self.have_map = false;
+            if let Some(ctx) = &mut self.map_ctx {
+                ctx.content_width = new_geometry.0;
+                ctx.page_height = new_geometry.1;
+                ctx.font_size = draft.font_size;
+            }
+            if let Some(details) = self.menu_details.as_deref_mut() {
+                details.page_text.clear();
+                details.jump = None;
+            }
+        }
+
+        self.refresh_reading_progress();
+        self.close_reading_settings();
+        self.ensure_map_build(storage);
+        Outcome::UpdateSettings(draft)
     }
 
     fn load_contents(
@@ -1340,7 +1713,8 @@ impl ReaderActivity {
         let has_contents = self.has_contents();
         let menu_item_count = self.menu_item_count();
         let jump_index = usize::from(has_contents);
-        let clean_index = jump_index + 1;
+        let settings_index = jump_index + 1;
+        let clean_index = settings_index + 1;
         let state = core::mem::replace(&mut self.contents, ContentsState::Closed(None));
         match state {
             ContentsState::Menu {
@@ -1374,6 +1748,11 @@ impl ReaderActivity {
                             toc,
                         };
                         self.open_jump(storage);
+                        return Outcome::Stay(RenderRequest::Fast);
+                    }
+                    if selected == settings_index {
+                        self.contents = ContentsState::Closed(toc);
+                        self.open_reading_settings();
                         return Outcome::Stay(RenderRequest::Fast);
                     }
                     if selected == clean_index {
@@ -1450,6 +1829,11 @@ impl ReaderActivity {
                 Event::Action(InputEvent::Press(Button::Confirm)) if selected == jump_index => {
                     self.contents = ContentsState::MenuDecode { selected, toc };
                     self.open_jump(storage);
+                    Outcome::Stay(RenderRequest::Fast)
+                }
+                Event::Action(InputEvent::Press(Button::Confirm)) if selected == settings_index => {
+                    self.contents = ContentsState::ParkedDecode(toc);
+                    self.open_reading_settings();
                     Outcome::Stay(RenderRequest::Fast)
                 }
                 Event::Action(InputEvent::Press(Button::Confirm)) if selected == clean_index => {
@@ -1529,6 +1913,9 @@ impl Activity for ReaderActivity {
             event,
             Event::Action(InputEvent::Press(Button::Back) | InputEvent::LongPress(Button::Back))
         );
+        if self.reading_settings.is_some() {
+            return self.handle_reading_settings(event, storage);
+        }
         if self.jump_dialog().is_some() {
             return self.handle_jump(event, storage);
         }
@@ -1648,7 +2035,23 @@ impl Activity for ReaderActivity {
     }
 
     fn button_labels(&self) -> ButtonLabels {
-        if let Some(jump) = self.jump_dialog() {
+        if let Some(sheet) = &self.reading_settings {
+            if sheet.failed() {
+                ButtonLabels {
+                    back: Some("Cancel"),
+                    confirm: Some("Retry"),
+                    left: None,
+                    right: None,
+                }
+            } else {
+                ButtonLabels {
+                    back: Some("Cancel"),
+                    confirm: Some("Apply"),
+                    left: Some("Up"),
+                    right: Some("Down"),
+                }
+            }
+        } else if let Some(jump) = self.jump_dialog() {
             if jump.is_ready() {
                 ButtonLabels {
                     back: Some("Cancel"),
@@ -1696,7 +2099,16 @@ impl Activity for ReaderActivity {
     }
 
     fn side_buttons(&self) -> SideButtons {
-        if self.jump_dialog().is_some_and(JumpDialog::is_ready) {
+        if self
+            .reading_settings
+            .as_ref()
+            .is_some_and(|sheet| !sheet.failed())
+        {
+            SideButtons {
+                left: Some("-"),
+                right: Some("+"),
+            }
+        } else if self.jump_dialog().is_some_and(JumpDialog::is_ready) {
             SideButtons {
                 left: Some("-1 page"),
                 right: Some("+1 page"),
@@ -1707,7 +2119,7 @@ impl Activity for ReaderActivity {
     }
 
     fn has_background_work(&self) -> bool {
-        if self.contents.owns_foreground() {
+        if self.reading_settings.is_some() || self.contents.owns_foreground() {
             return false;
         }
         self.contents.is_transition()
@@ -2012,9 +2424,7 @@ mod tests {
         ReaderActivity::open(
             String::from("/book.txt"),
             DeviceModel::X4,
-            false,
-            settings.font_size,
-            settings.image_tones,
+            &settings,
             None,
             storage,
             &mut pool,
@@ -2097,5 +2507,44 @@ mod tests {
         storage.with_sync(|memory, _| {
             assert!(memory.files.contains_key(PROGRESS_PATH));
         });
+    }
+
+    #[test]
+    fn page_map_waits_while_decode_is_paused() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.txt", b"one page");
+        let mut records = std::vec::Vec::new();
+        crate::doc::structured::write_paragraph(&mut records, "cached page", &[], &[], false)
+            .unwrap();
+        memory.seed(
+            "/cache.don",
+            std::format!("{} 1 1", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        memory.seed(&crate::book::section_file("/cache", 0), &records);
+        let mut storage = SyncEnv::new(memory);
+        let mut reader = open_text(&mut storage);
+        let font = Font::Reading(reader.settings.font_size);
+        let (content_width, page_height) = geometry(DeviceModel::X4, font);
+        reader.map_ctx = Some(MapCtx {
+            cache_dir: String::from("/cache"),
+            marker: String::from("/cache.don"),
+            content_width,
+            page_height,
+            font_size: reader.settings.font_size,
+        });
+
+        reader.contents = ContentsState::ResumingDecode;
+        reader.ensure_map_build(&mut storage);
+        assert!(
+            reader.map_build.is_none(),
+            "a paused decoder does not spawn a partial page map"
+        );
+
+        reader.contents = ContentsState::Closed(None);
+        reader.ensure_map_build(&mut storage);
+        assert!(
+            reader.map_build.is_some(),
+            "the completed cache can start its page map"
+        );
     }
 }

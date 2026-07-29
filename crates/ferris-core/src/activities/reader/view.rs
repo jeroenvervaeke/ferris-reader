@@ -44,8 +44,9 @@ const END_ROOM: u32 = 28;
 const BOTTOM_GAP: u32 = 6;
 
 const MENU_DETAILS_GAP: u32 = 8;
-const MENU_HEIGHT: u32 = 260 + MENU_DETAILS_GAP;
-const MENU_HEIGHT_WITH_COVER: u32 = 304 + MENU_DETAILS_GAP;
+const MENU_HEIGHT: u32 = 300 + MENU_DETAILS_GAP;
+const MENU_HEIGHT_WITH_COVER: u32 = 344 + MENU_DETAILS_GAP;
+const READING_SETTINGS_HEIGHT: u32 = 304;
 const DETAILS_HEIGHT: u32 = 100;
 const DETAILS_HEIGHT_WITH_COVER: u32 = 136;
 const CONTENTS_HEIGHT: u32 = 480;
@@ -222,6 +223,66 @@ fn with_overlay<'a>(
     ctx: RenderCtx,
     page: Widget<'a>,
 ) -> Option<Widget<'a>> {
+    if let Some(sheet) = &reader.reading_settings {
+        let content_w = ctx.dimensions.width - 2 * METRICS.margin as u32;
+        let mut children = Vec::new();
+        let shows_antialias = reader.model == DeviceModel::X4;
+        children
+            .try_reserve_exact(6 + usize::from(shows_antialias))
+            .ok()?;
+        if sheet.failed() {
+            children.push(widgets::note("The book could not be read."));
+            children.push(widgets::text(
+                Cow::Borrowed("The previous view is still available."),
+                Font::Small,
+                Align::Center,
+            ));
+            children.push(Widget::Spacer { height: 12 });
+        }
+        children.push(widgets::list_row(
+            Cow::Borrowed("Font size"),
+            sheet.draft_font.label(),
+            !sheet.failed() && sheet.selected == 0,
+            content_w,
+        ));
+        if shows_antialias {
+            children.push(widgets::list_row(
+                Cow::Borrowed("Text smoothing"),
+                if reader.settings.text_antialias {
+                    "On"
+                } else {
+                    "Off"
+                },
+                !sheet.failed() && sheet.selected == 1,
+                content_w,
+            ));
+        }
+        children.push(widgets::list_row(
+            Cow::Borrowed("Images"),
+            reader.settings.image_tones.label(),
+            !sheet.failed() && sheet.selected == 1 + u8::from(shows_antialias),
+            content_w,
+        ));
+        if !sheet.failed() {
+            children.push(Widget::Spacer { height: 12 });
+            children.push(widgets::text(
+                Cow::Borrowed("Preview is live. Apply saves the changes."),
+                Font::Small,
+                Align::Left,
+            ));
+        }
+        return widgets::bottom_sheet(
+            page,
+            Cow::Borrowed(if sheet.failed() {
+                "Couldn't update preview"
+            } else {
+                "Reading settings"
+            }),
+            READING_SETTINGS_HEIGHT,
+            children,
+            ctx.dimensions,
+        );
+    }
     if !reader.contents.is_overlay_visible() {
         return Some(page);
     }
@@ -315,7 +376,14 @@ fn with_overlay<'a>(
                 *selected == jump_index,
                 content_w,
             ));
-            let refresh_index = jump_index + 1;
+            let settings_index = jump_index + 1;
+            children.push(widgets::list_row(
+                Cow::Borrowed("Reading settings"),
+                "",
+                *selected == settings_index,
+                content_w,
+            ));
+            let refresh_index = settings_index + 1;
             children.push(widgets::list_row(
                 Cow::Borrowed("Clean screen"),
                 "",
@@ -344,9 +412,15 @@ fn with_overlay<'a>(
                 content_w,
             ));
             children.push(widgets::list_row(
-                Cow::Borrowed("Clean screen"),
+                Cow::Borrowed("Reading settings"),
                 "",
                 *selected == 2,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Clean screen"),
+                "",
+                *selected == 3,
                 content_w,
             ));
         }
@@ -364,6 +438,12 @@ fn with_overlay<'a>(
             children.push(widgets::list_row(
                 Cow::Borrowed("Jump to page"),
                 reader.jump_menu_status(),
+                false,
+                content_w,
+            ));
+            children.push(widgets::list_row(
+                Cow::Borrowed("Reading settings"),
+                "",
                 false,
                 content_w,
             ));

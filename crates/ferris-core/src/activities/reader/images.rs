@@ -3,6 +3,8 @@
 //! exhaust the device heap, and the tones collapse that lets B&W modes present
 //! in a single refresh.
 
+use alloc::vec::Vec;
+
 use ferris_hal::Storage;
 
 use crate::book::image::BandImage;
@@ -138,7 +140,7 @@ impl ReaderActivity {
             self.prefetched_at = None;
             return;
         }
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         for (id, image) in &mut self.page_images {
             let bytes = image.byte_len();
             if resident > MAX_PAGE_IMAGE_BYTES_DECODING && bytes > 0 {
@@ -149,6 +151,51 @@ impl ReaderActivity {
             }
         }
         self.prefetched_at = None;
+    }
+
+    /// Build a storage-backed copy of every currently drawable visible image.
+    /// The live cache is untouched unless the whole snapshot succeeds.
+    pub(super) fn banded_visible_page_images(
+        &mut self,
+        storage: &mut dyn Storage,
+    ) -> Option<Vec<(u32, PageImage)>> {
+        let Some(pager) = self.body.pager() else {
+            return Some(Vec::new());
+        };
+        collect_page_image_ids(pager, &mut self.page_image_ids);
+        let count = self
+            .page_image_ids
+            .iter()
+            .filter(|&&id| self.has_page_image(id))
+            .count();
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(count).ok()?;
+        if count == 0 {
+            return Some(snapshot);
+        }
+        let dir = self.image_dir.as_deref()?;
+        let tones = self.settings.image_tones;
+        for &id in &self.page_image_ids {
+            if self.has_page_image(id) {
+                snapshot.push((id, load_page_image(dir, id, tones, 0, storage)?));
+            }
+        }
+        Some(snapshot)
+    }
+
+    /// Whether every storage-backed cache entry can still be opened.
+    pub(super) fn page_image_cache_available(
+        &self,
+        cache: &[(u32, PageImage)],
+        tones: ImageTones,
+        storage: &mut dyn Storage,
+    ) -> bool {
+        let Some(dir) = self.image_dir.as_deref() else {
+            return cache.is_empty();
+        };
+        cache
+            .iter()
+            .all(|(id, _)| load_page_image(dir, *id, tones, 0, storage).is_some())
     }
 
     /// The pixels for image `id` on the visible page — resident, banded, or
@@ -222,7 +269,7 @@ impl ReaderActivity {
             return false;
         };
         let cap = self.image_bytes_cap();
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         let page_images = &mut self.page_images;
         let mut budget = cap.saturating_sub(page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
@@ -253,7 +300,7 @@ impl ReaderActivity {
         let Some(dir) = self.image_dir.as_deref() else {
             return;
         };
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         let cap = self.image_bytes_cap();
         let mut budget =
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());
@@ -356,12 +403,11 @@ impl ReaderActivity {
     }
 
     /// The shared byte cap for [`page_images`](ReaderActivity::page_images)
-    /// right now. A pending decode retry counts as decoding: the rebuilt
-    /// builder needs its inflate window back, so the cache must not balloon to
-    /// the idle cap in the gap between a death and its rebuild (that
-    /// ballooning OOMed the rebuild itself).
+    /// right now. A pending decode retry and the settings preview use the same
+    /// safe cap: the former reserves its rebuild window, while the latter may
+    /// retain a TOC and its original-page rollback cache.
     fn image_bytes_cap(&self) -> usize {
-        if self.build.is_some() || self.decode_retry.is_some() {
+        if self.reading_settings.is_some() || self.build.is_some() || self.decode_retry.is_some() {
             MAX_PAGE_IMAGE_BYTES_DECODING
         } else {
             MAX_PAGE_IMAGE_BYTES

@@ -545,7 +545,10 @@ impl App {
         if self.sleeping || self.closing_reader.is_some() {
             return false;
         }
-        let settings = Settings::default();
+        let settings = Settings {
+            disable_cache,
+            ..Settings::default()
+        };
         self.benchmark_rotation_original
             .get_or_insert(self.rotation);
         self.rotation = Rotation::default();
@@ -557,9 +560,7 @@ impl App {
                 ReaderActivity::open(
                     String::from(path),
                     self.model,
-                    disable_cache,
-                    settings.font_size,
-                    settings.image_tones,
+                    &settings,
                     Some(position),
                     storage,
                     pool,
@@ -936,12 +937,17 @@ impl App {
                 }
             }
             Outcome::UpdateSettings(settings) => {
+                let reader_reflowed = matches!(self.top(), ActivityState::Reader(_));
                 self.settings = settings;
                 self.top_mut().on_settings_changed(settings);
                 self.settings_dirty = true;
-                // A value cycle stays on the same screen, changing one row —
-                // quiet, so toggling settings never drives a full flash.
-                self.refresh.request_quiet();
+                if reader_reflowed {
+                    self.refresh.request(Some(RefreshMode::Fast));
+                } else {
+                    // A value cycle stays on the same screen, changing one row —
+                    // quiet, so toggling settings never drives a full flash.
+                    self.refresh.request_quiet();
+                }
             }
             Outcome::UpdateSettingsAndPop(settings) => {
                 self.settings = settings;
@@ -1230,7 +1236,10 @@ impl App {
         let clean = self.clean_refresh_pending;
         let text_antialias = self.benchmark_rotation_original.is_none()
             && self.model != DeviceModel::X3
-            && self.settings.text_antialias
+            && self
+                .top()
+                .reader_text_antialias()
+                .unwrap_or(self.settings.text_antialias)
             && !clean;
         let images_drawn =
             execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);
@@ -1868,9 +1877,7 @@ mod tests {
         let reader = ReaderActivity::open(
             String::from("/book.txt"),
             app.model,
-            settings.disable_cache,
-            settings.font_size,
-            settings.image_tones,
+            &settings,
             None,
             &mut storage,
             &mut pool,

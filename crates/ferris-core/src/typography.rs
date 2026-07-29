@@ -67,6 +67,7 @@ impl ReadSize {
 
     /// Short label for the settings row.
     #[must_use]
+    #[inline(never)] // share one flash/RAM label table across both settings UIs
     pub fn label(self) -> &'static str {
         match self {
             ReadSize::Small => "Small",
