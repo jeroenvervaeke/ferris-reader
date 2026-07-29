@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use ferris_core::render::Element;
+use ferris_core::render::{Element, ImageData};
 use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, Emulator, EmulatorError};
 use ferris_hal::{BatteryReading, Button, Clock, RefreshMode};
@@ -32,6 +32,32 @@ fn reading(percent: u8) -> BatteryReading {
     }
 }
 
+fn assert_logo_is_on_glass(emu: &Emulator) {
+    let (x, y, w, h) = emu
+        .scene()
+        .iter()
+        .find_map(|element| match element {
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
+                data: ImageData::Static(_),
+                ..
+            } => Some((*x as u32, *y as u32, *w, *h)),
+            _ => None,
+        })
+        .expect("screen carries the static logo");
+    let ink = (y..y + h)
+        .flat_map(|py| (x..x + w).map(move |px| emu.pixel(px, py)))
+        .filter(|&black| black)
+        .count();
+    assert!(
+        ink > (w * h / 20) as usize,
+        "logo pixels reach the displayed framebuffer"
+    );
+}
+
 #[test]
 fn boot_splash_renders_with_full_refresh() {
     let emu = Emulator::new(DeviceProfile::x4());
@@ -39,6 +65,12 @@ fn boot_splash_renders_with_full_refresh() {
     assert_eq!(emu.frames().len(), 1, "power-on paints exactly one frame");
     assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
     assert!(emu.ink_coverage() > 0.001, "splash must draw something");
+    assert!(
+        !emu.scene()
+            .iter()
+            .any(|element| matches!(element, Element::Image { .. })),
+        "startup keeps the original text-only splash"
+    );
     snapshot(&emu, "x4-boot");
 }
 
@@ -52,6 +84,7 @@ fn boot_completes_to_home() {
         Some(RefreshMode::Fast),
         "navigation is a Fast differential, not a slow full-screen scrub"
     );
+    assert_logo_is_on_glass(&emu);
     snapshot(&emu, "x4-home");
 }
 

@@ -137,6 +137,7 @@ pub enum Widget<'a> {
         id: u32,
         w: u32,
         h: u32,
+        align: Align,
         data: ImageData<'a>,
     },
     /// Empty vertical space.
@@ -581,10 +582,20 @@ impl<'a> Widget<'a> {
                 h: rect.h,
                 color,
             }),
-            Widget::Image { id, w, h, data } => {
+            Widget::Image {
+                id,
+                w,
+                h,
+                align,
+                data,
+            } => {
                 let draw_w = w.min(rect.w);
                 out.push(Element::Image {
-                    x: rect.x,
+                    x: match align {
+                        Align::Left => rect.x,
+                        Align::Center => rect.x + rect.w.saturating_sub(draw_w) as i32 / 2,
+                        Align::Right => rect.x + rect.w.saturating_sub(draw_w) as i32,
+                    },
                     y: rect.y,
                     w: draw_w,
                     h: scaled_image_height(w, h, rect.w),
@@ -1255,6 +1266,7 @@ mod tests {
             id: 1,
             w: 200,
             h: 100,
+            align: Align::Left,
             data: ImageData::Missing,
         };
         assert_eq!(w.measure(100), 50);

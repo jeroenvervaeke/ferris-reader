@@ -422,6 +422,8 @@ pub enum Element<'a> {
 pub enum ImageData<'a> {
     /// No pixels available — draws the bordered placeholder box.
     Missing,
+    /// Compile-time B/W pixels stored in flash, such as UI artwork.
+    Static(StaticBwImage),
     /// Decoded pixels resident in RAM (the reader's page-image cache).
     Resident(&'a GrayImage),
     /// Pixels banded straight from the `.fim` file at draw time.
@@ -439,10 +441,54 @@ impl ImageData<'_> {
     #[must_use]
     pub fn has_gray(&self) -> bool {
         match self {
-            ImageData::Missing => false,
+            ImageData::Missing | ImageData::Static(_) => false,
             ImageData::Resident(image) => image.has_gray(),
             ImageData::Banded(band) => band.has_gray(),
         }
+    }
+}
+
+/// Packed 2bpp black/white pixels borrowed directly from firmware flash.
+///
+/// Each byte carries four pixels, MSB-first, using level 0 for black and 3 for
+/// white—the same layout as [`GrayImage`] without its heap-owned buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StaticBwImage {
+    width: u16,
+    height: u16,
+    bits: &'static [u8],
+}
+
+impl StaticBwImage {
+    #[must_use]
+    pub const fn new(width: u16, height: u16, bits: &'static [u8]) -> Self {
+        assert!(bits.len() == (width as usize).div_ceil(4) * height as usize);
+        let mut rest = bits;
+        while let [byte, tail @ ..] = rest {
+            assert!((*byte & 0xaa) >> 1 == *byte & 0x55);
+            rest = tail;
+        }
+        Self {
+            width,
+            height,
+            bits,
+        }
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u16 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(self) -> u16 {
+        self.height
+    }
+}
+
+impl core::fmt::Debug for StaticBwImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "StaticBwImage({}x{})", self.width, self.height)
     }
 }
 
@@ -687,6 +733,24 @@ pub(crate) fn execute_pass_with_text_aa(
                 y,
                 w,
                 h,
+                data: ImageData::Static(image),
+                ..
+            } => draw_image_bits(
+                fb,
+                image.bits,
+                image.width,
+                image.height,
+                *x,
+                *y,
+                *w,
+                *h,
+                pass,
+            ),
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
                 data: ImageData::Resident(image),
                 ..
             } => draw_image(fb, image, *x, *y, *w, *h, pass),
@@ -745,17 +809,36 @@ fn draw_image(
     h: u32,
     pass: RenderPass,
 ) {
-    if w == 0 || h == 0 || image.width() == 0 || image.height() == 0 {
+    draw_image_bits(fb, &image.bits, image.width, image.height, x, y, w, h, pass);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_image_bits(
+    fb: &mut FrameBuffer,
+    bits: &[u8],
+    src_w: u16,
+    src_h: u16,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pass: RenderPass,
+) {
+    if w == 0 || h == 0 || src_w == 0 || src_h == 0 {
         return;
     }
+    let stride = GrayImage::stride(src_w);
     for dy in 0..h {
         let py = y + dy as i32;
         if py < 0 {
             continue;
         }
-        let sy = source_row(dy, image.height(), h);
-        let Some(row) = image.row(sy) else { continue };
-        blit_image_row(fb, row, image.width(), x, py, w, pass);
+        let sy = source_row(dy, src_h, h);
+        let start = usize::from(sy) * stride;
+        let Some(row) = bits.get(start..start + stride) else {
+            continue;
+        };
+        blit_image_row(fb, row, src_w, x, py, w, pass);
     }
 }
 
