@@ -128,17 +128,18 @@ impl Activity for HomeActivity {
     /// Menu rows deliberately keep the compact 10x20 mono font (the larger
     /// u8g2 sizes are for reading surfaces like About) — verified comfortable
     /// on the device.
-    fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
+    fn scene(&self, _ctx: RenderCtx) -> Widget<'_> {
         let mut children = Vec::new();
-        if children.try_reserve_exact(8).is_err() {
+        if children.try_reserve_exact(7).is_err() {
             return Widget::Skip;
         }
+        children.push(widgets::home_logo());
         children.push(widgets::text(
             Cow::Borrowed(FIRMWARE_NAME),
             Font::Title,
             Align::Center,
         ));
-        children.push(Widget::Spacer { height: 40 });
+        children.push(Widget::Spacer { height: 8 });
 
         for item in MenuItem::FIXED {
             let selected = item == self.selected;
@@ -149,17 +150,9 @@ impl Activity for HomeActivity {
             });
         }
 
-        // Device line under the menu.
-        children.push(Widget::Spacer { height: 40 });
-        children.push(widgets::text(
-            Cow::Borrowed(ctx.model.name()),
-            Font::Small,
-            Align::Center,
-        ));
-
         Widget::Column {
             spacing: 0,
-            main_align: MainAlign::Start,
+            main_align: MainAlign::Center,
             inset: METRICS.margin,
             children,
         }
@@ -226,17 +219,37 @@ mod tests {
     }
 
     #[test]
-    fn scene_opens_with_the_title() {
+    fn scene_opens_with_the_logo_and_title() {
         let home = HomeActivity {
             selected: MenuItem::Library,
         };
         let elements = scene_elements(&home);
         assert!(
             matches!(
-                elements.first(),
-                Some(Element::Text { text, font: Font::Title, .. }) if text.as_ref() == FIRMWARE_NAME
+                elements.as_slice(),
+                [
+                    Element::Image {
+                        x: 152,
+                        w: 176,
+                        h: 134,
+                        data: crate::render::ImageData::Static(_),
+                        ..
+                    },
+                    Element::Text {
+                        text,
+                        font: Font::Title,
+                        ..
+                    },
+                    ..
+                ] if text.as_ref() == FIRMWARE_NAME
             ),
-            "first element is the firmware-name title"
+            "the centered logo precedes the firmware-name title"
+        );
+        assert!(
+            !elements.iter().any(
+                |element| matches!(element, Element::Text { text, .. } if text.as_ref() == ctx().model.name())
+            ),
+            "Home omits the device model"
         );
     }
 

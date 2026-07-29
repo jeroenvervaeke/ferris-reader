@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🦀 ferris-reader
+# ferris-reader
+
+<img src="docs/assets/ferris-reader-logo.svg" alt="Ferris reading a book" width="320">
 
 **Fast, open-source Rust firmware for the Xteink X3 and X4 e-readers.**
 

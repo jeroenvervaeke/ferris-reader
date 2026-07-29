@@ -144,6 +144,7 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
                 id: image.id,
                 w: image.width as u32,
                 h: image.height as u32,
+                align: Align::Left,
                 data: reader.page_image(image.id),
             }),
             Some(PageItem::Rule) => children.push(Widget::Rule { weight: 2 }),
