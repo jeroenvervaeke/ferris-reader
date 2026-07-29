@@ -230,10 +230,10 @@ fn with_overlay<'a>(
         children
             .try_reserve_exact(6 + usize::from(shows_antialias))
             .ok()?;
-        if sheet.apply_failed {
+        if sheet.failed() {
             children.push(widgets::note("The book could not be read."));
             children.push(widgets::text(
-                Cow::Borrowed("Your draft is still available."),
+                Cow::Borrowed("The previous view is still available."),
                 Font::Small,
                 Align::Center,
             ));
@@ -241,40 +241,40 @@ fn with_overlay<'a>(
         }
         children.push(widgets::list_row(
             Cow::Borrowed("Font size"),
-            sheet.draft.font_size.label(),
-            !sheet.apply_failed && sheet.selected == 0,
+            sheet.draft_font.label(),
+            !sheet.failed() && sheet.selected == 0,
             content_w,
         ));
         if shows_antialias {
             children.push(widgets::list_row(
                 Cow::Borrowed("Text smoothing"),
-                if sheet.draft.text_antialias {
+                if reader.settings.text_antialias {
                     "On"
                 } else {
                     "Off"
                 },
-                !sheet.apply_failed && sheet.selected == 1,
+                !sheet.failed() && sheet.selected == 1,
                 content_w,
             ));
         }
         children.push(widgets::list_row(
             Cow::Borrowed("Images"),
-            sheet.draft.image_tones.label(),
-            !sheet.apply_failed && sheet.selected == 1 + usize::from(shows_antialias),
+            reader.settings.image_tones.label(),
+            !sheet.failed() && sheet.selected == 1 + u8::from(shows_antialias),
             content_w,
         ));
-        if !sheet.apply_failed {
+        if !sheet.failed() {
             children.push(Widget::Spacer { height: 12 });
             children.push(widgets::text(
-                Cow::Borrowed("Changes are saved only when Apply is pressed."),
+                Cow::Borrowed("Preview is live. Apply saves the changes."),
                 Font::Small,
                 Align::Left,
             ));
         }
         return widgets::bottom_sheet(
             page,
-            Cow::Borrowed(if sheet.apply_failed {
-                "Couldn't apply changes"
+            Cow::Borrowed(if sheet.failed() {
+                "Couldn't update preview"
             } else {
                 "Reading settings"
             }),

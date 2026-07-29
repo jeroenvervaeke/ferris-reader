@@ -1236,7 +1236,10 @@ impl App {
         let clean = self.clean_refresh_pending;
         let text_antialias = self.benchmark_rotation_original.is_none()
             && self.model != DeviceModel::X3
-            && self.settings.text_antialias
+            && self
+                .top()
+                .reader_text_antialias()
+                .unwrap_or(self.settings.text_antialias)
             && !clean;
         let images_drawn =
             execute_with_text_aa(&elements, fb, storage, &mut scratch, text_antialias);

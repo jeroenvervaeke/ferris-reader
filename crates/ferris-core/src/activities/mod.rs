@@ -167,6 +167,13 @@ impl ActivityState {
         matches!(self, ActivityState::Reader(reader) if reader.decode_active())
     }
 
+    pub(crate) fn reader_text_antialias(&self) -> Option<bool> {
+        match self {
+            ActivityState::Reader(reader) => Some(reader.text_antialias()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn park_contents_for_benchmark(&mut self) -> bool {
         match self {
             ActivityState::Reader(reader) => reader.park_contents_for_benchmark(),
