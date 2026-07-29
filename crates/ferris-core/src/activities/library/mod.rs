@@ -4,9 +4,10 @@
 //! long-press Next/Prev jumps a page, Confirm descends into directories,
 //! Back climbs one level (re-selecting the directory you came out of; at
 //! the root it leaves the browser), long-press Back jumps to the root.
-//! Rows show the file name without its extension, the extension as the
-//! right-aligned value, directories as `[name]`; the footer shows the full
-//! current path, left-truncated so the deepest directory stays visible.
+//! Rows show a folder/document icon, the file name without its extension, and
+//! the extension or directory chevron as the right-aligned value; the footer
+//! shows the full current path, left-truncated so the deepest directory stays
+//! visible.
 //!
 //! Navigation and directory reads live in [`browser::FileBrowser`]; this
 //! module only translates input into browser calls and draws its state.
@@ -173,9 +174,10 @@ impl Activity for LibraryActivity {
             for (row, entry) in entries.iter().skip(page_start).take(page).enumerate() {
                 let index = page_start + row;
                 let (label, value) = row_content(entry);
-                body.push(widgets::list_row(
-                    label,
+                body.push(widgets::library_row(
+                    Cow::Borrowed(label),
                     value,
+                    entry.is_dir,
                     index == selected,
                     content_w,
                 ));
@@ -259,15 +261,10 @@ fn rows_per_page(model: DeviceModel, long_press_hint: bool) -> usize {
     ((list_space / METRICS.row_height) as usize).max(1)
 }
 
-/// Row label/value: `[name]` for directories (owned, brackets added); the
-/// name-without-extension (borrowed straight from the entry — zero-copy for
-/// the common case) plus the lowercase extension as the value for files.
-fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
+/// Bare directory name plus a chevron, or the file stem plus extension.
+fn row_content(entry: &Entry) -> (&str, &'static str) {
     if entry.is_dir {
-        let mut label = String::from("[");
-        label.push_str(&entry.name);
-        label.push(']');
-        (Cow::Owned(label), "")
+        (&entry.name, ">")
     } else {
         let (stem, ext) = match entry.name.rsplit_once('.') {
             Some((stem, ext)) => (stem, ext),
@@ -278,6 +275,6 @@ fn row_content(entry: &Entry) -> (Cow<'_, str>, &'static str) {
             .find(|e| ext.eq_ignore_ascii_case(e))
             .copied()
             .unwrap_or("");
-        (Cow::Borrowed(stem), value)
+        (stem, value)
     }
 }

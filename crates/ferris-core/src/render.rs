@@ -321,6 +321,13 @@ pub enum RoundedCorners {
     All,
 }
 
+/// Small outline icon used by Library rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryIconKind {
+    Folder,
+    Document,
+}
+
 /// One element of a screen layout, positioned in logical (rotation-aware)
 /// pixels. The screen is cleared to white paper before any element draws, so
 /// there is no explicit clear element.
@@ -359,6 +366,22 @@ pub enum Element<'a> {
         h: u16,
         top: bool,
         bottom: bool,
+    },
+    /// A grouped 20px Library icon, kept as one scene element on dense pages.
+    EntryIcon {
+        x: i32,
+        y: i32,
+        kind: EntryIconKind,
+        color: Ink,
+    },
+    /// A grouped outline and proportional fill for a Recent Books row.
+    ProgressBar {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        percent: u8,
+        color: Ink,
     },
     /// Filled black rounded rectangle — the list-row selection highlight.
     FillRounded {
@@ -574,6 +597,7 @@ pub(crate) fn uses_gray_with_text_aa(elements: &[Element<'_>], text_antialias: b
                     }))
         }
         Element::Image { data, .. } => data.has_gray(),
+        Element::EntryIcon { color, .. } | Element::ProgressBar { color, .. } => color.is_gray(),
         Element::DitherLine { .. }
         | Element::QuoteBars { .. }
         | Element::FillRounded { .. }
@@ -677,6 +701,22 @@ pub(crate) fn execute_pass_with_text_aa(
                     }
                 }
             }
+            Element::EntryIcon { x, y, kind, color } => {
+                draw_entry_icon(fb, *x, *y, *kind, color.for_pass(pass));
+            }
+            Element::ProgressBar {
+                x,
+                y,
+                w,
+                h,
+                percent,
+                color,
+            } => draw_progress_bar(
+                fb,
+                Rectangle::new(Point::new(*x, *y), Size::new(*w, *h)),
+                *percent,
+                color.for_pass(pass),
+            ),
             Element::FillRounded { x, y, w, h, radius } => {
                 let r = Size::new(*radius, *radius);
                 let _ = RoundedRectangle::new(
@@ -1119,6 +1159,47 @@ fn rounded_side(radius: u32, corners: RoundedCorners) -> CornerRadii {
     .build()
 }
 
+fn draw_entry_icon(fb: &mut FrameBuffer, x: i32, y: i32, kind: EntryIconKind, color: BinaryColor) {
+    let outline = PrimitiveStyle::with_stroke(color, 1);
+    match kind {
+        EntryIconKind::Folder => {
+            let _ = Rectangle::new(Point::new(x + 2, y + 3), Size::new(8, 5))
+                .into_styled(outline)
+                .draw(fb);
+            let _ = Rectangle::new(Point::new(x + 1, y + 6), Size::new(18, 12))
+                .into_styled(outline)
+                .draw(fb);
+        }
+        EntryIconKind::Document => {
+            let _ = Rectangle::new(Point::new(x + 3, y + 2), Size::new(14, 16))
+                .into_styled(outline)
+                .draw(fb);
+            for (dy, w) in [(7, 7), (10, 9), (13, 8)] {
+                let _ = Rectangle::new(Point::new(x + 6, y + dy), Size::new(w, 1))
+                    .into_styled(PrimitiveStyle::with_fill(color))
+                    .draw(fb);
+            }
+        }
+    }
+}
+
+fn draw_progress_bar(fb: &mut FrameBuffer, rect: Rectangle, percent: u8, color: BinaryColor) {
+    let _ = rect
+        .into_styled(PrimitiveStyle::with_stroke(color, 1))
+        .draw(fb);
+    let inner_w = rect.size.width.saturating_sub(2);
+    let inner_h = rect.size.height.saturating_sub(2);
+    let fill_w = inner_w * u32::from(percent.min(100)) / 100;
+    if fill_w > 0 && inner_h > 0 {
+        let _ = Rectangle::new(
+            Point::new(rect.top_left.x + 1, rect.top_left.y + 1),
+            Size::new(fill_w, inner_h),
+        )
+        .into_styled(PrimitiveStyle::with_fill(color))
+        .draw(fb);
+    }
+}
+
 fn mono_align(align: Align) -> Alignment {
     match align {
         Align::Left => Alignment::Left,
@@ -1262,6 +1343,30 @@ mod tests {
         };
         assert!(!uses_gray(core::slice::from_ref(&black)));
         assert!(uses_gray(&[black, gray]));
+    }
+
+    #[test]
+    fn progress_bar_paints_its_outline_and_fill() {
+        let element = [Element::ProgressBar {
+            x: 10,
+            y: 10,
+            w: 12,
+            h: 6,
+            percent: 50,
+            color: Ink::Black,
+        }];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &element,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
+
+        assert!(fb.pixel(10, 12), "left outline");
+        assert!(fb.pixel(21, 12), "right outline");
+        assert!(fb.pixel(15, 12), "last filled interior pixel");
+        assert!(!fb.pixel(16, 12), "unfilled interior stays white");
     }
 
     #[test]

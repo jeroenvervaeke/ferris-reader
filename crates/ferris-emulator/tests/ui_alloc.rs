@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ferris_core::state_paths::RECENT_PATH;
+use ferris_core::state_paths::{PROGRESS_PATH, RECENT_PATH};
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
 use ferris_hal::{BatteryReading, Button, Clock};
 
@@ -98,13 +98,16 @@ fn common_repaints_have_two_bounded_allocations_and_no_live_growth() {
 
     let store = MemoryStorage::new();
     let mut recents = String::new();
+    let mut progress = String::new();
     for i in 0..10 {
         let path = format!("/book-{i:02}.txt");
         store.seed(&path, b"Enough words to render one short reader page.");
         recents.push_str(&path);
         recents.push('\n');
+        progress.push_str(&format!("0.0@12:50 {path}\n"));
     }
     store.seed(RECENT_PATH, recents.as_bytes());
+    store.seed(PROGRESS_PATH, progress.as_bytes());
 
     let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(store));
     emu.finish_boot();

@@ -73,6 +73,22 @@ pub(super) fn lay(widget: Widget<'_>) -> Vec<Element<'static>> {
                 top,
                 bottom,
             },
+            Element::EntryIcon { x, y, kind, color } => Element::EntryIcon { x, y, kind, color },
+            Element::ProgressBar {
+                x,
+                y,
+                w,
+                h,
+                percent,
+                color,
+            } => Element::ProgressBar {
+                x,
+                y,
+                w,
+                h,
+                percent,
+                color,
+            },
             Element::FillRounded { x, y, w, h, radius } => {
                 Element::FillRounded { x, y, w, h, radius }
             }

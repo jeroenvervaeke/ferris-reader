@@ -27,7 +27,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use crate::render::{Element, ImageData, Ink};
+use crate::render::{Element, EntryIconKind, ImageData, Ink};
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
 use crate::{doc::paginate::TABLE_CELL_PADDING, doc::MAX_TABLE_COLUMNS};
@@ -184,6 +184,22 @@ pub enum Widget<'a> {
         value: &'a str,
         selected: bool,
         inset: i32,
+    },
+    /// A Library row with a small file/folder icon before the label.
+    IconListRow {
+        label: Cow<'a, str>,
+        value: &'a str,
+        selected: bool,
+        icon: EntryIconKind,
+    },
+    /// A denser two-line Recent Books row with author and reading progress.
+    RecentBookRow {
+        title: Cow<'a, str>,
+        author: Cow<'a, str>,
+        progress: &'a str,
+        percent: Option<u8>,
+        selected: bool,
+        height: u32,
     },
     /// A centered home-menu row, with an optional selection highlight.
     MenuRow {
@@ -366,6 +382,8 @@ impl<'a> Widget<'a> {
             }
             Widget::Stack { height, .. } => *height,
             Widget::ListRow { .. } => METRICS.row_height as u32,
+            Widget::IconListRow { .. } => METRICS.row_height as u32,
+            Widget::RecentBookRow { height, .. } => *height,
             Widget::MenuRow { height, .. } => *height,
         }
     }
@@ -659,6 +677,20 @@ impl<'a> Widget<'a> {
                 },
                 out,
             ),
+            Widget::IconListRow {
+                label,
+                value,
+                selected,
+                icon,
+            } => layout_icon_list_row(label, value, selected, icon, rect, out),
+            Widget::RecentBookRow {
+                title,
+                author,
+                progress,
+                percent,
+                selected,
+                ..
+            } => layout_recent_book_row(title, author, progress, percent, selected, rect, out),
             Widget::MenuRow {
                 label, selected, ..
             } => {
@@ -806,15 +838,7 @@ fn layout_list_row<'a>(
     rect: Rect,
     out: &mut ElementSink<'a>,
 ) {
-    let ink = if selected { Ink::White } else { Ink::Black };
-    if selected {
-        Widget::Highlight {
-            radius: METRICS.corner_radius,
-            inset_x: -8,
-            inset_y: 3,
-        }
-        .layout(rect, out);
-    }
+    let ink = layout_row_selection(selected, rect, out);
     out.push(Element::Text {
         text: label,
         font: Font::Body,
@@ -836,6 +860,138 @@ fn layout_list_row<'a>(
             y: anchor_y(rect, Font::Small),
             color: ink,
         });
+    }
+}
+
+fn layout_icon_list_row<'a>(
+    label: Cow<'a, str>,
+    value: &'a str,
+    selected: bool,
+    icon: EntryIconKind,
+    rect: Rect,
+    out: &mut ElementSink<'a>,
+) {
+    const LEFT: i32 = 4;
+    const ICON_SIZE: i32 = 20;
+    const ICON_GAP: i32 = 8;
+
+    let ink = layout_row_selection(selected, rect, out);
+    out.push(Element::EntryIcon {
+        x: rect.x + LEFT,
+        y: rect.y + (rect.h as i32 - ICON_SIZE) / 2,
+        kind: icon,
+        color: ink,
+    });
+    out.push(Element::Text {
+        text: label,
+        font: Font::Body,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Left,
+        x: rect.x + LEFT + ICON_SIZE + ICON_GAP,
+        y: anchor_y(rect, Font::Body),
+        color: ink,
+    });
+    if !value.is_empty() {
+        out.push(Element::Text {
+            text: Cow::Borrowed(value),
+            font: Font::Small,
+            weight: Weight::Regular,
+            slant: Slant::Regular,
+            align: Align::Right,
+            x: rect.x + rect.w as i32 - 4,
+            y: anchor_y(rect, Font::Small),
+            color: ink,
+        });
+    }
+}
+
+fn layout_recent_book_row<'a>(
+    title: Cow<'a, str>,
+    author: Cow<'a, str>,
+    progress: &'a str,
+    percent: Option<u8>,
+    selected: bool,
+    rect: Rect,
+    out: &mut ElementSink<'a>,
+) {
+    const INSET: i32 = 4;
+    const BAR_W: u32 = 88;
+    const BAR_H: u32 = 6;
+
+    let ink = layout_row_selection(selected, rect, out);
+    let title_rect = if author.is_empty() && percent.is_none() {
+        rect
+    } else {
+        Rect {
+            h: Font::Body.line_advance(),
+            ..rect
+        }
+    };
+    let detail_rect = Rect {
+        y: rect.y + Font::Body.line_advance() as i32,
+        h: Font::Small.line_advance(),
+        ..rect
+    };
+    out.push(Element::Text {
+        text: title,
+        font: Font::Body,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Left,
+        x: rect.x + INSET,
+        y: anchor_y(title_rect, Font::Body),
+        color: ink,
+    });
+    if !author.is_empty() {
+        out.push(Element::Text {
+            text: author,
+            font: Font::Small,
+            weight: Weight::Regular,
+            slant: Slant::Regular,
+            align: Align::Left,
+            x: rect.x + INSET,
+            y: anchor_y(detail_rect, Font::Small),
+            color: ink,
+        });
+    }
+    let Some(percent) = percent else {
+        return;
+    };
+    out.push(Element::Text {
+        text: Cow::Borrowed(progress),
+        font: Font::Small,
+        weight: Weight::Regular,
+        slant: Slant::Regular,
+        align: Align::Right,
+        x: rect.x + rect.w as i32 - INSET,
+        y: anchor_y(title_rect, Font::Small),
+        color: ink,
+    });
+
+    let x = rect.x + rect.w.saturating_sub(BAR_W + INSET as u32) as i32;
+    let y = detail_rect.y + (detail_rect.h.saturating_sub(BAR_H) / 2) as i32;
+    out.push(Element::ProgressBar {
+        x,
+        y,
+        w: BAR_W,
+        h: BAR_H,
+        percent,
+        color: ink,
+    });
+}
+
+fn layout_row_selection(selected: bool, rect: Rect, out: &mut ElementSink<'_>) -> Ink {
+    if selected {
+        Widget::Highlight {
+            radius: METRICS.corner_radius,
+            inset_x: -8,
+            inset_y: 3,
+        }
+        .layout(rect, out);
+        Ink::White
+    } else {
+        Ink::Black
     }
 }
 
