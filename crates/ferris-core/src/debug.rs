@@ -554,6 +554,27 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             w,
             "ListRow h={h} selected={selected} inset={inset} label={label:?} value={value:?}"
         ),
+        Widget::IconListRow {
+            label,
+            value,
+            selected,
+            icon,
+            ..
+        } => writeln!(
+            w,
+            "IconListRow h={h} selected={selected} icon={icon:?} label={label:?} value={value:?}"
+        ),
+        Widget::RecentBookRow {
+            title,
+            author,
+            progress,
+            percent,
+            selected,
+            ..
+        } => writeln!(
+            w,
+            "RecentBookRow h={h} selected={selected} title={title:?} author={author:?} progress={progress:?} percent={percent:?}"
+        ),
         Widget::MenuRow {
             label, selected, ..
         } => {

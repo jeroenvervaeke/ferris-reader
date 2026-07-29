@@ -83,7 +83,7 @@ fn select_book(emu: &mut Emulator) {
 
 #[test]
 fn browser_lists_dirs_first_then_files_case_insensitively() {
-    // Expected visible order: [Books] (dir first), alpha.txt, Zebra.epub
+    // Expected visible order: Books (folder first), alpha.txt, Zebra.epub
     // (case-insensitive name sort).
     let store = MemoryStorage::new();
     store.seed("/Zebra.epub", b"z");
@@ -91,6 +91,17 @@ fn browser_lists_dirs_first_then_files_case_insensitively() {
     store.seed("/Books/nested.epub", b"n");
     let mut emu = open_library(store.clone());
     snapshot(&emu, "x4-library-root");
+    assert!(scene_has_text(&emu, "Books"));
+    assert!(scene_has_text(&emu, ">"));
+    assert!(!scene_has_text(&emu, "[Books]"));
+    assert_eq!(
+        emu.scene()
+            .iter()
+            .filter(|element| matches!(element, Element::EntryIcon { .. }))
+            .count(),
+        3,
+        "each visible folder/book has one icon"
+    );
 
     // Index 0 must be the directory: Confirm descends instead of opening a
     // reader.

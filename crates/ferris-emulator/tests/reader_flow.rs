@@ -1263,7 +1263,7 @@ fn recent_books_lists_the_opf_title_and_author() {
         "the row is labelled with the OPF title: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t.starts_with("Ada Fixture")),
-        "the row's value shows the author: {texts:?}"
+        texts.iter().any(|t| t == "Ada Fixture"),
+        "the second line keeps the author separate from progress: {texts:?}"
     );
 }

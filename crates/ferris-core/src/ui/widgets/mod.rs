@@ -30,7 +30,7 @@ pub use battery::battery_indicator;
 pub use bottom_sheet::{bottom_sheet, bottom_sheet_content_top};
 pub use clock::clock_indicator;
 pub use frame::{centered_screen, screen};
-pub use list_row::{list_row, list_row_inset};
+pub use list_row::{library_row, list_row, list_row_inset, recent_book_row};
 pub use logo::home_logo;
 pub use quote::quote_line;
 pub use scrollbar::scrollbar;

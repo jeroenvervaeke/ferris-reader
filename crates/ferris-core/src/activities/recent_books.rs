@@ -2,13 +2,12 @@
 //!
 //! The persisted list is pruned (files that vanished drop out) and re-saved
 //! on entry; long-press Confirm removes the selected entry. Confirm re-records the selection as most
-//! recent and opens it in the reader. Rows show the book's title and author
-//! from its cache metadata sidecar ([`crate::book::book_meta`]), falling back
-//! to the file name without extension; the selected entry's full path runs
-//! along the footer.
+//! recent and opens it in the reader. Two-line rows show the book's title,
+//! author, and saved progress from its cache metadata sidecar
+//! ([`crate::book::book_meta`]), falling back to the file name without
+//! extension; the selected entry's full path runs along the footer.
 
 use alloc::borrow::Cow;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
@@ -23,12 +22,17 @@ use crate::render::RenderCtx;
 use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
 
+struct RecentDetails {
+    meta: Option<BookMeta>,
+    percent: Option<u8>,
+    progress: heapless::String<4>,
+}
+
 pub struct RecentBooksActivity {
     recents: RecentBooks,
-    /// The metadata sidecar per entry, aligned with `recents.paths()` —
-    /// looked up on entry and after every list mutation, because `scene`
-    /// has no storage access.
-    metas: Vec<Option<BookMeta>>,
+    /// Metadata and progress per entry, aligned with `recents.paths()` and
+    /// refreshed after list mutations because `scene` has no storage access.
+    details: Vec<RecentDetails>,
     selected: usize,
 }
 
@@ -45,10 +49,10 @@ impl RecentBooksActivity {
             }
             Err(_) => RecentBooks::default(),
         };
-        let metas = load_metas(&recents, storage);
+        let details = load_details(&recents, storage);
         Self {
             recents,
-            metas,
+            details,
             selected: 0,
         }
     }
@@ -69,7 +73,7 @@ impl RecentBooksActivity {
     /// Refresh the display metadata after a reader child saves its latest
     /// place and this existing activity is revealed again.
     pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
-        self.metas = load_metas(&self.recents, storage);
+        self.details = load_details(&self.recents, storage);
     }
 
     /// Confirm: bump the selection to most-recent and open it in the reader.
@@ -81,7 +85,7 @@ impl RecentBooksActivity {
         self.recents.record(&path);
         let _ = self.recents.save(storage);
         // The record() reordered the list under the rows.
-        self.metas = load_metas(&self.recents, storage);
+        self.details = load_details(&self.recents, storage);
         self.selected = 0;
         Outcome::Push(ActivityKind::Reader { path })
     }
@@ -93,7 +97,7 @@ impl RecentBooksActivity {
         }
         self.recents.remove(self.selected);
         let _ = self.recents.save(storage);
-        self.metas = load_metas(&self.recents, storage);
+        self.details = load_details(&self.recents, storage);
         if self.selected >= self.recents.paths().len() {
             self.selected = self.recents.paths().len().saturating_sub(1);
         }
@@ -138,14 +142,19 @@ impl Activity for RecentBooksActivity {
             return Widget::Skip;
         }
         for (i, path) in self.recents.paths().iter().enumerate() {
-            let meta = self.metas.get(i).and_then(Option::as_ref);
+            let details = self.details.get(i);
+            let meta = details.and_then(|details| details.meta.as_ref());
             let title = meta
                 .and_then(|m| m.title.as_deref())
                 .unwrap_or_else(|| display_name(path));
             let author = meta.and_then(|m| m.author.as_deref()).unwrap_or("");
-            body.push(widgets::list_row(
+            let progress = details.map_or("", |details| details.progress.as_str());
+            let percent = details.and_then(|details| details.percent);
+            body.push(widgets::recent_book_row(
                 Cow::Borrowed(title),
                 author,
+                progress,
+                percent,
                 i == self.selected,
                 content_w,
             ));
@@ -178,8 +187,8 @@ impl Activity for RecentBooksActivity {
     }
 }
 
-/// The metadata sidecar for each entry, aligned with `recents.paths()`.
-fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<BookMeta>> {
+/// The display details for each entry, aligned with `recents.paths()`.
+fn load_details(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<RecentDetails> {
     let progress = Progress::load(storage).ok();
     recents
         .paths()
@@ -189,40 +198,21 @@ fn load_metas(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<Option<Bo
             let percent = progress
                 .as_ref()
                 .and_then(|progress| progress.percent_for(path));
-            decorate_meta(meta, percent)
+            recent_details(meta, percent)
         })
         .collect()
 }
 
-/// Reuse the author string as the row's secondary label, appending the saved
-/// percentage without keeping a second aligned allocation per recent book.
-fn decorate_meta(mut meta: Option<BookMeta>, percent: Option<u8>) -> Option<BookMeta> {
-    let Some(percent) = percent else {
-        return meta;
-    };
-    let row = meta.get_or_insert_with(BookMeta::default);
-    let mut suffix = heapless::String::<4>::new();
-    let _ = write!(suffix, "{percent}%");
-    match &mut row.author {
-        Some(author) => {
-            const SEPARATOR: &str = " · ";
-            if author
-                .try_reserve_exact(SEPARATOR.len() + suffix.len())
-                .is_ok()
-            {
-                author.push_str(SEPARATOR);
-                author.push_str(&suffix);
-            }
-        }
-        None => {
-            let mut value = String::new();
-            if value.try_reserve_exact(suffix.len()).is_ok() {
-                value.push_str(&suffix);
-                row.author = Some(value);
-            }
-        }
+fn recent_details(meta: Option<BookMeta>, percent: Option<u8>) -> RecentDetails {
+    let mut progress = heapless::String::new();
+    if let Some(percent) = percent {
+        let _ = write!(progress, "{percent}%");
     }
-    meta
+    RecentDetails {
+        meta,
+        percent,
+        progress,
+    }
 }
 
 /// Fallback row label for a book without a metadata sidecar: file name
@@ -236,6 +226,7 @@ pub(super) fn display_name(path: &str) -> &str {
 mod tests {
     extern crate std;
 
+    use alloc::string::String;
     use ferris_hal::StorageError;
 
     use super::*;
@@ -257,16 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn row_metadata_combines_author_and_saved_progress() {
+    fn row_details_keep_author_and_saved_progress_separate() {
         let meta = BookMeta {
             title: Some(String::from("The Book")),
             author: Some(String::from("A. Reader")),
         };
-        let decorated = decorate_meta(Some(meta), Some(42)).expect("metadata");
-        assert_eq!(decorated.author.as_deref(), Some("A. Reader · 42%"));
-
-        let decorated = decorate_meta(None, Some(7)).expect("progress-only metadata");
-        assert_eq!(decorated.title, None);
-        assert_eq!(decorated.author.as_deref(), Some("7%"));
+        let details = recent_details(Some(meta), Some(42));
+        assert_eq!(
+            details.meta.and_then(|meta| meta.author),
+            Some(String::from("A. Reader"))
+        );
+        assert_eq!(details.progress.as_str(), "42%");
+        assert_eq!(details.percent, Some(42));
     }
 }

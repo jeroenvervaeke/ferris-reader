@@ -4,9 +4,14 @@
 use alloc::borrow::Cow;
 
 use crate::layout::Widget;
+use crate::render::EntryIconKind;
 use crate::typography::{text_width, Font, Weight};
 
 use super::text::fit_prefix;
+
+const ICON_LABEL_OFFSET: u32 = 28;
+const RECENT_ROW_HEIGHT: u32 = 52;
+const RECENT_BAR_WIDTH: u32 = 88;
 
 /// One list row: a fixed-height stack of the selection highlight (when
 /// `selected`) behind the label (left) and its value (right). The label is
@@ -45,14 +50,77 @@ pub fn list_row_inset<'a>(
     }
 }
 
+/// A Library row with a folder/document icon, bare label, and right value.
+#[must_use]
+pub fn library_row<'a>(
+    label: Cow<'a, str>,
+    value: &'a str,
+    is_dir: bool,
+    selected: bool,
+    content_w: u32,
+) -> Widget<'a> {
+    let icon = if is_dir {
+        EntryIconKind::Folder
+    } else {
+        EntryIconKind::Document
+    };
+    Widget::IconListRow {
+        label: fit_label_with_left(label, value, content_w, ICON_LABEL_OFFSET),
+        value,
+        selected,
+        icon,
+    }
+}
+
+/// A two-line Recent Books row: title, author, and optional percentage/bar.
+#[must_use]
+pub fn recent_book_row<'a>(
+    title: Cow<'a, str>,
+    author: &'a str,
+    progress: &'a str,
+    percent: Option<u8>,
+    selected: bool,
+    content_w: u32,
+) -> Widget<'a> {
+    let progress_space = percent.map_or(0, |_| {
+        text_width(Font::Small, Weight::Regular, progress) + 24
+    });
+    let detail_space = percent.map_or(0, |_| RECENT_BAR_WIDTH + 24);
+    Widget::RecentBookRow {
+        title: fit_prefix(
+            title,
+            Font::Body,
+            content_w.saturating_sub(progress_space + 8),
+        ),
+        author: fit_prefix(
+            Cow::Borrowed(author),
+            Font::Small,
+            content_w.saturating_sub(detail_space + 8),
+        ),
+        progress,
+        percent,
+        selected,
+        height: RECENT_ROW_HEIGHT,
+    }
+}
+
 /// Truncate `label` with a trailing `...` so it never collides with the
 /// right-aligned `value` on a `content_w`-wide row. Returns the label
 /// unchanged when it already fits (the common case), borrowing straight through
 /// without allocating.
 fn fit_label<'a>(label: Cow<'a, str>, value: &str, content_w: u32) -> Cow<'a, str> {
+    fit_label_with_left(label, value, content_w, 0)
+}
+
+fn fit_label_with_left<'a>(
+    label: Cow<'a, str>,
+    value: &str,
+    content_w: u32,
+    left: u32,
+) -> Cow<'a, str> {
     let value_w = text_width(Font::Small, Weight::Regular, value);
     // Label runs from the content edge to where the value begins, less a gap.
-    let available = content_w.saturating_sub(value_w + 24);
+    let available = content_w.saturating_sub(value_w + 24 + left);
     fit_prefix(label, Font::Body, available)
 }
 
@@ -152,5 +220,62 @@ mod tests {
             1,
             "no value text for an empty value"
         );
+    }
+
+    #[test]
+    fn library_row_draws_an_icon_and_keeps_the_directory_name_bare() {
+        let elements = lay(library_row(
+            Cow::Borrowed("Novels"),
+            ">",
+            true,
+            true,
+            CONTENT_W,
+        ));
+        assert!(matches!(
+            elements.as_slice(),
+            [
+                Element::FillRounded { .. },
+                Element::EntryIcon {
+                    kind: EntryIconKind::Folder,
+                    ..
+                },
+                ..
+            ]
+        ));
+        assert_eq!(
+            texts(&elements),
+            [
+                (String::from("Novels"), Ink::White),
+                (String::from(">"), Ink::White),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_book_row_keeps_author_and_progress_separate() {
+        let elements = lay(recent_book_row(
+            Cow::Borrowed("The Book"),
+            "A. Reader",
+            "42%",
+            Some(42),
+            false,
+            CONTENT_W,
+        ));
+        assert_eq!(
+            texts(&elements),
+            [
+                (String::from("The Book"), Ink::Black),
+                (String::from("A. Reader"), Ink::Black),
+                (String::from("42%"), Ink::Black),
+            ]
+        );
+        assert!(elements.iter().any(|element| matches!(
+            element,
+            Element::ProgressBar {
+                percent: 42,
+                color: Ink::Black,
+                ..
+            }
+        )));
     }
 }
