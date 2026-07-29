@@ -74,9 +74,12 @@ fn epub_contents_bottom_sheet_jumps_between_spine_sections() {
         .any(|e| matches!(e, Element::Text { text, .. } if text.contains("FINALE LANDMARK"))));
 
     emu.press(Button::Confirm); // Menu still keeps manual screen cleaning
-    emu.press(Button::Right);
+    emu.press(Button::Right); // Jump
+    emu.press(Button::Right); // Reading settings
+    emu.press(Button::Right); // Clean screen
     let before = emu.display_busy_ms();
     emu.press(Button::Confirm);
+    assert_eq!(emu.last_refresh(), Some(ferris_hal::RefreshMode::Half));
     assert!(
         emu.display_busy_ms() > before,
         "screen cleaning remains actionable from the menu"

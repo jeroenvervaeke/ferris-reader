@@ -1,0 +1,336 @@
+{
+  "configuration": {
+    "base_refresh_policy": "fast-only",
+    "cache": "disabled",
+    "cache_ready_at_start": false,
+    "font_size": "large",
+    "image_tones": "gray",
+    "rotation": "portrait",
+    "slow_refreshes_allowed": false
+  },
+  "device": {
+    "model": "xteink-x3",
+    "panel": "uc8253"
+  },
+  "fixture": {
+    "device_path": "/pg30155-images.epub",
+    "repository_path": "testdata/books/pg30155-images.epub",
+    "resume": {
+      "encoded_position": "9223372127049092105.0",
+      "local_offset": 3081,
+      "page": 180,
+      "page_count": 397,
+      "spine_section": 21
+    },
+    "size_bytes": 1060153
+  },
+  "recorded_unix_ms": 1785330763289,
+  "runs": [
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4626,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 280,
+        "sd_read_bytes": 50137,
+        "sd_read_ms": 847,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 695
+      },
+      "phases_ms": {
+        "images": 2552,
+        "open": 1154,
+        "present": 2339,
+        "target": 920
+      },
+      "readable": {
+        "elapsed_ms": 2074,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 239,
+        "sd_read_bytes": 25512,
+        "sd_read_ms": 455,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 269
+      },
+      "run": 1
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4586,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 250,
+        "sd_read_bytes": 50137,
+        "sd_read_ms": 833,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 710
+      },
+      "phases_ms": {
+        "images": 2634,
+        "open": 1110,
+        "present": 2340,
+        "target": 842
+      },
+      "readable": {
+        "elapsed_ms": 1952,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 209,
+        "sd_read_bytes": 25512,
+        "sd_read_ms": 401,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 285
+      },
+      "run": 2
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4594,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 250,
+        "sd_read_bytes": 50137,
+        "sd_read_ms": 834,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 710
+      },
+      "phases_ms": {
+        "images": 2639,
+        "open": 1114,
+        "present": 2344,
+        "target": 841
+      },
+      "readable": {
+        "elapsed_ms": 1955,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 210,
+        "sd_read_bytes": 25512,
+        "sd_read_ms": 399,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 283
+      },
+      "run": 3
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4589,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 249,
+        "sd_read_bytes": 50137,
+        "sd_read_ms": 834,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 714
+      },
+      "phases_ms": {
+        "images": 2637,
+        "open": 1110,
+        "present": 2339,
+        "target": 842
+      },
+      "readable": {
+        "elapsed_ms": 1952,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 208,
+        "sd_read_bytes": 25512,
+        "sd_read_ms": 401,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 286
+      },
+      "run": 4
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4584,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 248,
+        "sd_read_bytes": 50137,
+        "sd_read_ms": 831,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 709
+      },
+      "phases_ms": {
+        "images": 2638,
+        "open": 1105,
+        "present": 2339,
+        "target": 841
+      },
+      "readable": {
+        "elapsed_ms": 1946,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 208,
+        "sd_read_bytes": 25512,
+        "sd_read_ms": 398,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 281
+      },
+      "run": 5
+    }
+  ],
+  "schema": "ferris-reader.ttfr.v1",
+  "source": {
+    "git_commit": "9e02ed0257907bab9e6fb51fce6db01f02b22446",
+    "tree_fingerprint": "da56fa097e5cc115",
+    "working_tree_dirty": true
+  },
+  "summary": {
+    "base_refreshes": {
+      "fast": {
+        "max": 3,
+        "median": 3,
+        "min": 3
+      },
+      "full": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "half": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      }
+    },
+    "complete": {
+      "elapsed_ms": {
+        "max": 4626,
+        "median": 4589,
+        "min": 4584
+      },
+      "images": {
+        "max": 1,
+        "median": 1,
+        "min": 1
+      },
+      "missing_images": {
+        "max": 0,
+        "median": 0,
+        "min": 0
+      },
+      "sd_metadata_ms": {
+        "max": 280,
+        "median": 250,
+        "min": 248
+      },
+      "sd_read_bytes": {
+        "max": 50137,
+        "median": 50137,
+        "min": 50137
+      },
+      "sd_read_ms": {
+        "max": 847,
+        "median": 834,
+        "min": 831
+      },
+      "sd_write_bytes": {
+        "max": 20526,
+        "median": 20526,
+        "min": 20526
+      },
+      "sd_write_ms": {
+        "max": 714,
+        "median": 710,
+        "min": 695
+      }
+    },
+    "phases_ms": {
+      "images": {
+        "max": 2639,
+        "median": 2637,
+        "min": 2552
+      },
+      "open": {
+        "max": 1154,
+        "median": 1110,
+        "min": 1105
+      },
+      "present": {
+        "max": 2344,
+        "median": 2339,
+        "min": 2339
+      },
+      "target": {
+        "max": 920,
+        "median": 842,
+        "min": 841
+      }
+    },
+    "readable": {
+      "elapsed_ms": {
+        "max": 2074,
+        "median": 1952,
+        "min": 1946
+      },
+      "images": {
+        "max": 1,
+        "median": 1,
+        "min": 1
+      },
+      "missing_images": {
+        "max": 1,
+        "median": 1,
+        "min": 1
+      },
+      "sd_metadata_ms": {
+        "max": 239,
+        "median": 209,
+        "min": 208
+      },
+      "sd_read_bytes": {
+        "max": 25512,
+        "median": 25512,
+        "min": 25512
+      },
+      "sd_read_ms": {
+        "max": 455,
+        "median": 401,
+        "min": 398
+      },
+      "sd_write_bytes": {
+        "max": 4486,
+        "median": 4486,
+        "min": 4486
+      },
+      "sd_write_ms": {
+        "max": 286,
+        "median": 283,
+        "min": 269
+      }
+    }
+  }
+}

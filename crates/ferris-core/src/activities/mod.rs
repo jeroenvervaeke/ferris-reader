@@ -93,15 +93,7 @@ impl ActivityState {
             ActivityKind::GrayCard => ActivityState::GrayCard(GrayCardActivity),
             ActivityKind::SetClock => ActivityState::SetClock(SetClockActivity::new(clock)),
             ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
-                path,
-                model,
-                settings.disable_cache,
-                settings.font_size,
-                settings.image_tones,
-                None,
-                storage,
-                pool,
-                env,
+                path, model, settings, None, storage, pool, env,
             ))),
         }
     }

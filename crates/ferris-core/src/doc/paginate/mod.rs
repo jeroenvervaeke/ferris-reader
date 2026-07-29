@@ -89,7 +89,7 @@ pub struct TableLineCell<'a> {
 /// An inline-style boundary over the page buffer: the run style from byte offset
 /// `at` until the next mark. Built as text is placed, read back to split a
 /// wrapped line into [`Span`]s.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StyleMark {
     pub at: u32,
     pub style: InlineStyle,
@@ -99,7 +99,7 @@ pub(super) struct StyleMark {
 /// page buffer where its invisible sentinel sits. Built as lines are placed,
 /// read back by [`Pager::line_fragments`] to interleave images with the line's
 /// text. (Own-row / figure images are [`Placed::Image`] instead.)
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ImageAnchor {
     pub at: u32,
     pub image: ImageRef,
@@ -130,8 +130,7 @@ pub struct Pager {
     page_height: u32,
     /// The reading face body text lays out in ([`Font::Reading`] at the user's
     /// size, or [`Font::Body`] for plain-text/tests); headings scale from it via
-    /// [`Font::reading_heading`]. Fixed for a pager's life — a size change reopens
-    /// the reader, which the block-anchored [`Position`] survives.
+    /// [`Font::reading_heading`].
     body_font: Font,
 
     /// The current page's text, filtered (`\t`/`\r` → space) and reused every
@@ -164,7 +163,7 @@ pub struct Pager {
 
 /// A placed component; the text-bearing case stores a byte range into
 /// [`Pager::page`] (`len == 0` is a blank spacer) plus the font it uses.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Placed {
     Line {
         start: u32,
@@ -189,7 +188,7 @@ enum Placed {
 /// Pixel inset plus one internal quote bit. Device content is under 800 px
 /// wide, so the high bit is otherwise unused; keeping it here preserves the
 /// original placed-line size and avoids another write on every ordinary line.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PlacedInset(u16);
 
 impl PlacedInset {
@@ -450,6 +449,81 @@ impl Pager {
         crate::profile_scope!("pager.seek");
         self.back.clear();
         self.layout(storage, target);
+    }
+
+    /// Re-lay the current place at new page geometry. Reading positions are
+    /// block/byte based rather than page-number based, so the same `target`
+    /// remains valid when a font-size change moves page breaks.
+    ///
+    /// The live page is snapshotted fallibly, then the existing full-capacity
+    /// buffers are reused. A read, truncation, or allocation failure restores
+    /// the exact visible page and navigation state so the caller can offer Retry.
+    pub fn reflow(
+        &mut self,
+        storage: &mut dyn Storage,
+        content_width: u32,
+        page_height: u32,
+        body_font: Font,
+        target: Position,
+    ) -> bool {
+        let mut old_page = Vec::new();
+        let mut old_marks = Vec::new();
+        let mut old_image_anchors = Vec::new();
+        let mut old_items = Vec::new();
+        let reserved = old_page.try_reserve_exact(self.page.len()).is_ok()
+            && old_marks.try_reserve_exact(self.marks.len()).is_ok()
+            && old_image_anchors
+                .try_reserve_exact(self.image_anchors.len())
+                .is_ok()
+            && old_items.try_reserve_exact(self.items.len()).is_ok();
+        if !reserved {
+            return false;
+        }
+        old_page.extend_from_slice(&self.page);
+        old_marks.extend_from_slice(&self.marks);
+        old_image_anchors.extend_from_slice(&self.image_anchors);
+        old_items.extend_from_slice(&self.items);
+
+        let had_items = !self.items.is_empty();
+        let old_geometry = (self.content_width, self.page_height, self.body_font);
+        let old_position = self.position;
+        let old_next = self.next;
+        let old_error = self.error;
+
+        // Re-read the old page first. A decoded EPUB cache can turn a missing or
+        // truncated later record into `Ok(None)`; requiring the deterministic
+        // old layout to retain the whole snapshot catches that silent short read.
+        self.layout(storage, old_position);
+        let source_readable = self.error.is_none()
+            && self.page.starts_with(&old_page)
+            && self.marks.starts_with(&old_marks)
+            && self.image_anchors.starts_with(&old_image_anchors)
+            && self.items.starts_with(&old_items);
+        if source_readable {
+            self.content_width = content_width;
+            self.page_height = page_height;
+            self.body_font = body_font;
+            self.layout(storage, target);
+        }
+        if source_readable && self.error.is_none() && (!had_items || !self.items.is_empty()) {
+            self.back.clear();
+            return true;
+        }
+
+        self.page.clear();
+        self.page.extend_from_slice(&old_page);
+        self.marks.clear();
+        self.marks.extend_from_slice(&old_marks);
+        self.image_anchors.clear();
+        self.image_anchors.extend_from_slice(&old_image_anchors);
+        self.items.clear();
+        self.items.extend_from_slice(&old_items);
+        (self.content_width, self.page_height, self.body_font) = old_geometry;
+        self.position = old_position;
+        self.next = old_next;
+        self.error = old_error;
+        self.window.clear();
+        false
     }
 
     /// The current page's start (persist this to resume here later).
@@ -1949,6 +2023,82 @@ mod tests {
         assert_eq!(page(&pager), expected);
         assert_eq!(pager.position(), resume);
         assert_eq!(pager.line(0), Some("234567"));
+    }
+
+    #[test]
+    fn failed_reflow_after_a_later_read_keeps_the_current_page() {
+        let (mut pager, mut storage) = pager(b"alpha page\n\nbravo page\n\ncharlie page", 480, 10);
+        let before_page = page(&pager);
+        let before_position = pager.position;
+        let before_next = pager.next;
+        let before_geometry = (pager.content_width, pager.page_height, pager.body_font);
+
+        storage.fail_read_at_after = Some(1);
+        assert!(
+            !pager.reflow(&mut storage, 320, budget(10), Font::Body, before_position),
+            "the second block read fails"
+        );
+        assert_eq!(page(&pager), before_page);
+        assert_eq!(pager.position, before_position);
+        assert_eq!(pager.next, before_next);
+        assert_eq!(
+            (pager.content_width, pager.page_height, pager.body_font),
+            before_geometry
+        );
+        assert!(!pager.errored(), "the old readable page remains healthy");
+
+        assert!(
+            pager.reflow(&mut storage, 320, budget(10), Font::Body, before_position),
+            "Retry succeeds after storage recovers"
+        );
+    }
+
+    #[test]
+    fn truncated_decoded_tail_cannot_commit_a_short_reflow() {
+        use crate::doc::structured::{write_paragraph, SectionedDocument};
+
+        let mut records = std::vec::Vec::new();
+        write_paragraph(&mut records, "first record", &[], &[], false).unwrap();
+        let first_len = records.len();
+        write_paragraph(&mut records, "second record", &[], &[], false).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/cache.don",
+            std::format!("{} 1 1", crate::book::CACHE_FORMAT).as_bytes(),
+        );
+        storage.seed("/cache/0.fbk", &records);
+        let doc = Box::new(SectionedDocument::new(
+            "/cache".to_string(),
+            "/cache.don".to_string(),
+            &mut storage,
+        ));
+        let mut pager = Pager::open(doc, 480, budget(10), Font::Body, &mut storage);
+        let before = page(&pager);
+        assert!(before.contains("second record"));
+
+        storage.seed("/cache/0.fbk", &records[..first_len]);
+        assert!(
+            !pager.reflow(&mut storage, 320, budget(10), Font::Body, pager.position()),
+            "a decoded section shortened after its first record is not a complete layout"
+        );
+        assert_eq!(page(&pager), before);
+        assert!(!pager.errored(), "the retained page remains readable");
+    }
+
+    #[test]
+    fn reflow_does_not_allocate_a_second_full_page_buffer() {
+        let (mut pager, mut storage) = pager(b"one\n\ntwo\n\nthree", 480, 10);
+        let layout = std::alloc::Layout::array::<u8>(PAGE_TEXT_CAP).unwrap();
+
+        let (reflowed, refused) = crate::book::with_refused_layout(layout, || {
+            pager.reflow(&mut storage, 320, budget(10), Font::Body, pager.position())
+        });
+
+        assert!(reflowed);
+        assert!(
+            !refused,
+            "reflow snapshots live bytes instead of reserving another 16 KiB page"
+        );
     }
 
     #[test]

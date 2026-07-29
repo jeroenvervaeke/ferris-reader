@@ -138,7 +138,7 @@ impl ReaderActivity {
             self.prefetched_at = None;
             return;
         }
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         for (id, image) in &mut self.page_images {
             let bytes = image.byte_len();
             if resident > MAX_PAGE_IMAGE_BYTES_DECODING && bytes > 0 {
@@ -222,7 +222,7 @@ impl ReaderActivity {
             return false;
         };
         let cap = self.image_bytes_cap();
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         let page_images = &mut self.page_images;
         let mut budget = cap.saturating_sub(page_images.iter().map(|(_, i)| i.byte_len()).sum());
         let mut gained = false;
@@ -253,7 +253,7 @@ impl ReaderActivity {
         let Some(dir) = self.image_dir.as_deref() else {
             return;
         };
-        let tones = self.image_tones;
+        let tones = self.settings.image_tones;
         let cap = self.image_bytes_cap();
         let mut budget =
             cap.saturating_sub(self.page_images.iter().map(|(_, i)| i.byte_len()).sum());

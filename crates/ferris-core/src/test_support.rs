@@ -17,6 +17,7 @@ pub struct MemStorage {
     pub dirs: BTreeSet<String>,
     pub broken: bool,
     pub fail_next_read: Option<StorageError>,
+    pub fail_read_at_after: Option<usize>,
     pub fail_next_len: Option<StorageError>,
     pub fail_next_write: Option<StorageError>,
 }
@@ -90,6 +91,13 @@ impl Storage for MemStorage {
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if self.fail_read_at_after == Some(0) {
+            self.fail_read_at_after = None;
+            return Err(StorageError::Io);
+        }
+        if let Some(remaining) = &mut self.fail_read_at_after {
+            *remaining -= 1;
+        }
         if self.broken {
             return Err(StorageError::NotAvailable);
         }
