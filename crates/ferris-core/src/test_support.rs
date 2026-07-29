@@ -20,6 +20,7 @@ pub struct MemStorage {
     pub fail_read_at_after: Option<usize>,
     pub fail_next_len: Option<StorageError>,
     pub fail_next_write: Option<StorageError>,
+    pub reject_extending_write_at: bool,
 }
 
 impl MemStorage {
@@ -138,6 +139,21 @@ impl Storage for MemStorage {
             .entry(path.to_string())
             .or_default()
             .extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        if self.broken {
+            return Err(StorageError::NotAvailable);
+        }
+        let offset = usize::try_from(offset).map_err(|_| StorageError::Io)?;
+        let end = offset.checked_add(bytes.len()).ok_or(StorageError::Io)?;
+        let file = self.files.entry(path.to_string()).or_default();
+        if self.reject_extending_write_at && end > file.len() {
+            return Err(StorageError::Io);
+        }
+        file.resize(file.len().max(end), 0);
+        file[offset..end].copy_from_slice(bytes);
         Ok(())
     }
 
@@ -290,6 +306,15 @@ impl Storage for CountingStorage {
         self.counts.count(opens, scanned, bytes.len());
         self.counts.append_calls += 1;
         self.counts.append_opens += opens;
+        self.append_path = result.is_ok().then(|| path.to_string());
+        result
+    }
+
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let opens = u64::from(self.append_path.as_deref() != Some(path));
+        let scanned = if opens == 0 { 0 } else { self.scan_cost(path) };
+        let result = self.inner.write_at(path, offset, bytes);
+        self.counts.count(opens, scanned, bytes.len());
         self.append_path = result.is_ok().then(|| path.to_string());
         result
     }

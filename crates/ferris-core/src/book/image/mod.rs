@@ -1,4 +1,4 @@
-//! The image decode/dither stage: from an EPUB's JPEG/PNG bytes to the packed
+//! The image decode/dither stage: from an EPUB's JPEG/PNG/GIF bytes to the packed
 //! 4-level gray pixel files ([`GrayImage`]) the renderer blits.
 //!
 //! The pipeline is one streaming pass — decode a row of luminance, box-average
@@ -15,11 +15,10 @@
 //! it is pulled ([`Source::Deflated`]) — a multi-megabyte chart never sits in
 //! RAM compressed *or* decompressed.
 //!
-//! Format support mirrors what real EPUBs carry: baseline JPEG ([`jpeg`],
-//! luma-only — chroma is entropy-decoded and discarded) and non-interlaced PNG
-//! ([`png`]). Anything else (progressive JPEG, Adam7 PNG, GIF…) is
-//! [`ImageError::Unsupported`], which the cache builder treats as "no image
-//! block", never as a failed book.
+//! Format support mirrors what real EPUBs carry: sequential/progressive JPEG
+//! ([`jpeg`], luma-only), PNG including Adam7 ([`png`]), and the first GIF
+//! frame ([`gif`]). Anything else is [`ImageError::Unsupported`], which the
+//! cache builder degrades without failing the book.
 //!
 //! On-disk, a decoded image is a `.fim` file in a bucket of the book's cache
 //! directory (`<CACHE_DIR>/<key>/<n>/<id>.fim`, see [`bucket_dir`]): a 6-byte
@@ -27,6 +26,7 @@
 //! height, little-endian u16s) followed by the packed rows — exactly the buffer
 //! [`GrayImage::new`] wraps.
 
+mod gif;
 pub(crate) mod jpeg;
 mod png;
 
@@ -44,8 +44,8 @@ use crate::render::{GrayImage, ToneMap};
 /// renders as nothing / a placeholder" — an image never fails a book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageError {
-    /// A format or feature outside the supported set (progressive JPEG,
-    /// interlaced PNG, an unknown magic number, exotic sampling).
+    /// A format or feature outside the supported set (an unknown magic number,
+    /// exotic JPEG sampling, WebP, SVG).
     Unsupported,
     /// The byte stream is not a valid image (truncated, corrupt).
     Corrupt,
@@ -85,7 +85,7 @@ pub fn store(
 ) -> Result<(u16, u16), ImageError> {
     let mut pool = crate::book::inflate::InflatePool::new();
     let mut build = ImageBuild::new(source, storage, max_width, path, &mut pool)?;
-    while build.step(storage)? {}
+    while build.step(storage, &mut pool)? {}
     let dims = build.dims();
     build.reclaim(&mut pool);
     Ok(dims)
@@ -108,6 +108,7 @@ pub fn probe_dims(
         let (src_w, src_h) = match reader.peek2(storage)? {
             [0xFF, 0xD8] => jpeg::probe(&mut reader, storage)?,
             [0x89, b'P'] => png::probe(&mut reader, storage)?,
+            [b'G', b'I'] => gif::probe(&mut reader, storage)?,
             _ => return Err(ImageError::Unsupported),
         };
         scaled_dims(src_w, src_h, max_width)
@@ -169,9 +170,7 @@ fn scaled_dims(src_w: usize, src_h: usize, max_width: u32) -> Result<(u16, u16),
     Ok((target_w as u16, target_h as u16))
 }
 
-/// A resumable image decode: [`new`](ImageBuild::new) parses the headers (so
-/// the stored dimensions are known up front and the caller can emit its image
-/// record immediately), then each [`step`](ImageBuild::step) advances one
+/// A resumable image decode. Each [`step`](ImageBuild::step) advances one
 /// *bounded* slice — one inflated block for PNG, one MCU row for JPEG — so a
 /// multi-megabyte figure never monopolises the caller's loop. Dropping the
 /// build abandons the decode; the partial `.fim` fails [`stored_dims`], so a
@@ -179,13 +178,84 @@ fn scaled_dims(src_w: usize, src_h: usize, max_width: u32) -> Result<(u16, u16),
 pub struct ImageBuild {
     reader: ByteReader,
     build: Build,
+    /// A DEFLATEd PNG is first streamed here so its ZIP window can be reused
+    /// for IDAT's nested zlib stream instead of requiring a second 43 KiB
+    /// window at the device heap trough.
+    temp_source: Option<String>,
 }
 
 // Boxed: the JPEG build carries ~11 KB of Huffman/quant tables by value, and
 // boxing keeps the queued builds small handles rather than stack-heavy moves.
 enum Build {
+    PngSpool(Box<PngSpool>),
     Png(Box<png::PngBuild>),
     Jpeg(Box<jpeg::JpegBuild>),
+    Gif(Box<gif::GifBuild>),
+}
+
+struct PngSpool {
+    path: String,
+    written: u64,
+    max_width: u32,
+    output: String,
+    created: bool,
+    complete: bool,
+}
+
+const MAX_PNG_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[inline(never)]
+fn begin_jpeg(
+    reader: &mut ByteReader,
+    storage: &mut dyn Storage,
+    max_width: u32,
+    path: &str,
+    pool: &mut crate::book::inflate::InflatePool,
+) -> Result<Box<jpeg::JpegBuild>, ImageError> {
+    let value = jpeg::begin(reader, storage, max_width, path)?;
+    match pool.take_jpeg_build() {
+        Some(mut spare) => {
+            *spare = value;
+            Ok(spare)
+        }
+        None => try_boxed(value),
+    }
+}
+
+#[inline(never)]
+fn begin_png(
+    reader: &mut ByteReader,
+    storage: &mut dyn Storage,
+    max_width: u32,
+    path: &str,
+    pool: &mut crate::book::inflate::InflatePool,
+) -> Result<Box<png::PngBuild>, ImageError> {
+    try_boxed(png::begin(reader, storage, max_width, path, pool)?)
+}
+
+#[inline(never)]
+fn begin_gif(
+    reader: &mut ByteReader,
+    storage: &mut dyn Storage,
+    max_width: u32,
+    path: &str,
+) -> Result<Box<gif::GifBuild>, ImageError> {
+    try_boxed(gif::begin(reader, storage, max_width, path)?)
+}
+
+impl PngSpool {
+    #[inline(never)]
+    fn finish(
+        &mut self,
+        reader: &mut ByteReader,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<Box<png::PngBuild>, ImageError> {
+        let path = core::mem::take(&mut self.path);
+        let output = core::mem::take(&mut self.output);
+        reader.switch_to_file(path, self.written, pool);
+        begin_png(reader, storage, self.max_width, &output, pool)
+    }
 }
 
 impl ImageBuild {
@@ -200,34 +270,51 @@ impl ImageBuild {
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, ImageError> {
         crate::profile_scope!("image.init");
+        let deflated = matches!(source, Source::Deflated { .. });
         let mut reader = ByteReader::new(source, pool)?;
+        let mut temp_source = None;
         // Every failure gives the source window back before surfacing — an
         // abandoned job must not bleed the pool.
         let build = (|reader: &mut ByteReader| {
             Ok(match reader.peek2(storage)? {
                 [0xFF, 0xD8] => {
-                    let value = jpeg::begin(reader, storage, max_width, path)?;
-                    // Reuse the warmed spare box's storage — overwriting it in
-                    // place costs no allocation (the reader's whole point). Only
-                    // a cold session with no spare warmed falls back to a fresh
-                    // fallible box.
-                    let boxed = match pool.take_jpeg_build() {
-                        Some(mut spare) => {
-                            *spare = value;
-                            spare
-                        }
-                        None => try_boxed(value)?,
-                    };
-                    Build::Jpeg(boxed)
+                    // Reuse the warmed spare box's storage. Keep the large
+                    // JPEG constructor out of this format-dispatch frame.
+                    Build::Jpeg(begin_jpeg(reader, storage, max_width, path, pool)?)
                 }
-                [0x89, b'P'] => Build::Png(try_boxed(png::begin(
-                    reader, storage, max_width, path, pool,
-                )?)?),
+                [0x89, b'P'] if deflated => {
+                    let scratch = png::scratch_path(path, "fis")?;
+                    let mut source_path = String::new();
+                    source_path
+                        .try_reserve_exact(scratch.len())
+                        .map_err(|_| ImageError::OutOfMemory)?;
+                    source_path.push_str(&scratch);
+                    let mut output = String::new();
+                    output
+                        .try_reserve_exact(path.len())
+                        .map_err(|_| ImageError::OutOfMemory)?;
+                    output.push_str(path);
+                    temp_source = Some(scratch);
+                    Build::PngSpool(try_boxed(PngSpool {
+                        path: source_path,
+                        written: 0,
+                        max_width,
+                        output,
+                        created: false,
+                        complete: false,
+                    })?)
+                }
+                [0x89, b'P'] => Build::Png(begin_png(reader, storage, max_width, path, pool)?),
+                [b'G', b'I'] => Build::Gif(begin_gif(reader, storage, max_width, path)?),
                 _ => return Err(ImageError::Unsupported),
             })
         })(&mut reader);
         match build {
-            Ok(build) => Ok(Self { reader, build }),
+            Ok(build) => Ok(Self {
+                reader,
+                build,
+                temp_source,
+            }),
             Err(error) => {
                 reader.reclaim(pool);
                 Err(error)
@@ -240,8 +327,10 @@ impl ImageBuild {
     #[cfg(test)]
     pub fn dims(&self) -> (u16, u16) {
         match &self.build {
+            Build::PngSpool(_) => (0, 0),
             Build::Png(build) => build.dims(),
             Build::Jpeg(build) => build.dims(),
+            Build::Gif(build) => build.dims(),
         }
     }
 
@@ -252,6 +341,7 @@ impl ImageBuild {
     pub fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
         self.reader.reclaim(pool);
         match self.build {
+            Build::PngSpool(_) => {}
             Build::Png(png) => png.reclaim(pool),
             Build::Jpeg(mut jpeg) => {
                 // Free the finished image's resident buffers (luma, scaler,
@@ -260,17 +350,51 @@ impl ImageBuild {
                 *jpeg = jpeg::JpegBuild::empty();
                 pool.give_jpeg_build(jpeg);
             }
+            Build::Gif(_) => {}
         }
     }
 
     /// Advance one bounded slice. `Ok(false)` once the `.fim` is complete.
-    pub fn step(&mut self, storage: &mut dyn Storage) -> Result<bool, ImageError> {
+    pub fn step(
+        &mut self,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) -> Result<bool, ImageError> {
         crate::profile_scope!("image.step");
-        let Self { reader, build } = self;
-        match build {
+        let Self {
+            reader,
+            build,
+            temp_source,
+        } = self;
+        let result = (|| match build {
+            Build::PngSpool(spool) => {
+                if !spool.created {
+                    storage
+                        .write_file(&spool.path, &[])
+                        .map_err(|_| ImageError::Storage)?;
+                    spool.created = true;
+                    return Ok(true);
+                }
+                if !spool.complete {
+                    if reader.spool_step(storage, &spool.path, &mut spool.written)? {
+                        return Ok(true);
+                    }
+                    spool.complete = true;
+                    return Ok(true);
+                }
+                *build = Build::Png(spool.finish(reader, storage, pool)?);
+                Ok(true)
+            }
             Build::Png(build) => build.step(reader, storage),
             Build::Jpeg(build) => build.step(reader, storage),
+            Build::Gif(build) => build.step(reader, storage),
+        })();
+        if result.is_err() || matches!(result, Ok(false)) {
+            if let Some(path) = temp_source.take() {
+                let _ = storage.remove_file(&path);
+            }
         }
+        result
     }
 }
 
@@ -288,6 +412,55 @@ pub fn fim_path(dir: &str, id: u32) -> String {
     }
     s.push_str(".fim");
     s
+}
+
+/// Bounded fallback text stored beside an image's pixels.
+pub const MAX_ALT_BYTES: usize = 256;
+
+/// The top bit tags image records that have an `alt` fallback. Source hashes
+/// use the remaining 31 bits, so the reader can skip a FAT lookup for every
+/// ordinary missing image.
+const ALT_ID_BIT: u32 = 1 << 31;
+
+#[must_use]
+pub(crate) fn source_id(id: u32) -> u32 {
+    id & !ALT_ID_BIT
+}
+
+#[must_use]
+pub(crate) fn cache_id(source: u32, has_alt: bool) -> u32 {
+    source_id(source) | if has_alt { ALT_ID_BIT } else { 0 }
+}
+
+#[must_use]
+pub(crate) fn has_alt(id: u32) -> bool {
+    id & ALT_ID_BIT != 0
+}
+
+/// The `.alt` sidecar for image `id`.
+#[must_use]
+pub fn alt_path(dir: &str, id: u32) -> String {
+    let mut path = fim_path(dir, id);
+    path.truncate(path.len().saturating_sub(3));
+    path.push_str("alt");
+    path
+}
+
+/// Load a valid bounded UTF-8 `alt` sidecar.
+pub fn load_alt(dir: &str, id: u32, storage: &mut dyn Storage) -> Option<String> {
+    let path = alt_path(dir, id);
+    let len = usize::try_from(storage.len(&path).ok()?).ok()?;
+    if len == 0 || len > MAX_ALT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    if storage.read_file(&path, &mut bytes).ok()? != len {
+        return None;
+    }
+    let alt = String::from_utf8(bytes).ok()?;
+    alt.chars().all(|ch| !ch.is_control()).then_some(alt)
 }
 
 /// The bucket directory holding image `id`'s `.fim`: the cache directory split
@@ -758,6 +931,63 @@ impl ByteReader {
         }
     }
 
+    /// Spill one decompressed source chunk. Used only for a PNG nested inside
+    /// a DEFLATEd ZIP entry so the same inflater window can serve both layers.
+    fn spool_step(
+        &mut self,
+        storage: &mut dyn Storage,
+        path: &str,
+        written: &mut u64,
+    ) -> Result<bool, ImageError> {
+        // Refill and append are separate slices: both descend through the
+        // device's deep SD stack, and keeping the outer inflater's frame alive
+        // under the following write crosses the X3 stack guard.
+        if self.pos == self.have {
+            return self.refill(storage);
+        }
+        let chunk = self
+            .buf
+            .get(self.pos..self.have)
+            .ok_or(ImageError::Corrupt)?;
+        let next = written
+            .checked_add(chunk.len() as u64)
+            .ok_or(ImageError::TooLarge)?;
+        if next > MAX_PNG_SOURCE_BYTES {
+            return Err(ImageError::TooLarge);
+        }
+        storage
+            .append_file(path, chunk)
+            .map_err(|_| ImageError::Storage)?;
+        self.pos = self.have;
+        *written = next;
+        Ok(true)
+    }
+
+    /// Retire the outer ZIP inflater and point this reader at its completed
+    /// spill. The pool immediately hands that same warm window to PNG's zlib
+    /// decoder.
+    fn switch_to_file(
+        &mut self,
+        path: String,
+        len: u64,
+        pool: &mut crate::book::inflate::InflatePool,
+    ) {
+        if let Some(state) = self.inflate.take() {
+            pool.give(state);
+        }
+        self.source = Source::File {
+            path,
+            offset: 0,
+            len,
+        };
+        self.have = 0;
+        self.pos = 0;
+        self.comp_buf = Vec::new();
+        self.comp_have = 0;
+        self.comp_pos = 0;
+        self.inflate_done = false;
+    }
+
     /// The next two bytes without consuming them (format dispatch).
     fn peek2(&mut self, storage: &mut dyn Storage) -> Result<[u8; 2], ImageError> {
         while self.have - self.pos < 2 {
@@ -977,27 +1207,6 @@ pub(crate) struct GrayWriter {
 const FIM_FLUSH: usize = 8192;
 
 impl GrayWriter {
-    /// A zero-sized writer holding no buffers — the placeholder inside a
-    /// warmed, pooled [`JpegBuild`](jpeg::JpegBuild) box before a real image
-    /// overwrites it. Allocates nothing; every real writer comes from
-    /// [`new`](GrayWriter::new).
-    pub(crate) fn empty() -> Self {
-        Self {
-            path: String::new(),
-            created: false,
-            src_w: 0,
-            src_h: 0,
-            target_w: 0,
-            target_h: 0,
-            acc: Vec::new(),
-            col_count: Vec::new(),
-            rows_in_bucket: 0,
-            src_y: 0,
-            target_y: 0,
-            out: Vec::new(),
-        }
-    }
-
     /// A writer scaling `src_w` × `src_h` down to fit `max_width` (never up),
     /// with the output height capped at [`MAX_TARGET_HEIGHT`] (aspect kept),
     /// streaming into the file at `path`.
@@ -1084,7 +1293,10 @@ impl GrayWriter {
         while self.target_y < next_ty.min(self.target_h) {
             self.flush_row();
         }
-        if self.out.len() >= FIM_FLUSH {
+        // Keep the final row buffered until `finish`: an exact-length `.fim`
+        // is the completion signal, so format-specific scratch can be removed
+        // first without a reader racing in and cancelling that cleanup.
+        if self.out.len() >= FIM_FLUSH && !self.complete() {
             self.flush_file(storage)?;
         }
         Ok(())
@@ -1259,7 +1471,7 @@ mod tests {
             };
             let mut build = ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool)
                 .expect("jpeg build");
-            while build.step(&mut storage).expect("step") {}
+            while build.step(&mut storage, &mut pool).expect("step") {}
             build.reclaim(&mut pool);
             let parked = pool.take_jpeg_build().expect("box parked after reclaim");
             let addr = core::ptr::addr_of!(*parked) as usize;
@@ -1304,7 +1516,7 @@ mod tests {
         };
         let mut build =
             ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool).expect("jpeg build");
-        while build.step(&mut storage).expect("step") {}
+        while build.step(&mut storage, &mut pool).expect("step") {}
         build.reclaim(&mut pool);
 
         let parked = pool.take_jpeg_build().expect("box parked after the job");
@@ -1711,10 +1923,15 @@ mod tests {
     #[test]
     fn store_rejects_an_unknown_magic() {
         let mut storage = MemStorage::default();
-        let gif = seeded(&mut storage, b"GIF89a...");
+        let webp = seeded(&mut storage, b"RIFF\x08\0\0\0WEBP");
         assert_eq!(
-            store(gif, &mut storage, 100, "/x.fim").err(),
+            store(webp, &mut storage, 100, "/x.fim").err(),
             Some(ImageError::Unsupported)
+        );
+        let broken_gif = seeded(&mut storage, b"GIF89a...");
+        assert_eq!(
+            store(broken_gif, &mut storage, 100, "/x.fim").err(),
+            Some(ImageError::Corrupt)
         );
         let empty = seeded(&mut storage, b"");
         assert_eq!(

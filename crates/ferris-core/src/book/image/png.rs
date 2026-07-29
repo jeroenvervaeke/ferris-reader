@@ -1,9 +1,8 @@
 //! Streaming PNG → luminance rows, feeding the shared [`GrayWriter`].
 //!
-//! Scope is what EPUBs actually carry: non-interlaced PNGs of any standard
-//! color type (gray, RGB, palette, and the alpha variants) at bit depths 1–16.
-//! Adam7 interlacing is [`ImageError::Unsupported`] — the whole image would
-//! have to be buffered to de-interlace, which defeats the bounded-memory pass.
+//! All standard color types and bit depths are supported, including Adam7.
+//! Interlaced pass rows spill to a bounded scratch file, then reconstruct into
+//! the same top-to-bottom scaler; the device never holds a full frame in RAM.
 //!
 //! The IDAT zlib stream inflates through the same `miniz_oxide` streaming API
 //! the ZIP reader uses, one bounded chunk at a time; scanlines are unfiltered
@@ -12,6 +11,7 @@
 //! rows plus the inflate window regardless of image height.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use ferris_hal::Storage;
@@ -24,6 +24,7 @@ use super::{ByteReader, GrayWriter, ImageError, MAX_SRC_WIDTH};
 /// the storage borrow so it can stream rows onward (see
 /// [`Inflater::pump_block`]).
 type InflateSink<'a> = &'a mut dyn FnMut(&[u8], &mut dyn Storage) -> Result<(), ImageError>;
+type RowSink<'a> = &'a mut dyn FnMut(&[u8], &mut dyn Storage) -> Result<Option<usize>, ImageError>;
 
 /// A PNG decode in progress — the headers parsed, the pixel pass resumable one
 /// bounded slice at a time so a multi-megabyte chart never monopolises a
@@ -32,7 +33,7 @@ pub(super) struct PngBuild {
     format: PixelFormat,
     palette: Vec<[u8; 3]>,
     palette_alpha: Vec<u8>,
-    rows: RowAssembler,
+    rows: Rows,
     writer: GrayWriter,
     inflater: Inflater,
     /// Compressed bytes left in the IDAT chunk currently being consumed.
@@ -49,7 +50,7 @@ pub(super) fn probe(
     reader: &mut ByteReader,
     storage: &mut dyn Storage,
 ) -> Result<(usize, usize), ImageError> {
-    let (width, height, _) = header(reader, storage)?;
+    let (width, height, _, _) = header(reader, storage)?;
     Ok((width, height))
 }
 
@@ -57,7 +58,7 @@ pub(super) fn probe(
 fn header(
     reader: &mut ByteReader,
     storage: &mut dyn Storage,
-) -> Result<(usize, usize, PixelFormat), ImageError> {
+) -> Result<(usize, usize, PixelFormat, bool), ImageError> {
     let mut signature = [0u8; 8];
     reader.exact(storage, &mut signature)?;
     if signature != [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'] {
@@ -88,10 +89,15 @@ fn header(
     if compression != 0 || filter != 0 {
         return Err(ImageError::Corrupt);
     }
-    if interlace != 0 {
-        return Err(ImageError::Unsupported); // Adam7 needs the whole frame
+    if interlace > 1 {
+        return Err(ImageError::Corrupt);
     }
-    Ok((width, height, PixelFormat::new(color, depth)?))
+    Ok((
+        width,
+        height,
+        PixelFormat::new(color, depth)?,
+        interlace == 1,
+    ))
 }
 
 /// Parse the PNG headers in `reader` (positioned at its first byte) and set up
@@ -103,9 +109,15 @@ pub(super) fn begin(
     path: &str,
     pool: &mut crate::book::inflate::InflatePool,
 ) -> Result<PngBuild, ImageError> {
-    let (width, height, format) = header(reader, storage)?;
+    let (width, height, format, interlaced) = header(reader, storage)?;
     let writer = GrayWriter::new(width, height, max_width, path)?;
-    let rows = RowAssembler::new(width, &format)?;
+    let rows = if interlaced {
+        Rows::Adam7(super::try_boxed(Adam7Rows::new(
+            width, height, &format, path,
+        )?)?)
+    } else {
+        Rows::Straight(RowAssembler::new(width, &format)?)
+    };
     Ok(PngBuild {
         format,
         palette: Vec::new(),
@@ -136,13 +148,38 @@ impl PngBuild {
     /// Advance one bounded slice: at most one inflated block (≤ 8 KB of raw
     /// scanlines) or one ancillary chunk header. `Ok(false)` when the image is
     /// complete and its `.fim` finished.
+    #[inline(never)]
     pub(super) fn step(
+        &mut self,
+        reader: &mut ByteReader,
+        storage: &mut dyn Storage,
+    ) -> Result<bool, ImageError> {
+        let result = self.step_inner(reader, storage);
+        if result.is_err() {
+            self.rows.cleanup(storage);
+        }
+        result
+    }
+
+    fn step_inner(
         &mut self,
         reader: &mut ByteReader,
         storage: &mut dyn Storage,
     ) -> Result<bool, ImageError> {
         if self.done {
             return Ok(false);
+        }
+        if let Rows::Adam7(rows) = &mut self.rows {
+            if rows.rendering {
+                let more = rows.render(
+                    &mut self.writer,
+                    &mut self.inflater.in_buf,
+                    &mut self.inflater.out_buf,
+                    storage,
+                )?;
+                self.done = !more;
+                return Ok(more);
+            }
         }
         // Mid-IDAT: inflate one output block.
         if self.idat_remaining > 0 {
@@ -206,6 +243,15 @@ impl PngBuild {
                     return Ok(true); // the pixel slices start next step
                 }
                 b"IEND" => {
+                    if len != 0 {
+                        return Err(ImageError::Corrupt);
+                    }
+                    if !self.inflater.done {
+                        return Err(ImageError::Corrupt);
+                    }
+                    if self.rows.finish_decode(storage)? {
+                        return Ok(true);
+                    }
                     self.writer.finish(storage)?;
                     self.done = true;
                     return Ok(false);
@@ -236,6 +282,347 @@ impl PngBuild {
             rows.push(raw, format, palette, palette_alpha, writer, storage)
         })
     }
+}
+
+enum Rows {
+    Straight(RowAssembler),
+    Adam7(Box<Adam7Rows>),
+}
+
+impl Rows {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        raw: &[u8],
+        format: &PixelFormat,
+        palette: &[[u8; 3]],
+        palette_alpha: &[u8],
+        writer: &mut GrayWriter,
+        storage: &mut dyn Storage,
+    ) -> Result<(), ImageError> {
+        match self {
+            Rows::Straight(rows) => rows.push(
+                raw,
+                format,
+                palette,
+                palette_alpha,
+                storage,
+                &mut |row, storage| {
+                    writer.push_row(row, storage)?;
+                    Ok(None)
+                },
+            ),
+            Rows::Adam7(adam) => {
+                let Adam7Rows {
+                    rows,
+                    passes,
+                    pass,
+                    pass_row,
+                    temp,
+                    ..
+                } = adam.as_mut();
+                rows.push(
+                    raw,
+                    format,
+                    palette,
+                    palette_alpha,
+                    storage,
+                    &mut |row, storage| {
+                        let current = passes.get(*pass).ok_or(ImageError::Corrupt)?;
+                        temp.push(row, storage)?;
+                        *pass_row += 1;
+                        if *pass_row < current.height {
+                            return Ok(None);
+                        }
+                        *pass += 1;
+                        *pass_row = 0;
+                        while passes
+                            .get(*pass)
+                            .is_some_and(|p| p.width == 0 || p.height == 0)
+                        {
+                            *pass += 1;
+                        }
+                        Ok(passes.get(*pass).map(|next| next.width))
+                    },
+                )
+            }
+        }
+    }
+
+    /// Finish the inflated row stream. `true` starts Adam7 reconstruction;
+    /// `false` means straight rows are already in the gray writer.
+    fn finish_decode(&mut self, storage: &mut dyn Storage) -> Result<bool, ImageError> {
+        match self {
+            Rows::Straight(rows) => {
+                if rows.pending.is_empty() {
+                    Ok(false)
+                } else {
+                    Err(ImageError::Corrupt)
+                }
+            }
+            Rows::Adam7(rows) => {
+                if rows.pass != rows.passes.len() || !rows.rows.pending.is_empty() {
+                    return Err(ImageError::Corrupt);
+                }
+                rows.temp.finish(storage)?;
+                rows.rendering = true;
+                Ok(true)
+            }
+        }
+    }
+
+    fn cleanup(&mut self, storage: &mut dyn Storage) {
+        if let Rows::Adam7(rows) = self {
+            rows.temp.remove(storage);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Pass {
+    x: usize,
+    y: usize,
+    dx: usize,
+    dy: usize,
+    width: usize,
+    height: usize,
+    offset: u64,
+}
+
+const ADAM7: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+const MAX_INTERLACE_BYTES: usize = 8 * 1024 * 1024;
+
+struct Adam7Rows {
+    rows: RowAssembler,
+    passes: [Pass; 7],
+    pass: usize,
+    pass_row: usize,
+    temp: TempRows,
+    width: usize,
+    height: usize,
+    render_y: usize,
+    rendering: bool,
+}
+
+impl Adam7Rows {
+    fn new(
+        width: usize,
+        height: usize,
+        format: &PixelFormat,
+        path: &str,
+    ) -> Result<Self, ImageError> {
+        let pixels = width.checked_mul(height).ok_or(ImageError::TooLarge)?;
+        if pixels > MAX_INTERLACE_BYTES {
+            return Err(ImageError::TooLarge);
+        }
+        let mut passes = [Pass::default(); 7];
+        let mut offset = 0usize;
+        for (slot, &(x, y, dx, dy)) in passes.iter_mut().zip(&ADAM7) {
+            let pass_width = extent(width, x, dx);
+            let pass_height = extent(height, y, dy);
+            *slot = Pass {
+                x,
+                y,
+                dx,
+                dy,
+                width: pass_width,
+                height: pass_height,
+                offset: offset as u64,
+            };
+            offset = offset
+                .checked_add(
+                    pass_width
+                        .checked_mul(pass_height)
+                        .ok_or(ImageError::TooLarge)?,
+                )
+                .ok_or(ImageError::TooLarge)?;
+        }
+        if offset != pixels {
+            return Err(ImageError::Corrupt);
+        }
+        let pass = passes
+            .iter()
+            .position(|p| p.width > 0 && p.height > 0)
+            .ok_or(ImageError::Corrupt)?;
+        let mut rows = RowAssembler::new(width, format)?;
+        rows.configure(passes.get(pass).ok_or(ImageError::Corrupt)?.width, format)?;
+        Ok(Self {
+            rows,
+            passes,
+            pass,
+            pass_row: 0,
+            temp: TempRows::new(scratch_path(path, "fip")?)?,
+            width,
+            height,
+            render_y: 0,
+            rendering: false,
+        })
+    }
+
+    fn render(
+        &mut self,
+        writer: &mut GrayWriter,
+        input: &mut [u8],
+        output: &mut [u8],
+        storage: &mut dyn Storage,
+    ) -> Result<bool, ImageError> {
+        if self.render_y >= self.height {
+            return Ok(false);
+        }
+        let rows = (output.len() / self.width)
+            .max(1)
+            .min(self.height - self.render_y);
+        let out_len = rows.checked_mul(self.width).ok_or(ImageError::TooLarge)?;
+        let out = output.get_mut(..out_len).ok_or(ImageError::OutOfMemory)?;
+        out.fill(255);
+        let end_y = self.render_y + rows;
+        for pass in &self.passes {
+            if pass.width == 0 || pass.height == 0 || end_y <= pass.y {
+                continue;
+            }
+            let first = self
+                .render_y
+                .saturating_sub(pass.y)
+                .div_ceil(pass.dy)
+                .min(pass.height);
+            let last = end_y
+                .saturating_sub(pass.y)
+                .div_ceil(pass.dy)
+                .min(pass.height);
+            if first >= last {
+                continue;
+            }
+            let count = last - first;
+            let len = count.checked_mul(pass.width).ok_or(ImageError::TooLarge)?;
+            let buf = input.get_mut(..len).ok_or(ImageError::OutOfMemory)?;
+            let offset = pass
+                .offset
+                .checked_add(
+                    u64::try_from(first.checked_mul(pass.width).ok_or(ImageError::TooLarge)?)
+                        .map_err(|_| ImageError::TooLarge)?,
+                )
+                .ok_or(ImageError::TooLarge)?;
+            if storage
+                .read_at(&self.temp.path, offset, buf)
+                .map_err(|_| ImageError::Storage)?
+                != len
+            {
+                return Err(ImageError::Corrupt);
+            }
+            for row in 0..count {
+                let y = pass.y + (first + row) * pass.dy;
+                let out_row = y.checked_sub(self.render_y).ok_or(ImageError::Corrupt)?;
+                for x in 0..pass.width {
+                    let dst = out_row
+                        .checked_mul(self.width)
+                        .and_then(|at| at.checked_add(pass.x + x * pass.dx))
+                        .ok_or(ImageError::Corrupt)?;
+                    let src = row
+                        .checked_mul(pass.width)
+                        .and_then(|at| at.checked_add(x))
+                        .ok_or(ImageError::Corrupt)?;
+                    *out.get_mut(dst).ok_or(ImageError::Corrupt)? =
+                        *buf.get(src).ok_or(ImageError::Corrupt)?;
+                }
+            }
+        }
+        for row in out.chunks_exact(self.width) {
+            writer.push_row(row, storage)?;
+        }
+        self.render_y = end_y;
+        if self.render_y == self.height {
+            writer.finish(storage)?;
+            self.temp.remove(storage);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+fn extent(size: usize, start: usize, step: usize) -> usize {
+    size.saturating_sub(start).div_ceil(step)
+}
+
+pub(super) struct TempRows {
+    pub(super) path: String,
+    buf: Vec<u8>,
+    created: bool,
+}
+
+impl TempRows {
+    pub(super) fn new(path: String) -> Result<Self, ImageError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(4096)
+            .map_err(|_| ImageError::OutOfMemory)?;
+        Ok(Self {
+            path,
+            buf,
+            created: false,
+        })
+    }
+
+    pub(super) fn push(&mut self, row: &[u8], storage: &mut dyn Storage) -> Result<(), ImageError> {
+        if self.buf.len() + row.len() > self.buf.capacity() {
+            self.flush(storage)?;
+        }
+        self.buf.extend_from_slice(row);
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self, storage: &mut dyn Storage) -> Result<(), ImageError> {
+        self.flush(storage)
+    }
+
+    fn flush(&mut self, storage: &mut dyn Storage) -> Result<(), ImageError> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let result = if self.created {
+            storage.append_file(&self.path, &self.buf)
+        } else {
+            storage.write_file(&self.path, &self.buf)
+        };
+        result.map_err(|_| ImageError::Storage)?;
+        self.created = true;
+        self.buf.clear();
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, storage: &mut dyn Storage) {
+        let _ = storage.remove_file(&self.path);
+        self.created = false;
+        self.buf.clear();
+    }
+}
+
+pub(super) fn scratch_path(path: &str, extension: &str) -> Result<String, ImageError> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let scratch_dir = dir
+        .rsplit_once('/')
+        .filter(|(_, bucket)| {
+            bucket.len() == 1 && bucket.as_bytes().first().is_some_and(u8::is_ascii_hexdigit)
+        })
+        .map_or(dir, |(parent, _)| parent);
+    let stem = name.strip_suffix(".fim").unwrap_or(name);
+    let mut out = String::new();
+    out.try_reserve_exact(scratch_dir.len() + stem.len() + extension.len() + 2)
+        .map_err(|_| ImageError::OutOfMemory)?;
+    if path.contains('/') {
+        out.push_str(scratch_dir);
+        out.push('/');
+    }
+    out.push_str(stem);
+    out.push('.');
+    out.push_str(extension);
+    Ok(out)
 }
 
 /// The pixel layout the IHDR declares, pre-validated.
@@ -291,6 +678,7 @@ struct RowAssembler {
     /// Scratch for the luminance conversion.
     luma: Vec<u8>,
     row_bytes: usize,
+    width: usize,
 }
 
 impl RowAssembler {
@@ -312,6 +700,7 @@ impl RowAssembler {
             prev: alloc(row_bytes)?,
             luma: alloc(width)?,
             row_bytes,
+            width,
         })
     }
 
@@ -324,8 +713,8 @@ impl RowAssembler {
         format: &PixelFormat,
         palette: &[[u8; 3]],
         palette_alpha: &[u8],
-        writer: &mut GrayWriter,
         storage: &mut dyn Storage,
+        sink: RowSink<'_>,
     ) -> Result<(), ImageError> {
         while !bytes.is_empty() {
             let need = (self.row_bytes + 1) - self.pending.len();
@@ -336,7 +725,7 @@ impl RowAssembler {
             self.pending.extend_from_slice(chunk);
             bytes = rest;
             if self.pending.len() == self.row_bytes + 1 {
-                self.complete_row(format, palette, palette_alpha, writer, storage)?;
+                self.complete_row(format, palette, palette_alpha, storage, sink)?;
             }
         }
         Ok(())
@@ -349,8 +738,8 @@ impl RowAssembler {
         format: &PixelFormat,
         palette: &[[u8; 3]],
         palette_alpha: &[u8],
-        writer: &mut GrayWriter,
         storage: &mut dyn Storage,
+        sink: RowSink<'_>,
     ) -> Result<(), ImageError> {
         let filter = self.pending.first().copied().ok_or(ImageError::Corrupt)?;
         let step = format.step();
@@ -387,8 +776,26 @@ impl RowAssembler {
             self.shift_in(i, value)?;
         }
         self.fill_luma(format, palette, palette_alpha)?;
-        writer.push_row(&self.luma, storage)?;
+        let row = self.luma.get(..self.width).ok_or(ImageError::Corrupt)?;
+        match sink(row, storage)? {
+            Some(width) => self.configure(width, format)?,
+            None => self.pending.clear(),
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, width: usize, format: &PixelFormat) -> Result<(), ImageError> {
+        let row_bytes = format.row_bytes(width);
+        if width == 0 || row_bytes > self.prev.len() || width > self.luma.len() {
+            return Err(ImageError::Corrupt);
+        }
         self.pending.clear();
+        self.prev
+            .get_mut(..row_bytes)
+            .ok_or(ImageError::Corrupt)?
+            .fill(0);
+        self.row_bytes = row_bytes;
+        self.width = width;
         Ok(())
     }
 
@@ -421,7 +828,7 @@ impl RowAssembler {
         palette: &[[u8; 3]],
         palette_alpha: &[u8],
     ) -> Result<(), ImageError> {
-        let width = self.luma.len();
+        let width = self.width;
         for x in 0..width {
             let l = match (format.color, format.depth) {
                 // Grayscale, sub-byte: scale the sample to 8 bits.
@@ -623,7 +1030,7 @@ mod tests {
 
     use std::vec::Vec;
 
-    use super::super::{store, Source, FIM_HEADER};
+    use super::super::{store, ImageBuild, Source, FIM_HEADER};
     use super::*;
     use crate::render::GrayImage;
     use crate::test_support::MemStorage;
@@ -693,6 +1100,22 @@ mod tests {
             }
         }
         (width, height, out)
+    }
+
+    fn adam7_gray(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for &(x0, y0, dx, dy) in &ADAM7 {
+            for y in (y0..height).step_by(dy) {
+                if x0 >= width {
+                    continue;
+                }
+                raw.push(0); // filter: None
+                for x in (x0..width).step_by(dx) {
+                    raw.push(pixels[y * width + x]);
+                }
+            }
+        }
+        raw
     }
 
     #[test]
@@ -784,15 +1207,80 @@ mod tests {
     }
 
     #[test]
-    fn interlaced_png_is_unsupported_not_corrupt() {
-        let raw = [0u8, 0, 0];
-        let png = build_png(1, 1, 8, 0, 1, None, None, &raw);
+    fn decodes_adam7_rows_into_source_order() {
+        let (width, height) = (13usize, 11usize);
+        let pixels: Vec<u8> = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                if (x + y) % 2 == 0 {
+                    0
+                } else {
+                    255
+                }
+            })
+            .collect();
+        let raw = adam7_gray(width, height, &pixels);
+        let (w, h, decoded) = levels(build_png(
+            width as u32,
+            height as u32,
+            8,
+            0,
+            1,
+            None,
+            None,
+            &raw,
+        ));
+        assert_eq!((w, h), (width as u16, height as u16));
+        let expected: Vec<u8> = pixels
+            .iter()
+            .map(|&pixel| if pixel == 0 { 0 } else { 3 })
+            .collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn decodes_png_inside_a_deflated_zip_entry() {
+        let raw = [0u8, 0, 85, 0, 170, 255];
+        let png = build_png(2, 2, 8, 0, 0, None, None, &raw);
+        let compressed = miniz_oxide::deflate::compress_to_vec(&png, 6);
         let mut storage = MemStorage::default();
-        let source = seeded(&mut storage, &png);
-        assert_eq!(
-            store(source, &mut storage, 100, "/t.fim").err(),
-            Some(ImageError::Unsupported)
+        storage.seed("/book.epub", &compressed);
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let window = pool.take(DataFormat::Raw).expect("warm window");
+        pool.give(window);
+        let source = Source::Deflated {
+            path: "/book.epub".into(),
+            offset: 0,
+            len: compressed.len() as u64,
+        };
+        let (decoded, tried_second_window) = crate::book::epub::tests::with_refused_layout(
+            core::alloc::Layout::new::<InflateState>(),
+            || {
+                let mut build = ImageBuild::new(source, &mut storage, 1000, "/t.fim", &mut pool)?;
+                while build.step(&mut storage, &mut pool)? {}
+                let dims = build.dims();
+                build.reclaim(&mut pool);
+                Ok::<_, ImageError>(dims)
+            },
         );
+        assert_eq!(decoded.expect("nested inflate"), (2, 2));
+        assert!(
+            !tried_second_window,
+            "the ZIP window must be reused for IDAT"
+        );
+        assert!(
+            !storage.files.contains_key("/t.fis"),
+            "temporary source is removed"
+        );
+    }
+
+    #[test]
+    fn scratch_stays_out_of_the_image_bucket() {
+        assert_eq!(
+            scratch_path("/cache/book/a/1234abcd.fim", "fis").as_deref(),
+            Ok("/cache/book/1234abcd.fis")
+        );
+        assert_eq!(scratch_path("/t.fim", "fij").as_deref(), Ok("/t.fij"));
     }
 
     #[test]

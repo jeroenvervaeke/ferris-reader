@@ -85,6 +85,13 @@ pub trait Storage {
     /// decoded book never has to sit in RAM at once.
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError>;
 
+    /// Write `bytes` at `offset`, preserving the rest of the file and extending
+    /// it when needed. Backends that do not support seekable writes may keep the
+    /// default error; disk-backed image decoders then fall back to `alt` text.
+    fn write_at(&mut self, _path: &str, _offset: u64, _bytes: &[u8]) -> Result<(), StorageError> {
+        Err(StorageError::Io)
+    }
+
     /// Create the directory at `path`; succeeds if it already exists.
     /// (Parents must exist — nothing currently needs recursive creation.)
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError>;
@@ -206,6 +213,10 @@ impl<T: Storage + ?Sized> Storage for alloc::boxed::Box<T> {
 
     fn append_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
         (**self).append_file(path, bytes)
+    }
+
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).write_at(path, offset, bytes)
     }
 
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {

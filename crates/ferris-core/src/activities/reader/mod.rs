@@ -275,6 +275,9 @@ pub struct ReaderActivity {
     ///
     /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
     page_images: Vec<(u32, images::PageImage)>,
+    /// Checked fallback sidecars for visible images without pixels. `None`
+    /// remembers that no sidecar exists, avoiding one SD lookup per build slice.
+    page_alts: Vec<(u32, Option<String>)>,
     /// Image ids on the visible page, reused by every sync. The pager bounds
     /// this to 64 page items plus 64 inline-image anchors; keeping the
     /// 516-byte device buffer in this existing heap box avoids both recurring
@@ -644,6 +647,7 @@ impl ReaderActivity {
             contents: ContentsState::Closed(None),
             reading_settings: None,
             page_images: Vec::new(),
+            page_alts: Vec::new(),
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
             pending_resume,
@@ -1205,6 +1209,7 @@ impl ReaderActivity {
     pub(crate) fn begin_close(&mut self) -> bool {
         let save_pending = self.close_save_pending();
         self.page_images = Vec::new();
+        self.page_alts = Vec::new();
         self.map_build = None;
         self.map_done = false;
         self.build.is_some() || save_pending

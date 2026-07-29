@@ -357,7 +357,7 @@ pub fn backfill_image(
         let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
             return Backfill::ArchiveError;
         };
-        match crate::book::drive(archive.raw_entry_by_id(id, storage)) {
+        match crate::book::drive(archive.raw_entry_by_id(image::source_id(id), storage)) {
             Ok(Some(RawEntry::Stored(w))) => image::Source::File {
                 path: w.path,
                 offset: w.offset,
@@ -383,7 +383,7 @@ pub fn backfill_image(
     // Drive the whole image to its `.fim` in one call — the heap is recovered
     // now, so this is the fast path, not a trough. Bounded by the one image.
     loop {
-        match build.step(storage) {
+        match build.step(storage, pool) {
             Ok(true) => {}
             Ok(false) => break,
             Err(_) => {

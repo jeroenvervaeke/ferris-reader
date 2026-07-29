@@ -1,4 +1,4 @@
-//! Streaming baseline JPEG → luminance rows, feeding the shared
+//! Streaming sequential/progressive JPEG → luminance rows, feeding the shared
 //! [`GrayWriter`].
 //!
 //! Purpose-built for the e-ink pipeline, which only ever needs *luminance*:
@@ -9,13 +9,17 @@
 //! [`MAX_SRC_WIDTH`] cap) regardless of image size — no third-party decoder
 //! offers that on a 256 KB heap.
 //!
-//! Supported: baseline and extended-sequential Huffman (SOF0/SOF1), 8-bit,
+//! Supported: baseline/extended-sequential/progressive Huffman
+//! (SOF0/SOF1/SOF2), 8-bit,
 //! 1 or 3 components, sampling factors 1–2 with Y at the maximum (covers
 //! 4:4:4, 4:2:2, 4:2:0 and grayscale — every JPEG in the corpus), restart
-//! intervals. Progressive (SOF2), arithmetic coding, hierarchical and CMYK
-//! are [`ImageError::Unsupported`], which renders as a placeholder rather
-//! than failing the book.
+//! intervals. Progressive coefficients spill to bounded disk scratch rather
+//! than occupying the device heap. Arithmetic coding, hierarchical JPEG and
+//! CMYK are [`ImageError::Unsupported`].
 
+mod progressive;
+
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ferris_hal::Storage;
@@ -35,19 +39,31 @@ pub(super) fn begin(
         return Err(ImageError::Corrupt);
     }
     let mut decoder = Decoder::default();
+    let mut progressive = false;
     loop {
         let marker = next_marker(reader, storage)?;
         match marker {
             // SOF0 (baseline) / SOF1 (extended sequential, same entropy coding).
             0xC0 | 0xC1 => decoder.read_frame(reader, storage)?,
-            // Every other SOF: progressive, lossless, arithmetic, hierarchical.
-            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Err(ImageError::Unsupported)
+            0xC2 => {
+                decoder.read_frame(reader, storage)?;
+                progressive = true;
             }
+            // Every other SOF: lossless, arithmetic, hierarchical.
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(ImageError::Unsupported),
             0xC4 => decoder.read_huffman(reader, storage)?,
             0xDB => decoder.read_quant(reader, storage)?,
             0xDD => decoder.read_restart_interval(reader, storage)?,
-            0xDA => return decoder.into_build(reader, storage, max_width, path),
+            0xDA => {
+                let kind = if progressive {
+                    Kind::Progressive(progressive::begin(
+                        decoder, reader, storage, max_width, path,
+                    )?)
+                } else {
+                    Kind::Sequential(decoder.into_build(reader, storage, max_width, path)?)
+                };
+                return Ok(JpegBuild { kind });
+            }
             0xD9 => return Err(ImageError::Corrupt), // EOI before any scan
             // APPn / COM / anything else with a length: skip.
             _ => {
@@ -75,13 +91,11 @@ pub(super) fn probe(
     loop {
         let marker = next_marker(reader, storage)?;
         match marker {
-            0xC0 | 0xC1 => {
+            0xC0..=0xC2 => {
                 decoder.read_frame(reader, storage)?;
                 return Ok((decoder.width, decoder.height));
             }
-            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Err(ImageError::Unsupported)
-            }
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(ImageError::Unsupported),
             0xD9 => return Err(ImageError::Corrupt), // EOI before any frame
             // Tables and APPn/COM alike: skip by length (no tables built).
             _ => {
@@ -105,6 +119,17 @@ pub(super) fn probe(
 ///
 /// [`InflatePool`]: crate::book::inflate::InflatePool
 pub(crate) struct JpegBuild {
+    kind: Kind,
+}
+
+#[allow(clippy::large_enum_variant)] // Sequential stays inline in the warmed box: no trough allocation.
+enum Kind {
+    Empty,
+    Sequential(SequentialBuild),
+    Progressive(Box<progressive::ProgressiveBuild>),
+}
+
+struct SequentialBuild {
     dec: Decoder,
     bits: BitReader,
     writer: GrayWriter,
@@ -129,33 +154,48 @@ impl JpegBuild {
     /// [`begin`] overwrites it in place, reusing the box storage. Never
     /// stepped: `done` is set so a stray step is a no-op.
     pub(crate) fn empty() -> Self {
-        Self {
-            dec: Decoder::default(),
-            bits: BitReader::new(),
-            writer: GrayWriter::empty(),
-            luma: Vec::new(),
-            mcu_w: 0,
-            mcu_h: 0,
-            mcus_x: 0,
-            mcus_y: 0,
-            padded_w: 0,
-            my: 0,
-            mcu_count: 0,
-            single: false,
-            done: true,
-        }
+        Self { kind: Kind::Empty }
     }
 
     /// The stored (scaled) dimensions the pass will produce.
     #[cfg(test)]
     pub(super) fn dims(&self) -> (u16, u16) {
-        self.writer.dims()
+        match &self.kind {
+            Kind::Sequential(build) => build.writer.dims(),
+            Kind::Progressive(build) => build.dims(),
+            Kind::Empty => (0, 0),
+        }
     }
 
     /// Decode one MCU row (entropy decode every component, inverse-transform
     /// the luma blocks, emit the rows). `Ok(false)` when the image is complete
     /// and its `.fim` finished.
     pub(super) fn step(
+        &mut self,
+        reader: &mut ByteReader,
+        storage: &mut dyn Storage,
+    ) -> Result<bool, ImageError> {
+        match &mut self.kind {
+            Kind::Sequential(build) => build.step(reader, storage),
+            Kind::Progressive(build) => {
+                let result = match build.prepare_io(storage) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => build.step(reader, storage),
+                    Err(error) => Err(error),
+                };
+                if result.is_err() {
+                    build.cleanup(storage);
+                }
+                result
+            }
+            Kind::Empty => Ok(false),
+        }
+    }
+}
+
+impl SequentialBuild {
+    #[inline(never)]
+    fn step(
         &mut self,
         reader: &mut ByteReader,
         storage: &mut dyn Storage,
@@ -275,6 +315,8 @@ fn next_marker(reader: &mut ByteReader, storage: &mut dyn Storage) -> Result<u8,
 /// One frame component (Y, Cb or Cr).
 #[derive(Clone, Copy, Default)]
 struct Component {
+    /// Component selector from the frame header.
+    id: u8,
     /// Horizontal / vertical sampling factors (1–2).
     h: usize,
     v: usize,
@@ -344,7 +386,10 @@ impl Decoder {
             .try_reserve_exact(count)
             .map_err(|_| ImageError::OutOfMemory)?;
         for _ in 0..count {
-            let _id = reader.byte(storage)?;
+            let id = reader.byte(storage)?;
+            if self.components.iter().any(|component| component.id == id) {
+                return Err(ImageError::Corrupt);
+            }
             let hv = reader.byte(storage)?;
             let tq = reader.byte(storage)? as usize;
             let (h, v) = ((hv >> 4) as usize, (hv & 0xF) as usize);
@@ -352,6 +397,7 @@ impl Decoder {
                 return Err(ImageError::Unsupported);
             }
             self.components.push(Component {
+                id,
                 h,
                 v,
                 tq,
@@ -447,7 +493,7 @@ impl Decoder {
         storage: &mut dyn Storage,
         max_width: u32,
         path: &str,
-    ) -> Result<JpegBuild, ImageError> {
+    ) -> Result<SequentialBuild, ImageError> {
         if self.width == 0 || self.components.is_empty() {
             return Err(ImageError::Corrupt); // SOS before SOF
         }
@@ -462,9 +508,12 @@ impl Decoder {
         // baseline file (and ns == component count is enforced above), so the
         // selectors map positionally.
         for i in 0..ns {
-            let _cs = reader.byte(storage)?;
+            let cs = reader.byte(storage)?;
             let tabs = reader.byte(storage)?;
             let slot = self.components.get_mut(i).ok_or(ImageError::Corrupt)?;
+            if slot.id != cs {
+                return Err(ImageError::Unsupported);
+            }
             slot.dc_tab = (tabs >> 4) as usize;
             slot.ac_tab = (tabs & 0xF) as usize;
             slot.dc_pred = 0;
@@ -494,7 +543,7 @@ impl Decoder {
             .map_err(|_| ImageError::OutOfMemory)?;
         luma.resize(padded_w * mcu_h, 0);
 
-        Ok(JpegBuild {
+        Ok(SequentialBuild {
             dec: self,
             bits: BitReader::new(),
             writer,
@@ -954,12 +1003,55 @@ mod tests {
     }
 
     #[test]
-    fn progressive_jpeg_is_unsupported_not_corrupt() {
-        let mut storage = MemStorage::default();
-        let source = seeded(&mut storage, &fixture("gradient-progressive-96x64.jpg"));
-        assert_eq!(
-            store(source, &mut storage, 1000, "/t.fim").err(),
-            Some(ImageError::Unsupported)
+    fn decodes_a_progressive_jpeg() {
+        let (dims, progressive) = decode_fixture("gradient-progressive-96x64.jpg", 1000);
+        assert_eq!(dims, (96, 64));
+        let (_, sequential) = decode_fixture("gradient-444-96x64.jpg", 1000);
+        let (a, b) = (
+            mean_level_x1000(&progressive),
+            mean_level_x1000(&sequential),
+        );
+        assert!(a.abs_diff(b) < 120, "progressive luma differs: {a} vs {b}");
+        for y in 0..progressive.height() {
+            for x in 0..progressive.width() {
+                assert_eq!(
+                    progressive.level(x, y),
+                    sequential.level(x, y),
+                    "progressive coefficient mismatch at ({x}, {y})"
+                );
+            }
+        }
+        let quarter_mean = |q: u16| {
+            let x0 = q * progressive.width() / 4;
+            let x1 = (q + 1) * progressive.width() / 4;
+            let mut sum = 0u32;
+            for y in 0..progressive.height() {
+                for x in x0..x1 {
+                    sum += u32::from(progressive.level(x, y));
+                }
+            }
+            sum
+        };
+        let quarters: Vec<u32> = (0..4).map(quarter_mean).collect();
+        assert!(
+            quarters.windows(2).all(|levels| levels[0] < levels[1]),
+            "progressive gradient must brighten: {quarters:?}"
+        );
+    }
+
+    #[test]
+    fn progressive_scratch_is_allocated_before_random_writes() {
+        let mut storage = MemStorage {
+            reject_extending_write_at: true,
+            ..MemStorage::default()
+        };
+        let bytes = fixture("gradient-progressive-96x64.jpg");
+        let source = seeded(&mut storage, &bytes);
+        assert_eq!(store(source, &mut storage, 1000, "/t.fim"), Ok((96, 64)));
+        assert!(
+            !storage.files.contains_key("/t.fij"),
+            "completed coefficient scratch is removed: {:?}",
+            storage.files.keys().collect::<Vec<_>>()
         );
     }
 

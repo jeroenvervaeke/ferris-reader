@@ -221,15 +221,18 @@ scope, not a checklist to replicate one-to-one.
    Recent Books rows, with the file name as the fallback.
 
    **Images** now render: the cache build decodes each `<img>`/SVG `<image>`
-   reference — baseline JPEG (luma-only, streaming one MCU-row at a time) and
-   non-interlaced PNG (streaming inflate + unfilter) via `book::image` — box-
-   downscales it to the content width, ordered-dithers it to the four `Ink`
-   levels, and stores packed 2-bit pixel files (`.fim`, FNV-keyed and deduped)
-   next to the block cache, splicing an `Image` record into the block stream.
-   The reader preloads the visible page's pixels (byte-budgeted; over-budget
-   images draw as placeholder boxes) and the renderer blits them through the
-   same three-pass gray lowering as every other element, so only image pages
-   pay the ~230ms gray refresh by default.
+   reference — sequential/progressive JPEG (luma-only), PNG including Adam7,
+   and the first GIF frame via `book::image`. Progressive coefficients and
+   interlaced rows use capped scratch files rather than full-frame RAM. The
+   shared back half box-downscales to the content width, ordered-dithers to the
+   four `Ink` levels, and stores packed 2-bit pixel files (`.fim`, FNV-keyed and
+   deduped) next to the block cache, splicing an `Image` record into the block
+   stream. Unsupported, corrupt, or over-cap images retain a bounded `.alt`
+   sidecar and render that text without interrupting surrounding prose. The
+   reader keeps small visible images resident and draws larger ones in bands
+   from storage; the renderer uses the same three-pass gray lowering as every
+   other element, so only grayscale image pages pay the ~230ms gray refresh by
+   default.
 
    **Anti-aliased reading text** is opt-in in Settings. `ferris-fontgen`
    rasterizes Liberation Serif into indexed, packed 2-bit assets for all 16

@@ -72,16 +72,15 @@ an ebook that matter most on a small monochrome screen.
 | ✅ | Text and emphasis | UTF-8, Latin accents, General Punctuation, Greek, character entities, and true bold/italic/bold-italic from semantic tags or CSS emphasis rules |
 | ✅ | Navigation | EPUB 3 `nav.xhtml` and EPUB 2 NCX contents with nested drill-down, exact targets, current-chapter feedback, and cooperative loading during decode |
 | ✅ | Book metadata | First OPF title and creator shown in the reader and Recent Books |
-| ✅ | Images | Baseline/extended-sequential JPEG and non-interlaced PNG covers and figures, including base64 `data:` images, scaled and dithered to four gray levels |
+| ✅ | Images | Sequential/progressive JPEG, PNG including Adam7, and first-frame GIF covers and figures, including base64 `data:` images; scaled/dithered to four gray levels, with bounded `alt` fallback |
 | ✅ | Reader behavior | Reflowable pagination, adjustable font size, resume, page-history Back, fallible oversized-book handling, instant cache reopen, and page-map resume |
 | 🟡 | Heading and code styling | Heading levels are preserved but share one visual size; preformatted and code blocks keep their text but collapse whitespace and use the regular reading face. Completion is tracked in [#149](https://github.com/jeroenvervaeke/ferris-reader/issues/149) |
 | 🟡 | Package edge cases | The first rendition is opened; `mimetype`, non-linear spine items, and manifest fallbacks are not fully honored. Completion is tracked in [#152](https://github.com/jeroenvervaeke/ferris-reader/issues/152) |
 | 🟡 | CSS | `font-weight` and `font-style` emphasis work; colors, margins, sizing, alignment, and layout rules are ignored |
 | 🧭 | In-book links, cross-references, and footnotes | [#148](https://github.com/jeroenvervaeke/ferris-reader/issues/148) |
-| 🧭 | Progressive JPEG, interlaced PNG, first-frame GIF, and image `alt` fallback | [#151](https://github.com/jeroenvervaeke/ferris-reader/issues/151) |
 | 🧭 | EPUB page-list, landmarks, and EPUB 2 guide navigation | [#153](https://github.com/jeroenvervaeke/ferris-reader/issues/153) |
 | 🚫 | Advanced typography | Embedded fonts, complex-script shaping, kerning, bidirectional/vertical text, ruby annotations, and drop caps |
-| 🚫 | Other graphics and layouts | WebP, vector SVG, animated images, MathML, and fixed-layout EPUB |
+| 🚫 | Other graphics and layouts | WebP, vector SVG, GIF frames after the first, MathML, and fixed-layout EPUB |
 | 🚫 | Interactive or protected content | Audio/video, media overlays, scripting, remote resources, ZIP encryption/DRM, and font obfuscation |
 | 🚫 | Unneeded container extremes | Multiple renditions and ZIP64 archives |
 

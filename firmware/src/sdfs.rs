@@ -463,6 +463,71 @@ impl Ready {
         Ok(())
     }
 
+    async fn write_at_inner(
+        &mut self,
+        path: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.forget_stat(path);
+        self.close_read_of(path);
+        let cached = self
+            .append
+            .take()
+            .filter(|cached| cached.path.as_str() == path);
+        if path.len() > MAX_APPEND_PATH {
+            let mut file = self
+                .fs
+                .root_dir()
+                .create_file(rel(path))
+                .await
+                .map_err(map_err)?;
+            file.seek(SeekFrom::Start(offset)).await.map_err(map_err)?;
+            file.write_all(bytes).await.map_err(map_err)?;
+            return file.close().await.map(|_| ()).map_err(map_err);
+        }
+        let (mut file, mut entry) = match cached {
+            Some(cached) => {
+                let entry = cached.entry;
+                match entry.try_to_file_with_context(cached.context) {
+                    Ok(file) => (file, entry),
+                    Err(_) => {
+                        let entry = self
+                            .fs
+                            .root_dir()
+                            .create_file_entry(rel(path))
+                            .await
+                            .map_err(map_err)?;
+                        let (file, entry) = entry.into_file_with_resume();
+                        (file, entry)
+                    }
+                }
+            }
+            None => {
+                let entry = self
+                    .fs
+                    .root_dir()
+                    .create_file_entry(rel(path))
+                    .await
+                    .map_err(map_err)?;
+                let (file, entry) = entry.into_file_with_resume();
+                (file, entry)
+            }
+        };
+        file.seek(SeekFrom::Start(offset)).await.map_err(map_err)?;
+        file.write_all(bytes).await.map_err(map_err)?;
+        let context = file.close().await.map_err(map_err)?;
+        if entry.try_update_from_context(&context).is_ok() {
+            let key = heapless::String::try_from(path).map_err(|_| StorageError::Io)?;
+            self.append = Some(AppendContext {
+                path: key,
+                entry,
+                context,
+            });
+        }
+        Ok(())
+    }
+
     async fn read_dir_inner(
         &mut self,
         path: &str,
@@ -638,6 +703,28 @@ impl Storage for SyncSdFs {
         let ms = start.elapsed().as_millis();
         if ms > 150 {
             println!("[DBG] perf sd append_file({}) {ms}ms {path}", bytes.len());
+        }
+        result
+    }
+
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let Some(ready) = self.0.ready.as_mut() else {
+            return Err(StorageError::NotAvailable);
+        };
+        let profile_token = crate::profile::token();
+        let start = embassy_time::Instant::now();
+        let result = embassy_futures::block_on(ready.write_at_inner(path, offset, bytes));
+        crate::profile::record_duration(profile_token, "sd.write_at", start.elapsed(), true);
+        account(&STATS.write_us, start);
+        if result.is_ok() {
+            account_bytes(&STATS.write_bytes, bytes.len());
+        }
+        let ms = start.elapsed().as_millis();
+        if ms > 150 {
+            println!(
+                "[DBG] perf sd write_at({offset}, {}) {ms}ms {path}",
+                bytes.len()
+            );
         }
         result
     }

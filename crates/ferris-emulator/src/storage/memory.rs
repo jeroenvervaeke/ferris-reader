@@ -148,6 +148,16 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let offset = usize::try_from(offset).map_err(|_| StorageError::Io)?;
+        let end = offset.checked_add(bytes.len()).ok_or(StorageError::Io)?;
+        let mut tree = self.inner.lock().unwrap();
+        let file = tree.files.entry(path.to_string()).or_default();
+        file.resize(file.len().max(end), 0);
+        file[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         let mut tree = self.inner.lock().unwrap();
         tree.dirs.insert(path.to_string());

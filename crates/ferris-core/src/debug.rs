@@ -457,6 +457,7 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
                         " img#{id:08x}:{iw}x{ih}{}",
                         match data {
                             crate::render::ImageData::Missing => "(pending)",
+                            crate::render::ImageData::Alt(_) => "(alt)",
                             crate::render::ImageData::Static(_) => "(static)",
                             crate::render::ImageData::Resident(_) => "",
                             crate::render::ImageData::Banded(_) => "(banded)",
@@ -490,6 +491,7 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             "Image h={h} id={id} src={iw}x{ih} align={align:?} pixels={}",
             match data {
                 crate::render::ImageData::Missing => "none",
+                crate::render::ImageData::Alt(_) => "alt",
                 crate::render::ImageData::Static(_) => "static",
                 crate::render::ImageData::Resident(_) => "loaded",
                 crate::render::ImageData::Banded(_) => "banded",

@@ -89,14 +89,14 @@ impl BinEntry {
 /// Most binary entries the compact index holds (48 KiB worst case).
 const MAX_BINARY_INDEX: usize = 4096;
 
-/// FNV-1a over an entry name, for the compact binary index.
+/// The image source id: FNV-1a over an entry name with the `alt` tag bit free.
 fn name_hash(name: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.bytes() {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    hash
+    crate::book::image::source_id(hash)
 }
 
 fn bin_key(hash: u32, name_len: u16) -> u64 {
@@ -1038,7 +1038,7 @@ fn is_content(name: &str) -> bool {
 /// Whether a name looks like an image the decode pipeline handles — what the
 /// compact binary index covers.
 fn is_decodable_image(name: &str) -> bool {
-    const EXTS: &[&str] = &[".jpg", ".jpeg", ".png"];
+    const EXTS: &[&str] = &[".jpg", ".jpeg", ".png", ".gif"];
     EXTS.iter().any(|ext| ends_with_ci(name, ext))
 }
 

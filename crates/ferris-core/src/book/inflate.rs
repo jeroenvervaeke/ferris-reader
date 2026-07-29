@@ -198,14 +198,21 @@ impl InflatePool {
     /// fallibly) allocated. `None` = the heap cannot hold one right now —
     /// callers surface their own out-of-memory error.
     pub fn take(&mut self, format: DataFormat) -> Option<Box<InflateState>> {
+        if let Some(state) = self.take_warm(format) {
+            return Some(state);
+        }
+        mark_sized(1, core::mem::size_of::<InflateState>());
+        new_inflate(format)
+    }
+
+    fn take_warm(&mut self, format: DataFormat) -> Option<Box<InflateState>> {
         for slot in &mut self.slots {
             if let Some(mut state) = slot.take() {
                 state.reset(format);
                 return Some(state);
             }
         }
-        mark_sized(1, core::mem::size_of::<InflateState>());
-        super::try_boxed(InflateState::new(format))
+        None
     }
 
     /// Return a window for reuse. With every slot full (can't happen with
@@ -218,6 +225,18 @@ impl InflatePool {
             }
         }
     }
+}
+
+// Keep the large constructor out of `take`'s frame: most calls reuse the warm
+// slot from a much deeper decoder stack.
+#[inline(never)]
+fn new_inflate(format: DataFormat) -> Option<Box<InflateState>> {
+    // `new_boxed` constructs this ~44 KiB value in place. Preflight the same
+    // global allocation first so its otherwise-infallible API remains
+    // recoverable on the fragmented device heap.
+    let allocation = allocator_api2::boxed::Box::<InflateState>::try_new_uninit().ok()?;
+    drop(allocation);
+    Some(InflateState::new_boxed(format))
 }
 
 /// The last big-allocation site attempted (see [`mark`]) — read by the
