@@ -32,10 +32,9 @@ impl JumpDialog {
         if total == 0 {
             return None;
         }
-        let key = |position: Position| (position.block, position.within);
         let current = map
             .starts()
-            .partition_point(|start| key(*start) <= key(position))
+            .partition_point(|start| *start <= position)
             .saturating_sub(1) as u32
             + 1;
         let mut dialog = Self::Ready {

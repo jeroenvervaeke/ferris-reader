@@ -312,7 +312,7 @@ impl PageProgress {
             return None;
         }
         let current_page = starts
-            .binary_search_by(|position| position_key(*position).cmp(&position_key(current)))
+            .binary_search(&current)
             .ok()
             .and_then(|index| u32::try_from(index + 1).ok());
 
@@ -339,7 +339,7 @@ impl PageProgress {
     pub(crate) fn percent_at(&self, position: Position) -> u8 {
         let index = self
             .marks
-            .partition_point(|mark| position_key(*mark) <= position_key(position))
+            .partition_point(|mark| *mark <= position)
             .saturating_sub(1);
         let page = self.sampled_page(index).unwrap_or(1);
         if self.total_pages == 1 {
@@ -352,7 +352,7 @@ impl PageProgress {
     /// Exact page number when `position` itself is one of the retained marks.
     pub(crate) fn marked_page_at(&self, position: Position) -> Option<u32> {
         self.marks
-            .binary_search_by(|mark| position_key(*mark).cmp(&position_key(position)))
+            .binary_search(&position)
             .ok()
             .and_then(|index| self.sampled_page(index))
     }
@@ -397,10 +397,6 @@ impl PageProgress {
         let total = usize::try_from(self.total_pages).ok()?;
         u32::try_from(sample * (total - 1) / last + 1).ok()
     }
-}
-
-fn position_key(position: Position) -> (u64, u32) {
-    (position.block, position.within)
 }
 
 /// Parse one `<block>.<within>[@<format>[:<percent>]] <path>` line; `None` for

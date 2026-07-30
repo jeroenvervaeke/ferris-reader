@@ -349,10 +349,10 @@ impl Pager {
     pub fn resume(&mut self, storage: &mut dyn Storage, target: Position) {
         self.back.clear();
         let mut start = Position::default();
-        while before(start, target) {
+        while start < target {
             self.layout(storage, start);
             match self.next {
-                Some(next) if !after(next, target) => {
+                Some(next) if next <= target => {
                     push_bounded(&mut self.back, start);
                     start = next;
                 }
@@ -393,8 +393,7 @@ impl Pager {
         starts: &[Position],
     ) {
         crate::profile_scope!("pager.resume");
-        let key = |p: &Position| (p.block, p.within);
-        let idx = match starts.binary_search_by(|s| key(s).cmp(&key(&target))) {
+        let idx = match starts.binary_search(&target) {
             Ok(idx) => idx,
             Err(insert) => {
                 // A real off-map boundary can come from the partial-decode page
@@ -890,10 +889,10 @@ impl Pager {
             block: self.doc.walk_origin(current.block, storage),
             within: 0,
         };
-        while before(start, current) {
+        while start < current {
             self.layout(storage, start);
             match self.next {
-                Some(next) if !after(next, current) => {
+                Some(next) if next <= current => {
                     push_bounded(&mut self.back, start);
                     start = next;
                 }
@@ -1060,14 +1059,6 @@ fn push_bounded(stack: &mut VecDeque<Position>, value: Position) {
         stack.pop_front();
     }
     stack.push_back(value);
-}
-
-/// Reading-order comparison of positions (lexicographic on block then offset).
-fn before(a: Position, b: Position) -> bool {
-    (a.block, a.within) < (b.block, b.within)
-}
-fn after(a: Position, b: Position) -> bool {
-    (a.block, a.within) > (b.block, b.within)
 }
 
 #[cfg(test)]
