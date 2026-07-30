@@ -762,11 +762,10 @@ pub async fn run_app<'d, P: EinkPanel>(
                     } else {
                         let _ = writeln!(
                             tx,
-                            "[TTFR] start cache={} refresh=fast-only book={} position={}.{} commit={} dirty={} fingerprint={}",
+                            "[TTFR] start cache={} refresh=fast-only book={} position={} commit={} dirty={} fingerprint={}",
                             if disable_cache { "disabled" } else { "enabled" },
                             path.as_str(),
-                            position.block,
-                            position.within,
+                            position,
                             GIT_COMMIT,
                             GIT_DIRTY,
                             TREE_FINGERPRINT,
@@ -797,10 +796,9 @@ pub async fn run_app<'d, P: EinkPanel>(
                     } else {
                         let _ = writeln!(
                             tx,
-                            "[TOCBENCH] start cache=disabled book={} position={}.{} commit={} dirty={} fingerprint={}",
+                            "[TOCBENCH] start cache=disabled book={} position={} commit={} dirty={} fingerprint={}",
                             path.as_str(),
-                            position.block,
-                            position.within,
+                            position,
                             GIT_COMMIT,
                             GIT_DIRTY,
                             TREE_FINGERPRINT,

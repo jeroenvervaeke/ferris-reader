@@ -6,6 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use ferris_core::doc::Position;
+
 use super::{await_dbg_line, fail, send_line};
 
 const STANDARD_BOOK: &str = "/pg30155-images.epub";
@@ -135,7 +137,9 @@ pub(super) fn run_ttfr(
 ) {
     let fixture = match direct {
         Some((book, position)) => {
-            parse_position(position).unwrap_or_else(|| fail("--position must be block.within"));
+            position
+                .parse::<Position>()
+                .unwrap_or_else(|_| fail("--position must be block.within"));
             let size_bytes = device_file_size(serial, book);
             let standard = if book == STANDARD_BOOK && position == STANDARD_POSITION {
                 let repository_size = std::fs::metadata(REPO_BOOK)
@@ -674,11 +678,6 @@ fn lower_hex(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-pub(super) fn parse_position(position: &str) -> Option<(u64, u32)> {
-    let (block, within) = position.split_once('.')?;
-    Some((block.parse().ok()?, within.parse().ok()?))
 }
 
 fn device_file_size(serial: &mut File, book: &str) -> u64 {

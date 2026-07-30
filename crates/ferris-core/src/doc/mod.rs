@@ -126,6 +126,26 @@ pub struct Position {
     pub within: u32,
 }
 
+impl core::fmt::Display for Position {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.block, self.within)
+    }
+}
+
+impl core::str::FromStr for Position {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (block, within) = text
+            .split_once('.')
+            .ok_or("position must be block.within")?;
+        Ok(Self {
+            block: block.parse().map_err(|_| "block must be a number")?,
+            within: within.parse().map_err(|_| "within must be a number")?,
+        })
+    }
+}
+
 /// Why reading a block failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocError {
@@ -376,6 +396,8 @@ pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]
@@ -397,6 +419,26 @@ mod tests {
         assert!(start < section_zero);
         assert!(section_zero < section_zero_within);
         assert!(section_zero_within < section_one);
+    }
+
+    #[test]
+    fn position_text_round_trips_and_rejects_malformed_input() {
+        let position = Position {
+            block: 9_223_372_127_049_092_105,
+            within: 37,
+        };
+
+        assert_eq!(position.to_string(), "9223372127049092105.37");
+        assert_eq!(position.to_string().parse(), Ok(position));
+        assert_eq!(
+            "42".parse::<Position>(),
+            Err("position must be block.within")
+        );
+        assert_eq!("block.0".parse::<Position>(), Err("block must be a number"));
+        assert_eq!(
+            "42.within".parse::<Position>(),
+            Err("within must be a number")
+        );
     }
 
     #[test]

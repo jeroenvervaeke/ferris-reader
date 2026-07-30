@@ -209,16 +209,6 @@ fn hex_nibble(c: u8) -> Result<u8, &'static str> {
     }
 }
 
-fn parse_position(text: &str) -> Result<Position, &'static str> {
-    let (block, within) = text
-        .split_once('.')
-        .ok_or("position must be block.within")?;
-    Ok(Position {
-        block: block.parse().map_err(|_| "block must be a number")?,
-        within: within.parse().map_err(|_| "within must be a number")?,
-    })
-}
-
 impl DebugCommand {
     /// Parse one command line (already stripped of its trailing newline).
     /// Case-insensitive; the `Err` is a human-readable reason echoed back to
@@ -287,7 +277,7 @@ impl DebugCommand {
             };
             return Ok(DebugCommand::Benchmark {
                 disable_cache,
-                position: parse_position(position)?,
+                position: position.parse()?,
                 path: SdPath::parse(path)?,
             });
         }
@@ -302,7 +292,7 @@ impl DebugCommand {
                 .ok_or("tocbench needs <block.within> <book-path>")?
                 .trim();
             return Ok(DebugCommand::TocBenchmark {
-                position: parse_position(position)?,
+                position: position.parse()?,
                 path: SdPath::parse(path)?,
             });
         }
