@@ -7,7 +7,6 @@ use ferris_hal::{Button, InputEvent, Storage};
 use crate::activity::{Event, RenderRequest};
 use crate::book::Toc;
 use crate::doc::paginate::Pager;
-use crate::doc::structured;
 use crate::doc::Position;
 use crate::typography::{text_width, Font, Weight};
 
@@ -333,27 +332,12 @@ fn breadcrumb(toc: &Toc, branch: Option<usize>, max_width: u32) -> heapless::Str
     text
 }
 
-fn position_at_or_before(candidate: Position, current: Position) -> bool {
-    match (
-        structured::split_section_position(candidate.block),
-        structured::split_section_position(current.block),
-    ) {
-        (Some((candidate_section, candidate_local)), Some((current_section, current_local))) => {
-            (candidate_section, candidate_local, candidate.within)
-                <= (current_section, current_local, current.within)
-        }
-        _ => (candidate.block, candidate.within) <= (current.block, current.within),
-    }
-}
-
 pub(super) fn current_entry(toc: &Toc, position: Position) -> usize {
     let mut current = 0;
     let mut best = None;
     for (index, entry) in toc.entries().iter().enumerate() {
         let target = entry.target();
-        if position_at_or_before(target, position)
-            && best.is_none_or(|best| target != best && position_at_or_before(best, target))
-        {
+        if target <= position && best.is_none_or(|best| target != best && best <= target) {
             current = index;
             best = Some(target);
         }

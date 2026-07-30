@@ -120,7 +120,7 @@ pub struct Read<'a> {
 /// `within` is a byte offset into the block's text at a line boundary (0 at the
 /// block's start); it is only non-zero when a page starts inside a block that
 /// spilled over from the previous page.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
     pub block: u64,
     pub within: u32,
@@ -377,6 +377,27 @@ pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_order_by_block_then_within() {
+        let start = Position::default();
+        let section_zero = Position {
+            block: structured::section_position(0, 1),
+            within: 0,
+        };
+        let section_zero_within = Position {
+            within: 1,
+            ..section_zero
+        };
+        let section_one = Position {
+            block: structured::section_position(1, 0),
+            within: 0,
+        };
+
+        assert!(start < section_zero);
+        assert!(section_zero < section_zero_within);
+        assert!(section_zero_within < section_one);
+    }
 
     #[test]
     fn block_text_reaches_runs_of_text_blocks_only() {
