@@ -419,7 +419,7 @@ pub async fn sensor_task(
         }
         match crate::probe::read_clock(&mut i2c) {
             Some(clock) => {
-                println!("[RTC] DS3231: {:02}:{:02}", clock.hour(), clock.minute());
+                println!("[RTC] DS3231: {clock}");
                 events.send(Event::Clock(clock)).await;
             }
             None => println!("[RTC] DS3231 read failed"),
@@ -433,7 +433,7 @@ pub async fn sensor_task(
         }
         if let Some(clock) = pending_clock {
             if crate::probe::write_clock(&mut i2c, clock) {
-                println!("[RTC] set to {:02}:{:02}", clock.hour(), clock.minute());
+                println!("[RTC] set to {clock}");
                 pending_clock = None;
                 events.send(Event::ClockWritten(clock)).await;
             } else {
@@ -1365,7 +1365,7 @@ fn handle_command(
         // its minute-rollover repaint are testable without the real chip.
         DebugCommand::Clock(clock) => {
             app.handle_event(Event::Clock(clock), storage, pool, factory);
-            let _ = writeln!(tx, "[DBG] time {:02}:{:02}", clock.hour(), clock.minute());
+            let _ = writeln!(tx, "[DBG] time {clock}");
         }
         // Pushes the grayscale test card; `press back` leaves it. The present
         // that follows runs the full base → planes → gray-refresh → rebase

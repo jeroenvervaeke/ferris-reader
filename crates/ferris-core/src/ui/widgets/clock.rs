@@ -57,7 +57,7 @@ mod tests {
     fn clock_indicator_renders_zero_padded_24h_time() {
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         let clock = Clock::new(9, 5).unwrap();
-        let label = alloc::format!("{:02}:{:02}", clock.hour(), clock.minute());
+        let label = alloc::format!("{clock}");
         clock_indicator(&mut out, &label, DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
@@ -70,7 +70,7 @@ mod tests {
     fn clock_indicator_renders_afternoon_as_24h() {
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
         let clock = Clock::new(23, 59).unwrap();
-        let label = alloc::format!("{:02}:{:02}", clock.hour(), clock.minute());
+        let label = alloc::format!("{clock}");
         clock_indicator(&mut out, &label, DIMS);
         assert_eq!(
             texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),

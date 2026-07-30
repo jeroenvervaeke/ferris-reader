@@ -218,7 +218,7 @@ impl SettingsActivity {
             }
             Item::SetClock => match self.clock {
                 Some(clock) => {
-                    let _ = write!(value, "{:02}:{:02}", clock.hour(), clock.minute());
+                    let _ = write!(value, "{clock}");
                 }
                 None => {
                     let _ = value.push_str("--:--");

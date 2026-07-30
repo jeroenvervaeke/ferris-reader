@@ -436,16 +436,10 @@ impl App {
     /// last frame at zero power, and the wake press already queues a Full flash.
     /// Same-minute readings (from a sub-minute poll) store silently.
     pub fn set_clock(&mut self, clock: Clock) {
-        let minute_rolled =
-            self.clock.map(|c| (c.hour(), c.minute())) != Some((clock.hour(), clock.minute()));
+        let minute_rolled = self.clock != Some(clock);
         self.clock = Some(clock);
         self.clock_label.clear();
-        let _ = write!(
-            self.clock_label,
-            "{:02}:{:02}",
-            clock.hour(),
-            clock.minute()
-        );
+        let _ = write!(self.clock_label, "{clock}");
         if minute_rolled && !self.sleeping {
             self.refresh.request_quiet();
         }
