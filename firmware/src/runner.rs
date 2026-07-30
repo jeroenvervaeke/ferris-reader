@@ -760,6 +760,8 @@ pub async fn run_app<'d, P: EinkPanel>(
                     if ttfr.is_some() || tocbench.is_some() {
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
                     } else {
+                        // Keep the fields flat: retaining Position's nested
+                        // formatter measurably regresses X3 TTFR.
                         let _ = writeln!(
                             tx,
                             "[TTFR] start cache={} refresh=fast-only book={} position={}.{} commit={} dirty={} fingerprint={}",
@@ -795,6 +797,8 @@ pub async fn run_app<'d, P: EinkPanel>(
                     if ttfr.is_some() || tocbench.is_some() {
                         let _ = writeln!(tx, "[TOCBENCH] error: benchmark already running");
                     } else {
+                        // See the TTFR log above: avoid retaining the nested
+                        // Position formatter in firmware.
                         let _ = writeln!(
                             tx,
                             "[TOCBENCH] start cache=disabled book={} position={}.{} commit={} dirty={} fingerprint={}",

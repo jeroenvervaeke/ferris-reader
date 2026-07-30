@@ -173,6 +173,8 @@ impl Progress {
         use core::fmt::Write;
 
         let mut prefix = heapless::String::<48>::new();
+        // Keep this flat: retaining Position's nested formatter measurably
+        // regresses X3 TTFR.
         if write!(
             prefix,
             "{}.{}@{}",
@@ -419,6 +421,8 @@ fn parse_line(line: &str) -> Option<Entry<'_>> {
         }
         None => (pos, None, None),
     };
+    // Progress also accepts the legacy bare-block format, so composing the
+    // strict Position parser with a fallback only bloats the firmware.
     let pos = match pos.split_once('.') {
         Some((block, within)) => Position {
             block: block.parse().ok()?,

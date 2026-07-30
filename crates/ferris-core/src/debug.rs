@@ -209,6 +209,8 @@ fn hex_nibble(c: u8) -> Result<u8, &'static str> {
     }
 }
 
+// Keep this flat in firmware. Calling Position::from_str across the crate
+// boundary measurably regresses X3 TTFR.
 fn parse_position(text: &str) -> Result<Position, &'static str> {
     let (block, within) = text
         .split_once('.')

@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ferris_core::{FrameBuffer, Rotation};
+use ferris_core::{doc::Position, FrameBuffer, Rotation};
 use ferris_emulator::GrayFrame;
 use ferris_hal::PanelGeometry;
 
@@ -196,7 +196,9 @@ fn main() {
             .as_deref()
             .unwrap_or_else(|| fail("tocbench needs --book <device-path>"));
         let position = position.as_deref().unwrap_or("0.0");
-        bench::parse_position(position).unwrap_or_else(|| fail("--position must be block.within"));
+        position
+            .parse::<Position>()
+            .unwrap_or_else(|_| fail("--position must be block.within"));
         if expected_cache.is_some() || record.is_some() || profile_record.is_some() {
             fail("tocbench only accepts --book, --position, --port, and --raw");
         }
