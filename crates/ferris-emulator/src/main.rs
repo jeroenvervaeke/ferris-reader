@@ -324,17 +324,9 @@ fn apply_input(emu: &mut Emulator, key: &str) -> bool {
         Some(rest) => (rest, true),
         None => (key, false),
     };
-    let button = match name {
-        "back" => Some(Button::Back),
-        "confirm" => Some(Button::Confirm),
-        "left" => Some(Button::Left),
-        "right" => Some(Button::Right),
-        "up" => Some(Button::Up),
-        "down" => Some(Button::Down),
-        "power" => Some(Button::Power),
-        _ => None,
+    let Ok(button) = name.parse::<Button>() else {
+        return false;
     };
-    let Some(button) = button else { return false };
     if long {
         emu.long_press(button);
     } else {

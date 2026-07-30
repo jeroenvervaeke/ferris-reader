@@ -628,10 +628,7 @@ fn parse_button(arg: Option<&str>) -> Result<Button, &'static str> {
     let Some(name) = arg else {
         return Err("missing button name");
     };
-    Button::ALL
-        .into_iter()
-        .find(|&b| name.eq_ignore_ascii_case(button_name(b)))
-        .ok_or("unknown button")
+    name.parse().map_err(|_| "unknown button")
 }
 
 fn parse_rotation(arg: Option<&str>) -> Result<Rotation, &'static str> {
@@ -663,18 +660,6 @@ fn parse_on_off(arg: Option<&str>) -> Result<bool, &'static str> {
         Some(a) if a.eq_ignore_ascii_case("off") => Ok(false),
         Some(_) => Err("trace argument must be on or off"),
         None => Err("missing on/off"),
-    }
-}
-
-fn button_name(button: Button) -> &'static str {
-    match button {
-        Button::Back => "back",
-        Button::Confirm => "confirm",
-        Button::Left => "left",
-        Button::Right => "right",
-        Button::Up => "up",
-        Button::Down => "down",
-        Button::Power => "power",
     }
 }
 

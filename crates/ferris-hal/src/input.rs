@@ -35,6 +35,30 @@ impl Button {
         Button::Down,
         Button::Power,
     ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Back => "back",
+            Self::Confirm => "confirm",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Power => "power",
+        }
+    }
+}
+
+impl core::str::FromStr for Button {
+    type Err = ();
+
+    #[inline]
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|button| name.eq_ignore_ascii_case(button.name()))
+            .ok_or(())
+    }
 }
 
 // Compile-time enforcement of the ALL/discriminant contract: the table must
@@ -55,4 +79,27 @@ const _: () = {
 pub enum InputEvent {
     Press(Button),
     LongPress(Button),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_names_parse_case_insensitively() {
+        for (name, button) in [
+            ("back", Button::Back),
+            ("confirm", Button::Confirm),
+            ("left", Button::Left),
+            ("right", Button::Right),
+            ("up", Button::Up),
+            ("down", Button::Down),
+            ("power", Button::Power),
+        ] {
+            assert_eq!(name.parse(), Ok(button));
+        }
+        assert_eq!("CoNfIrM".parse(), Ok(Button::Confirm));
+        assert_eq!("middle".parse::<Button>(), Err(()));
+        assert_eq!("".parse::<Button>(), Err(()));
+    }
 }
