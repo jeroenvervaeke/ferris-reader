@@ -57,6 +57,18 @@ pub enum ImageError {
     Storage,
 }
 
+impl From<StorageError> for ImageError {
+    fn from(_: StorageError) -> Self {
+        Self::Storage
+    }
+}
+
+impl From<alloc::collections::TryReserveError> for ImageError {
+    fn from(_: alloc::collections::TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 /// Where an image's raw (compressed) bytes come from.
 pub enum Source {
     /// A byte range of a file on storage — a STOREd ZIP entry, read straight
@@ -285,14 +297,10 @@ impl ImageBuild {
                 [0x89, b'P'] if deflated => {
                     let scratch = png::scratch_path(path, "fis")?;
                     let mut source_path = String::new();
-                    source_path
-                        .try_reserve_exact(scratch.len())
-                        .map_err(|_| ImageError::OutOfMemory)?;
+                    source_path.try_reserve_exact(scratch.len())?;
                     source_path.push_str(&scratch);
                     let mut output = String::new();
-                    output
-                        .try_reserve_exact(path.len())
-                        .map_err(|_| ImageError::OutOfMemory)?;
+                    output.try_reserve_exact(path.len())?;
                     output.push_str(path);
                     temp_source = Some(scratch);
                     Build::PngSpool(try_boxed(PngSpool {
@@ -369,9 +377,7 @@ impl ImageBuild {
         let result = (|| match build {
             Build::PngSpool(spool) => {
                 if !spool.created {
-                    storage
-                        .write_file(&spool.path, &[])
-                        .map_err(|_| ImageError::Storage)?;
+                    storage.write_file(&spool.path, &[])?;
                     spool.created = true;
                     return Ok(true);
                 }
@@ -892,8 +898,7 @@ impl ByteReader {
     ) -> Result<Self, ImageError> {
         crate::book::inflate::mark(3);
         let mut buf = Vec::new();
-        buf.try_reserve_exact(PULL_CHUNK)
-            .map_err(|_| ImageError::OutOfMemory)?;
+        buf.try_reserve_exact(PULL_CHUNK)?;
         buf.resize(PULL_CHUNK, 0);
         // A DEFLATEd entry borrows its window (and input buffer) up front:
         // pulls never allocate, so a decode can't die mid-image on a
@@ -955,9 +960,7 @@ impl ByteReader {
         if next > MAX_PNG_SOURCE_BYTES {
             return Err(ImageError::TooLarge);
         }
-        storage
-            .append_file(path, chunk)
-            .map_err(|_| ImageError::Storage)?;
+        storage.append_file(path, chunk)?;
         self.pos = self.have;
         *written = next;
         Ok(true)
@@ -1081,9 +1084,7 @@ impl ByteReader {
                 let Some(dst) = self.buf.get_mut(..want) else {
                     return Err(ImageError::Corrupt);
                 };
-                let n = storage
-                    .read_at(path, *offset, dst)
-                    .map_err(|_| ImageError::Storage)?;
+                let n = storage.read_at(path, *offset, dst)?;
                 if n == 0 {
                     return Ok(false);
                 }
@@ -1111,9 +1112,7 @@ impl ByteReader {
                 if *len > 0 {
                     let want = (*len).min(self.comp_buf.len() as u64) as usize;
                     let dst = self.comp_buf.get_mut(..want).ok_or(ImageError::Corrupt)?;
-                    let n = storage
-                        .read_at(path, *offset, dst)
-                        .map_err(|_| ImageError::Storage)?;
+                    let n = storage.read_at(path, *offset, dst)?;
                     if n == 0 {
                         return Err(ImageError::Corrupt); // truncated entry
                     }
@@ -1221,8 +1220,7 @@ impl GrayWriter {
         crate::book::inflate::mark(5);
         let alloc_u32 = |len: usize| -> Result<Vec<u32>, ImageError> {
             let mut v = Vec::new();
-            v.try_reserve_exact(len)
-                .map_err(|_| ImageError::OutOfMemory)?;
+            v.try_reserve_exact(len)?;
             v.resize(len, 0);
             Ok(v)
         };
@@ -1236,8 +1234,7 @@ impl GrayWriter {
         }
         let stride = GrayImage::stride(target_w as u16);
         let mut out = Vec::new();
-        out.try_reserve_exact(FIM_FLUSH + stride + FIM_HEADER)
-            .map_err(|_| ImageError::OutOfMemory)?;
+        out.try_reserve_exact(FIM_FLUSH + stride + FIM_HEADER)?;
         out.extend_from_slice(&[
             FIM_MAGIC,
             FIM_VERSION,
@@ -1334,7 +1331,7 @@ impl GrayWriter {
         } else {
             storage.write_file(&self.path, &self.out)
         };
-        result.map_err(|_| ImageError::Storage)?;
+        result?;
         self.created = true;
         self.out.clear();
         Ok(())
@@ -1393,6 +1390,22 @@ mod tests {
 
     use super::*;
     use crate::test_support::MemStorage;
+
+    #[test]
+    fn standard_errors_convert_to_the_coarse_image_categories() {
+        for error in [
+            StorageError::NotAvailable,
+            StorageError::NotFound,
+            StorageError::Io,
+        ] {
+            assert_eq!(ImageError::from(error), ImageError::Storage);
+        }
+
+        let reserve_error = Vec::<u8>::new()
+            .try_reserve(usize::MAX)
+            .expect_err("impossible capacity");
+        assert_eq!(ImageError::from(reserve_error), ImageError::OutOfMemory);
+    }
 
     /// Run a flat-`luma` image through the writer into storage; return the
     /// `.fim` bytes.

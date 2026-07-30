@@ -913,9 +913,7 @@ impl CoeffCache {
 
     fn allocate_slice(&mut self, storage: &mut dyn Storage) -> Result<bool, ImageError> {
         if !self.created {
-            storage
-                .write_file(&self.path, &[])
-                .map_err(|_| ImageError::Storage)?;
+            storage.write_file(&self.path, &[])?;
             self.created = true;
             return Ok(true);
         }
@@ -923,12 +921,10 @@ impl CoeffCache {
             return Ok(false);
         }
         let len = self.bytes.len().min(self.total_bytes - self.allocated);
-        storage
-            .append_file(
-                &self.path,
-                self.bytes.get(..len).ok_or(ImageError::Corrupt)?,
-            )
-            .map_err(|_| ImageError::Storage)?;
+        storage.append_file(
+            &self.path,
+            self.bytes.get(..len).ok_or(ImageError::Corrupt)?,
+        )?;
         self.allocated += len;
         Ok(true)
     }
@@ -993,9 +989,8 @@ impl CoeffCache {
             .ok_or(ImageError::TooLarge)?;
         let want = self.chunk_len(start);
         let dst = self.bytes.get_mut(..want).ok_or(ImageError::Corrupt)?;
-        match storage.read_at(&self.path, offset, dst) {
-            Ok(read) if read == want => {}
-            _ => return Err(ImageError::Storage),
+        if storage.read_at(&self.path, offset, dst)? != want {
+            return Err(ImageError::Storage);
         }
         self.start = Some(start);
         Ok(())
@@ -1012,9 +1007,7 @@ impl CoeffCache {
             .ok_or(ImageError::TooLarge)?;
         let len = self.chunk_len(start);
         let bytes = self.bytes.get(..len).ok_or(ImageError::Corrupt)?;
-        storage
-            .write_at(&self.path, offset, bytes)
-            .map_err(|_| ImageError::Storage)?;
+        storage.write_at(&self.path, offset, bytes)?;
         self.dirty = false;
         Ok(())
     }
@@ -1038,8 +1031,7 @@ impl CoeffCache {
 
 fn bytes(len: usize) -> Result<Vec<u8>, ImageError> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ImageError::OutOfMemory)?;
+    out.try_reserve_exact(len)?;
     out.resize(len, 0);
     Ok(out)
 }
