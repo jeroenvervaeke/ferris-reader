@@ -76,6 +76,12 @@ impl Clock {
     }
 }
 
+impl core::fmt::Display for Clock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
 /// Decode a BCD register into `0..=59` (a DS3231 seconds or minutes register):
 /// high nibble tens (`0..=5`), low nibble units (`0..=9`). `None` for an
 /// invalid nibble.
@@ -122,6 +128,18 @@ const fn decode_ds3231_hour(reg: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_is_zero_padded_24_hour_time() {
+        assert_eq!(
+            alloc::format!("{}", Clock::new(0, 5).expect("valid")),
+            "00:05"
+        );
+        assert_eq!(
+            alloc::format!("{}", Clock::new(23, 59).expect("valid")),
+            "23:59"
+        );
+    }
 
     #[test]
     fn new_accepts_the_range_bounds() {
