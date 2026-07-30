@@ -210,9 +210,7 @@ impl PngBuild {
                         return Err(ImageError::Corrupt);
                     }
                     self.palette.clear();
-                    self.palette
-                        .try_reserve_exact((len / 3) as usize)
-                        .map_err(|_| ImageError::OutOfMemory)?;
+                    self.palette.try_reserve_exact((len / 3) as usize)?;
                     for _ in 0..len / 3 {
                         let mut rgb = [0u8; 3];
                         reader.exact(storage, &mut rgb)?;
@@ -228,9 +226,7 @@ impl PngBuild {
                             return Err(ImageError::Corrupt);
                         }
                         self.palette_alpha.clear();
-                        self.palette_alpha
-                            .try_reserve_exact(len as usize)
-                            .map_err(|_| ImageError::OutOfMemory)?;
+                        self.palette_alpha.try_reserve_exact(len as usize)?;
                         for _ in 0..len {
                             self.palette_alpha.push(reader.byte(storage)?);
                         }
@@ -510,11 +506,7 @@ impl Adam7Rows {
                         .map_err(|_| ImageError::TooLarge)?,
                 )
                 .ok_or(ImageError::TooLarge)?;
-            if storage
-                .read_at(&self.temp.path, offset, buf)
-                .map_err(|_| ImageError::Storage)?
-                != len
-            {
+            if storage.read_at(&self.temp.path, offset, buf)? != len {
                 return Err(ImageError::Corrupt);
             }
             for row in 0..count {
@@ -560,8 +552,7 @@ pub(super) struct TempRows {
 impl TempRows {
     pub(super) fn new(path: String) -> Result<Self, ImageError> {
         let mut buf = Vec::new();
-        buf.try_reserve_exact(4096)
-            .map_err(|_| ImageError::OutOfMemory)?;
+        buf.try_reserve_exact(4096)?;
         Ok(Self {
             path,
             buf,
@@ -590,7 +581,7 @@ impl TempRows {
         } else {
             storage.write_file(&self.path, &self.buf)
         };
-        result.map_err(|_| ImageError::Storage)?;
+        result?;
         self.created = true;
         self.buf.clear();
         Ok(())
@@ -613,8 +604,7 @@ pub(super) fn scratch_path(path: &str, extension: &str) -> Result<String, ImageE
         .map_or(dir, |(parent, _)| parent);
     let stem = name.strip_suffix(".fim").unwrap_or(name);
     let mut out = String::new();
-    out.try_reserve_exact(scratch_dir.len() + stem.len() + extension.len() + 2)
-        .map_err(|_| ImageError::OutOfMemory)?;
+    out.try_reserve_exact(scratch_dir.len() + stem.len() + extension.len() + 2)?;
     if path.contains('/') {
         out.push_str(scratch_dir);
         out.push('/');
@@ -688,8 +678,7 @@ impl RowAssembler {
             crate::book::inflate::mark(4);
             let mut v = Vec::new();
             crate::book::inflate::mark(6);
-            v.try_reserve_exact(len)
-                .map_err(|_| ImageError::OutOfMemory)?;
+            v.try_reserve_exact(len)?;
             v.resize(len, 0);
             Ok(v)
         };

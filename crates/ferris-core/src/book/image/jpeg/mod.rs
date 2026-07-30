@@ -272,9 +272,7 @@ impl Decoder {
             return Err(ImageError::Unsupported); // CMYK etc.
         }
         self.components.clear();
-        self.components
-            .try_reserve_exact(count)
-            .map_err(|_| ImageError::OutOfMemory)?;
+        self.components.try_reserve_exact(count)?;
         for _ in 0..count {
             let id = reader.byte(storage)?;
             if self.components.iter().any(|component| component.id == id) {

@@ -254,9 +254,7 @@ impl GifBuild {
                     .checked_mul(self.frame.width)
                     .and_then(|n| u64::try_from(n).ok())
                     .ok_or(ImageError::TooLarge)?;
-                if storage
-                    .read_at(&self.temp.path, offset, &mut self.frame_row)
-                    .map_err(|_| ImageError::Storage)?
+                if storage.read_at(&self.temp.path, offset, &mut self.frame_row)?
                     != self.frame.width
                 {
                     return Err(ImageError::Corrupt);
@@ -370,9 +368,7 @@ struct Lzw {
 impl Lzw {
     fn new(min_size: u8) -> Result<Self, ImageError> {
         let mut prefix = Vec::new();
-        prefix
-            .try_reserve_exact(MAX_CODES)
-            .map_err(|_| ImageError::OutOfMemory)?;
+        prefix.try_reserve_exact(MAX_CODES)?;
         prefix.resize(MAX_CODES, 0);
         let mut suffix = bytes(MAX_CODES)?;
         suffix.clear();
@@ -511,9 +507,7 @@ fn read_palette(
     len: usize,
 ) -> Result<Vec<[u8; 3]>, ImageError> {
     let mut palette = Vec::new();
-    palette
-        .try_reserve_exact(len)
-        .map_err(|_| ImageError::OutOfMemory)?;
+    palette.try_reserve_exact(len)?;
     for _ in 0..len {
         let mut rgb = [0u8; 3];
         reader.exact(storage, &mut rgb)?;
@@ -545,8 +539,7 @@ fn le16(reader: &mut ByteReader, storage: &mut dyn Storage) -> Result<u16, Image
 
 fn bytes(len: usize) -> Result<Vec<u8>, ImageError> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ImageError::OutOfMemory)?;
+    out.try_reserve_exact(len)?;
     out.resize(len, 0);
     Ok(out)
 }
