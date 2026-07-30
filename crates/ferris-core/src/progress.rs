@@ -173,7 +173,17 @@ impl Progress {
         use core::fmt::Write;
 
         let mut prefix = heapless::String::<48>::new();
-        if write!(prefix, "{pos}@{}", crate::book::CACHE_FORMAT).is_err() {
+        // Keep this flat: retaining Position's nested formatter measurably
+        // regresses X3 TTFR.
+        if write!(
+            prefix,
+            "{}.{}@{}",
+            pos.block,
+            pos.within,
+            crate::book::CACHE_FORMAT
+        )
+        .is_err()
+        {
             return;
         }
         if let Some(percent) = percent.filter(|percent| *percent <= 100) {
@@ -411,9 +421,14 @@ fn parse_line(line: &str) -> Option<Entry<'_>> {
         }
         None => (pos, None, None),
     };
-    let pos = match pos.parse() {
-        Ok(position) => position,
-        Err(_) => Position {
+    // Progress also accepts the legacy bare-block format, so composing the
+    // strict Position parser with a fallback only bloats the firmware.
+    let pos = match pos.split_once('.') {
+        Some((block, within)) => Position {
+            block: block.parse().ok()?,
+            within: within.parse().ok()?,
+        },
+        None => Position {
             block: pos.parse().ok()?,
             within: 0,
         },

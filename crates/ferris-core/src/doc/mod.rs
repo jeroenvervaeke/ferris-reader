@@ -126,26 +126,6 @@ pub struct Position {
     pub within: u32,
 }
 
-impl core::fmt::Display for Position {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}.{}", self.block, self.within)
-    }
-}
-
-impl core::str::FromStr for Position {
-    type Err = &'static str;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (block, within) = text
-            .split_once('.')
-            .ok_or("position must be block.within")?;
-        Ok(Self {
-            block: block.parse().map_err(|_| "block must be a number")?,
-            within: within.parse().map_err(|_| "within must be a number")?,
-        })
-    }
-}
-
 /// Why reading a block failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocError {
@@ -393,6 +373,26 @@ pub struct InlineImage {
 /// anchor. Three bytes in UTF-8, giving the image a real span so a page break
 /// can resume immediately after it.
 pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+impl core::fmt::Display for Position {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.block, self.within)
+    }
+}
+
+impl core::str::FromStr for Position {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (block, within) = text
+            .split_once('.')
+            .ok_or("position must be block.within")?;
+        Ok(Self {
+            block: block.parse().map_err(|_| "block must be a number")?,
+            within: within.parse().map_err(|_| "within must be a number")?,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
