@@ -4,7 +4,7 @@ expression: scene
 ---
 [SCENE] begin count=10
 [SCENE] 0 Text { text: "Relativity: The Special and General Theory", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
-[SCENE] 1 Image { x: 24, y: 72, w: 480, h: 720, id: 2167081992, data: Resident(GrayImage(480x720 gray)) }
+[SCENE] 1 Image { x: 24, y: 72, w: 480, h: 720, id: 19598344, data: Resident(GrayImage(480x720 gray)) }
 [SCENE] 2 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
 [SCENE] 3 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
 [SCENE] 4 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }

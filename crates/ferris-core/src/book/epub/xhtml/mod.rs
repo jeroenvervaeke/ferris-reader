@@ -168,6 +168,8 @@ pub struct PendingImage {
     /// The tag's `src` / `xlink:href`, exactly as written (resolved later
     /// against the section's directory).
     pub href: String,
+    /// Bounded decoded `alt` text, empty when the tag has none.
+    pub alt: String,
 }
 
 impl PendingImage {
@@ -569,9 +571,9 @@ impl BlockEmitter {
                             self.note_anchor_image(out);
                             false
                         } else if self.cur.started {
-                            self.note_inline_image(href, out)
+                            self.note_inline_image(href, String::new(), out)
                         } else {
-                            self.note_figure_image(href, out)
+                            self.note_figure_image(href, String::new(), out)
                         };
                         self.data.settle(image, placed);
                         self.capped = placed;
@@ -1142,10 +1144,15 @@ impl BlockEmitter {
         let Some(href) = owned_href(href) else {
             return;
         };
-        if self.cur.started {
-            self.note_inline_image(href, out);
+        let alt = if name.eq_ignore_ascii_case("img") {
+            owned_alt(super::attr(attrs, "alt"))
         } else {
-            self.note_figure_image(href, out);
+            String::new()
+        };
+        if self.cur.started {
+            self.note_inline_image(href, alt, out);
+        } else {
+            self.note_figure_image(href, alt, out);
         }
     }
 
@@ -1165,7 +1172,7 @@ impl BlockEmitter {
     /// A block-level figure: end the current block and remember the image's
     /// place in the record stream for the builder to splice a `KIND_IMAGE`
     /// record into. `false` = the entry could not be reserved (image dropped).
-    fn note_figure_image(&mut self, href: String, out: &mut Vec<u8>) -> bool {
+    fn note_figure_image(&mut self, href: String, alt: String, out: &mut Vec<u8>) -> bool {
         if !self.reserve_images(1) {
             return false; // dropping the image is the graceful failure
         }
@@ -1177,6 +1184,7 @@ impl BlockEmitter {
             at,
             record_at: at,
             href,
+            alt,
         });
         true
     }
@@ -1194,7 +1202,7 @@ impl BlockEmitter {
     /// flows continuously and the builder can splice the resolved image into the
     /// paragraph's inline table. The block is *not* ended. `false` = the entry
     /// could not be reserved (image dropped).
-    fn note_inline_image(&mut self, href: String, out: &mut Vec<u8>) -> bool {
+    fn note_inline_image(&mut self, href: String, alt: String, out: &mut Vec<u8>) -> bool {
         // The sentinel stands in for a visible char, so flush any pending
         // space/break first (in its own emphasis) — word-spacing around the
         // image must survive, exactly as `push_char` does before a real glyph.
@@ -1209,7 +1217,7 @@ impl BlockEmitter {
             return false; // dropping the image is the graceful failure
         }
         let at = self.cur.text.len() as u32;
-        self.cur.inline.push((at, href));
+        self.cur.inline.push((at, href, alt));
         // Append the invisible anchor. `append` may `split` at the size cap; the
         // entry just pushed is rebased alongside `marks` by `split`.
         self.append(OBJECT_REPLACEMENT, self.styles.current(), out);
@@ -1401,7 +1409,7 @@ impl BlockEmitter {
     /// return the tail's (anchored at or after `keep`), each re-based to the
     /// tail's start. An image in the dropped `cut..keep` whitespace seam cannot
     /// occur — a sentinel is never whitespace — but is dropped defensively.
-    fn partition_tail_inline(&mut self, cut: usize, keep: usize) -> Vec<(u32, String)> {
+    fn partition_tail_inline(&mut self, cut: usize, keep: usize) -> Vec<(u32, String, String)> {
         let mut head = Vec::new();
         let mut tail = Vec::new();
         // Bounded at `MAX_INLINE_IMAGES` each; on OOM drop the images (graceful:
@@ -1412,12 +1420,12 @@ impl BlockEmitter {
             self.cur.inline.clear();
             return Vec::new();
         }
-        for (off, href) in core::mem::take(&mut self.cur.inline) {
+        for (off, href, alt) in core::mem::take(&mut self.cur.inline) {
             let o = off as usize;
             if o < cut {
-                head.push((off, href));
+                head.push((off, href, alt));
             } else if o >= keep {
-                tail.push((off - keep as u32, href));
+                tail.push((off - keep as u32, href, alt));
             }
         }
         self.cur.inline = head;
@@ -1500,7 +1508,7 @@ impl BlockEmitter {
         // builder, which patches each slot in place once its image decodes.
         // `cur.inline` is bounded at `MAX_INLINE_IMAGES`, the Vec's capacity.
         let mut inline: heapless::Vec<InlineImage, MAX_INLINE_IMAGES> = heapless::Vec::new();
-        for &(at, _) in &self.cur.inline {
+        for &(at, _, _) in &self.cur.inline {
             let _ = inline.push(InlineImage {
                 at,
                 image: ImageRef {
@@ -1568,7 +1576,7 @@ impl BlockEmitter {
         let count = self.cur.inline.len();
         let keep_images = self.reserve_images(count);
         if keep_images {
-            for (index, (_, href)) in self.cur.inline.drain(..).enumerate() {
+            for (index, (_, href, alt)) in self.cur.inline.drain(..).enumerate() {
                 let Ok(at) =
                     u32::try_from(structured::inline_id_field_offset(out.len(), count, index))
                 else {
@@ -1581,6 +1589,7 @@ impl BlockEmitter {
                     at,
                     record_at,
                     href,
+                    alt,
                 });
             }
         } else {
@@ -1617,12 +1626,45 @@ const MAX_CARRY: usize = 8192;
 /// probe queue — a small allocation the decode trough's fragmented free list
 /// always serves (its recorded failures start at ~896 contiguous bytes).
 const MAX_HREF: usize = 512;
+const MAX_ALT: usize = 256;
 
 fn owned_href(href: &str) -> Option<String> {
     let mut owned = String::new();
     owned.try_reserve_exact(href.len()).ok()?;
     owned.push_str(href);
     Some(owned)
+}
+
+fn owned_alt(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|alt| !alt.is_empty()) else {
+        return String::new();
+    };
+    let mut alt = String::new();
+    if alt.try_reserve_exact(raw.len().min(MAX_ALT)).is_err() {
+        return alt;
+    }
+    let mut rest = raw;
+    while !rest.is_empty() && alt.len() < MAX_ALT {
+        let (consumed, ch) = if rest.starts_with('&') {
+            match entity_span(rest, true) {
+                Some((consumed, Some(ch))) => (consumed, ch),
+                _ => {
+                    let ch = rest.chars().next().unwrap_or(' ');
+                    (ch.len_utf8(), ch)
+                }
+            }
+        } else {
+            let ch = rest.chars().next().unwrap_or(' ');
+            (ch.len_utf8(), ch)
+        };
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if alt.len() + ch.len_utf8() > MAX_ALT {
+            break;
+        }
+        alt.push(ch);
+        rest = rest.get(consumed..).unwrap_or("");
+    }
+    alt
 }
 
 /// Bytes moved into the carry per attempt while completing a seam-spanning
@@ -1715,7 +1757,7 @@ struct CurBlock {
     /// `text`, raw href)`, ascending. Bounded at [`MAX_INLINE_IMAGES`]; an
     /// overflow forces a `continues` split so the extra image lands in the next
     /// record rather than being dropped. Rebased alongside `marks` at a split.
-    inline: Vec<(u32, String)>,
+    inline: Vec<(u32, String, String)>,
 }
 
 impl CurBlock {
@@ -2604,6 +2646,19 @@ mod tests {
     }
 
     #[test]
+    fn image_alt_text_is_decoded_and_bounded() {
+        let (_, images) = blocks_and_images("<img src=\"missing.webp\" alt=\"Map &amp; legend\"/>");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].alt, "Map & legend");
+
+        let long = "é".repeat(MAX_ALT);
+        let (_, images) =
+            blocks_and_images(&std::format!("<img src=\"missing.webp\" alt=\"{long}\"/>"));
+        assert_eq!(images[0].alt.len(), MAX_ALT);
+        assert!(images[0].alt.is_char_boundary(images[0].alt.len()));
+    }
+
+    #[test]
     fn an_image_between_paragraphs_is_a_figure() {
         // No visible text is open when the `<img>` arrives, so it is a
         // block-level figure: the two paragraphs stay separate and carry no
@@ -3129,7 +3184,7 @@ mod tests {
     #[test]
     fn an_unsupported_data_mediatype_is_eaten_silently() {
         let html = std::format!(
-            "<p>a</p><img src=\"data:image/gif;base64,{}\"/><p>b</p>",
+            "<p>a</p><img src=\"data:image/webp;base64,{}\"/><p>b</p>",
             base64(&[3u8; 4000])
         );
         let driven = drive(&html, 512);

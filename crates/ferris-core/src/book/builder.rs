@@ -29,6 +29,7 @@ struct ImageJob {
     id: u32,
     width: u16,
     height: u16,
+    alt: String,
     source: JobSource,
     path: String,
     at: u64,
@@ -244,14 +245,14 @@ struct Run {
     /// this makes each unique image pay that at most once per session.
     resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
     /// Image slots awaiting a dimension probe — inline entries *and* block-level
-    /// figures — as `(id-field offset, record start, raw href)` in `records`.
+    /// figures — as `(id-field offset, record start, raw href, alt)` in `records`.
     /// Each is a zeroed placeholder already written into its record;
     /// [`resolve_probe`](Run::resolve_probe) probes one per slice (a probe costs
     /// a directory scan on device, so an equation- or chart-dense chunk must not
     /// burst dozens into one slice) and patches the dimensions in place. A
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
-    pending_probes: alloc::collections::VecDeque<(usize, usize, String)>,
+    pending_probes: alloc::collections::VecDeque<(usize, usize, String, String)>,
     /// The in-flight image job's id and how many slices it has consumed —
     /// surfaced through [`BuildYield`] to the `status` debug line.
     job_id: u32,
@@ -883,6 +884,10 @@ async fn run_build_inner<E: DecodeEnv>(
                     run.init_front_image(&mut g).await
                 };
                 let Some(mut build) = front else {
+                    {
+                        let mut g = env.lock().await;
+                        run.record_front_alt(&mut g);
+                    }
                     run.image_jobs.pop_front();
                     pause_build(io, run.quiet()).await?;
                     continue;
@@ -892,8 +897,8 @@ async fn run_build_inner<E: DecodeEnv>(
                 loop {
                     let result = {
                         let mut g = env.lock().await;
-                        let (storage, _pool) = g.sync_parts();
-                        build.step(storage)
+                        let (storage, pool) = g.sync_parts();
+                        build.step(storage, pool)
                     };
                     let more = matches!(result, Ok(true));
                     let complete = matches!(result, Ok(false));
@@ -907,9 +912,15 @@ async fn run_build_inner<E: DecodeEnv>(
                     if complete {
                         let mut g = env.lock().await;
                         run.record_front_image(&mut g).await;
+                    } else if !more || hostage {
+                        let mut g = env.lock().await;
+                        run.record_front_alt(&mut g);
                     }
                     if !more || hostage {
                         run.image_jobs.pop_front();
+                    }
+                    if !more || hostage {
+                        break;
                     }
                     if pause_build(io, run.quiet()).await.is_err() {
                         let mut g = env.lock().await;
@@ -917,17 +928,16 @@ async fn run_build_inner<E: DecodeEnv>(
                         build.reclaim(pool);
                         return Err(BuildStop::Cancelled);
                     }
-                    if !more || hostage {
-                        break;
-                    }
                 }
                 // Done or abandoned either way: the job's windows go back to
-                // the pool for the next image (or the next section open).
+                // the pool before yielding, so the reader cannot claim the
+                // only warm window while the finished build still holds it.
                 {
                     let mut g = env.lock().await;
                     let (_storage, pool) = g.parts();
                     build.reclaim(pool);
                 }
+                pause_build(io, run.quiet()).await?;
             }
             // The target fragment has enough canonical records for the saved
             // page plus its forward window. Restart this section from byte zero
@@ -1207,6 +1217,20 @@ impl Run {
         }
     }
 
+    /// Persist the queued fallback only when pixel decoding actually fails.
+    /// Successful images therefore add no sidecar write to the TTFR path.
+    fn record_front_alt<G: DecodeGuard>(&mut self, g: &mut G) {
+        let Some(job) = self.image_jobs.front() else {
+            return;
+        };
+        if job.alt.is_empty() {
+            return;
+        }
+        let path = image::alt_path(self.section_path.dir(), job.id);
+        let (storage, _pool) = g.sync_parts();
+        let _ = storage.write_file(&path, job.alt.as_bytes());
+    }
+
     /// Whether image pixel decodes should wait: only while the **target
     /// section's** text is still pumping — every other section interleaves as
     /// before (its queue order already is document order).
@@ -1231,7 +1255,7 @@ impl Run {
         }
         let base = self.section_flushed;
         self.pending_probes
-            .retain(|&(_, record_at, _)| base + record_at as u64 >= target);
+            .retain(|&(_, record_at, _, _)| base + record_at as u64 >= target);
     }
 
     /// Count then discard complete canonical records before the target. The
@@ -1258,7 +1282,7 @@ impl Run {
             return FastScan::Invalid;
         }
         self.records.drain(..cut);
-        for (off, record_at, _) in &mut self.pending_probes {
+        for (off, record_at, _, _) in &mut self.pending_probes {
             *off -= cut;
             *record_at -= cut;
         }
@@ -1327,7 +1351,7 @@ impl Run {
     fn flush_len(&self) -> usize {
         self.pending_probes
             .iter()
-            .map(|&(_, record_at, _)| record_at)
+            .map(|&(_, record_at, _, _)| record_at)
             .min()
             .unwrap_or(self.records.len())
     }
@@ -1443,8 +1467,12 @@ impl Run {
                 .map(|&(_, len)| len)
                 .sum();
             if self.pending_probes.try_reserve(1).is_ok() {
-                self.pending_probes
-                    .push_back((at + shift, record_at + shift, image.href));
+                self.pending_probes.push_back((
+                    at + shift,
+                    record_at + shift,
+                    image.href,
+                    image.alt,
+                ));
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
@@ -1520,6 +1548,7 @@ impl Run {
                     end + rank * record.len() + 2,
                     end + rank * record.len(),
                     core::mem::take(&mut image.href),
+                    core::mem::take(&mut image.alt),
                 ));
             }
             // On OOM the probe slot stays unqueued and the placeholder a
@@ -1535,11 +1564,11 @@ impl Run {
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
     async fn resolve_probe<G: DecodeGuard>(&mut self, g: &mut G) {
-        let Some((off, _, href)) = self.pending_probes.pop_front() else {
+        let Some((off, _, href, alt)) = self.pending_probes.pop_front() else {
             return;
         };
         let at = self.section_flushed + off as u64;
-        if let Some(reference) = self.image_ref(&href, at, g).await {
+        if let Some(reference) = self.image_ref(&href, alt, at, g).await {
             crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
         }
     }
@@ -1551,6 +1580,7 @@ impl Run {
     async fn image_ref<G: DecodeGuard>(
         &mut self,
         href: &str,
+        mut alt: String,
         at: u64,
         g: &mut G,
     ) -> Option<crate::doc::ImageRef> {
@@ -1561,7 +1591,11 @@ impl Run {
         // content-hash id and spill file in its synthetic href; a pathless one
         // (a repeated payload) can only resolve from the caches below.
         let data = parse_data_href(href);
-        let id = data.map_or_else(|| fnv32(href.as_bytes()), |(id, _, _)| id);
+        if alt.len() > image::MAX_ALT_BYTES {
+            alt.clear();
+        }
+        let source_id = data.map_or_else(|| fnv32(href.as_bytes()), |(id, _, _)| id);
+        let id = image::cache_id(source_id, !alt.is_empty());
         let data_source = data.and_then(|(_, len, spill)| {
             spill.map(|path| JobSource::Data {
                 path: String::from(path),
@@ -1582,10 +1616,16 @@ impl Run {
         }
         let path = image::fim_path(self.section_path.dir(), id);
         let source = if data.is_some() {
-            data_source? // nothing stored and no bytes: a tombstone
+            match data_source {
+                Some(source) => source,
+                None => return self.fallback_image_ref(id, &alt, g),
+            }
         } else {
             let (storage, _pool) = g.parts();
-            JobSource::Entry(self.epub.image_entry(href, storage).await?)
+            match self.epub.image_entry(href, storage).await {
+                Some(entry) => JobSource::Entry(entry),
+                None => return self.fallback_image_ref(id, &alt, g),
+            }
         };
         // Probe the headers for the record's dimensions (no decoder state
         // built); the pixel decode runs later as bounded background slices,
@@ -1599,41 +1639,80 @@ impl Run {
             },
         };
         let (storage, pool) = g.sync_parts();
-        let (width, height) =
-            image::probe_dims(probe_source, storage, self.image_width, pool).ok()?;
+        let (width, height) = match image::probe_dims(probe_source, storage, self.image_width, pool)
+        {
+            Ok(dims) => dims,
+            Err(_) => return self.fallback_image_ref(id, &alt, g),
+        };
         if self.image_jobs.try_reserve(1).is_err() {
-            return None; // skip the image, keep the book
+            return self
+                .store_alt(id, &alt, storage)
+                .then_some(crate::doc::ImageRef { id, width, height });
         }
         // The job's decode writes into the id's bucket directory — make sure it
         // exists (once per bucket per session; `create_dir` is succeed-if-exists,
         // so a resumed build just re-confirms).
-        let bucket = 1u16 << (id & 0xF);
-        if self.created_buckets & bucket == 0 {
-            if storage
-                .create_dir(&image::bucket_dir(self.section_path.dir(), id))
-                .is_err()
-            {
-                return None; // skip the image, keep the book
-            }
-            self.created_buckets |= bucket;
+        if !self.ensure_image_bucket(id, storage) {
+            return None;
         }
         // A forced rebuild may reveal this image record before its queued
         // decode runs. Invalidate the old pixels now, otherwise the reader can
         // briefly load yesterday's valid `.fim` and report an image-warm first
         // page even though this build is re-decoding it.
         if !self.reuse_images && storage.write_file(&path, b"").is_err() {
-            return None;
+            return self
+                .store_alt(id, &alt, storage)
+                .then_some(crate::doc::ImageRef { id, width, height });
         }
         self.image_jobs.push_back(ImageJob {
             id,
             width,
             height,
+            alt,
             source,
             path,
             at,
         });
         self.remember_image(id, width, height);
         Some(crate::doc::ImageRef { id, width, height })
+    }
+
+    fn ensure_image_bucket(&mut self, id: u32, storage: &mut dyn Storage) -> bool {
+        let bucket = 1u16 << (id & 0xF);
+        if self.created_buckets & bucket != 0 {
+            return true;
+        }
+        if storage
+            .create_dir(&image::bucket_dir(self.section_path.dir(), id))
+            .is_err()
+        {
+            return false;
+        }
+        self.created_buckets |= bucket;
+        true
+    }
+
+    fn store_alt(&mut self, id: u32, alt: &str, storage: &mut dyn Storage) -> bool {
+        !alt.is_empty()
+            && self.ensure_image_bucket(id, storage)
+            && storage
+                .write_file(
+                    &image::alt_path(self.section_path.dir(), id),
+                    alt.as_bytes(),
+                )
+                .is_ok()
+    }
+
+    fn fallback_image_ref<G: DecodeGuard>(
+        &mut self,
+        id: u32,
+        alt: &str,
+        g: &mut G,
+    ) -> Option<crate::doc::ImageRef> {
+        let max_width = self.image_width;
+        let (storage, _pool) = g.sync_parts();
+        let stored = self.store_alt(id, alt, storage);
+        fallback_image_ref(id, alt, max_width, stored)
     }
 
     /// Finish a completed `data:` image (#55): move its drained payload bytes
@@ -1797,13 +1876,35 @@ impl Run {
             self.records.clear();
         } else {
             self.records.drain(..len);
-            for (off, record_at, _) in &mut self.pending_probes {
+            for (off, record_at, _, _) in &mut self.pending_probes {
                 *off -= len;
                 *record_at -= len;
             }
         }
         Ok(true)
     }
+}
+
+fn fallback_image_ref(
+    id: u32,
+    alt: &str,
+    max_width: u32,
+    stored: bool,
+) -> Option<crate::doc::ImageRef> {
+    if !stored {
+        return None;
+    }
+    let max_width = max_width.clamp(1, u32::from(u16::MAX));
+    let width = (alt.chars().take(80).count() as u32)
+        .saturating_mul(8)
+        .saturating_add(8)
+        .max(1)
+        .min(max_width) as u16;
+    Some(crate::doc::ImageRef {
+        id,
+        width,
+        height: 24,
+    })
 }
 
 #[cfg(test)]

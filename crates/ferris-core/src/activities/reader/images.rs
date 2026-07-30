@@ -3,6 +3,7 @@
 //! exhaust the device heap, and the tones collapse that lets B&W modes present
 //! in a single refresh.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use ferris_hal::Storage;
@@ -36,6 +37,7 @@ const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
 
 /// The pager holds at most 64 page items and 64 inline-image anchors.
 const MAX_PAGE_IMAGE_IDS: usize = 128;
+const MAX_PAGE_ALT_BYTES: usize = 2048;
 
 pub(super) type PageImageIds = heapless::Vec<u32, MAX_PAGE_IMAGE_IDS>;
 
@@ -198,18 +200,25 @@ impl ReaderActivity {
             .all(|(id, _)| load_page_image(dir, *id, tones, 0, storage).is_some())
     }
 
-    /// The pixels for image `id` on the visible page — resident, banded, or
-    /// missing (see [`ImageData`]).
+    /// The pixels or fallback text for image `id` on the visible page.
     pub(super) fn page_image(&self, id: u32) -> ImageData<'_> {
-        self.page_images
+        if let Some((_, image)) = self
+            .page_images
             .iter()
             .find(|(image_id, _)| *image_id == id)
-            .map_or(ImageData::Missing, |(_, image)| image.data())
+        {
+            return image.data();
+        }
+        self.page_alts
+            .iter()
+            .find(|(image_id, _)| *image_id == id)
+            .and_then(|(_, alt)| alt.as_deref())
+            .map_or(ImageData::Missing, ImageData::Alt)
     }
 
     /// Whether image `id` has drawable pixels (resident or banded).
     pub(super) fn has_page_image(&self, id: u32) -> bool {
-        !self.page_image(id).is_missing()
+        self.page_images.iter().any(|(image_id, _)| *image_id == id)
     }
 
     /// Reload [`page_images`](ReaderActivity::page_images) to match the visible
@@ -234,6 +243,10 @@ impl ReaderActivity {
             return false;
         };
         collect_page_image_ids(pager, &mut self.page_image_ids);
+        self.page_alts.retain(|(id, _)| {
+            self.page_image_ids.contains(id)
+                && !self.page_images.iter().any(|(image_id, _)| image_id == id)
+        });
         if self
             .page_image_ids
             .iter()
@@ -259,7 +272,10 @@ impl ReaderActivity {
         // load pays the storage walk either way).
         self.page_images
             .retain(|(id, _)| self.page_image_ids.contains(id));
-        self.load_collected_page_images(storage)
+        let gained = self.load_collected_page_images(storage);
+        self.page_alts
+            .retain(|(id, _)| !self.page_images.iter().any(|(image_id, _)| image_id == id));
+        self.load_collected_page_alts(storage) || gained
     }
 
     /// Load the ids currently in the reusable page scratch without evicting
@@ -285,6 +301,49 @@ impl ReaderActivity {
                 page_images.push((id, image));
                 gained = true;
             }
+        }
+        gained
+    }
+
+    fn load_collected_page_alts(&mut self, storage: &mut dyn Storage) -> bool {
+        // During a cold build a valid image has not landed yet. Wait for the
+        // decode to settle so its `alt` tag adds no storage read to TTFR.
+        if self.build.is_some() || self.decode_retry.is_some() {
+            return false;
+        }
+        let Some(dir) = self.image_dir.as_deref() else {
+            return false;
+        };
+        let mut used: usize = self
+            .page_alts
+            .iter()
+            .filter_map(|(_, alt)| alt.as_ref())
+            .map(String::len)
+            .sum();
+        let mut gained = false;
+        for &id in &self.page_image_ids {
+            if !crate::book::image::has_alt(id)
+                || self.has_page_image(id)
+                || self.page_alts.iter().any(|(image_id, _)| *image_id == id)
+                || used >= MAX_PAGE_ALT_BYTES
+            {
+                continue;
+            }
+            let alt = crate::book::image::load_alt(dir, id, storage);
+            if alt
+                .as_ref()
+                .is_some_and(|text| used + text.len() > MAX_PAGE_ALT_BYTES)
+            {
+                continue;
+            }
+            if self.page_alts.try_reserve(1).is_err() {
+                break;
+            }
+            if let Some(text) = &alt {
+                used += text.len();
+                gained = true;
+            }
+            self.page_alts.push((id, alt));
         }
         gained
     }

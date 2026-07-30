@@ -101,6 +101,10 @@ impl Storage for HostEnv {
         lock(&self.inner).0.append_file(path, bytes)
     }
 
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        lock(&self.inner).0.write_at(path, offset, bytes)
+    }
+
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         lock(&self.inner).0.create_dir(path)
     }

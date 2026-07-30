@@ -111,6 +111,18 @@ impl Storage for DirStorage {
             .map_err(map_io)
     }
 
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let file = self.resolve(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(file)
+            .map_err(map_io)?;
+        file.seek(SeekFrom::Start(offset)).map_err(map_io)?;
+        file.write_all(bytes).map_err(map_io)
+    }
+
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         let dir = self.resolve(path)?;
         match std::fs::create_dir(dir) {

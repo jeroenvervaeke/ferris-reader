@@ -232,7 +232,7 @@ impl Stream {
         if state.dropped || state.len == 0 {
             return None;
         }
-        let id = fnv_update(state.hash, &state.len.to_le_bytes());
+        let id = crate::book::image::source_id(fnv_update(state.hash, &state.len.to_le_bytes()));
         let Some(href) = data_href(id, state.len) else {
             self.abandoned = true;
             self.out.clear();
@@ -287,6 +287,7 @@ pub(super) enum Probe {
 pub(super) enum DataKind {
     Png,
     Jpeg,
+    Gif,
     /// Any other mediatype or a non-base64 encoding: the payload is consumed
     /// (so it never lands in the carry or the prose) but decodes to nothing —
     /// the image is dropped and the text flows on.
@@ -535,10 +536,12 @@ fn classify_payload(window: &str, value_start: usize, quote: u8, is_final: bool)
     const PNG: &str = "data:image/png;base64,";
     const JPEG: &str = "data:image/jpeg;base64,";
     const JPG: &str = "data:image/jpg;base64,";
+    const GIF: &str = "data:image/gif;base64,";
     for (prefix, kind) in [
         (PNG, DataKind::Png),
         (JPEG, DataKind::Jpeg),
         (JPG, DataKind::Jpeg),
+        (GIF, DataKind::Gif),
     ] {
         if window.len() >= prefix.len() {
             if window
@@ -668,6 +671,18 @@ mod tests {
     }
 
     #[test]
+    fn probes_img_src_data_gif() {
+        let s = "<img src=\"data:image/gif;base64,R0lG\"/>";
+        match probe_str(s) {
+            Probe::Data { skip, kind, .. } => {
+                assert_eq!(kind, DataKind::Gif);
+                assert_eq!(&s[skip..skip + 4], "R0lG");
+            }
+            _ => panic!("expected Data"),
+        }
+    }
+
+    #[test]
     fn non_data_and_non_image_tags_probe_no() {
         assert!(matches!(probe_str("<img src=\"pic.png\"/>"), Probe::No));
         assert!(matches!(probe_str("<p>text</p>"), Probe::No));
@@ -703,7 +718,6 @@ mod tests {
     #[test]
     fn unsupported_mediatype_or_encoding_probes_skip() {
         for s in [
-            "<img src=\"data:image/gif;base64,AAAA\"/>",
             "<img src=\"data:image/svg+xml,<svg/>\"/>",
             "<img src=\"data:image/png,rawbytes\"/>",
             "<img src=\"data:,tiny\"/>",

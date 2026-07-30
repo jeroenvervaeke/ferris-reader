@@ -275,6 +275,10 @@ impl<S: Storage> Storage for SyncEnv<S> {
         self.inner.borrow_mut().0.append_file(path, bytes)
     }
 
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.borrow_mut().0.write_at(path, offset, bytes)
+    }
+
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         self.inner.borrow_mut().0.create_dir(path)
     }
@@ -622,12 +626,13 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// bucketed lookups never touch and must rebuild; v9 adds table row, stacked
 /// cell, caption, and boundary records, so older flattened XHTML must rebuild;
 /// v10 adds list-item markers, nesting, and boundaries, so flattened lists must
-/// rebuild.)
+/// rebuild; v13 preserves image `alt` fallbacks beside the pixel cache, so older
+/// image tombstones must rebuild.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 12;
+pub(crate) const CACHE_FORMAT: u8 = 13;
 const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds
@@ -959,8 +964,8 @@ fn data_spill_path(dir: &str, counter: u32) -> String {
     s
 }
 
-/// FNV-1a over `bytes` — the cache key's hash, shared with the per-image
-/// `.fim` ids.
+/// FNV-1a over `bytes` — the cache key's hash and the source of per-image ids.
+/// Image ids reserve their top bit for `alt` metadata.
 pub(crate) fn fnv32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5; // offset basis
     for &byte in bytes {

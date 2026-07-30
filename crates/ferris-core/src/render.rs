@@ -445,6 +445,8 @@ pub enum Element<'a> {
 pub enum ImageData<'a> {
     /// No pixels available — draws the bordered placeholder box.
     Missing,
+    /// Bounded XHTML fallback text shown inside the image box.
+    Alt(&'a str),
     /// Compile-time B/W pixels stored in flash, such as UI artwork.
     Static(StaticBwImage),
     /// Decoded pixels resident in RAM (the reader's page-image cache).
@@ -464,7 +466,7 @@ impl ImageData<'_> {
     #[must_use]
     pub fn has_gray(&self) -> bool {
         match self {
-            ImageData::Missing | ImageData::Static(_) => false,
+            ImageData::Missing | ImageData::Alt(_) | ImageData::Static(_) => false,
             ImageData::Resident(image) => image.has_gray(),
             ImageData::Banded(band) => band.has_gray(),
         }
@@ -809,6 +811,17 @@ pub(crate) fn execute_pass_with_text_aa(
                 y,
                 w,
                 h,
+                data: ImageData::Alt(alt),
+                ..
+            } => {
+                draw_image_placeholder(fb, *x, *y, *w, *h, pass);
+                draw_image_alt(fb, alt, *x, *y, *w, *h, pass, text_antialias);
+            }
+            Element::Image {
+                x,
+                y,
+                w,
+                h,
                 data: ImageData::Missing,
                 ..
             } => {
@@ -832,6 +845,49 @@ fn draw_image_placeholder(fb: &mut FrameBuffer, x: i32, y: i32, w: u32, h: u32, 
     let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
         .into_styled(style)
         .draw(fb);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_image_alt(
+    fb: &mut FrameBuffer,
+    alt: &str,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pass: RenderPass,
+    text_antialias: bool,
+) {
+    if w <= 6 || h < Font::Small.line_advance() {
+        return;
+    }
+    let available = w - 6;
+    let mut width = 0;
+    let mut end = 0;
+    for (at, ch) in alt.char_indices() {
+        let next = width + char_width(Font::Small, Weight::Regular, Slant::Regular, ch);
+        if next > available {
+            break;
+        }
+        width = next;
+        end = at + ch.len_utf8();
+    }
+    let Some(text) = alt.get(..end).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    draw_text(
+        fb,
+        text,
+        Font::Small,
+        Weight::Regular,
+        Slant::Regular,
+        Align::Left,
+        x + 3,
+        y + h as i32 / 2,
+        Ink::Black,
+        pass,
+        text_antialias,
+    );
 }
 
 /// Blit a [`GrayImage`] into the box `(x, y, w, h)` for one render pass:

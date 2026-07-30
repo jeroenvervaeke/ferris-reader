@@ -88,6 +88,61 @@ fn an_image_page_shows_all_four_tones_on_glass() {
 }
 
 #[test]
+fn progressive_jpeg_adam7_png_and_animated_gif_reach_the_glass() {
+    use ferris_core::render::ImageData;
+
+    let fixtures: &[(&str, &[u8])] = &[
+        (
+            "progressive.jpg",
+            include_bytes!("../../../testdata/images/gradient-progressive-96x64.jpg"),
+        ),
+        (
+            "adam7.png",
+            include_bytes!("../../../testdata/images/four-tone-adam7-96x64.png"),
+        ),
+        (
+            "animated.gif",
+            include_bytes!("../../../testdata/images/four-tone-first-frame-96x64.gif"),
+        ),
+    ];
+    for &(name, bytes) in fixtures {
+        let emu = open_book(&common::epub_bytes_with_images(
+            &[(
+                "s",
+                &format!("<img src=\"{name}\" alt=\"fixture\"/><p>after</p>"),
+            )],
+            &[(name, bytes)],
+        ));
+        let scene = emu.scene();
+        let (x, y, w, h, data) = scene
+            .iter()
+            .find_map(|element| match element {
+                Element::Image {
+                    x, y, w, h, data, ..
+                } => Some((*x, *y, *w, *h, *data)),
+                _ => None,
+            })
+            .expect("fixture image");
+        assert_eq!((w, h), (96, 64), "{name}");
+        assert!(
+            matches!(data, ImageData::Resident(_) | ImageData::Banded(_)),
+            "{name}: {data:?}"
+        );
+        assert!(data.has_gray(), "{name} keeps grayscale");
+        if name != "progressive.jpg" {
+            let px = (x + w as i32 / 2) as u32;
+            let band = |n: i32| (y + (h as i32 * (n * 2 + 1)) / 8) as u32;
+            assert_eq!(emu.gray_pixel(px, band(0)), 0, "{name}: first band");
+            assert_eq!(
+                emu.gray_pixel(px, band(3)),
+                255,
+                "{name}: first frame's last band"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_base64_data_uri_figure_reaches_the_glass() {
     // #55: an image embedded as a `data:` URI has no archive entry at all —
     // its payload streams out of the markup into the cache and must reach
@@ -254,6 +309,59 @@ fn a_missing_image_is_skipped_and_the_text_still_reads() {
     assert!(texts.iter().any(|t| t.contains("before")), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains("after")), "{texts:?}");
     assert_eq!(emu.gray_refreshes(), 0);
+}
+
+#[test]
+fn failed_images_show_bounded_alt_without_interrupting_prose() {
+    use ferris_core::render::ImageData;
+
+    fn assert_fallback(name: &str, bytes: Option<&[u8]>) {
+        let images: Vec<(&str, &[u8])> = bytes.into_iter().map(|bytes| (name, bytes)).collect();
+        let emu = open_book(&common::epub_bytes_with_images(
+            &[(
+                "s",
+                &format!("<p>before</p><img src=\"{name}\" alt=\"Map &amp; legend\"/><p>after</p>"),
+            )],
+            &images,
+        ));
+        let scene = emu.scene();
+        let (x, y, w, h, alt) = scene
+            .iter()
+            .find_map(|element| match element {
+                Element::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    data: ImageData::Alt(alt),
+                    ..
+                } => Some((*x, *y, *w, *h, *alt)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: alt image"));
+        assert_eq!(alt, "Map & legend", "{name}");
+        assert!(
+            w <= 480 && h > 0 && h <= 1600,
+            "{name}: bounded box {w}x{h}"
+        );
+        let interior_ink = ((y + 2)..(y + h as i32 - 2))
+            .any(|py| ((x + 2)..(x + w as i32 - 2)).any(|px| emu.pixel(px as u32, py as u32)));
+        assert!(interior_ink, "{name}: alt text is inked inside the box");
+        let prose = scene_texts(&emu).join(" ");
+        assert!(
+            prose.contains("before") && prose.contains("after"),
+            "{name}: {prose:?}"
+        );
+    }
+
+    let png = common::four_tone_png(96, 64);
+    let corrupt = &png[..png.len() / 2];
+    let mut over_budget = png.clone();
+    over_budget[16..20].copy_from_slice(&2049u32.to_be_bytes());
+    assert_fallback("missing.png", None);
+    assert_fallback("unsupported.webp", Some(b"RIFF....WEBP"));
+    assert_fallback("corrupt.png", Some(corrupt));
+    assert_fallback("over-budget.png", Some(&over_budget));
 }
 
 #[test]

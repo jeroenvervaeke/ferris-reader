@@ -233,6 +233,18 @@ impl<S: Storage> Storage for CountingStorage<S> {
         result
     }
 
+    fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let result = self.inner.write_at(path, offset, bytes);
+        let transferred = usize::from(result.is_ok()) * bytes.len();
+        let latency = self.latency;
+        self.record(|m| {
+            m.write_file_calls += 1;
+            m.write_file_bytes = m.write_file_bytes.saturating_add(transferred as u64);
+            m.write_us = m.write_us.saturating_add(latency.write_us(transferred));
+        });
+        result
+    }
+
     fn create_dir(&mut self, path: &str) -> Result<(), StorageError> {
         let result = self.inner.create_dir(path);
         let latency = self.latency;
