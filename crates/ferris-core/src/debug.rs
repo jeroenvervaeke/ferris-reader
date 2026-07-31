@@ -32,6 +32,10 @@ pub enum DebugCommand {
     /// (`press`/`long <button>`). Delivered as a *physical* press, so the
     /// app's front-button remap applies just like real input.
     Inject(InputEvent),
+    /// Dispatch logical Back without applying the user's physical-button map.
+    /// Benchmark cleanup uses this so it always follows the Reader's normal
+    /// persistence and teardown path.
+    Back,
     /// Dump the current on-screen scene as structured text (the lowered,
     /// positioned draw primitives).
     Scene,
@@ -337,6 +341,9 @@ impl DebugCommand {
             return Ok(DebugCommand::Inject(InputEvent::LongPress(parse_button(
                 arg,
             )?)));
+        }
+        if verb.eq_ignore_ascii_case("back") {
+            return no_arg(arg, DebugCommand::Back);
         }
         if verb.eq_ignore_ascii_case("trace") {
             return Ok(DebugCommand::Trace(parse_on_off(arg)?));
@@ -884,11 +891,16 @@ mod tests {
 
     #[test]
     fn parses_gray_with_no_argument() {
+        assert_eq!(DebugCommand::parse("back"), Ok(DebugCommand::Back));
         assert_eq!(DebugCommand::parse("gray"), Ok(DebugCommand::Gray));
         assert_eq!(DebugCommand::parse("status"), Ok(DebugCommand::Status));
         assert_eq!(DebugCommand::parse("ttfr"), Ok(DebugCommand::Ttfr));
         assert_eq!(
             DebugCommand::parse("gray on"),
+            Err("command takes no argument")
+        );
+        assert_eq!(
+            DebugCommand::parse("back now"),
             Err("command takes no argument")
         );
     }

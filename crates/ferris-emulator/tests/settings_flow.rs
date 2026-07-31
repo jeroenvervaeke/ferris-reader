@@ -121,6 +121,9 @@ fn benchmark_actions_bypass_swapped_back_confirm_through_contents() {
         .scene()
         .iter()
         .any(|element| matches!(element, Element::Text { text, .. } if text == "Contents")));
+    emu.action(Button::Back);
+    emu.action(Button::Back);
+    assert_eq!(emu.activity(), "library");
 }
 
 #[test]

@@ -12,12 +12,37 @@ scripts/benchmark-ttfr.sh --cache disabled
 scripts/benchmark-ttfr.sh --cache enabled
 ```
 
-The cache-enabled command is accepted only when the complete cache was already
-ready at the start of every measured run. Both commands reject any measured
-Half or Full panel refresh. The scripts pass an explicit resume position and
-the host verifies the standard book's device size against the repository copy;
-the user's saved progress and settings are untouched. Source metadata is
-stamped into the flashed firmware, not inferred from the host checkout.
+This defaults to the **direct** engine path: explicit book/position, fixed
+large-font/grayscale/portrait settings, a forced cache mode, and Fast-only base
+refreshes. It runs from any screen and does not persist benchmark progress or
+settings. A cache-enabled series is accepted only when the complete cache was
+ready at the start of every measured run.
+
+Record the real Library path separately:
+
+```bash
+scripts/benchmark-ttfr.sh --path production --cache disabled
+scripts/benchmark-ttfr.sh --path production --cache enabled
+```
+
+Production mode uses the selected Library book, saved position, live display
+settings, live Disable cache setting, and normal UI Full refresh. Before
+running, leave the standard fixture selected in Library with position
+`9223372127049092105.0` stamped by the running `CACHE_FORMAT`. A legacy
+unstamped bookmark is not sufficient: enter the book and leave it with Back to
+restamp it (currently `@13`). For enabled mode, also finish the warm-up before
+returning to Library.
+
+Here `--book`, `--position`, and `--cache` are expectations, not production UI
+overrides. The host checks the opened path/position and current-format target
+mode, cache mode, stable reported settings, and required Full refresh, then
+uses logical Back and waits for reader cleanup between samples. Non-default
+font size or rotation makes the record's layout-dependent `page` and
+`page_count` fields `null`; its encoded position remains authoritative.
+
+Both paths verify the standard book's device size against the repository copy.
+Source metadata is stamped into the flashed firmware, not inferred from the
+host checkout.
 Override the output path with `--record FILE` or
 `FERRIS_TTFR_RECORD`; existing files are never overwritten.
 
@@ -28,9 +53,9 @@ scripts/compare-ttfr.py benchmarks/ttfr/results/base.json \
   benchmarks/ttfr/results/candidate.json
 ```
 
-The comparison's delta is always candidate minus base. Keep cache modes equal
-when checking a code regression; comparing different modes is useful for
-quantifying the cache behavior itself.
+The comparison's delta is always candidate minus base. Keep measurement paths
+and cache modes equal when checking a regression. Historical v1 records remain
+schema-valid and retain their Fast-only direct-path meaning.
 
 Function-level profiles live separately in `profiles/` and use
 `ferris-reader.ttfr-profile.v1`, defined by `profile-schema-v1.json`. Build and
@@ -61,6 +86,14 @@ The current X3 records are:
 
 - `results/2026-07-22T235000Z-xteink-x3-pg30155-images-cache-disabled.json`
 - `results/2026-07-22T235100Z-xteink-x3-pg30155-images-cache-enabled.json`
+
+Issues #205/#206's clean direct regression and production Library-path
+records are:
+
+- [direct, cache disabled](results/2026-07-31-c3c7554-x3-direct-cache-disabled.json)
+- [direct, cache enabled](results/2026-07-31-c3c7554-x3-direct-cache-enabled.json)
+- [production, cache disabled](results/2026-07-31-c3c7554-x3-production-cache-disabled.json)
+- [production, cache enabled](results/2026-07-31-c3c7554-x3-production-cache-enabled.json)
 
 Issue #79's 3,259-image corpus validation is:
 
@@ -157,6 +190,25 @@ Issue #211's bulk-XHTML-text candidate and exact-master controls are:
 - `results/2026-07-31-issue211-candidate-cache-disabled.json`
 - `results/2026-07-31-issue211-base-cache-enabled.json`
 - `results/2026-07-31-issue211-candidate-cache-enabled.json`
+
+Issues #209/#210's pagination hot-path candidate and exact-master controls are:
+
+- `results/2026-07-31-issue209-210-base-cache-disabled.json`
+- `results/2026-07-31-issue209-210-candidate-cache-disabled.json`
+- `results/2026-07-31-issue209-210-base-cache-enabled.json`
+- `results/2026-07-31-issue209-210-candidate-cache-enabled.json`
+
+Issues #207/#208's image hot-path candidate, exact-master controls, and
+fixed-memory profiles are:
+
+- `results/2026-07-31-issue207-208-base-cache-disabled.json`
+- `results/2026-07-31-issue207-208-candidate-cache-disabled.json`
+- `results/2026-07-31-issue207-208-base-cache-enabled.json`
+- `results/2026-07-31-issue207-208-candidate-cache-enabled.json`
+- `profiles/2026-07-31-issue207-208-base-cache-disabled.json`
+- `profiles/2026-07-31-issue207-208-candidate-cache-disabled.json`
+- `profiles/2026-07-31-issue207-208-base-cache-enabled.json`
+- `profiles/2026-07-31-issue207-208-candidate-cache-enabled.json`
 
 The accompanying fixed-memory diagnostic series are:
 

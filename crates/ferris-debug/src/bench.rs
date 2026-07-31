@@ -15,6 +15,43 @@ const REPO_BOOK: &str = "testdata/books/pg30155-images.epub";
 const STANDARD_POSITION: &str = "9223372127049092105.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TtfrPath {
+    Direct,
+    Production,
+}
+
+impl TtfrPath {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Production => "production",
+        }
+    }
+
+    fn panel_policy(self) -> &'static str {
+        match self {
+            Self::Direct => "Fast-only base refreshes; Half/Full invalidates the run",
+            Self::Production => "normal UI refreshes; at least one Full refresh is required",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TtfrSettings {
+    font_size: &'static str,
+    image_tones: &'static str,
+    text_antialias: bool,
+    rotation: &'static str,
+}
+
+const DIRECT_SETTINGS: TtfrSettings = TtfrSettings {
+    font_size: "large",
+    image_tones: "gray",
+    text_antialias: false,
+    rotation: "portrait",
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TtfrMetric {
     elapsed_ms: u64,
     images: u64,
@@ -74,9 +111,31 @@ struct TtfrSource {
     tree_fingerprint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TtfrIdentity {
+    device_path: String,
+    position: Position,
+    target_mode: TtfrTargetMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtfrTargetMode {
+    Canonical,
+    FastFragment,
+}
+
+impl TtfrTargetMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::FastFragment => "fast-fragment",
+        }
+    }
+}
+
 struct TtfrFixture<'a> {
     device_path: &'a str,
-    position: &'a str,
+    position: Position,
     size_bytes: u64,
     standard: bool,
 }
@@ -126,22 +185,26 @@ struct ProfileRun {
     end: ProfileEnd,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_ttfr(
     serial: &mut File,
     runs: usize,
     raw: bool,
     expected_cache: Option<&str>,
     direct: Option<(&str, &str)>,
+    measurement: TtfrPath,
     record_path: Option<&str>,
     profile_record_path: Option<&str>,
 ) {
     let fixture = match direct {
         Some((book, position)) => {
-            position
+            let position = position
                 .parse::<Position>()
                 .unwrap_or_else(|_| fail("--position must be block.within"));
             let size_bytes = device_file_size(serial, book);
-            let standard = if book == STANDARD_BOOK && position == STANDARD_POSITION {
+            let standard = if book == STANDARD_BOOK
+                && position == STANDARD_POSITION.parse().expect("standard position")
+            {
                 let repository_size = std::fs::metadata(REPO_BOOK)
                     .unwrap_or_else(|e| fail(&format!("cannot inspect {REPO_BOOK}: {e}")))
                     .len();
@@ -167,10 +230,16 @@ pub(super) fn run_ttfr(
     let mut profiles = Vec::with_capacity(runs);
     let mut cache_mode: Option<&'static str> = None;
     let mut source: Option<TtfrSource> = None;
+    let mut settings: Option<TtfrSettings> = None;
     for run_index in 0..runs {
         let reopen_deadline = Instant::now() + Duration::from_secs(15);
-        let (result, mode, run_source, profile) = loop {
-            if let (Some(fixture), Some(cache)) = (&fixture, expected_cache) {
+        let (result, mode, run_source, reported_path, reported_settings, identity, profile) = loop {
+            if measurement == TtfrPath::Direct {
+                let fixture = fixture
+                    .as_ref()
+                    .unwrap_or_else(|| fail("direct TTFR needs --book and --position"));
+                let cache =
+                    expected_cache.unwrap_or_else(|| fail("direct TTFR needs --expect-cache"));
                 send_line(
                     serial,
                     &format!(
@@ -193,6 +262,37 @@ pub(super) fn run_ttfr(
             fail("firmware source changed during TTFR series");
         }
         source.get_or_insert(run_source);
+        if reported_path.is_some_and(|path| path != measurement) {
+            fail("device reported a different TTFR measurement path");
+        }
+        if measurement == TtfrPath::Production {
+            let identity = identity
+                .as_ref()
+                .unwrap_or_else(|| fail("production TTFR response omitted the opened fixture"));
+            if let Some(fixture) = &fixture {
+                if !identity_matches_fixture(identity, fixture) {
+                    fail(&format!(
+                        "production TTFR opened {} at {}, expected {} at {}; select the requested Library book and bookmark before recording",
+                        identity.device_path,
+                        identity.position,
+                        fixture.device_path,
+                        fixture.position,
+                    ));
+                }
+            }
+            if !production_target_is_standard(identity) {
+                fail("production TTFR needs a current-format bookmark; leave the Reader once to restamp progress before recording");
+            }
+        }
+        let run_settings = match measurement {
+            TtfrPath::Direct => reported_settings.unwrap_or(DIRECT_SETTINGS),
+            TtfrPath::Production => reported_settings
+                .unwrap_or_else(|| fail("production TTFR start omitted user settings")),
+        };
+        if settings.is_some_and(|settings| settings != run_settings) {
+            fail("device settings changed during TTFR series");
+        }
+        settings.get_or_insert(run_settings);
         if let Some(previous) = cache_mode {
             if previous != mode {
                 fail("device cache mode changed during TTFR run");
@@ -217,10 +317,10 @@ pub(super) fn run_ttfr(
         profiles.push(profile);
 
         // Direct benchmarks close in firmware without persisting progress.
-        // Legacy Library runs still leave through the normal Back path.
-        if fixture.is_none() {
-            send_line(serial, "press back");
-            if await_dbg_line(serial, "injected", Duration::from_secs(15)).is_none() {
+        // Production runs leave through the normal Back path.
+        if measurement == TtfrPath::Production {
+            send_line(serial, "back");
+            if await_dbg_line(serial, "logical back", Duration::from_secs(15)).is_none() {
                 fail("timed out returning to the Library after TTFR run");
             }
         }
@@ -230,13 +330,11 @@ pub(super) fn run_ttfr(
                 expected_cache.unwrap_or("unknown")
             ));
         }
-        if result.phases.refresh_half != 0 || result.phases.refresh_full != 0 {
-            fail(&format!(
-                "TTFR run {} used a slow panel refresh (half={}, full={}); benchmark requires Fast-only base refreshes",
-                run_index + 1,
-                result.phases.refresh_half,
-                result.phases.refresh_full,
-            ));
+        if !refreshes_match_path(measurement, result.phases) {
+            fail(match measurement {
+                TtfrPath::Direct => "direct TTFR used a Half or Full base refresh",
+                TtfrPath::Production => "production TTFR omitted the normal Full base refresh",
+            });
         }
         if fixture.is_some() && mode == "enabled" && !result.phases.cache_ready_at_start {
             fail("cache-enabled TTFR run started from an incomplete cache; warm until status reports build=no");
@@ -254,13 +352,21 @@ pub(super) fn run_ttfr(
     }
 
     let cache_mode = cache_mode.unwrap_or("unknown");
+    let settings = settings.unwrap_or(DIRECT_SETTINGS);
     if raw {
-        println!("[TTFR] summary runs={runs} cache={cache_mode}");
+        println!(
+            "[TTFR] summary runs={runs} cache={cache_mode} measurement={} target={}",
+            measurement.name(),
+            TtfrTargetMode::FastFragment.name(),
+        );
         write_ttfr_summary("readable", results.iter().map(|r| r.readable));
         write_ttfr_summary("complete", results.iter().map(|r| r.complete));
         write_phase_summary(results.iter().map(|r| r.phases));
     } else {
-        print!("{}", format_ttfr_report(&results, cache_mode));
+        print!(
+            "{}",
+            format_ttfr_report(&results, cache_mode, measurement, settings)
+        );
     }
     let profile_runs: Option<Vec<&ProfileRun>> = profiles.iter().map(Option::as_ref).collect();
     if profiles.iter().any(Option::is_some) && profile_runs.is_none() {
@@ -284,6 +390,8 @@ pub(super) fn run_ttfr(
                 cache_mode,
                 source.as_ref().expect("TTFR source"),
                 fixture,
+                measurement,
+                settings,
                 recorded_unix_ms(),
             ),
         );
@@ -307,6 +415,13 @@ pub(super) fn run_ttfr(
             ),
         );
         eprintln!("profile benchmark record: {path}");
+    }
+}
+
+fn refreshes_match_path(path: TtfrPath, phases: TtfrPhases) -> bool {
+    match path {
+        TtfrPath::Direct => phases.refresh_half == 0 && phases.refresh_full == 0,
+        TtfrPath::Production => phases.refresh_full > 0,
     }
 }
 
@@ -468,11 +583,17 @@ fn write_tocbench_io(label: &str, values: impl Iterator<Item = (u64, u64)>) {
     );
 }
 
-fn await_ttfr(
-    serial: &mut File,
-    hard_limit: Duration,
-    raw: bool,
-) -> Option<(TtfrResult, &'static str, TtfrSource, Option<ProfileRun>)> {
+type TtfrReply = (
+    TtfrResult,
+    &'static str,
+    TtfrSource,
+    Option<TtfrPath>,
+    Option<TtfrSettings>,
+    Option<TtfrIdentity>,
+    Option<ProfileRun>,
+);
+
+fn await_ttfr(serial: &mut File, hard_limit: Duration, raw: bool) -> Option<TtfrReply> {
     let deadline = Instant::now() + hard_limit;
     let mut pending = String::new();
     let mut buf = [0u8; 1024];
@@ -480,6 +601,9 @@ fn await_ttfr(
     let mut phases = None;
     let mut cache_mode = None;
     let mut source = None;
+    let mut measurement = None;
+    let mut settings = None;
+    let mut identity = None;
     let mut profile_header = None;
     let mut profile_stages = Vec::new();
     let mut profile = None;
@@ -505,6 +629,8 @@ fn await_ttfr(
                     _ => None,
                 };
                 source = parse_ttfr_source(line);
+                measurement = parse_ttfr_path(line);
+                settings = parse_ttfr_settings(line);
             } else if line.starts_with("[PROF] begin ") {
                 profile_header = Some(
                     parse_profile_header(line)
@@ -535,6 +661,11 @@ fn await_ttfr(
                 readable = parse_ttfr_metric(line);
             } else if line.starts_with("[TTFR] phases ") {
                 phases = parse_ttfr_phases(line);
+            } else if line.starts_with("[TTFR] fixture ") {
+                identity = Some(
+                    parse_ttfr_identity(line)
+                        .unwrap_or_else(|| fail("garbled TTFR fixture response")),
+                );
             } else if line.starts_with("[TTFR] complete ") {
                 let complete = parse_ttfr_metric(line)
                     .unwrap_or_else(|| fail("garbled TTFR-complete response"));
@@ -552,9 +683,12 @@ fn await_ttfr(
                     },
                     mode,
                     source,
+                    measurement,
+                    settings,
+                    identity,
                     profile,
                 ));
-            } else if line == "[TTFR] error: benchmark open failed" {
+            } else if retryable_ttfr_error(line) {
                 return None;
             } else if line.starts_with("[TTFR] error:") {
                 fail(line);
@@ -562,6 +696,75 @@ fn await_ttfr(
         }
     }
     fail("TTFR run exceeded the 10-minute hard limit")
+}
+
+fn parse_ttfr_identity(line: &str) -> Option<TtfrIdentity> {
+    let fields = line.strip_prefix("[TTFR] fixture position=")?;
+    let (position, fields) = fields.split_once(" target=")?;
+    let (target_mode, device_path) = fields.split_once(" book=")?;
+    let position = position.parse().ok()?;
+    let target_mode = match target_mode {
+        "canonical" => TtfrTargetMode::Canonical,
+        "fast-fragment" => TtfrTargetMode::FastFragment,
+        _ => return None,
+    };
+    (!device_path.is_empty()).then(|| TtfrIdentity {
+        device_path: device_path.to_string(),
+        position,
+        target_mode,
+    })
+}
+
+fn identity_matches_fixture(identity: &TtfrIdentity, fixture: &TtfrFixture<'_>) -> bool {
+    identity.device_path == fixture.device_path && identity.position == fixture.position
+}
+
+fn production_target_is_standard(identity: &TtfrIdentity) -> bool {
+    identity.target_mode == TtfrTargetMode::FastFragment
+}
+
+fn retryable_ttfr_error(line: &str) -> bool {
+    matches!(
+        line,
+        "[TTFR] error: benchmark open failed" | "[TTFR] error: reader cleanup pending"
+    )
+}
+
+fn parse_ttfr_path(line: &str) -> Option<TtfrPath> {
+    match value_text(line, "measurement=")? {
+        "direct" => Some(TtfrPath::Direct),
+        "production" => Some(TtfrPath::Production),
+        _ => None,
+    }
+}
+
+fn parse_ttfr_settings(line: &str) -> Option<TtfrSettings> {
+    let font_size = match value_text(line, "font_size=")? {
+        "0" => "small",
+        "1" => "medium",
+        "2" => "large",
+        "3" => "extra-large",
+        _ => return None,
+    };
+    let image_tones = match value_text(line, "image_tones=")? {
+        "0" => "gray",
+        "1" => "bw-small",
+        "2" => "bw-all",
+        _ => return None,
+    };
+    let rotation = match value_text(line, "rotation=")? {
+        "Portrait" => "portrait",
+        "PortraitInverted" => "portrait-inverted",
+        "LandscapeCcw" => "landscape-ccw",
+        "LandscapeCw" => "landscape-cw",
+        _ => return None,
+    };
+    Some(TtfrSettings {
+        font_size,
+        image_tones,
+        text_antialias: value_text(line, "text_antialias=")?.parse().ok()?,
+        rotation,
+    })
 }
 
 fn parse_ttfr_phases(line: &str) -> Option<TtfrPhases> {
@@ -729,11 +932,22 @@ fn write_phase_summary(phases: impl Iterator<Item = TtfrPhases>) {
     );
 }
 
-fn format_ttfr_report(results: &[TtfrResult], cache_mode: &str) -> String {
+fn format_ttfr_report(
+    results: &[TtfrResult],
+    cache_mode: &str,
+    measurement: TtfrPath,
+    settings: TtfrSettings,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# TTFR benchmark\n");
     let _ = writeln!(out, "- Runs: {}", results.len());
-    let _ = writeln!(out, "- Cache: {cache_mode}\n");
+    let _ = writeln!(out, "- Measurement path: {}", measurement.name());
+    let _ = writeln!(
+        out,
+        "- Restore target: {} (current-format bookmark)",
+        TtfrTargetMode::FastFragment.name()
+    );
+    let _ = writeln!(out, "- Cache: {cache_mode}");
     let cache_state =
         if cache_mode == "enabled" && results.iter().all(|r| r.phases.cache_ready_at_start) {
             "complete"
@@ -742,11 +956,21 @@ fn format_ttfr_report(results: &[TtfrResult], cache_mode: &str) -> String {
         } else {
             "incomplete"
         };
-    let _ = writeln!(out, "- Cache state at start: {cache_state}\n");
+    let _ = writeln!(out, "- Cache state at start: {cache_state}");
     let _ = writeln!(
         out,
-        "- Panel policy: Fast-only base refreshes; Half/Full invalidates the run\n"
+        "- Settings: font={}, images={}, text_antialias={}, rotation={} ({})",
+        settings.font_size,
+        settings.image_tones,
+        settings.text_antialias,
+        settings.rotation,
+        if measurement == TtfrPath::Direct {
+            "fixed benchmark settings"
+        } else {
+            "device user settings"
+        }
     );
+    let _ = writeln!(out, "- Panel policy: {}\n", measurement.panel_policy());
     let _ = writeln!(out, "## Per run\n");
     let _ = writeln!(out, "| Run | Readable | Complete |");
     let _ = writeln!(out, "| ---: | ---: | ---: |");
@@ -973,6 +1197,8 @@ fn format_ttfr_record(
     cache_mode: &str,
     source: &TtfrSource,
     fixture: &TtfrFixture<'_>,
+    measurement: TtfrPath,
+    settings: TtfrSettings,
     recorded_unix_ms: u64,
 ) -> String {
     pretty(json!({
@@ -980,8 +1206,8 @@ fn format_ttfr_record(
         "recorded_unix_ms": recorded_unix_ms,
         "source": source_value(source),
         "device": { "model": "xteink-x3", "panel": "uc8253" },
-        "fixture": fixture_value(fixture),
-        "configuration": configuration_value(results, cache_mode),
+        "fixture": fixture_value(fixture, standard_page_geometry(settings)),
+        "configuration": configuration_value(results, cache_mode, measurement, settings),
         "runs": results
             .iter()
             .enumerate()
@@ -1028,8 +1254,8 @@ fn format_profile_record(
         "recorded_unix_ms": recorded_unix_ms,
         "source": source_value(source),
         "device": { "model": "xteink-x3", "panel": "uc8253" },
-        "fixture": fixture_value(fixture),
-        "configuration": configuration_value(results, cache_mode),
+        "fixture": fixture_value(fixture, standard_page_geometry(DIRECT_SETTINGS)),
+        "configuration": profile_configuration_value(results, cache_mode),
         "profiler": {
             "protocol_version": header.version,
             "collector": "fixed-aggregate-raii-spans",
@@ -1056,18 +1282,27 @@ fn source_value(source: &TtfrSource) -> Value {
     })
 }
 
-fn fixture_value(fixture: &TtfrFixture<'_>) -> Value {
-    let (page, page_count, spine_section, local_offset) = if fixture.standard {
-        (Some(180), Some(397), Some(21), Some(3081))
+fn standard_page_geometry(settings: TtfrSettings) -> bool {
+    settings.font_size == DIRECT_SETTINGS.font_size && settings.rotation == DIRECT_SETTINGS.rotation
+}
+
+fn fixture_value(fixture: &TtfrFixture<'_>, standard_geometry: bool) -> Value {
+    let (page, page_count) = if fixture.standard && standard_geometry {
+        (Some(180), Some(397))
     } else {
-        (None, None, None, None)
+        (None, None)
+    };
+    let (spine_section, local_offset) = if fixture.standard {
+        (Some(21), Some(3081))
+    } else {
+        (None, None)
     };
     json!({
         "device_path": fixture.device_path,
         "repository_path": fixture.standard.then_some(REPO_BOOK),
         "size_bytes": fixture.size_bytes,
         "resume": {
-            "encoded_position": fixture.position,
+            "encoded_position": fixture.position.to_string(),
             "page": page,
             "page_count": page_count,
             "spine_section": spine_section,
@@ -1076,7 +1311,28 @@ fn fixture_value(fixture: &TtfrFixture<'_>) -> Value {
     })
 }
 
-fn configuration_value(results: &[TtfrResult], cache_mode: &str) -> Value {
+fn configuration_value(
+    results: &[TtfrResult],
+    cache_mode: &str,
+    measurement: TtfrPath,
+    settings: TtfrSettings,
+) -> Value {
+    json!({
+        "cache": cache_mode,
+        "cache_ready_at_start": results.iter().all(|run| run.phases.cache_ready_at_start),
+        "measurement_path": measurement.name(),
+        "settings_source": if measurement == TtfrPath::Direct { "fixed-benchmark" } else { "device-user-settings" },
+        "restore_target_mode": TtfrTargetMode::FastFragment.name(),
+        "font_size": settings.font_size,
+        "image_tones": settings.image_tones,
+        "text_antialias": settings.text_antialias,
+        "rotation": settings.rotation,
+        "base_refresh_policy": if measurement == TtfrPath::Direct { "fast-only" } else { "normal-ui" },
+        "slow_refreshes_allowed": measurement == TtfrPath::Production,
+    })
+}
+
+fn profile_configuration_value(results: &[TtfrResult], cache_mode: &str) -> Value {
     json!({
         "cache": cache_mode,
         "cache_ready_at_start": results.iter().all(|run| run.phases.cache_ready_at_start),
@@ -1353,6 +1609,57 @@ mod tests {
     }
 
     #[test]
+    fn parses_production_path_and_user_settings_from_ttfr_start() {
+        let line = "[TTFR] start cache=enabled measurement=production refresh=normal-ui \
+                    font_size=3 image_tones=1 text_antialias=true rotation=LandscapeCw \
+                    commit=0123456789abcdef0123456789abcdef01234567 dirty=false \
+                    fingerprint=0123456789abcdef";
+        assert_eq!(parse_ttfr_path(line), Some(TtfrPath::Production));
+        assert_eq!(
+            parse_ttfr_settings(line),
+            Some(TtfrSettings {
+                font_size: "extra-large",
+                image_tones: "bw-small",
+                text_antialias: true,
+                rotation: "landscape-cw",
+            })
+        );
+    }
+
+    #[test]
+    fn production_fixture_identity_is_parsed_and_checked() {
+        let identity = parse_ttfr_identity(
+            "[TTFR] fixture position=9223372127049092105.0 target=fast-fragment book=/Author, Name/A Book.epub",
+        )
+        .unwrap();
+        let fixture = TtfrFixture {
+            device_path: "/Author, Name/A Book.epub",
+            position: STANDARD_POSITION.parse().unwrap(),
+            size_bytes: 123,
+            standard: false,
+        };
+
+        assert!(identity_matches_fixture(&identity, &fixture));
+        assert!(production_target_is_standard(&identity));
+        assert!(!identity_matches_fixture(
+            &TtfrIdentity {
+                device_path: "/another.epub".to_string(),
+                position: identity.position,
+                target_mode: identity.target_mode,
+            },
+            &fixture,
+        ));
+        assert!(!production_target_is_standard(
+            &parse_ttfr_identity(
+                "[TTFR] fixture position=9223372127049092105.0 target=canonical book=/Author, Name/A Book.epub"
+            )
+            .unwrap()
+        ));
+        assert!(retryable_ttfr_error("[TTFR] error: reader cleanup pending"));
+        assert!(retryable_ttfr_error("[TTFR] error: benchmark open failed"));
+    }
+
+    #[test]
     fn parses_fixed_profile_protocol() {
         assert_eq!(
             parse_profile_header("[PROF] begin version=1 ram_bytes=584 capacity=24 depth=8"),
@@ -1425,7 +1732,7 @@ mod tests {
                 cache_ready_at_start: false,
             },
         };
-        let report = format_ttfr_report(&[result], "disabled");
+        let report = format_ttfr_report(&[result], "disabled", TtfrPath::Direct, DIRECT_SETTINGS);
         assert!(report.contains("# TTFR benchmark"));
         assert!(report.contains("| 1 | 2.172 s | 4.159 s |"));
         assert!(report.contains("393 ms (393–393) / 18,965 B"));
@@ -1439,18 +1746,32 @@ mod tests {
         };
         let fixture = TtfrFixture {
             device_path: STANDARD_BOOK,
-            position: STANDARD_POSITION,
+            position: STANDARD_POSITION.parse().unwrap(),
             size_bytes: 123,
             standard: true,
         };
-        let record =
-            format_ttfr_record(&[result], "disabled", &source, &fixture, 1_721_600_000_000);
+        let record = format_ttfr_record(
+            &[result],
+            "disabled",
+            &source,
+            &fixture,
+            TtfrPath::Direct,
+            DIRECT_SETTINGS,
+            1_721_600_000_000,
+        );
         assert!(record.contains("\"schema\": \"ferris-reader.ttfr.v1\""));
         assert!(record.contains("\"device_path\": \"/pg30155-images.epub\""));
         assert!(record.contains("\"elapsed_ms\": 2172"));
         assert!(record.contains("\"cache_ready_at_start\": false"));
         let parsed: serde_json::Value = serde_json::from_str(&record).unwrap();
         assert_eq!(parsed["summary"]["readable"]["elapsed_ms"]["median"], 2_172);
+        assert_eq!(parsed["configuration"]["measurement_path"], "direct");
+        assert_eq!(
+            parsed["configuration"]["restore_target_mode"],
+            "fast-fragment"
+        );
+        assert_eq!(parsed["fixture"]["resume"]["page"], 180);
+        assert_eq!(parsed["fixture"]["resume"]["page_count"], 397);
 
         let profile = ProfileRun {
             header: ProfileHeader {
@@ -1489,6 +1810,90 @@ mod tests {
         let report = format_profile_report(&[&profile]);
         assert!(report.contains("584 B aggregate table; 0 B event buffer"));
         assert!(report.contains("`pager.resume`"));
+    }
+
+    #[test]
+    fn production_records_require_and_report_the_normal_full_refresh() {
+        let mut result = sample_result();
+        result.phases.refresh_full = 1;
+        assert!(refreshes_match_path(TtfrPath::Production, result.phases));
+        result.phases.refresh_full = 0;
+        assert!(!refreshes_match_path(TtfrPath::Production, result.phases));
+        result.phases.refresh_half = 1;
+        assert!(!refreshes_match_path(TtfrPath::Direct, result.phases));
+
+        result.phases.refresh_half = 0;
+        result.phases.refresh_full = 1;
+        let settings = TtfrSettings {
+            font_size: "extra-large",
+            image_tones: "bw-all",
+            text_antialias: true,
+            rotation: "portrait-inverted",
+        };
+        let report = format_ttfr_report(&[result], "enabled", TtfrPath::Production, settings);
+        assert!(report.contains("Measurement path: production"));
+        assert!(report.contains("Restore target: fast-fragment"));
+        assert!(report.contains("normal UI refreshes"));
+        let source = TtfrSource {
+            git_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            working_tree_dirty: false,
+            tree_fingerprint: "0123456789abcdef".to_string(),
+        };
+        let fixture = TtfrFixture {
+            device_path: STANDARD_BOOK,
+            position: STANDARD_POSITION.parse().unwrap(),
+            size_bytes: 123,
+            standard: true,
+        };
+        let record = format_ttfr_record(
+            &[result; 5],
+            "enabled",
+            &source,
+            &fixture,
+            TtfrPath::Production,
+            settings,
+            1_721_600_000_000,
+        );
+        let parsed: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(parsed["configuration"]["measurement_path"], "production");
+        assert_eq!(
+            parsed["configuration"]["restore_target_mode"],
+            "fast-fragment"
+        );
+        assert_eq!(parsed["configuration"]["base_refresh_policy"], "normal-ui");
+        assert_eq!(parsed["configuration"]["font_size"], "extra-large");
+        assert_eq!(parsed["runs"][0]["base_refreshes"]["full"], 1);
+        assert!(parsed["fixture"]["resume"]["page"].is_null());
+        assert!(parsed["fixture"]["resume"]["page_count"].is_null());
+        assert_eq!(parsed["fixture"]["resume"]["spine_section"], 21);
+        assert_eq!(parsed["fixture"]["resume"]["local_offset"], 3_081);
+    }
+
+    fn sample_result() -> TtfrResult {
+        let metric = TtfrMetric {
+            elapsed_ms: 1,
+            images: 1,
+            missing_images: 0,
+            read_ms: 1,
+            read_bytes: 1,
+            write_ms: 0,
+            write_bytes: 0,
+            metadata_ms: 0,
+        };
+        TtfrResult {
+            readable: metric,
+            complete: metric,
+            phases: TtfrPhases {
+                open_ms: 1,
+                target_ms: 0,
+                images_ms: 0,
+                present_ms: 1,
+                refresh_fast: 0,
+                refresh_half: 0,
+                refresh_full: 0,
+                cache_ready_at_start: true,
+            },
+        }
     }
 
     #[test]

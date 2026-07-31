@@ -129,6 +129,7 @@ impl PacedEmulator {
         handle(&mut self.emu);
         let observed = Observed {
             navigated: self.emu.take_navigated(),
+            defer_navigation_presentation: self.emu.defer_navigation_presentation(),
             needs_render: self.emu.needs_render(),
             sleep_changed: self.emu.is_sleeping() != was_sleeping,
         };

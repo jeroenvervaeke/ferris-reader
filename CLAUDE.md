@@ -94,36 +94,56 @@ cache" On (every open re-decodes; see below) or `rm` that book's
 
 The reproducible hardware benchmark uses
 `testdata/books/pg30155-images.epub` at `/pg30155-images.epub` with this
-mid-book bookmark (page 180/397, section 21, local offset 3,081):
+mid-book encoded position (page 180/397, section 21, local offset 3,081). This
+is command syntax, not an unstamped `/ferris/progress.txt` line:
 
 ```text
 9223372127049092105.0 /pg30155-images.epub
 ```
 
-Do not navigate the UI to benchmark it. The host sends
-`benchmark disabled|enabled <block.within> <book-path>` directly over serial.
-Firmware opens from any screen with explicit position, default font/image
-settings, portrait rotation, and the requested cache mode. It never changes or
-persists the user's settings or progress. The host verifies the device fixture
-size, requires the image boundary on the standard fixture, and rejects every
-series containing a Half or Full base refresh. Run at least five samples per
-mode:
+The default **direct** benchmark sends `benchmark disabled|enabled
+<block.within> <book-path>` over serial. Firmware opens from any screen with
+the explicit position, fixed large-font/grayscale/portrait settings, and a
+session-only forced cache mode. It never changes or persists the user's
+settings or progress. The host verifies the fixture and image boundary and
+rejects any Half or Full base refresh. Run at least five samples per mode:
 
 ```bash
 scripts/benchmark-ttfr.sh --cache disabled
 scripts/benchmark-ttfr.sh --cache enabled
 ```
 
-The disabled mode forces a rebuild on every measured open. Before enabled-mode
-measurement, warm the book outside timing and wait until serial `status`
-reports `build=no`; the host also requires `cache_ready_at_start=true` in every
-enabled run. Normal records use `ferris-reader.ttfr.v1`, live under
+Also record the **production** Library-Confirm path. First leave the standard
+fixture selected in Library at the exact position above, with a bookmark
+stamped by the running cache format. An old line without a format stamp is not
+valid setup: open the selected book once and leave it with Back so firmware
+rewrites it (the current format appears as `@13`). Set the live font/image/
+text-antialias/rotation options and Settings -> Disable cache for the series,
+then run:
+
+```bash
+scripts/benchmark-ttfr.sh --path production --cache disabled
+scripts/benchmark-ttfr.sh --path production --cache enabled
+```
+
+Production mode uses the existing `ttfr` command: real Confirm behavior,
+normal UI Full refresh, live settings, and live cache mode. The host requires
+the opened path/position and fast-fragment bookmark policy to match the fixture,
+the reported cache mode to match `--cache`, settings to stay stable, and every
+run to return to Library through logical Back before the next sample.
+
+Disabled mode rebuilds on every measured open. Before either enabled-mode
+series, warm the book outside timing and wait until serial `status` reports
+`build=no`; the host requires `cache_ready_at_start=true` in every enabled run.
+Both measurement paths write `ferris-reader.ttfr.v1` records under
 `benchmarks/ttfr/results/`, and must contain readable and complete milestones,
 phase totals, entire-run SD totals, cache state, and every base refresh. The
 record's source fields come from the flashed firmware, including a fingerprint
 of the exact firmware inputs; they do not describe the host checkout. The
 schema and formatted comparison tooling are in `benchmarks/ttfr/schema-v1.json`
-and `scripts/compare-ttfr.py`.
+and `scripts/compare-ttfr.py`. Compare only records with the same measurement
+path and cache mode; historical v1 Fast-only records remain valid direct-path
+records.
 
 For bottleneck work, flash the diagnostic-only build and use the separate
 profile workflow:

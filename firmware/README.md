@@ -53,6 +53,7 @@ What it does on real hardware:
   | Command | Effect |
   |---|---|
   | `press\|long <btn>` | inject a physical button press (`btn` ∈ back/confirm/left/right/up/down/power) |
+  | `back` | dispatch logical Back without applying the physical-button remap (used by benchmark cleanup) |
   | `rotate <pose>` | set the screen rotation (`pose` ∈ portrait/inverted/cw/ccw) |
   | `time HH:MM` | inject a wall-clock reading, as the DS3231 sensor poll would (drives the clock indicator) |
   | `gray` | open the grayscale test card (four labelled tone bands driving the 4-level pipeline); `press back` leaves it. Note `shot` shows the 1bpp *base* frame — gray bands read black in it; the tones live on the glass |
