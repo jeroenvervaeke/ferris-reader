@@ -1085,6 +1085,50 @@ mod tests {
             .join("\n")
     }
 
+    fn text_pages(mut pager: Pager, storage: &mut MemStorage) -> std::vec::Vec<(u32, String)> {
+        let mut pages = std::vec::Vec::new();
+        loop {
+            pages.push((pager.position().within, page(&pager)));
+            if !pager.next_page(storage) {
+                return pages;
+            }
+        }
+    }
+
+    /// Independent one-block wrapping reference: the same line measurer, but no
+    /// cache decode, page buffer, placement loop, or UTF-8 byte revalidation.
+    fn reference_text_pages(text: &str, width: u32, rows: u32) -> std::vec::Vec<(u32, String)> {
+        let mut pages = std::vec::Vec::new();
+        let mut pos = 0;
+        let mut advances = place::AdvanceCache::new();
+        while pos < text.len() {
+            let start = pos;
+            let mut lines = std::vec::Vec::new();
+            for _ in 0..rows {
+                if pos == text.len() {
+                    break;
+                }
+                let rest = text.get(pos..).expect("reference stays on char boundaries");
+                let (visible, consumed, _) = place::measure_line(
+                    rest,
+                    width,
+                    Font::Body,
+                    Font::Body.line_advance(),
+                    &[],
+                    Weight::Regular,
+                    false,
+                    None,
+                    &mut advances,
+                );
+                assert!(consumed > 0, "reference must make progress");
+                lines.push(rest.get(..visible).unwrap().to_string());
+                pos += consumed;
+            }
+            pages.push((start as u32, lines.join("\n")));
+        }
+        pages
+    }
+
     #[test]
     fn sectioned_pages_read_one_structured_window() {
         use crate::doc::structured::{write_paragraph, SectionedDocument};
@@ -1808,6 +1852,78 @@ mod tests {
     }
 
     #[test]
+    fn long_structured_ascii_matches_reference_pages_and_positions() {
+        let text: String = (0..48)
+            .map(|i| {
+                std::format!(
+                    "line {i:02}: alpha beta gamma delta epsilon zeta eta theta iota kappa\n"
+                )
+            })
+            .collect();
+        assert!(text.len() <= crate::doc::structured::MAX_BLOCK_TEXT);
+        let width = 180;
+        let rows = 7;
+        let expected = reference_text_pages(&text, width, rows);
+        let (pager, mut storage) = styled_pager(&text, &[], width, rows);
+
+        assert_eq!(text_pages(pager, &mut storage), expected);
+    }
+
+    #[test]
+    fn long_multibyte_run_seams_match_reference_pages_and_positions() {
+        let text = "東京🙂café東京🙂naïve\n".repeat(96);
+        assert!(text.len() <= crate::doc::structured::MAX_BLOCK_TEXT);
+        let seam = text.find('東').unwrap();
+        let marks = [
+            StyleMark {
+                at: seam as u32,
+                style: InlineStyle::BOLD,
+            },
+            StyleMark {
+                at: (seam + '東'.len_utf8()) as u32,
+                style: InlineStyle::PLAIN,
+            },
+        ];
+        let width = 120;
+        let rows = 7;
+        let expected = reference_text_pages(&text, width, rows);
+        let (pager, mut storage) = styled_pager(&text, &marks, width, rows);
+        let actual = text_pages(pager, &mut storage);
+
+        assert!(actual
+            .iter()
+            .all(|(within, _)| text.is_char_boundary(*within as usize)));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn malformed_structured_tail_keeps_the_valid_prefix_and_recovers() {
+        use crate::doc::structured::{write_paragraph, StructuredDocument};
+
+        let mut records = std::vec::Vec::new();
+        write_paragraph(&mut records, "valid prefix", &[], &[], false).unwrap();
+        let tail = records.len();
+        let recovered = "recovered café tail";
+        write_paragraph(&mut records, recovered, &[], &[], false).unwrap();
+        let mut corrupt = records.clone();
+        let continuation = recovered.find('é').unwrap() + 1;
+        // kind + flags + run count + style + run byte length.
+        const PLAIN_TEXT_OFFSET: usize = 2 + 1 + 1 + 2;
+        corrupt[tail + PLAIN_TEXT_OFFSET + continuation] = 0xFF;
+
+        let mut storage = MemStorage::default();
+        storage.seed("/b.fbk", &corrupt);
+        let doc = Box::new(StructuredDocument::new("/b.fbk".to_string()));
+        let mut pager = Pager::open(doc, 100_000, budget(10), Font::Body, &mut storage);
+        assert_eq!(page(&pager), "valid prefix");
+        assert!(pager.at_end(), "the malformed record is an unreadable tail");
+
+        storage.seed("/b.fbk", &records);
+        assert!(pager.refresh_tail(&mut storage));
+        assert_eq!(page(&pager), "valid prefix\n\nrecovered café tail");
+    }
+
+    #[test]
     fn narrow_table_headers_never_overflow_their_cells() {
         use crate::doc::structured::{write_table_end, write_table_row, StructuredDocument};
         use crate::doc::TableCell;
@@ -1866,6 +1982,135 @@ mod tests {
             }
         }
         text
+    }
+
+    fn table_lines(pager: &Pager) -> std::vec::Vec<std::vec::Vec<(String, u16, u16, bool)>> {
+        (0..pager.item_count())
+            .filter_map(|index| match pager.item(index) {
+                Some(PageItem::TableLine { cells, .. }) => Some(
+                    cells
+                        .iter()
+                        .map(|cell| (cell.text.to_string(), cell.x, cell.width, cell.header))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn long_multibyte_table_row_resume_matches_unskipped_layout() {
+        use crate::doc::structured::{write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+
+        let left = "café\talpha 東京🙂 beta\rgamma delta ".repeat(6);
+        let right = "naïve résumé 東京🙂 epsilon zeta eta theta ".repeat(6);
+        let cells = [
+            TableCell {
+                text: &left,
+                colspan: 1,
+                header: false,
+            },
+            TableCell {
+                text: &right,
+                colspan: 1,
+                header: true,
+            },
+        ];
+        let mut records = std::vec::Vec::new();
+        let mut widths = [0; MAX_TABLE_COLUMNS];
+        widths[..2].copy_from_slice(&[8, 7]);
+        write_table_row(&mut records, 2, &widths, &cells).unwrap();
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &records);
+
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let whole = Pager::open(doc, 240, 100_000, Font::Body, &mut storage);
+        let expected = table_lines(&whole);
+        assert!(whole.at_end());
+        assert!(expected.len() > 10, "fixture must wrap many visual lines");
+        assert!(
+            expected.len() < MAX_ITEMS,
+            "fixture must fit one reference page"
+        );
+        assert!(expected.iter().flatten().all(|cell| {
+            let text = cell.0.as_str();
+            !text.contains(['\t', '\r']) && core::str::from_utf8(text.as_bytes()).is_ok()
+        }));
+
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut paged = Pager::open(doc, 240, budget(1), Font::Body, &mut storage);
+        for (line, expected_line) in expected.iter().enumerate() {
+            assert_eq!(
+                paged.position(),
+                Position {
+                    block: 0,
+                    within: line as u32
+                }
+            );
+            assert_eq!(
+                table_lines(&paged).as_slice(),
+                core::slice::from_ref(expected_line)
+            );
+            assert_eq!(paged.next_page(&mut storage), line + 1 < expected.len());
+        }
+
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut resumed = Pager::open(doc, 240, budget(1), Font::Body, &mut storage);
+        for (line, expected_line) in expected.iter().enumerate() {
+            let target = Position {
+                block: 0,
+                within: line as u32,
+            };
+            resumed.seek(&mut storage, target);
+            assert_eq!(resumed.position(), target);
+            assert_eq!(
+                table_lines(&resumed).as_slice(),
+                core::slice::from_ref(expected_line)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_multibyte_table_cell_stays_an_unreadable_tail() {
+        use crate::doc::structured::{write_paragraph, write_table_row, StructuredDocument};
+        use crate::doc::TableCell;
+
+        let mut records = std::vec::Vec::new();
+        write_paragraph(&mut records, "valid prefix", &[], &[], false).unwrap();
+        let tail = records.len();
+        let text = "recovered café cell";
+        let cells = [TableCell {
+            text,
+            colspan: 1,
+            header: false,
+        }];
+        write_table_row(&mut records, 1, &[40; MAX_TABLE_COLUMNS], &cells).unwrap();
+        let mut corrupt = records.clone();
+        let continuation = text.find('é').unwrap() + 1;
+        // kind + flags + column count/widths + cell count + flags/colspan/length.
+        const CELL_TEXT_OFFSET: usize = 2 + 1 + 2 + 1 + 1 + 1 + 2;
+        corrupt[tail + CELL_TEXT_OFFSET + continuation] = 0xFF;
+
+        let mut storage = MemStorage::default();
+        storage.seed("/table.fbk", &corrupt);
+        let doc = Box::new(StructuredDocument::new("/table.fbk".to_string()));
+        let mut pager = Pager::open(doc, 240, budget(10), Font::Body, &mut storage);
+        assert_eq!(pager.item_count(), 1);
+        assert_eq!(pager.line(0), Some("valid prefix"));
+        assert!(pager.at_end());
+
+        storage.seed("/table.fbk", &records);
+        assert!(pager.refresh_tail(&mut storage));
+        let visible: String = table_lines(&pager)
+            .iter()
+            .flatten()
+            .map(|cell| cell.0.as_str())
+            .collect();
+        assert_eq!(
+            visible.split_whitespace().collect::<String>(),
+            text.split_whitespace().collect::<String>()
+        );
     }
 
     #[test]
@@ -2137,16 +2382,16 @@ mod tests {
 
     #[test]
     fn a_small_inline_image_flows_within_the_line() {
-        // "a<img>b" with a line-sized image: the picture flows in the line, not on
+        // A line-sized image on a multibyte boundary flows in the line, not on
         // its own row — one line item whose fragments interleave text and image.
-        let images = [inline_image(1, 40, 30)];
-        let (p, _) = inline_pager("a\u{FFFC}b", &images, 100_000, 20);
+        let images = [inline_image("é".len() as u32, 40, 30)];
+        let (p, _) = inline_pager("é\u{FFFC}東京", &images, 100_000, 20);
         assert_eq!(
             item_kinds(&p),
             ["line"],
             "one continuous line, image within"
         );
-        assert_eq!(fragment_kinds(&p, 0), ["text:a", "image", "text:b"]);
+        assert_eq!(fragment_kinds(&p, 0), ["text:é", "image", "text:東京"]);
         assert!(p.at_end());
     }
 
@@ -2169,22 +2414,27 @@ mod tests {
         // and the trailing text follows on a third — nothing lost across breaks.
         let images = [inline_image(1, 40, 200)];
         let (mut p, mut storage) = inline_pager("a\u{FFFC}b", &images, 100_000, 1);
+        assert_eq!(p.position().within, 0);
         assert_eq!(item_kinds(&p), ["line"]);
         assert_eq!(p.line(0), Some("a"));
         assert!(!p.at_end(), "the image does not fit this page");
 
         assert!(p.next_page(&mut storage));
+        assert_eq!(p.position().within, 1);
         assert_eq!(item_kinds(&p), ["image"], "resumes on the image row");
 
         assert!(p.next_page(&mut storage));
+        assert_eq!(p.position().within, 4);
         assert_eq!(item_kinds(&p), ["line"]);
         assert_eq!(p.line(0), Some("b"));
         assert!(p.at_end());
 
         // The whole block is recoverable backwards too (Position round-trips).
         assert!(p.prev_page(&mut storage));
+        assert_eq!(p.position().within, 1);
         assert_eq!(item_kinds(&p), ["image"]);
         assert!(p.prev_page(&mut storage));
+        assert_eq!(p.position().within, 0);
         assert_eq!(p.line(0), Some("a"));
     }
 
