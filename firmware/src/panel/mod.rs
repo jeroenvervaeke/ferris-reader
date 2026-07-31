@@ -79,6 +79,46 @@ pub enum PowerAfter {
     PowerOff,
 }
 
+/// What the controller's two display RAM planes currently contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RamState {
+    BwUnsynced,
+    BwSynced,
+    GrayLsb,
+    GrayActive,
+    GrayActiveLsb,
+}
+
+impl RamState {
+    const fn bw_synced(self) -> bool {
+        matches!(self, Self::BwSynced)
+    }
+
+    const fn needs_gray_scrub(self) -> bool {
+        matches!(self, Self::GrayActive | Self::GrayActiveLsb)
+    }
+
+    const fn has_gray_lsb(self) -> bool {
+        matches!(self, Self::GrayLsb | Self::GrayActiveLsb)
+    }
+
+    const fn write_gray_lsb(self) -> Self {
+        if self.needs_gray_scrub() {
+            Self::GrayActiveLsb
+        } else {
+            Self::GrayLsb
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RamState>() <= core::mem::size_of::<(bool, bool, bool)>());
+    assert!(RamState::BwSynced.bw_synced());
+    assert!(RamState::GrayLsb.has_gray_lsb());
+    assert!(RamState::GrayActive.write_gray_lsb().needs_gray_scrub());
+    assert!(RamState::GrayActive.write_gray_lsb().has_gray_lsb());
+};
+
 pub struct Uc8253X3Panel<'d> {
     /// The 4-wire SPI transport. All pin/bus access goes through this; the
     /// fields below are the controller's own state.
@@ -87,22 +127,13 @@ pub struct Uc8253X3Panel<'d> {
     /// powers it on first, and a full sync re-powers even if already on
     /// (higher current draw).
     is_screen_on: bool,
-    /// True when DTM1 ("old" plane RAM) mirrors the currently displayed
-    /// frame, which is what makes a Fast differential valid. Cleared by
-    /// init and deep sleep; every successful `display` re-establishes it.
-    red_ram_synced: bool,
+    /// DTM1/DTM2 contents: whether a Fast BW differential is valid, a gray
+    /// refresh needs scrubbing, or its required LSB plane has been written.
+    ram_state: RamState,
     /// The first two refreshes after init must be full syncs (OEM boot
     /// conditioning); the last one runs an extra windowed settle pass.
     /// Range 0..=2.
     initial_full_syncs_remaining: u8,
-    /// True after a grayscale refresh until the planes are rebased (or the
-    /// scrub revert runs): the gray waveform bank left DTM1/DTM2 holding
-    /// nudge planes, so a plain BW refresh over them would mis-drive.
-    in_grayscale_mode: bool,
-    /// The LSB nudge plane has been written over DTM1 since the last refresh
-    /// (SDK `lsbValid`): [`refresh_gray`](EinkPanel::refresh_gray) is a
-    /// defensive no-op without it, exactly like `displayGray`.
-    gray_lsb_written: bool,
 }
 
 /// A deep-slept [`Uc8253X3Panel`]. Holds only the transport: the controller's
@@ -140,10 +171,8 @@ impl<'d> Uc8253X3Panel<'d> {
         let mut panel = Self {
             bus,
             is_screen_on: false,
-            red_ram_synced: false,
+            ram_state: RamState::BwUnsynced,
             initial_full_syncs_remaining: 2,
-            in_grayscale_mode: false,
-            gray_lsb_written: false,
         };
         panel.bus.reset().await;
         panel.init_controller().await?;
@@ -320,7 +349,7 @@ impl<'d> Uc8253X3Panel<'d> {
         // Stale gray waveform state (an interrupted gray sequence that never
         // rebased) must be scrubbed before a BW refresh can trust the planes
         // — Uc8253X3Driver::display's grayscaleRevert entry.
-        if self.in_grayscale_mode {
+        if self.ram_state.needs_gray_scrub() {
             self.scrub_white().await?;
         }
         let mode = if !self.is_screen_on && power == PowerAfter::StayOn {
@@ -332,7 +361,7 @@ impl<'d> Uc8253X3Panel<'d> {
         let fast_mode = mode == RefreshMode::Fast;
         let half_mode = mode == RefreshMode::Half;
         let do_full_sync = (!fast_mode && !half_mode)
-            || !self.red_ram_synced
+            || !self.ram_state.bw_synced()
             || self.initial_full_syncs_remaining > 0;
         let do_half_sync = half_mode && !do_full_sync;
 
@@ -379,10 +408,9 @@ impl<'d> Uc8253X3Panel<'d> {
         // Sync DTM1 ("old" RAM) with the current frame for the next fast diff.
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
-        self.red_ram_synced = true;
         // Both DTM planes now hold a BW frame, not nudge planes (SDK: clears
         // lsbValid here so an aborted gray sequence can't pin state forever).
-        self.gray_lsb_written = false;
+        self.ram_state = RamState::BwSynced;
 
         if do_full_sync {
             self.post_full_settle_refresh(frame, power).await?;
@@ -397,15 +425,13 @@ impl<'d> Uc8253X3Panel<'d> {
     /// Scrub the panel to clean white with both planes white and the HALF bank,
     /// leaving DTM1 in sync for either grayscale recovery or a clean repaint.
     async fn scrub_white(&mut self) -> PanelResult {
-        self.in_grayscale_mode = false;
         self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
         self.trigger_refresh(PowerAfter::StayOn).await?;
-        self.gray_lsb_written = false;
-        self.red_ram_synced = true;
+        self.ram_state = RamState::BwSynced;
         Ok(())
     }
 }
@@ -474,11 +500,10 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         self.bus.send_plane_raw(ram_cmd, frame.bits()).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         if plane == GrayPlane::Lsb {
-            self.gray_lsb_written = true;
             // DTM1 no longer mirrors the displayed frame: if the sequence is
             // abandoned here, the next display must take the full-sync path
             // rather than diff against a nudge plane.
-            self.red_ram_synced = false;
+            self.ram_state = self.ram_state.write_gray_lsb();
         }
         Ok(())
     }
@@ -487,15 +512,13 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
     /// GC bank over the written planes. Defensively skipped when the LSB
     /// plane was never written, like the SDK.
     async fn refresh_gray(&mut self) -> PanelResult {
-        if !self.gray_lsb_written {
+        if !self.ram_state.has_gray_lsb() {
             println!("[PANEL] refresh_gray skipped: no LSB plane written");
             return Ok(());
         }
         self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC).await?;
         self.trigger_refresh(PowerAfter::StayOn).await?;
-        self.in_grayscale_mode = true;
-        self.gray_lsb_written = false;
-        self.red_ram_synced = false;
+        self.ram_state = RamState::GrayActive;
         Ok(())
     }
 
@@ -512,9 +535,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
-        self.in_grayscale_mode = false;
-        self.gray_lsb_written = false;
-        self.red_ram_synced = true;
+        self.ram_state = RamState::BwSynced;
         Ok(())
     }
 
