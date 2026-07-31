@@ -27,6 +27,61 @@ pub struct Metrics {
     pub body: Font,
 }
 
+/// Block-local memo of bitmap-font advances. Repeated prose has a tiny working
+/// set, so a direct-mapped table avoids rebuilding the u8g2 renderer and walking
+/// its glyph index for every occurrence without retaining memory in the pager.
+pub(super) struct AdvanceCache {
+    slots: [u32; 64],
+    face: Option<(Font, Weight, Slant)>,
+}
+
+impl AdvanceCache {
+    const OCCUPIED: u32 = 1 << 31;
+    const ADVANCE_MASK: u32 = 0x7f;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            slots: [0; 64],
+            face: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn width(&mut self, font: Font, weight: Weight, slant: Slant, ch: char) -> u32 {
+        // Both monospace roles have a fixed 10px advance. They need no lookup
+        // and must not evict the surrounding prose face when inline code ends.
+        if matches!(font, Font::Mono | Font::ReadingCode) {
+            return 10;
+        }
+        let face = (font, weight, slant);
+        if self.face != Some(face) {
+            self.slots.fill(0);
+            self.face = Some(face);
+        }
+
+        let codepoint = ch as u32;
+        let index = Self::index(codepoint);
+        let Some(slot) = self.slots.get_mut(index) else {
+            return char_width(font, weight, slant, ch);
+        };
+        let packed = *slot;
+        if packed & Self::OCCUPIED != 0 && (packed >> 7) & 0x1f_ffff == codepoint {
+            return packed & Self::ADVANCE_MASK;
+        }
+
+        let advance = char_width(font, weight, slant, ch);
+        if advance <= Self::ADVANCE_MASK {
+            *slot = Self::OCCUPIED | (codepoint << 7) | advance;
+        }
+        advance
+    }
+
+    #[inline]
+    const fn index(codepoint: u32) -> usize {
+        ((codepoint ^ (codepoint >> 6) ^ (codepoint >> 12) ^ (codepoint >> 18)) & 63) as usize
+    }
+}
+
 /// The running height cursor for one page: how much vertical space is used and
 /// how much the budget allows. The first component on a page always fits (so an
 /// oversized image or an over-tall line can never stall paging).
@@ -116,6 +171,7 @@ pub fn place_text(
         .saturating_sub(u32::from(inset.pixels()))
         .max(1);
     let adv = font.line_advance();
+    let mut advances = AdvanceCache::new();
     // Inline images anchored in this block, copied out (each is `Copy`) so the
     // wrapping loop below borrows only `page`. Their `at` is a byte offset into
     // the block text, i.e. into `page` from `base`.
@@ -140,6 +196,9 @@ pub fn place_text(
     };
     // `pos` is a byte offset into the block text, always at a line boundary.
     let mut pos = within;
+    let mut segment_start = pos;
+    let mut segment_end = pos;
+    let mut segment = "";
     while pos < block_len {
         // An oversized inline image anchored here gets its own row: the invisible
         // sentinel is not drawn, the image is (scaled to the content width).
@@ -164,19 +223,32 @@ pub fn place_text(
         }
         // Pack an in-line line from `pos`, up to the next own-row image (which
         // starts a fresh row). Small inline images flow within the line and grow
-        // its height. `limit`/`pos` stay on char boundaries.
-        let limit = anchors
-            .iter()
-            .filter(|a| a.at as usize > pos && is_own_row(a.image))
-            .map(|a| a.at as usize)
-            .min()
-            .unwrap_or(block_len);
+        // its height. `segment_end`/`pos` stay on char boundaries.
+        // Validate each span between own-row images once. Every following line
+        // is a boundary-checked slice of that `str`, instead of revalidating the
+        // overlapping remaining byte suffix on every wrap.
+        if pos >= segment_end {
+            segment_start = pos;
+            segment_end = anchors
+                .iter()
+                .filter(|a| a.at as usize > pos && is_own_row(a.image))
+                .map(|a| a.at as usize)
+                .min()
+                .unwrap_or(block_len);
+            let Some(valid) = page
+                .get(base + segment_start..base + segment_end)
+                .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            else {
+                break;
+            };
+            segment = valid;
+        }
         // Inline images inside this slice, at offsets relative to `pos`.
         let mut line_anchors: heapless::Vec<(usize, u32, u32), MAX_INLINE_IMAGES> =
             heapless::Vec::new();
         for a in &anchors {
             let o = a.at as usize;
-            if o >= pos && o < limit {
+            if o >= pos && o < segment_end {
                 if let Some((iw, ih)) = crate::layout::inline_image_size(
                     a.image.width as u32,
                     a.image.height as u32,
@@ -187,10 +259,7 @@ pub fn place_text(
                 }
             }
         }
-        let Some(rest) = page
-            .get(base + pos..base + limit)
-            .and_then(|b| core::str::from_utf8(b).ok())
-        else {
+        let Some(rest) = segment.get(pos - segment_start..) else {
             break;
         };
         let code_marks = has_code.then_some((marks.as_slice(), (base + pos) as u32));
@@ -203,6 +272,7 @@ pub fn place_text(
             Weight::Regular,
             preformatted,
             code_marks,
+            &mut advances,
         );
         if !pack.fits(height) || items_full(items) {
             return Placement::Full(Position {
@@ -363,6 +433,7 @@ pub(super) fn measure_line(
     weight: Weight,
     preformatted: bool,
     code_marks: Option<(&[StyleMark], u32)>,
+    advances: &mut AdvanceCache,
 ) -> (usize, usize, u32) {
     if let Some((marks, line_at)) = code_marks {
         let mut mark_index = marks.partition_point(|mark| mark.at <= line_at);
@@ -376,6 +447,7 @@ pub(super) fn measure_line(
             line_advance,
             anchors,
             preformatted,
+            core::convert::identity,
             |i, ch| {
                 let at = line_at.saturating_add(i as u32);
                 while let Some(mark) = marks.get(mark_index) {
@@ -387,7 +459,7 @@ pub(super) fn measure_line(
                 }
                 let char_font = style.font(font);
                 (
-                    char_width(char_font, weight, Slant::Regular, ch),
+                    advances.width(char_font, weight, Slant::Regular, ch),
                     char_font.line_advance(),
                 )
             },
@@ -399,7 +471,46 @@ pub(super) fn measure_line(
         line_advance,
         anchors,
         preformatted,
-        |_, ch| (char_width(font, weight, Slant::Regular, ch), line_advance),
+        core::convert::identity,
+        |_, ch| {
+            (
+                advances.width(font, weight, Slant::Regular, ch),
+                line_advance,
+            )
+        },
+    )
+}
+
+/// Table cells are measured from their already-validated source `str`, while
+/// their displayed page-buffer copy has tabs/CRs replaced by spaces. Apply the
+/// same one-byte mapping without putting a branch in ordinary prose layout.
+pub(super) fn measure_table_line(
+    s: &str,
+    max_width: u32,
+    font: Font,
+    weight: Weight,
+    advances: &mut AdvanceCache,
+) -> (usize, usize, u32) {
+    let line_advance = font.line_advance();
+    measure_line_with(
+        s,
+        max_width,
+        line_advance,
+        &[],
+        false,
+        |ch| {
+            if ch == '\t' || ch == '\r' {
+                ' '
+            } else {
+                ch
+            }
+        },
+        |_, ch| {
+            (
+                advances.width(font, weight, Slant::Regular, ch),
+                line_advance,
+            )
+        },
     )
 }
 
@@ -410,6 +521,7 @@ fn measure_line_with(
     line_advance: u32,
     anchors: &[(usize, u32, u32)],
     preformatted: bool,
+    mut normalise_char: impl FnMut(char) -> char,
     mut measure_char: impl FnMut(usize, char) -> (u32, u32),
 ) -> (usize, usize, u32) {
     // Last soft break: (visible bytes to keep, bytes to consume through the space
@@ -437,11 +549,13 @@ fn measure_line_with(
             i = after;
             continue;
         }
-        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+        let Some(source_ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
             break;
         };
+        let source_len = source_ch.len_utf8();
+        let ch = normalise_char(source_ch);
         if ch == '\n' {
-            return (i, i + 1, height);
+            return (i, i + source_len, height);
         }
         let (advance, char_height) = measure_char(i, ch);
         height = height.max(char_height);
@@ -454,7 +568,7 @@ fn measure_line_with(
         if ch == ' ' && !preformatted {
             soft = Some((i, i + ch.len_utf8()));
         }
-        i += ch.len_utf8();
+        i += source_len;
     }
     (s.len(), s.len(), height)
 }
@@ -468,6 +582,18 @@ fn with_height(break_at: (usize, usize), height: u32) -> (usize, usize, u32) {
 mod tests {
     use super::*;
 
+    const SUPPLEMENT_RANGES: [(u32, u32); 9] = [
+        (0x0384, 0x03CE),
+        (0x2000, 0x200B),
+        (0x2010, 0x2027),
+        (0x202F, 0x202F),
+        (0x2030, 0x203A),
+        (0x2044, 0x2044),
+        (0x20AC, 0x20AC),
+        (0x2122, 0x2122),
+        (0x2212, 0x2212),
+    ];
+
     #[test]
     fn a_style_dense_page_grows_past_the_initial_mark_reserve() {
         let mut marks = Vec::new();
@@ -477,5 +603,121 @@ mod tests {
         push_mark(&mut marks, 2, InlineStyle::ITALIC);
         assert_eq!(marks.len(), 3);
         assert!(marks.capacity() <= PAGE_MARKS_CAP);
+    }
+
+    #[test]
+    fn cached_advances_equal_the_canonical_measurer_for_every_reading_face() {
+        for size in crate::typography::ReadSize::ALL {
+            for font in [
+                Font::Reading(size),
+                Font::ReadingTitle(size),
+                Font::ReadingHeading(size),
+                Font::ReadingSubheading(size),
+            ] {
+                for weight in [Weight::Regular, Weight::Bold] {
+                    for slant in [Slant::Regular, Slant::Italic] {
+                        let mut cache = AdvanceCache::new();
+                        for scalar in (0..=0xff).chain(
+                            SUPPLEMENT_RANGES
+                                .iter()
+                                .flat_map(|&(start, end)| start..=end),
+                        ) {
+                            let ch = char::from_u32(scalar).unwrap();
+                            let expected = char_width(font, weight, slant, ch);
+                            assert!(
+                                expected <= AdvanceCache::ADVANCE_MASK,
+                                "U+{scalar:04X} advance {expected} exceeds packed range"
+                            );
+                            assert_eq!(cache.width(font, weight, slant, ch), expected);
+                            assert_eq!(
+                                cache.width(font, weight, slant, ch),
+                                expected,
+                                "cached U+{scalar:04X} in {font:?}/{weight:?}/{slant:?}"
+                            );
+                        }
+                        for ch in ['\u{4E2D}', '\u{1F642}'] {
+                            assert_eq!(char_width(font, weight, slant, ch), 0);
+                            assert_eq!(cache.width(font, weight, slant, ch), 0);
+                            assert_eq!(cache.width(font, weight, slant, ch), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_keeps_zero_widths_and_replaces_hash_collisions_exactly() {
+        let face = (
+            Font::Reading(crate::typography::ReadSize::Large),
+            Weight::Regular,
+            Slant::Regular,
+        );
+        let missing = '\u{4E2D}';
+        assert_eq!(
+            AdvanceCache::index(missing as u32),
+            AdvanceCache::index('P' as u32)
+        );
+        let index = AdvanceCache::index('P' as u32);
+        let mut cache = AdvanceCache::new();
+
+        let p = cache.width(face.0, face.1, face.2, 'P');
+        assert_eq!(p, char_width(face.0, face.1, face.2, 'P'));
+        assert_eq!(
+            (cache.slots.get(index).copied().unwrap() >> 7) & 0x1f_ffff,
+            'P' as u32
+        );
+
+        assert_eq!(cache.width(face.0, face.1, face.2, missing), 0);
+        assert_ne!(
+            cache.slots.get(index).copied().unwrap() & AdvanceCache::OCCUPIED,
+            0
+        );
+        assert_eq!(
+            (cache.slots.get(index).copied().unwrap() >> 7) & 0x1f_ffff,
+            missing as u32
+        );
+        assert_eq!(cache.width(face.0, face.1, face.2, missing), 0);
+
+        assert_eq!(cache.width(face.0, face.1, face.2, 'P'), p);
+        assert_eq!(
+            (cache.slots.get(index).copied().unwrap() >> 7) & 0x1f_ffff,
+            'P' as u32
+        );
+    }
+
+    #[test]
+    fn face_switches_clear_slots_but_monospace_does_not() {
+        let first = (
+            Font::Reading(crate::typography::ReadSize::Small),
+            Weight::Regular,
+            Slant::Regular,
+        );
+        let second = (
+            Font::ReadingTitle(crate::typography::ReadSize::ExtraLarge),
+            Weight::Bold,
+            Slant::Italic,
+        );
+        let mut cache = AdvanceCache::new();
+        cache.width(first.0, first.1, first.2, 'A');
+        cache.width(first.0, first.1, first.2, 'B');
+        assert_eq!(cache.slots.iter().filter(|&&slot| slot != 0).count(), 2);
+
+        cache.width(second.0, second.1, second.2, 'C');
+        assert_eq!(cache.face, Some(second));
+        assert_eq!(cache.slots.iter().filter(|&&slot| slot != 0).count(), 1);
+
+        let slots = cache.slots;
+        assert_eq!(
+            cache.width(Font::ReadingCode, Weight::Regular, Slant::Regular, 'x'),
+            10
+        );
+        assert_eq!(cache.face, Some(second));
+        assert_eq!(cache.slots, slots);
+    }
+
+    #[test]
+    fn advance_cache_stays_within_the_stack_budget() {
+        assert!(core::mem::size_of::<AdvanceCache>() <= 264);
     }
 }

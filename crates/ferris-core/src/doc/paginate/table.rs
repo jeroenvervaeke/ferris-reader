@@ -6,9 +6,9 @@
 use alloc::vec::Vec;
 
 use crate::doc::{Block, Position, TableRow, MAX_TABLE_COLUMNS};
-use crate::typography::{char_width, Font, Slant, Weight};
+use crate::typography::{Font, Slant, Weight};
 
-use super::place::{measure_line, place_text, Metrics, Packer};
+use super::place::{measure_table_line, place_text, AdvanceCache, Metrics, Packer};
 use super::{
     items_full, ImageAnchor, Items, Placed, Placement, StyleMark, TableLineCell, TABLE_CELL_PADDING,
 };
@@ -81,7 +81,8 @@ pub fn place_table_row(
     let line_height = font
         .line_advance()
         .saturating_add(2 * CELL_VERTICAL_PADDING);
-    let (column_widths, table_x) = column_geometry(row, metrics);
+    let mut advances = AdvanceCache::new();
+    let (column_widths, table_x) = column_geometry(row, metrics, &mut advances);
     let mut cursors: heapless::Vec<CellCursor, MAX_TABLE_COLUMNS> = heapless::Vec::new();
     let mut column = 0usize;
     for cell in &row.cells {
@@ -109,7 +110,12 @@ pub fn place_table_row(
                 byte
             });
         }
+        // `cell.text` was checked once by the structured decoder. Replacing
+        // one-byte tabs/CRs above preserves every UTF-8 boundary and page offset,
+        // so the cursor can slice this source `str` without rescanning suffixes.
         let _ = cursors.push(CellCursor {
+            text: cell.text,
+            start,
             end: page.len(),
             pos: start,
             x: x as u16,
@@ -122,7 +128,7 @@ pub fn place_table_row(
     let mut line = 0;
     while line < from.0 && cursors.iter().any(|cursor| cursor.pos < cursor.end) {
         for cursor in &mut cursors {
-            cursor.skip_line(page, font);
+            cursor.skip_line(font, &mut advances);
         }
         line += 1;
     }
@@ -151,7 +157,7 @@ pub fn place_table_row(
 
         let cells_at = page.len() as u16;
         for cursor in &mut cursors {
-            let (start, len) = cursor.take_line(page, font);
+            let (start, len) = cursor.take_line(font, &mut advances);
             page.extend_from_slice(&(start as u16).to_le_bytes());
             page.extend_from_slice(&(len as u16).to_le_bytes());
             page.extend_from_slice(&cursor.x.to_le_bytes());
@@ -202,7 +208,9 @@ pub fn table_line_cells(
     Some(out)
 }
 
-struct CellCursor {
+struct CellCursor<'a> {
+    text: &'a str,
+    start: usize,
     end: usize,
     pos: usize,
     x: u16,
@@ -210,18 +218,19 @@ struct CellCursor {
     header: bool,
 }
 
-impl CellCursor {
-    fn skip_line(&mut self, page: &[u8], font: Font) {
-        let _ = self.take_line(page, font);
+impl CellCursor<'_> {
+    fn skip_line(&mut self, font: Font, advances: &mut AdvanceCache) {
+        let _ = self.take_line(font, advances);
     }
 
-    fn take_line(&mut self, page: &[u8], font: Font) -> (usize, usize) {
+    fn take_line(&mut self, font: Font, advances: &mut AdvanceCache) -> (usize, usize) {
         if self.pos >= self.end {
             return (self.end, 0);
         }
-        let Some(text) = page
-            .get(self.pos..self.end)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        let Some(text) = self
+            .pos
+            .checked_sub(self.start)
+            .and_then(|offset| self.text.get(offset..))
         else {
             self.pos = self.end;
             return (self.end, 0);
@@ -232,26 +241,23 @@ impl CellCursor {
             Weight::Regular
         };
         let inner = (self.width as u32).saturating_sub(2 * TABLE_CELL_PADDING);
-        let (visible, consumed, _) = measure_line(
-            text,
-            inner.max(1),
-            font,
-            font.line_advance(),
-            &[],
-            weight,
-            false,
-            None,
-        );
+        let (visible, consumed, _) = measure_table_line(text, inner.max(1), font, weight, advances);
         let start = self.pos;
         self.pos = (self.pos + consumed).min(self.end);
         (start, visible)
     }
 }
 
-fn column_geometry(row: &TableRow<'_>, metrics: Metrics) -> ([u16; MAX_TABLE_COLUMNS], u32) {
+fn column_geometry(
+    row: &TableRow<'_>,
+    metrics: Metrics,
+    advances: &mut AdvanceCache,
+) -> ([u16; MAX_TABLE_COLUMNS], u32) {
     let columns = row.columns as usize;
     let available = metrics.content_width;
-    let average = char_width(metrics.body, Weight::Regular, Slant::Regular, 'n').max(1);
+    let average = advances
+        .width(metrics.body, Weight::Regular, Slant::Regular, 'n')
+        .max(1);
     let minimum = average + 2 * TABLE_CELL_PADDING + 2;
     let mut desired = [0u32; MAX_TABLE_COLUMNS];
     for (slot, &units) in desired.iter_mut().zip(row.widths.iter()).take(columns) {

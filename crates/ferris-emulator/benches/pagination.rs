@@ -13,6 +13,7 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use ferris_core::doc::paginate::Pager;
+use ferris_core::doc::structured::{write_paragraph, StructuredDocument};
 use ferris_core::doc::text::TextDocument;
 use ferris_core::doc::Position;
 use ferris_core::typography::{Font, ReadSize};
@@ -23,6 +24,7 @@ const WIDTH: u32 = 480;
 const HEIGHT: u32 = 700;
 const BODY: Font = Font::Reading(ReadSize::Large);
 const PATH: &str = "/bench.txt";
+const STRUCTURED_PATH: &str = "/bench.fbk";
 
 /// Prose with the smart punctuation real books are full of (curly quotes, em/en
 /// dashes, ellipsis) — codepoints no bundled face has, so they exercise the
@@ -48,6 +50,27 @@ fn storage() -> MemoryStorage {
 
 fn open(storage: &mut MemoryStorage) -> Pager {
     let doc = Box::new(TextDocument::new(PATH.to_string()));
+    Pager::open(doc, WIDTH, HEIGHT, BODY, storage)
+}
+
+fn structured_storage() -> MemoryStorage {
+    let sentence =
+        "Long structured paragraphs expose repeated validation of the remaining UTF-8 suffix. ";
+    let mut paragraph = String::new();
+    while paragraph.len() + sentence.len() <= 4_000 {
+        paragraph.push_str(sentence);
+    }
+    let mut records = Vec::new();
+    for _ in 0..4 {
+        write_paragraph(&mut records, &paragraph, &[], &[], false).unwrap();
+    }
+    let storage = MemoryStorage::new();
+    storage.seed(STRUCTURED_PATH, &records);
+    storage
+}
+
+fn open_structured(storage: &mut MemoryStorage) -> Pager {
+    let doc = Box::new(StructuredDocument::new(STRUCTURED_PATH.to_string()));
     Pager::open(doc, WIDTH, HEIGHT, BODY, storage)
 }
 
@@ -87,6 +110,19 @@ fn benches(c: &mut Criterion) {
             let mut pager = open(&mut store);
             for _ in 0..30 {
                 pager.next_page(&mut store);
+            }
+            black_box(pager.position());
+        });
+    });
+
+    // Worst ordinary cache shape for UTF-8 validation: a near-cap text record
+    // that wraps across many display lines and pages.
+    let mut structured = structured_storage();
+    c.bench_function("paginate_30_pages_long_structured_blocks", |b| {
+        b.iter(|| {
+            let mut pager = open_structured(&mut structured);
+            for _ in 0..30 {
+                pager.next_page(&mut structured);
             }
             black_box(pager.position());
         });

@@ -682,6 +682,54 @@ and
 all completed with zero Half/Full refreshes. The sub-percent TTFR and panel
 changes show no material device-performance regression.
 
+### Validated text and cached glyph advances
+
+Issues #209 and #210 validate each structured text span or table cell once per
+placement and reuse bitmap-font advances from a 64-slot block-local cache.
+Malformed UTF-8 remains an unreadable tail, and the cache adds no heap or
+global state. Host regressions cover multibyte wrapping, inline and own-row
+images, malformed records, table normalization, and exact page/resume
+positions.
+
+The 2026-07-31 X3 comparison uses immutable, clean release firmware: exact
+master `c3e2f89` / fingerprint `527b689834c4cc7a` against candidate `d61c192`
+/ fingerprint `01d71990c1fd92c0`. Each cache mode has five production runs:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold target phase | 1,290 ms | 911 ms | −379 ms (−29.4%) |
+| Cold TTFR readable | 2,336 ms | 1,970 ms | −366 ms (−15.7%) |
+| Cold TTFR complete | 4,438 ms | 4,480 ms | +42 ms (+0.9%) |
+| Warm TTFR readable/complete | 1,835 ms | 1,860 ms | +25 ms (+1.4%) |
+| Cold present (cumulative) | 2,329 ms | 2,338 ms | +9 ms (+0.4%) |
+
+The production records are the
+[cold master](../benchmarks/ttfr/results/2026-07-31-issue209-210-base-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-31-issue209-210-candidate-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-31-issue209-210-base-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-31-issue209-210-candidate-cache-enabled.json).
+Every cold sample preserved the readable image boundary and used three Fast
+refreshes; every warm sample started cache-ready and used one Fast refresh.
+All 20 samples had zero Half/Full refreshes.
+
+The apparent cold `images` increase from 2,104 to 2,510 ms is a milestone
+accounting shift: readable moved 366 ms earlier, so that work is now charged
+after the readable boundary. Complete moved only 42 ms, while `open` and
+cumulative `present` moved 11 and 9 ms respectively; the phase shift is not
+evidence of 19.3% more total image work.
+
+The controlled same-build-path release comparison is `.text`
+574,360→575,082 bytes (+722), `.rodata` 620,576→620,576 (0), `.data`
+4,824→4,824 (0), `.bss` 279,776→279,776 (0), and reserved `.stack`
+31,072→31,072 (0). The glyph cache is 260 bytes of local automatic storage.
+On the X3, nested and ordinary grid tables
+rendered, and six Prev plus six Next turns traversed a giant streaming cell
+with `heap_free` fixed at 94,420 bytes, ending at `build=no`, `map=false`,
+`pending=false`, `retry=none`, and `last_err=none`. The firmware exposes no
+direct stack high-water mark, so runtime stack headroom remains an unmeasured
+residual.
+
 ### Image scaler buckets and DC-only JPEG IDCT
 
 Issues #207 and #208 remove CPU work from image decode without adding heap
