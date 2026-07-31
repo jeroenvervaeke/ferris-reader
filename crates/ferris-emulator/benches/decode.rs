@@ -87,7 +87,7 @@ fn large_section_fixture() -> MemoryStorage {
         ferris_core::doc::structured::write_image(
             &mut prefix,
             ferris_core::doc::ImageRef {
-                id: 0,
+                id: ferris_core::doc::ImageId::NONE,
                 width: 0,
                 height: 0,
             },

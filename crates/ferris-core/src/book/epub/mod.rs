@@ -26,6 +26,8 @@ use alloc::vec::Vec;
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
+use crate::doc::ImageId;
+
 use self::css::{Emphasis, SharedEmphasis};
 pub use self::navigation::{Toc, TocEntry};
 use self::xhtml::{entity_span, BlockEmitter};
@@ -344,7 +346,7 @@ pub fn backfill_image(
     epub_path: &str,
     cache_dir: &str,
     content_width: u32,
-    id: u32,
+    id: ImageId,
     pool: &mut crate::book::inflate::InflatePool,
     storage: &mut dyn Storage,
 ) -> Backfill {
@@ -357,7 +359,7 @@ pub fn backfill_image(
         let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
             return Backfill::ArchiveError;
         };
-        match crate::book::drive(archive.raw_entry_by_id(image::source_id(id), storage)) {
+        match crate::book::drive(archive.raw_entry_by_id(id.source(), storage)) {
             Ok(Some(RawEntry::Stored(w))) => image::Source::File {
                 path: w.path,
                 offset: w.offset,
@@ -401,7 +403,13 @@ pub fn backfill_image(
     }
 }
 
-fn remember_image(cache_dir: &str, id: u32, width: u16, height: u16, storage: &mut dyn Storage) {
+fn remember_image(
+    cache_dir: &str,
+    id: ImageId,
+    width: u16,
+    height: u16,
+    storage: &mut dyn Storage,
+) {
     let mut manifest = image::Manifest::load(cache_dir, false, storage);
     crate::book::drive(manifest.record(id, width, height, storage));
 }
@@ -1733,7 +1741,7 @@ pub(crate) mod tests {
         let cache = "/cache";
 
         for name in ["OPS/cover.jpg", "OPS/fig.jpg"] {
-            let id = fnv1a(name);
+            let id = ImageId::from_source(fnv1a(name), false);
             let fim = image::fim_path(cache, id);
             assert!(
                 image::stored_dims(&fim, &mut storage).is_none(),
@@ -1751,14 +1759,14 @@ pub(crate) mod tests {
         }
 
         // Already decoded: idempotent, still reports Ok without redoing.
-        let id = fnv1a("OPS/cover.jpg");
+        let id = ImageId::from_source(fnv1a("OPS/cover.jpg"), false);
         assert_eq!(
             backfill_image("/book.epub", cache, 480, id, &mut pool, &mut storage),
             Backfill::Ok
         );
 
         // An id no entry hashes to fails cleanly — NotIndexed, no panic, no file.
-        let bogus = 0xDEAD_BEEF;
+        let bogus = ImageId::from_raw(0xDEAD_BEEF);
         assert_eq!(
             backfill_image("/book.epub", cache, 480, bogus, &mut pool, &mut storage),
             Backfill::NotIndexed

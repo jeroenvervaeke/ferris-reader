@@ -1667,7 +1667,7 @@ pub(super) mod tests {
                 }
                 crate::doc::Block::Image(image) => (
                     "image",
-                    std::format!("{}x{} id={:08x}", image.width, image.height, image.id),
+                    std::format!("{}x{} id={:08x}", image.width, image.height, image.id.raw()),
                 ),
                 _ => ("other", String::new()),
             };
@@ -1723,8 +1723,9 @@ pub(super) mod tests {
             .filter(|k| k.ends_with(".fim"))
             .collect();
         assert_eq!(fims.len(), 1, "{fims:?}");
-        let id =
-            u32::from_str_radix(blocks[1].1.rsplit_once("id=").expect("id").1, 16).expect("hex id");
+        let id = crate::doc::ImageId::from_raw(
+            u32::from_str_radix(blocks[1].1.rsplit_once("id=").expect("id").1, 16).expect("hex id"),
+        );
         let image =
             image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
         assert_eq!((image.width(), image.height()), (4, 2));
@@ -1884,15 +1885,17 @@ pub(super) mod tests {
         assert_eq!(prose, ["before", "mid", "after"], "prose is untouched");
 
         // The pixels are real: the `.fim` loads with the PNG's tones.
-        let id = u32::from_str_radix(
-            images
-                .first()
-                .and_then(|(_, t)| t.rsplit_once("id="))
-                .expect("id")
-                .1,
-            16,
-        )
-        .expect("hex id");
+        let id = crate::doc::ImageId::from_raw(
+            u32::from_str_radix(
+                images
+                    .first()
+                    .and_then(|(_, t)| t.rsplit_once("id="))
+                    .expect("id")
+                    .1,
+                16,
+            )
+            .expect("hex id"),
+        );
         let image =
             image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
         assert_eq!((image.width(), image.height()), (4, 2));
@@ -2099,7 +2102,7 @@ pub(super) mod tests {
                     t.runs.iter().map(|r| r.text).collect::<String>(),
                     t.inline_images()
                         .iter()
-                        .map(|i| (i.at, i.image.id, i.image.width, i.image.height))
+                        .map(|i| (i.at, i.image.id.raw(), i.image.width, i.image.height))
                         .collect(),
                 ),
                 crate::doc::Block::Image(image) => (
@@ -2397,7 +2400,9 @@ pub(super) mod tests {
             "scaled to the content width: {}",
             image.1
         );
-        let id = u32::from_str_radix(image.1.rsplit_once("id=").expect("id").1, 16).expect("hex");
+        let id = crate::doc::ImageId::from_raw(
+            u32::from_str_radix(image.1.rsplit_once("id=").expect("id").1, 16).expect("hex"),
+        );
         let loaded =
             image::load(&prepared.cache_dir, id, usize::MAX, &mut storage).expect("fim loads");
         assert_eq!((loaded.width(), loaded.height()), (480, 640));
@@ -2919,7 +2924,7 @@ pub(super) mod tests {
                 let id = text.rsplit_once("id=").expect("id").1;
                 image::fim_path(
                     &prepared.cache_dir,
-                    u32::from_str_radix(id, 16).expect("hex"),
+                    crate::doc::ImageId::from_raw(u32::from_str_radix(id, 16).expect("hex")),
                 )
             })
             .collect();
@@ -3085,7 +3090,7 @@ pub(super) mod tests {
         let mut body = String::new();
         let mut canonical_prefix = std::vec::Vec::new();
         let placeholder = ImageRef {
-            id: 0,
+            id: crate::doc::ImageId::NONE,
             width: 0,
             height: 0,
         };

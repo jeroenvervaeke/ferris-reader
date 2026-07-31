@@ -3,6 +3,7 @@ use alloc::string::String;
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
 use crate::doc::structured::SectionOffset;
+use crate::doc::ImageId;
 
 use super::{
     coro, data_spill_path, drive, epub, fnv32, image, inflate, parse_data_href, section_file,
@@ -29,7 +30,7 @@ pub struct Step {
 /// decoder state is a local of [`run_build`], built when the job reaches the
 /// front.
 struct ImageJob {
-    id: u32,
+    id: ImageId,
     width: u16,
     height: u16,
     alt: String,
@@ -904,7 +905,7 @@ async fn run_build_inner<E: DecodeEnv>(
                     pause_build(io, run.quiet()).await?;
                     continue;
                 };
-                run.job_id = run.image_jobs.front().map_or(0, |job| job.id);
+                run.job_id = run.image_jobs.front().map_or(0, |job| job.id.raw());
                 run.job_steps = 0;
                 loop {
                     let result = {
@@ -1528,7 +1529,7 @@ impl Run {
         // deep-restore decode of an image-dense section on device
         // (alloc_site=7).
         let placeholder = crate::doc::ImageRef {
-            id: 0,
+            id: ImageId::NONE,
             width: 0,
             height: 0,
         };
@@ -1616,7 +1617,7 @@ impl Run {
             alt.clear();
         }
         let source_id = data.map_or_else(|| fnv32(href.as_bytes()), |(id, _, _)| id);
-        let id = image::cache_id(source_id, !alt.is_empty());
+        let id = ImageId::from_source(source_id, !alt.is_empty());
         let data_source = data.and_then(|(_, len, spill)| {
             spill.map(|path| JobSource::Data {
                 path: String::from(path),
@@ -1698,8 +1699,8 @@ impl Run {
         Some(crate::doc::ImageRef { id, width, height })
     }
 
-    fn ensure_image_bucket(&mut self, id: u32, storage: &mut dyn Storage) -> bool {
-        let bucket = 1u16 << (id & 0xF);
+    fn ensure_image_bucket(&mut self, id: ImageId, storage: &mut dyn Storage) -> bool {
+        let bucket = 1u16 << (id.raw() & 0xF);
         if self.created_buckets & bucket != 0 {
             return true;
         }
@@ -1713,7 +1714,7 @@ impl Run {
         true
     }
 
-    fn store_alt(&mut self, id: u32, alt: &str, storage: &mut dyn Storage) -> bool {
+    fn store_alt(&mut self, id: ImageId, alt: &str, storage: &mut dyn Storage) -> bool {
         !alt.is_empty()
             && self.ensure_image_bucket(id, storage)
             && storage
@@ -1726,7 +1727,7 @@ impl Run {
 
     fn fallback_image_ref<G: DecodeGuard>(
         &mut self,
-        id: u32,
+        id: ImageId,
         alt: &str,
         g: &mut G,
     ) -> Option<crate::doc::ImageRef> {
@@ -1769,8 +1770,8 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|reference| reference.id == id)
-            || (self.reuse_images && self.image_manifest.get(id).is_some());
+            .any(|reference| reference.id.raw() == id)
+            || (self.reuse_images && self.image_manifest.get(ImageId::from_raw(id)).is_some());
         if known {
             let mut pathless = String::new();
             pathless.try_reserve_exact(href.len()).ok()?;
@@ -1789,8 +1790,8 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|reference| reference.id == id)
-            || (self.reuse_images && self.image_manifest.get(id).is_some());
+            .any(|reference| reference.id.raw() == id)
+            || (self.reuse_images && self.image_manifest.get(ImageId::from_raw(id)).is_some());
         if known {
             if let Some(section) = self.section.as_mut() {
                 section.clear_data();
@@ -1861,7 +1862,7 @@ impl Run {
 
     /// Record a resolved image's dims for the rest of the session (fallible
     /// growth: on OOM the next reference just re-probes storage).
-    fn remember_image(&mut self, id: u32, width: u16, height: u16) {
+    fn remember_image(&mut self, id: ImageId, width: u16, height: u16) {
         if self.resolved_images.try_reserve(1).is_ok() {
             self.resolved_images
                 .push(crate::doc::ImageRef { id, width, height });
@@ -1908,7 +1909,7 @@ impl Run {
 }
 
 fn fallback_image_ref(
-    id: u32,
+    id: ImageId,
     alt: &str,
     max_width: u32,
     stored: bool,

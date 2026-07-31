@@ -30,6 +30,7 @@ use u8g2_fonts::FontRenderer;
 use ferris_hal::Storage;
 
 use crate::book::image::BandImage;
+use crate::doc::ImageId;
 use crate::framebuffer::FrameBuffer;
 use crate::typography::{
     aa_font, char_width, font_renderer, needs_supplement, supplement_renderer, text_width_styled,
@@ -429,7 +430,7 @@ pub enum Element<'a> {
         y: i32,
         w: u32,
         h: u32,
-        id: u32,
+        id: ImageId,
         data: ImageData<'a>,
     },
 }
@@ -1333,6 +1334,10 @@ mod tests {
 
     use crate::framebuffer::Rotation;
 
+    const fn image_id(raw: u32) -> ImageId {
+        ImageId::from_raw(raw)
+    }
+
     fn black_pixels(fb: &FrameBuffer) -> u32 {
         let (w, h) = fb.size();
         let mut count = 0;
@@ -1748,7 +1753,7 @@ mod tests {
                 y: 10,
                 w: 20,
                 h: 12,
-                id: 7,
+                id: image_id(7),
                 data: ImageData::Missing,
             }],
             &mut fb,
@@ -1852,7 +1857,7 @@ mod tests {
             y: 0,
             w: 4,
             h: 1,
-            id: 1,
+            id: image_id(1),
             data: ImageData::Resident(&img),
         }];
         // BW base: black + both grays ink; white does not.
@@ -1916,7 +1921,7 @@ mod tests {
                 y: 0,
                 w: 4,
                 h: 1,
-                id: 1,
+                id: image_id(1),
                 data: ImageData::Resident(&img),
             }],
             &mut fb,
@@ -1948,7 +1953,7 @@ mod tests {
                 y: 0,
                 w: 4,
                 h: 1,
-                id: 1,
+                id: image_id(1),
                 data: ImageData::Resident(&img),
             },
         ];
@@ -1972,7 +1977,7 @@ mod tests {
             y: 0,
             w: 4,
             h: 1,
-            id: 1,
+            id: image_id(1),
             data,
         };
         assert!(uses_gray(&[element(ImageData::Resident(&gray))]));
@@ -1988,7 +1993,7 @@ mod tests {
     fn seed_fim(
         storage: &mut MemStorage,
         dir: &str,
-        id: u32,
+        id: ImageId,
         width: u16,
         height: u16,
         level_fn: impl Fn(u16, u16) -> u8,
@@ -2025,8 +2030,9 @@ mod tests {
         // so the band-window advance itself is exercised — with a level
         // pattern that differs across both axes.
         let mut storage = MemStorage::default();
-        let resident = seed_fim(&mut storage, "/c", 7, 480, 100, |x, y| ((x + y) % 4) as u8);
-        let band = BandImage::open("/c", 7, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let id = image_id(7);
+        let resident = seed_fim(&mut storage, "/c", id, 480, 100, |x, y| ((x + y) % 4) as u8);
+        let band = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Keep).expect("open");
         assert!(band.has_gray(), "the ramp pattern carries grays");
 
         // 1:1, downscale, and upscale destinations, through all three passes.
@@ -2038,7 +2044,7 @@ mod tests {
                         y: 5,
                         w,
                         h,
-                        id: 7,
+                        id,
                         data,
                     }]
                 };
@@ -2072,9 +2078,10 @@ mod tests {
     #[test]
     fn banded_image_applies_its_tone_map_like_the_resident_path() {
         let mut storage = MemStorage::default();
-        let mut resident = seed_fim(&mut storage, "/c", 3, 480, 40, |x, y| ((x + y) % 4) as u8);
+        let id = image_id(3);
+        let mut resident = seed_fim(&mut storage, "/c", id, 480, 40, |x, y| ((x + y) % 4) as u8);
         resident.collapse_to_bw();
-        let band = BandImage::open("/c", 3, &mut storage, |_, _| ToneMap::Collapse).expect("open");
+        let band = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Collapse).expect("open");
         assert!(!band.has_gray(), "a collapsing tone needs no gray pass");
 
         let element = |data| {
@@ -2083,7 +2090,7 @@ mod tests {
                 y: 0,
                 w: 480,
                 h: 40,
-                id: 3,
+                id,
                 data,
             }]
         };
@@ -2111,16 +2118,17 @@ mod tests {
     #[test]
     fn uses_gray_reads_a_banded_images_precomputed_flag() {
         let mut storage = MemStorage::default();
-        seed_fim(&mut storage, "/c", 9, 8, 4, |_, _| 1);
-        let gray = BandImage::open("/c", 9, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let id = image_id(9);
+        seed_fim(&mut storage, "/c", id, 8, 4, |_, _| 1);
+        let gray = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Keep).expect("open");
         let darkened =
-            BandImage::open("/c", 9, &mut storage, |_, _| ToneMap::Darken).expect("open");
+            BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Darken).expect("open");
         let element = |data| Element::Image {
             x: 0,
             y: 0,
             w: 8,
             h: 4,
-            id: 9,
+            id,
             data,
         };
         assert!(uses_gray(&[element(ImageData::Banded(&gray))]));
@@ -2130,14 +2138,15 @@ mod tests {
     #[test]
     fn banded_draws_reuse_the_callers_scratch_without_regrowing() {
         let mut storage = MemStorage::default();
-        seed_fim(&mut storage, "/c", 11, 480, 100, |x, y| ((x + y) % 4) as u8);
-        let band = BandImage::open("/c", 11, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let id = image_id(11);
+        seed_fim(&mut storage, "/c", id, 480, 100, |x, y| ((x + y) % 4) as u8);
+        let band = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Keep).expect("open");
         let element = [Element::Image {
             x: 0,
             y: 0,
             w: 480,
             h: 100,
-            id: 11,
+            id,
             data: ImageData::Banded(&band),
         }];
 
@@ -2169,8 +2178,9 @@ mod tests {
         // The `.fim` disappearing between open and draw (a decode rewriting
         // it) must degrade to un-drawn rows, never a panic or torn sampling.
         let mut storage = MemStorage::default();
-        seed_fim(&mut storage, "/c", 4, 16, 8, |_, _| 0);
-        let band = BandImage::open("/c", 4, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        let id = image_id(4);
+        seed_fim(&mut storage, "/c", id, 16, 8, |_, _| 0);
+        let band = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Keep).expect("open");
         storage.files.clear();
         let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
         let complete = execute(
@@ -2179,7 +2189,7 @@ mod tests {
                 y: 0,
                 w: 16,
                 h: 8,
-                id: 4,
+                id,
                 data: ImageData::Banded(&band),
             }],
             &mut fb,

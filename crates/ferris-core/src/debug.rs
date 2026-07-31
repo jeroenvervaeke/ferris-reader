@@ -456,7 +456,8 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
                         data,
                     } => write!(
                         w,
-                        " img#{id:08x}:{iw}x{ih}{}",
+                        " img#{:08x}:{iw}x{ih}{}",
+                        id.raw(),
                         match data {
                             crate::render::ImageData::Missing => "(pending)",
                             crate::render::ImageData::Alt(_) => "(alt)",
@@ -490,7 +491,8 @@ fn write_node<W: Write>(w: &mut W, node: &Widget<'_>, width: u32, depth: usize) 
             data,
         } => writeln!(
             w,
-            "Image h={h} id={id} src={iw}x{ih} align={align:?} pixels={}",
+            "Image h={h} id={} src={iw}x{ih} align={align:?} pixels={}",
+            id.raw(),
             match data {
                 crate::render::ImageData::Missing => "none",
                 crate::render::ImageData::Alt(_) => "alt",

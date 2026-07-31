@@ -1685,7 +1685,7 @@ mod tests {
                 1 => read(Block::Rule, 2),
                 2 => read(
                     Block::Image(ImageRef {
-                        id: 7,
+                        id: crate::doc::ImageId::from_raw(7),
                         width: 100,
                         height: 60,
                     }),
@@ -1747,7 +1747,7 @@ mod tests {
             use super::super::{Block, ImageRef, Read};
             Ok((at == 0).then_some(Read {
                 block: Block::Image(ImageRef {
-                    id: 0,
+                    id: crate::doc::ImageId::NONE,
                     width: 0,
                     height: 0,
                 }),
@@ -2102,7 +2102,7 @@ mod tests {
         crate::doc::InlineImage {
             at,
             image: ImageRef {
-                id: 1,
+                id: crate::doc::ImageId::from_raw(1),
                 width,
                 height,
             },

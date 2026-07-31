@@ -10,6 +10,7 @@ use ferris_hal::Storage;
 
 use crate::book::image::BandImage;
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
+use crate::doc::ImageId;
 use crate::render::{GrayImage, ImageData, ToneMap};
 use crate::settings::ImageTones;
 
@@ -39,7 +40,7 @@ const SMALL_IMAGE_BW_MAX_HEIGHT: u16 = 64;
 const MAX_PAGE_IMAGE_IDS: usize = 128;
 const MAX_PAGE_ALT_BYTES: usize = 2048;
 
-pub(super) type PageImageIds = heapless::Vec<u32, MAX_PAGE_IMAGE_IDS>;
+pub(super) type PageImageIds = heapless::Vec<ImageId, MAX_PAGE_IMAGE_IDS>;
 
 /// One entry of the reader's per-page image cache: either the decoded pixels
 /// themselves (small images, under the byte budget) or a [`BandImage`] handle
@@ -160,7 +161,7 @@ impl ReaderActivity {
     pub(super) fn banded_visible_page_images(
         &mut self,
         storage: &mut dyn Storage,
-    ) -> Option<Vec<(u32, PageImage)>> {
+    ) -> Option<Vec<(ImageId, PageImage)>> {
         let Some(pager) = self.body.pager() else {
             return Some(Vec::new());
         };
@@ -188,7 +189,7 @@ impl ReaderActivity {
     /// Whether every storage-backed cache entry can still be opened.
     pub(super) fn page_image_cache_available(
         &self,
-        cache: &[(u32, PageImage)],
+        cache: &[(ImageId, PageImage)],
         tones: ImageTones,
         storage: &mut dyn Storage,
     ) -> bool {
@@ -201,7 +202,7 @@ impl ReaderActivity {
     }
 
     /// The pixels or fallback text for image `id` on the visible page.
-    pub(super) fn page_image(&self, id: u32) -> ImageData<'_> {
+    pub(super) fn page_image(&self, id: ImageId) -> ImageData<'_> {
         if let Some((_, image)) = self
             .page_images
             .iter()
@@ -217,7 +218,7 @@ impl ReaderActivity {
     }
 
     /// Whether image `id` has drawable pixels (resident or banded).
-    pub(super) fn has_page_image(&self, id: u32) -> bool {
+    pub(super) fn has_page_image(&self, id: ImageId) -> bool {
         self.page_images.iter().any(|(image_id, _)| *image_id == id)
     }
 
@@ -322,7 +323,7 @@ impl ReaderActivity {
             .sum();
         let mut gained = false;
         for &id in &self.page_image_ids {
-            if !crate::book::image::has_alt(id)
+            if !id.has_alt()
                 || self.has_page_image(id)
                 || self.page_alts.iter().any(|(image_id, _)| *image_id == id)
                 || used >= MAX_PAGE_ALT_BYTES
@@ -551,7 +552,7 @@ impl ReaderActivity {
 /// (not decoded yet), so the placeholder/backfill machinery still applies.
 fn load_page_image(
     dir: &str,
-    id: u32,
+    id: ImageId,
     tones: ImageTones,
     budget: usize,
     storage: &mut dyn Storage,
@@ -605,7 +606,7 @@ fn collect_page_image_ids(pager: &Pager, wanted: &mut PageImageIds) {
     }
 }
 
-fn push_page_image_id(wanted: &mut PageImageIds, id: u32) {
+fn push_page_image_id(wanted: &mut PageImageIds, id: ImageId) {
     if !wanted.contains(&id) {
         debug_assert!(!wanted.is_full(), "pager image-id bound exceeded");
         let _ = wanted.push(id);
@@ -647,15 +648,18 @@ mod tests {
         // The two discovery sources at their combined bound: 64 block images,
         // then 64 inline anchors, with duplicates mixed through both.
         for id in 0..64 {
-            push_page_image_id(&mut ids, id);
-            push_page_image_id(&mut ids, id);
+            push_page_image_id(&mut ids, ImageId::from_raw(id));
+            push_page_image_id(&mut ids, ImageId::from_raw(id));
         }
         for id in 64..MAX_PAGE_IMAGE_IDS as u32 {
-            push_page_image_id(&mut ids, id - 64);
-            push_page_image_id(&mut ids, id);
+            push_page_image_id(&mut ids, ImageId::from_raw(id - 64));
+            push_page_image_id(&mut ids, ImageId::from_raw(id));
         }
         assert!(ids.is_full());
-        assert!(ids.iter().copied().eq(0..MAX_PAGE_IMAGE_IDS as u32));
+        assert!(ids
+            .iter()
+            .map(|id| id.raw())
+            .eq(0..MAX_PAGE_IMAGE_IDS as u32));
     }
 
     #[test]
@@ -719,25 +723,33 @@ mod tests {
         // a budget below its payload: the entry must come back banded, not
         // missing — and carry the gray flag the tone map keeps.
         let mut storage = MemStorage::default();
+        let id = ImageId::from_raw(5);
         let mut writer =
-            GrayWriter::new(16, 8, 16, &crate::book::image::fim_path("/c", 5)).expect("writer");
+            GrayWriter::new(16, 8, 16, &crate::book::image::fim_path("/c", id)).expect("writer");
         for _ in 0..8 {
             writer.push_row(&[128u8; 16], &mut storage).expect("row");
         }
         writer.finish(&mut storage).expect("finish");
 
         let banded =
-            load_page_image("/c", 5, ImageTones::Gray, 0, &mut storage).expect("banded fallback");
+            load_page_image("/c", id, ImageTones::Gray, 0, &mut storage).expect("banded fallback");
         assert_eq!(banded.byte_len(), 0, "a banded entry costs no budget");
         assert!(matches!(banded.data(), ImageData::Banded(band) if band.has_gray()));
 
         // With budget, the same image loads resident.
-        let resident = load_page_image("/c", 5, ImageTones::Gray, usize::MAX, &mut storage)
+        let resident = load_page_image("/c", id, ImageTones::Gray, usize::MAX, &mut storage)
             .expect("resident load");
         assert!(matches!(resident.data(), ImageData::Resident(_)));
         assert!(resident.byte_len() > 0);
 
         // A missing image is neither.
-        assert!(load_page_image("/c", 99, ImageTones::Gray, usize::MAX, &mut storage).is_none());
+        assert!(load_page_image(
+            "/c",
+            ImageId::from_raw(99),
+            ImageTones::Gray,
+            usize::MAX,
+            &mut storage
+        )
+        .is_none());
     }
 }

@@ -41,7 +41,7 @@ use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
-use crate::doc::{Document, ImageRef, Position};
+use crate::doc::{Document, ImageId, ImageRef, Position};
 use crate::layout::Widget;
 use crate::progress::{PageProgress, Progress};
 use crate::render::RenderCtx;
@@ -226,7 +226,7 @@ struct ReadingSettingsSheet {
     original: Settings,
     // Keep the Vec header off the always-live X3 ReaderActivity allocation.
     #[allow(clippy::box_collection)]
-    original_page_images: Option<Box<Vec<(u32, images::PageImage)>>>,
+    original_page_images: Option<Box<Vec<(ImageId, images::PageImage)>>>,
     draft_font: ReadSize,
     draft_tones: ImageTones,
     selected: u8,
@@ -357,10 +357,10 @@ pub struct ReaderActivity {
     /// placeholder box.
     ///
     /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
-    page_images: Vec<(u32, images::PageImage)>,
+    page_images: Vec<(ImageId, images::PageImage)>,
     /// Checked fallback sidecars for visible images without pixels. `None`
     /// remembers that no sidecar exists, avoiding one SD lookup per build slice.
-    page_alts: Vec<(u32, Option<String>)>,
+    page_alts: Vec<(ImageId, Option<String>)>,
     /// Image ids on the visible page, reused by every sync. The pager bounds
     /// this to 64 page items plus 64 inline-image anchors; keeping the
     /// 516-byte device buffer in this existing heap box avoids both recurring
@@ -445,11 +445,11 @@ pub struct ReaderActivity {
     /// Image ids a post-decode backfill already tried and failed (a hash miss,
     /// an unindexed entry, a genuinely broken image) — skipped so the loop
     /// never re-attempts them forever. Bounded by the book's image count.
-    backfill_failed: Vec<u32>,
+    backfill_failed: Vec<ImageId>,
     /// The last backfill attempt's `(id, outcome)` — for the `status` debug
     /// line, so a cover that won't backfill names its failure without a device
     /// in the loop.
-    backfill_diag: (u32, crate::book::Backfill),
+    backfill_diag: (ImageId, crate::book::Backfill),
 }
 
 impl ReaderActivity {
@@ -750,7 +750,7 @@ impl ReaderActivity {
             map_done: false,
             backfilled_at: None,
             backfill_failed: Vec::new(),
-            backfill_diag: (0, crate::book::Backfill::Ok),
+            backfill_diag: (ImageId::NONE, crate::book::Backfill::Ok),
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -1099,7 +1099,7 @@ impl ReaderActivity {
             " backfill={} wants={} id={:08x}:{:?}",
             self.backfilled_at.is_some(),
             self.wants_image_backfill(),
-            self.backfill_diag.0,
+            self.backfill_diag.0.raw(),
             self.backfill_diag.1,
         );
         out

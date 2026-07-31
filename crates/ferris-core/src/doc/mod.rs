@@ -353,11 +353,69 @@ pub enum ListMarker {
     Ordinal(i32),
 }
 
+/// A book-image cache id. The high bit records whether an `alt` sidecar may
+/// exist; the remaining bits identify the source image.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImageId(u32);
+
+impl core::fmt::Debug for ImageId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ImageId {
+    const ALT_BIT: u32 = 1 << 31;
+
+    pub const NONE: Self = Self(0);
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        Self(u32::from_le_bytes(bytes))
+    }
+
+    #[must_use]
+    pub const fn to_le_bytes(self) -> [u8; 4] {
+        self.0.to_le_bytes()
+    }
+
+    #[must_use]
+    pub(crate) const fn source_hash(raw: u32) -> u32 {
+        raw & !Self::ALT_BIT
+    }
+
+    #[must_use]
+    pub(crate) const fn from_source(source: u32, has_alt: bool) -> Self {
+        Self(Self::source_hash(source) | if has_alt { Self::ALT_BIT } else { 0 })
+    }
+
+    #[must_use]
+    pub(crate) const fn source(self) -> u32 {
+        Self::source_hash(self.0)
+    }
+
+    #[must_use]
+    pub(crate) const fn has_alt(self) -> bool {
+        self.0 & Self::ALT_BIT != 0
+    }
+}
+
 /// A reference to a pre-rendered 1-bit image in the book cache; the pixels live
 /// in a separate file, the IR carries only the reference and its layout size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageRef {
-    pub id: u32,
+    pub id: ImageId,
     pub width: u16,
     pub height: u16,
 }
@@ -462,7 +520,7 @@ mod tests {
         // Structural, text-free variants have no runs.
         assert!(Block::Rule.text().is_none());
         assert!(Block::Image(ImageRef {
-            id: 1,
+            id: ImageId::from_raw(1),
             width: 10,
             height: 10,
         })
@@ -493,5 +551,19 @@ mod tests {
             core::mem::size_of::<ImageRef>(),
             core::mem::size_of::<(u32, u16, u16)>()
         );
+        assert_eq!(core::mem::size_of::<ImageId>(), core::mem::size_of::<u32>());
+    }
+
+    #[test]
+    fn image_id_preserves_tagged_wire_bits() {
+        let plain = ImageId::from_source(0xDEAD_BEEF, false);
+        let tagged = ImageId::from_source(0xDEAD_BEEF, true);
+
+        assert_eq!(plain.raw(), 0x5EAD_BEEF);
+        assert_eq!(tagged.raw(), 0xDEAD_BEEF);
+        assert_eq!(plain.source(), tagged.source());
+        assert!(!plain.has_alt());
+        assert!(tagged.has_alt());
+        assert_eq!(ImageId::from_le_bytes(tagged.to_le_bytes()), tagged);
     }
 }

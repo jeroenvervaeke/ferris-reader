@@ -37,8 +37,8 @@ use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use super::super::{
-    Block, ImageRef, InlineImage, InlineStyle, ListMarker, Run, StyleMark, TableCell, TableRow,
-    Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
+    Block, ImageId, ImageRef, InlineImage, InlineStyle, ListMarker, Run, StyleMark, TableCell,
+    TableRow, Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
 };
 
 /// Largest text payload a single record carries. Sized so a whole record stays
@@ -512,7 +512,7 @@ pub(super) fn decode_block(buf: &[u8]) -> Option<(Block<'_>, usize, bool)> {
         KIND_LIST_END => Block::ListEnd,
         KIND_RULE => Block::Rule,
         KIND_IMAGE => {
-            let id = u32_le(buf, pos)?;
+            let id = ImageId::from_raw(u32_le(buf, pos)?);
             let width = u16_le(buf, pos + 4)?;
             let height = u16_le(buf, pos + 6)?;
             pos += 8;
@@ -606,13 +606,13 @@ fn decode_text(buf: &[u8], mut pos: usize) -> Option<(Text<'_>, usize)> {
     let mut inline_images = heapless::Vec::new();
     for _ in 0..inline_count {
         let at = u32_le(buf, pos)?;
-        let id = u32_le(buf, pos + 4)?;
+        let id = ImageId::from_raw(u32_le(buf, pos + 4)?);
         let width = u16_le(buf, pos + 8)?;
         let height = u16_le(buf, pos + 10)?;
         pos += INLINE_ENTRY_BYTES;
         // Skip a tombstone (an image that failed to decode: id 0) and any anchor
         // beyond the text — both degrade to invisible, prose flows unbroken.
-        if id == 0 || at as usize > text_len {
+        if id == ImageId::NONE || at as usize > text_len {
             continue;
         }
         // `inline_count <= MAX_INLINE_IMAGES` is exactly the Vec's capacity, and
@@ -791,7 +791,7 @@ mod tests {
         write_image(
             &mut out,
             ImageRef {
-                id: 0xA1B2_C3D4,
+                id: ImageId::from_raw(0xA1B2_C3D4),
                 width: 320,
                 height: 200,
             },
@@ -811,7 +811,7 @@ mod tests {
             .unwrap();
         match second.block {
             Block::Image(image) => {
-                assert_eq!(image.id, 0xA1B2_C3D4);
+                assert_eq!(image.id, ImageId::from_raw(0xA1B2_C3D4));
                 assert_eq!((image.width, image.height), (320, 200));
             }
             _ => panic!("expected an image block"),
@@ -1001,14 +1001,18 @@ mod tests {
             .expect("a text block")
             .inline_images()
             .iter()
-            .map(|i| (i.at, i.image.id, i.image.width, i.image.height))
+            .map(|i| (i.at, i.image.id.raw(), i.image.width, i.image.height))
             .collect()
     }
 
     fn inline(at: u32, id: u32, width: u16, height: u16) -> InlineImage {
         InlineImage {
             at,
-            image: ImageRef { id, width, height },
+            image: ImageRef {
+                id: ImageId::from_raw(id),
+                width,
+                height,
+            },
         }
     }
 
@@ -1113,7 +1117,7 @@ mod tests {
         write_image(
             &mut out,
             ImageRef {
-                id: 0xA1B2_C3D4,
+                id: ImageId::from_raw(0xA1B2_C3D4),
                 width: 320,
                 height: 200,
             },
@@ -1167,7 +1171,7 @@ mod tests {
             &mut out,
             id_field,
             ImageRef {
-                id: 0xC0FFEE,
+                id: ImageId::from_raw(0xC0FFEE),
                 width: 22,
                 height: 26,
             },

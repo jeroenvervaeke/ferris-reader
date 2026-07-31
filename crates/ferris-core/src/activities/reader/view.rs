@@ -19,7 +19,7 @@ use core::fmt::Write as _;
 use ferris_hal::DeviceModel;
 
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
-use crate::doc::{InlineStyle, ListMarker};
+use crate::doc::{ImageId, InlineStyle, ListMarker};
 use crate::layout::{BookThumbnail, LineFrag, MainAlign, Segment, TableLineCell, Widget};
 use crate::render::{Dimensions, RenderCtx};
 use crate::typography::{Align, Font, Slant, Weight};
@@ -573,7 +573,7 @@ fn reading_line<'a>(
     inset: u16,
     marker: Option<ListMarker>,
     quote_depth: u8,
-    image_data: impl Fn(u32) -> crate::render::ImageData<'a>,
+    image_data: impl Fn(ImageId) -> crate::render::ImageData<'a>,
 ) -> Option<Widget<'a>> {
     let text = pager.line(index)?;
     let fragments = pager.line_fragments(index);

@@ -38,7 +38,7 @@ use ferris_hal::{Storage, StorageError};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use crate::doc::ImageRef;
+use crate::doc::{ImageId, ImageRef};
 use crate::render::{GrayImage, ToneMap};
 
 /// Why an image could not be decoded. Every variant degrades to "this image
@@ -409,9 +409,10 @@ impl ImageBuild {
 /// [bucket](bucket_dir), then 8 hex chars plus the extension, 8.3-clean for
 /// the SD card's FAT filesystem.
 #[must_use]
-pub fn fim_path(dir: &str, id: u32) -> String {
+pub fn fim_path(dir: &str, id: ImageId) -> String {
     let mut s = bucket_dir(dir, id);
     s.push('/');
+    let id = id.raw();
     for shift in (0..8).rev() {
         let nibble = (id >> (shift * 4)) & 0xF;
         // Masked to 0..16, so `from_digit` always succeeds.
@@ -424,29 +425,9 @@ pub fn fim_path(dir: &str, id: u32) -> String {
 /// Bounded fallback text stored beside an image's pixels.
 pub const MAX_ALT_BYTES: usize = 256;
 
-/// The top bit tags image records that have an `alt` fallback. Source hashes
-/// use the remaining 31 bits, so the reader can skip a FAT lookup for every
-/// ordinary missing image.
-const ALT_ID_BIT: u32 = 1 << 31;
-
-#[must_use]
-pub(crate) fn source_id(id: u32) -> u32 {
-    id & !ALT_ID_BIT
-}
-
-#[must_use]
-pub(crate) fn cache_id(source: u32, has_alt: bool) -> u32 {
-    source_id(source) | if has_alt { ALT_ID_BIT } else { 0 }
-}
-
-#[must_use]
-pub(crate) fn has_alt(id: u32) -> bool {
-    id & ALT_ID_BIT != 0
-}
-
 /// The `.alt` sidecar for image `id`.
 #[must_use]
-pub fn alt_path(dir: &str, id: u32) -> String {
+pub fn alt_path(dir: &str, id: ImageId) -> String {
     let mut path = fim_path(dir, id);
     path.truncate(path.len().saturating_sub(3));
     path.push_str("alt");
@@ -454,7 +435,7 @@ pub fn alt_path(dir: &str, id: u32) -> String {
 }
 
 /// Load a valid bounded UTF-8 `alt` sidecar.
-pub fn load_alt(dir: &str, id: u32, storage: &mut dyn Storage) -> Option<String> {
+pub fn load_alt(dir: &str, id: ImageId, storage: &mut dyn Storage) -> Option<String> {
     let path = alt_path(dir, id);
     let len = usize::try_from(storage.len(&path).ok()?).ok()?;
     if len == 0 || len > MAX_ALT_BYTES {
@@ -476,11 +457,11 @@ pub fn load_alt(dir: &str, id: u32, storage: &mut dyn Storage) -> Option<String>
 /// into one directory — bucketed, no directory grows past a few dozen entries.
 /// The build creates the bucket before queueing the decode.
 #[must_use]
-pub fn bucket_dir(dir: &str, id: u32) -> String {
+pub fn bucket_dir(dir: &str, id: ImageId) -> String {
     let mut s = String::from(dir);
     s.push('/');
     // Masked to 0..16, so `from_digit` always succeeds.
-    s.push(char::from_digit(id & 0xF, 16).unwrap_or('0'));
+    s.push(char::from_digit(id.raw() & 0xF, 16).unwrap_or('0'));
     s
 }
 
@@ -570,7 +551,7 @@ impl Manifest {
         manifest
     }
 
-    pub(super) fn get(&self, id: u32) -> Option<(u16, u16)> {
+    pub(super) fn get(&self, id: ImageId) -> Option<(u16, u16)> {
         self.entries
             .iter()
             .rev()
@@ -579,7 +560,7 @@ impl Manifest {
 
     pub(super) async fn record(
         &mut self,
-        id: u32,
+        id: ImageId,
         width: u16,
         height: u16,
         storage: &mut (impl ferris_hal::AsyncStorage + ?Sized),
@@ -631,7 +612,7 @@ impl Manifest {
 }
 
 fn parse_manifest_record(record: &[u8]) -> Option<ImageRef> {
-    let id = u32::from_le_bytes(record.get(..4)?.try_into().ok()?);
+    let id = ImageId::from_le_bytes(record.get(..4)?.try_into().ok()?);
     let width = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
     let height = u16::from_le_bytes(record.get(6..8)?.try_into().ok()?);
     let file_len = u32::from_le_bytes(record.get(8..12)?.try_into().ok()?);
@@ -713,7 +694,7 @@ impl BandImage {
     /// pixels as solid black.
     pub fn open(
         dir: &str,
-        id: u32,
+        id: ImageId,
         storage: &mut dyn Storage,
         tone_for: impl FnOnce(u16, u16) -> ToneMap,
     ) -> Option<Self> {
@@ -826,7 +807,7 @@ fn scan_has_gray(path: &str, width: u16, height: u16, storage: &mut dyn Storage)
 /// Load a `.fim` file as a [`GrayImage`], or `None` when it is missing,
 /// malformed, or its pixel payload exceeds `budget` bytes (the caller's
 /// remaining page-image allowance).
-pub fn load(dir: &str, id: u32, budget: usize, storage: &mut dyn Storage) -> Option<GrayImage> {
+pub fn load(dir: &str, id: ImageId, budget: usize, storage: &mut dyn Storage) -> Option<GrayImage> {
     crate::profile_scope!("image.load");
     let path = fim_path(dir, id);
     let len = storage.len(&path).ok()?;
@@ -1392,6 +1373,10 @@ mod tests {
     use super::*;
     use crate::test_support::MemStorage;
 
+    const fn image_id(raw: u32) -> ImageId {
+        ImageId::from_raw(raw)
+    }
+
     #[test]
     fn standard_errors_convert_to_the_coarse_image_categories() {
         for error in [
@@ -1426,9 +1411,9 @@ mod tests {
         let mut storage = MemStorage::default();
         let mut manifest = Manifest::load("/cache", false, &mut storage);
         assert_eq!(manifest.len(), 0);
-        crate::book::drive(manifest.record(7, 4, 2, &mut storage));
+        crate::book::drive(manifest.record(image_id(7), 4, 2, &mut storage));
         assert_eq!(
-            Manifest::load("/cache", false, &mut storage).get(7),
+            Manifest::load("/cache", false, &mut storage).get(image_id(7)),
             Some((4, 2))
         );
 
@@ -1445,7 +1430,7 @@ mod tests {
     fn manifest_rejects_an_interrupted_append() {
         let mut storage = MemStorage::default();
         let mut manifest = Manifest::load("/cache", false, &mut storage);
-        crate::book::drive(manifest.record(7, 4, 2, &mut storage));
+        crate::book::drive(manifest.record(image_id(7), 4, 2, &mut storage));
         storage
             .append_file(&manifest_path("/cache"), b"torn")
             .unwrap();
@@ -1706,7 +1691,8 @@ mod tests {
     fn fim_roundtrips_through_storage() {
         let fim = writer_output(6, 3, 100, 0);
         let mut storage = MemStorage::default();
-        let path = fim_path("/cache/ab", 0xDEAD_BEEF);
+        let id = image_id(0xDEAD_BEEF);
+        let path = fim_path("/cache/ab", id);
         assert_eq!(path, "/cache/ab/f/deadbeef.fim", "bucketed by low nibble");
         storage.seed(&path, &fim);
         assert_eq!(
@@ -1714,7 +1700,7 @@ mod tests {
             Some((6, 3)),
             "dims probe reads the header"
         );
-        let image = load("/cache/ab", 0xDEAD_BEEF, usize::MAX, &mut storage).expect("load");
+        let image = load("/cache/ab", id, usize::MAX, &mut storage).expect("load");
         assert_eq!((image.width(), image.height()), (6, 3));
         assert!(!image.has_gray(), "all black is pure BW");
     }
@@ -1723,25 +1709,26 @@ mod tests {
     fn load_refuses_an_image_over_the_byte_budget() {
         let fim = writer_output(6, 3, 100, 0);
         let mut storage = MemStorage::default();
-        storage.seed(&fim_path("/c", 1), &fim);
+        let id = image_id(1);
+        storage.seed(&fim_path("/c", id), &fim);
         let payload = fim.len() - FIM_HEADER;
-        assert!(load("/c", 1, payload - 1, &mut storage).is_none());
-        assert!(load("/c", 1, payload, &mut storage).is_some());
+        assert!(load("/c", id, payload - 1, &mut storage).is_none());
+        assert!(load("/c", id, payload, &mut storage).is_some());
     }
 
     #[test]
     fn load_rejects_a_truncated_or_foreign_file() {
         let mut storage = MemStorage::default();
-        storage.seed(&fim_path("/c", 2), b"F\x01");
-        assert!(load("/c", 2, usize::MAX, &mut storage).is_none());
-        storage.seed(&fim_path("/c", 3), b"not a fim file at all");
-        assert!(load("/c", 3, usize::MAX, &mut storage).is_none());
+        storage.seed(&fim_path("/c", image_id(2)), b"F\x01");
+        assert!(load("/c", image_id(2), usize::MAX, &mut storage).is_none());
+        storage.seed(&fim_path("/c", image_id(3)), b"not a fim file at all");
+        assert!(load("/c", image_id(3), usize::MAX, &mut storage).is_none());
         // A header whose promised size disagrees with the payload.
         let mut lying = writer_output(6, 3, 100, 0);
         lying.pop();
-        storage.seed(&fim_path("/c", 4), &lying);
-        assert!(load("/c", 4, usize::MAX, &mut storage).is_none());
-        assert!(stored_dims(&fim_path("/c", 4), &mut storage).is_none());
+        storage.seed(&fim_path("/c", image_id(4)), &lying);
+        assert!(load("/c", image_id(4), usize::MAX, &mut storage).is_none());
+        assert!(stored_dims(&fim_path("/c", image_id(4)), &mut storage).is_none());
     }
 
     /// Seed `bytes` into `storage` and hand back a [`Source::File`] over them
@@ -1855,27 +1842,27 @@ mod tests {
     fn band_image_opens_only_a_complete_fim() {
         let fim = writer_output(6, 3, 100, 128);
         let mut storage = MemStorage::default();
-        storage.seed(&fim_path("/c", 1), &fim);
-        let band =
-            BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Keep).expect("complete file");
+        storage.seed(&fim_path("/c", image_id(1)), &fim);
+        let band = BandImage::open("/c", image_id(1), &mut storage, |_, _| ToneMap::Keep)
+            .expect("complete file");
         assert_eq!((band.width(), band.height()), (6, 3));
 
         // Truncated (a decode died mid-write): refused, like `stored_dims`.
         let mut partial = fim.clone();
         partial.pop();
-        storage.seed(&fim_path("/c", 2), &partial);
-        assert!(BandImage::open("/c", 2, &mut storage, |_, _| ToneMap::Keep).is_none());
+        storage.seed(&fim_path("/c", image_id(2)), &partial);
+        assert!(BandImage::open("/c", image_id(2), &mut storage, |_, _| ToneMap::Keep).is_none());
         // Missing entirely.
-        assert!(BandImage::open("/c", 3, &mut storage, |_, _| ToneMap::Keep).is_none());
+        assert!(BandImage::open("/c", image_id(3), &mut storage, |_, _| ToneMap::Keep).is_none());
     }
 
     #[test]
     fn band_image_open_hands_the_stored_dims_to_the_tone_resolver() {
         let fim = writer_output(6, 3, 100, 128);
         let mut storage = MemStorage::default();
-        storage.seed(&fim_path("/c", 1), &fim);
+        storage.seed(&fim_path("/c", image_id(1)), &fim);
         let mut seen = None;
-        BandImage::open("/c", 1, &mut storage, |w, h| {
+        BandImage::open("/c", image_id(1), &mut storage, |w, h| {
             seen = Some((w, h));
             ToneMap::Keep
         })
@@ -1887,15 +1874,17 @@ mod tests {
     fn band_image_gray_flag_reflects_pixels_and_tone() {
         let mut storage = MemStorage::default();
         // Mid-gray content: gray under Keep, not under a collapsing tone.
-        storage.seed(&fim_path("/c", 1), &writer_output(8, 4, 100, 128));
-        let kept = BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        storage.seed(&fim_path("/c", image_id(1)), &writer_output(8, 4, 100, 128));
+        let kept =
+            BandImage::open("/c", image_id(1), &mut storage, |_, _| ToneMap::Keep).expect("open");
         assert!(kept.has_gray());
-        let collapsed =
-            BandImage::open("/c", 1, &mut storage, |_, _| ToneMap::Collapse).expect("open");
+        let collapsed = BandImage::open("/c", image_id(1), &mut storage, |_, _| ToneMap::Collapse)
+            .expect("open");
         assert!(!collapsed.has_gray());
         // Pure black content: no gray even under Keep.
-        storage.seed(&fim_path("/c", 2), &writer_output(8, 4, 100, 0));
-        let bw = BandImage::open("/c", 2, &mut storage, |_, _| ToneMap::Keep).expect("open");
+        storage.seed(&fim_path("/c", image_id(2)), &writer_output(8, 4, 100, 0));
+        let bw =
+            BandImage::open("/c", image_id(2), &mut storage, |_, _| ToneMap::Keep).expect("open");
         assert!(!bw.has_gray());
     }
 
@@ -1906,8 +1895,9 @@ mod tests {
         // stripe its offset names.
         let (w, h) = (480usize, 40u16);
         let mut storage = MemStorage::default();
+        let id = image_id(5);
         let mut writer =
-            GrayWriter::new(w, h as usize, w as u32, &fim_path("/c", 5)).expect("writer");
+            GrayWriter::new(w, h as usize, w as u32, &fim_path("/c", id)).expect("writer");
         for y in 0..h {
             let tone = if y % 2 == 0 { 0u8 } else { 255 };
             writer
@@ -1916,7 +1906,7 @@ mod tests {
         }
         writer.finish(&mut storage).expect("finish");
 
-        let band = BandImage::open("/c", 5, &mut storage, |_, _| ToneMap::Darken).expect("open");
+        let band = BandImage::open("/c", id, &mut storage, |_, _| ToneMap::Darken).expect("open");
         let stride = GrayImage::stride(w as u16);
         let mut buf = std::vec![0u8; stride * 3];
         for start in [0u16, 17, h - 3] {

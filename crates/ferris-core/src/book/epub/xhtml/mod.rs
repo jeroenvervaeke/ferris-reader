@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::{
-    ImageRef, InlineImage, InlineStyle, ListMarker, StyleMark, MAX_INLINE_IMAGES,
+    ImageId, ImageRef, InlineImage, InlineStyle, ListMarker, StyleMark, MAX_INLINE_IMAGES,
     OBJECT_REPLACEMENT,
 };
 pub use datauri::DATA_HREF_PREFIX;
@@ -1511,7 +1511,7 @@ impl BlockEmitter {
             let _ = inline.push(InlineImage {
                 at,
                 image: ImageRef {
-                    id: 0,
+                    id: ImageId::NONE,
                     width: 0,
                     height: 0,
                 },
