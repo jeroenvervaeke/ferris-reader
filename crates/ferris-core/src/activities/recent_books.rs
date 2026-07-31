@@ -21,6 +21,7 @@ use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
+use crate::Direction;
 
 struct RecentDetails {
     meta: Option<BookMeta>,
@@ -57,15 +58,15 @@ impl RecentBooksActivity {
         }
     }
 
-    fn step(&mut self, forward: bool) -> Outcome {
+    fn step(&mut self, direction: Direction) -> Outcome {
         let len = self.recents.paths().len();
         if len == 0 {
             return Outcome::Stay(RenderRequest::None);
         }
-        self.selected = match (forward, self.selected) {
-            (true, i) => (i + 1) % len,
-            (false, 0) => len - 1,
-            (false, i) => i - 1,
+        self.selected = match (direction, self.selected) {
+            (Direction::Forward, i) => (i + 1) % len,
+            (Direction::Backward, 0) => len - 1,
+            (Direction::Backward, i) => i - 1,
         };
         Outcome::Stay(RenderRequest::Fast)
     }
@@ -115,8 +116,12 @@ impl Activity for RecentBooksActivity {
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         let storage = ctx.storage;
         match event {
-            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => self.step(true),
-            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => self.step(false),
+            Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
+                self.step(Direction::Forward)
+            }
+            Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
+                self.step(Direction::Backward)
+            }
             Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(storage),
             Event::Action(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,

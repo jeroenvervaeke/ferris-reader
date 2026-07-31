@@ -41,6 +41,8 @@ use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 use crate::doc::{ImageId, ImageRef};
 use crate::render::{GrayImage, ToneMap};
 
+use super::StepState;
+
 /// Why an image could not be decoded. Every variant degrades to "this image
 /// renders as nothing / a placeholder" — an image never fails a book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +100,7 @@ pub fn store(
 ) -> Result<(u16, u16), ImageError> {
     let mut pool = crate::book::inflate::InflatePool::new();
     let mut build = ImageBuild::new(source, storage, max_width, path, &mut pool)?;
-    while build.step(storage, &mut pool)? {}
+    while build.step(storage, &mut pool)? == StepState::More {}
     let dims = build.dims();
     build.reclaim(&mut pool);
     Ok(dims)
@@ -363,12 +365,12 @@ impl ImageBuild {
         }
     }
 
-    /// Advance one bounded slice. `Ok(false)` once the `.fim` is complete.
+    /// Advance one bounded slice.
     pub fn step(
         &mut self,
         storage: &mut dyn Storage,
         pool: &mut crate::book::inflate::InflatePool,
-    ) -> Result<bool, ImageError> {
+    ) -> Result<StepState, ImageError> {
         crate::profile_scope!("image.step");
         let Self {
             reader,
@@ -401,7 +403,13 @@ impl ImageBuild {
                 let _ = storage.remove_file(&path);
             }
         }
-        result
+        result.map(|more| {
+            if more {
+                StepState::More
+            } else {
+                StepState::Done
+            }
+        })
     }
 }
 
@@ -1470,7 +1478,7 @@ mod tests {
             };
             let mut build = ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool)
                 .expect("jpeg build");
-            while build.step(&mut storage, &mut pool).expect("step") {}
+            while build.step(&mut storage, &mut pool).expect("step") == StepState::More {}
             build.reclaim(&mut pool);
             let parked = pool.take_jpeg_build().expect("box parked after reclaim");
             let addr = core::ptr::addr_of!(*parked) as usize;
@@ -1515,7 +1523,7 @@ mod tests {
         };
         let mut build =
             ImageBuild::new(source, &mut storage, 480, "/out.fim", &mut pool).expect("jpeg build");
-        while build.step(&mut storage, &mut pool).expect("step") {}
+        while build.step(&mut storage, &mut pool).expect("step") == StepState::More {}
         build.reclaim(&mut pool);
 
         let parked = pool.take_jpeg_build().expect("box parked after the job");

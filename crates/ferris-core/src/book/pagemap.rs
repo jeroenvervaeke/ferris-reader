@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::coro::{Io, Polled, StepMachine};
-use super::CACHE_FORMAT;
+use super::{StepState, CACHE_FORMAT};
 use crate::doc::paginate::Pager;
 use crate::doc::structured::SectionedDocument;
 use crate::doc::Position;
@@ -256,11 +256,9 @@ impl MapBuilder {
         })
     }
 
-    /// Advance the build by [`PAGES_PER_STEP`] pages. Returns whether the build has
-    /// finished (reached the end of the book, overflowed the page cap, or hit a
-    /// read error).
+    /// Advance the build by [`PAGES_PER_STEP`] pages.
     /// [`step`](MapBuilder::step) with a real waker (the decode task's entry).
-    pub fn poll_step(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
+    pub fn poll_step(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<StepState> {
         crate::profile_scope!("pagemap.poll");
         match self.machine.poll_slice(cx) {
             core::task::Poll::Ready(polled) => core::task::Poll::Ready(self.absorb(polled)),
@@ -268,19 +266,19 @@ impl MapBuilder {
         }
     }
 
-    pub fn step(&mut self) -> bool {
+    pub fn step(&mut self) -> StepState {
         let polled = self.machine.step();
         self.absorb(polled)
     }
 
-    fn absorb(&mut self, polled: Polled<(), MapOutcome>) -> bool {
+    fn absorb(&mut self, polled: Polled<(), MapOutcome>) -> StepState {
         match polled {
-            Polled::Yielded(()) => false,
+            Polled::Yielded(()) => StepState::More,
             Polled::Done(outcome) => {
                 self.outcome = Some(outcome);
-                true
+                StepState::Done
             }
-            Polled::Idle => true,
+            Polled::Idle => StepState::Done,
         }
     }
 
@@ -294,7 +292,7 @@ impl MapBuilder {
     }
 
     /// The collected page starts. Empty until [`step`](MapBuilder::step) has
-    /// returned `true` (the callers only read them then).
+    /// returned [`StepState::Done`] (the callers only read them then).
     #[must_use]
     pub fn starts(&self) -> &[Position] {
         self.outcome
@@ -542,7 +540,7 @@ mod tests {
         let mut builder =
             MapBuilder::from_pager(pager, std::vec![Position::default()], env.clone())
                 .expect("test heap holds the machine");
-        while !builder.step() {}
+        while builder.step() == StepState::More {}
         assert!(builder.is_complete(), "a small book maps fully");
         assert_eq!(builder.starts(), expected.as_slice());
     }
@@ -650,7 +648,7 @@ mod tests {
             MapBuilder::from_pager(pager, std::vec![Position::default()], env.clone())
                 .expect("test heap holds the machine");
         let mut guard = 0;
-        while !builder.step() {
+        while builder.step() == StepState::More {
             guard += 1;
             assert!(guard < 10_000, "build must terminate on error");
         }

@@ -20,6 +20,7 @@ use ferris_hal::{Storage, StorageError};
 
 use crate::doc::Position;
 use crate::state_paths::{FERRIS_DIR, PROGRESS_PATH};
+use crate::Direction;
 
 /// How many books keep a saved place. Generous next to the 10-entry recents
 /// list — a place is two dozen bytes, and remembering more costs almost
@@ -376,14 +377,13 @@ impl PageProgress {
         self.current_page
     }
 
-    pub(crate) fn turn(&mut self, forward: bool) {
+    pub(crate) fn turn(&mut self, direction: Direction) {
         let Some(page) = self.current_page else {
             return;
         };
-        self.current_page = Some(if forward {
-            page.saturating_add(1).min(self.total_pages)
-        } else {
-            page.saturating_sub(1).max(1)
+        self.current_page = Some(match direction {
+            Direction::Forward => page.saturating_add(1).min(self.total_pages),
+            Direction::Backward => page.saturating_sub(1).max(1),
         });
     }
 

@@ -151,6 +151,15 @@ pub use app::{App, ReaderContentsState, ReaderPageState};
 pub use framebuffer::{FrameBuffer, Rotation};
 pub use settings::Settings;
 
+/// A choice between the next and previous value or item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
+const _: () = assert!(core::mem::size_of::<Direction>() == core::mem::size_of::<bool>());
+
 /// Firmware name/version shown in the UI.
 pub const FIRMWARE_NAME: &str = "ferris-reader";
 pub const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -28,6 +28,7 @@ use crate::recents::RecentBooks;
 use crate::render::RenderCtx;
 use crate::typography::{Align, Font};
 use crate::ui::{widgets, METRICS};
+use crate::Direction;
 
 use browser::{Ascend, Entry, FileBrowser, Opened, BOOK_EXTENSIONS};
 
@@ -110,17 +111,19 @@ impl Activity for LibraryActivity {
         let Ctx { model, storage, .. } = ctx;
         match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
-                stay_if(self.browser.move_selection(true))
+                stay_if(self.browser.move_selection(Direction::Forward))
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                stay_if(self.browser.move_selection(false))
+                stay_if(self.browser.move_selection(Direction::Backward))
             }
-            Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => {
-                stay_if(self.browser.page(self.page_and_hint(model).0, true))
-            }
-            Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => {
-                stay_if(self.browser.page(self.page_and_hint(model).0, false))
-            }
+            Event::Action(InputEvent::LongPress(Button::Down | Button::Right)) => stay_if(
+                self.browser
+                    .page(self.page_and_hint(model).0, Direction::Forward),
+            ),
+            Event::Action(InputEvent::LongPress(Button::Up | Button::Left)) => stay_if(
+                self.browser
+                    .page(self.page_and_hint(model).0, Direction::Backward),
+            ),
             Event::Action(InputEvent::Press(Button::Confirm)) => {
                 if self.browser.error().is_some() {
                     self.browser.reload(storage);

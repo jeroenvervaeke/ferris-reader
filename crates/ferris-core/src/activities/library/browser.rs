@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 
 use ferris_hal::{DirEntry, Storage, StorageError};
 
+use crate::Direction;
+
 /// File extensions the browser shows (case-insensitive), matching the
 /// formats the reader supports.
 pub(super) const BOOK_EXTENSIONS: [&str; 3] = ["epub", "txt", "md"];
@@ -103,15 +105,15 @@ impl FileBrowser {
 
     /// Move the selection ±1 with wrap. Returns whether anything moved
     /// (false on an empty listing).
-    pub(super) fn move_selection(&mut self, forward: bool) -> bool {
+    pub(super) fn move_selection(&mut self, direction: Direction) -> bool {
         let len = self.entry_count;
         if len == 0 {
             return false;
         }
-        self.selected = match (forward, self.selected) {
-            (true, i) => (i + 1) % len,
-            (false, 0) => len - 1,
-            (false, i) => i - 1,
+        self.selected = match (direction, self.selected) {
+            (Direction::Forward, i) => (i + 1) % len,
+            (Direction::Backward, 0) => len - 1,
+            (Direction::Backward, i) => i - 1,
         };
         true
     }
@@ -119,24 +121,24 @@ impl FileBrowser {
     /// Jump to the first entry of the next/previous page, wrapping (the
     /// held-button continuous page scroll). `page_size` is how many rows the
     /// screen shows. Returns whether anything moved.
-    pub(super) fn page(&mut self, page_size: usize, forward: bool) -> bool {
+    pub(super) fn page(&mut self, page_size: usize, direction: Direction) -> bool {
         let len = self.entry_count;
         if len == 0 {
             return false;
         }
         let page = page_size.max(1);
         let current_start = (self.selected / page) * page;
-        self.selected = if forward {
-            let start = current_start + page;
-            if start >= len {
-                0
-            } else {
-                start
+        self.selected = match direction {
+            Direction::Forward => {
+                let start = current_start + page;
+                if start >= len {
+                    0
+                } else {
+                    start
+                }
             }
-        } else if current_start == 0 {
-            ((len - 1) / page) * page
-        } else {
-            current_start - page
+            Direction::Backward if current_start == 0 => ((len - 1) / page) * page,
+            Direction::Backward => current_start - page,
         };
         true
     }
@@ -335,9 +337,9 @@ mod tests {
     fn move_selection_wraps_and_reports_change() {
         let (_s, mut browser) = browser_with(&["/a.txt", "/b.txt"]);
         assert_eq!(browser.selected(), 0);
-        assert!(browser.move_selection(false)); // wrap up to last
+        assert!(browser.move_selection(Direction::Backward)); // wrap up to last
         assert_eq!(browser.selected(), 1);
-        assert!(browser.move_selection(true)); // wrap down to first
+        assert!(browser.move_selection(Direction::Forward)); // wrap down to first
         assert_eq!(browser.selected(), 0);
     }
 
@@ -345,7 +347,7 @@ mod tests {
     fn move_selection_on_empty_is_a_no_op() {
         let mut storage = MemStorage::default();
         let mut browser = FileBrowser::open(&mut storage);
-        assert!(!browser.move_selection(true));
+        assert!(!browser.move_selection(Direction::Forward));
         assert_eq!(browser.selected(), 0);
     }
 
@@ -355,13 +357,13 @@ mod tests {
             (0..40).map(|i| std::format!("/book-{i:02}.txt")).collect();
         let refs: std::vec::Vec<&str> = files.iter().map(|s| s.as_str()).collect();
         let (_s, mut browser) = browser_with(&refs);
-        assert!(browser.page(15, true));
+        assert!(browser.page(15, Direction::Forward));
         assert_eq!(browser.selected(), 15);
-        assert!(browser.page(15, true));
+        assert!(browser.page(15, Direction::Forward));
         assert_eq!(browser.selected(), 30);
-        assert!(browser.page(15, true)); // 45 >= 40 -> wrap to 0
+        assert!(browser.page(15, Direction::Forward)); // 45 >= 40 -> wrap to 0
         assert_eq!(browser.selected(), 0);
-        assert!(browser.page(15, false)); // from page 0 -> last page start
+        assert!(browser.page(15, Direction::Backward)); // from page 0 -> last page start
         assert_eq!(browser.selected(), 30);
     }
 

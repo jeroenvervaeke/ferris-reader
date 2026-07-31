@@ -21,6 +21,7 @@ use crate::render::RenderCtx;
 use crate::settings::{cycle, ImageTones, InactivityTimeout, RefreshFrequency, Settings};
 use crate::typography::{Align, Font, ReadSize};
 use crate::ui::{widgets, METRICS};
+use crate::Direction;
 
 const SIDE_CONTROL_INSET: i32 = 24;
 
@@ -245,22 +246,22 @@ impl SettingsActivity {
         Outcome::Stay(RenderRequest::Fast)
     }
 
-    fn adjust(&mut self, forward: bool) -> Outcome {
+    fn adjust(&mut self, direction: Direction) -> Outcome {
         match self.selected {
             Item::FontSize => {
-                self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, forward);
+                self.settings.font_size = cycle(&ReadSize::ALL, self.settings.font_size, direction);
                 Outcome::UpdateSettings(self.settings)
             }
             Item::ImageTones => {
                 self.settings.image_tones =
-                    cycle(&ImageTones::ALL, self.settings.image_tones, forward);
+                    cycle(&ImageTones::ALL, self.settings.image_tones, direction);
                 Outcome::UpdateSettings(self.settings)
             }
             Item::RefreshFrequency => {
                 self.settings.refresh_frequency = cycle(
                     &RefreshFrequency::ALL,
                     self.settings.refresh_frequency,
-                    forward,
+                    direction,
                 );
                 Outcome::UpdateSettings(self.settings)
             }
@@ -268,7 +269,7 @@ impl SettingsActivity {
                 self.settings.inactivity_timeout = cycle(
                     &InactivityTimeout::ALL,
                     self.settings.inactivity_timeout,
-                    forward,
+                    direction,
                 );
                 Outcome::UpdateSettings(self.settings)
             }
@@ -294,7 +295,7 @@ impl SettingsActivity {
             Item::FontSize
             | Item::ImageTones
             | Item::RefreshFrequency
-            | Item::InactivityTimeout => self.adjust(true),
+            | Item::InactivityTimeout => self.adjust(Direction::Forward),
         }
     }
 }
@@ -310,13 +311,13 @@ impl Activity for SettingsActivity {
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Action(InputEvent::Press(Button::Right)) => {
-                self.select(cycle(&self.items(), self.selected, true))
+                self.select(cycle(&self.items(), self.selected, Direction::Forward))
             }
             Event::Action(InputEvent::Press(Button::Left)) => {
-                self.select(cycle(&self.items(), self.selected, false))
+                self.select(cycle(&self.items(), self.selected, Direction::Backward))
             }
-            Event::Action(InputEvent::Press(Button::Up)) => self.adjust(false),
-            Event::Action(InputEvent::Press(Button::Down)) => self.adjust(true),
+            Event::Action(InputEvent::Press(Button::Up)) => self.adjust(Direction::Backward),
+            Event::Action(InputEvent::Press(Button::Down)) => self.adjust(Direction::Forward),
             Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),

@@ -35,7 +35,7 @@ use crate::activity::{
 };
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
 use crate::book::{
-    Builder, CachePolicy, InflatePool, OpenOptions, Prepared, RestoreTarget, TargetMode,
+    Builder, CachePolicy, InflatePool, OpenOptions, Prepared, RestoreTarget, StepState, TargetMode,
 };
 use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
@@ -47,6 +47,7 @@ use crate::progress::{PageProgress, Progress};
 use crate::render::RenderCtx;
 use crate::settings::{cycle, ImageTones, Settings};
 use crate::typography::{Font, ReadSize};
+use crate::Direction;
 
 use content::{display_name, resolve_content, Content, ResolvedContent};
 use decode::DecodeRetry;
@@ -256,27 +257,31 @@ impl ReadingSettingsSheet {
         self.failure != ReadingSettingsFailure::None
     }
 
-    fn select(&mut self, model: DeviceModel, forward: bool) {
+    fn select(&mut self, model: DeviceModel, direction: Direction) {
         let count = if model == DeviceModel::X3 { 2 } else { 3 };
-        self.selected = if forward {
-            (self.selected + 1) % count
-        } else {
-            (self.selected + count - 1) % count
+        self.selected = match direction {
+            Direction::Forward => (self.selected + 1) % count,
+            Direction::Backward => (self.selected + count - 1) % count,
         };
         self.failure = ReadingSettingsFailure::None;
     }
 
-    fn adjust(&mut self, model: DeviceModel, mut settings: Settings, forward: bool) -> Settings {
+    fn adjust(
+        &mut self,
+        model: DeviceModel,
+        mut settings: Settings,
+        direction: Direction,
+    ) -> Settings {
         match (model, self.selected) {
             (_, 0) => {
-                self.draft_font = cycle(&ReadSize::ALL, self.draft_font, forward);
+                self.draft_font = cycle(&ReadSize::ALL, self.draft_font, direction);
                 settings.font_size = self.draft_font;
             }
             (DeviceModel::X4, 1) => {
                 settings.text_antialias = !settings.text_antialias;
             }
             _ => {
-                self.draft_tones = cycle(&ImageTones::ALL, self.draft_tones, forward);
+                self.draft_tones = cycle(&ImageTones::ALL, self.draft_tones, direction);
                 settings.image_tones = self.draft_tones;
             }
         }
@@ -936,9 +941,9 @@ impl ReaderActivity {
         self.reading_progress.set(percent);
     }
 
-    fn note_page_turn(&mut self, forward: bool) {
+    fn note_page_turn(&mut self, direction: Direction) {
         if let ProgressBasis::Pages(pages) = &mut self.progress_basis {
-            pages.turn(forward);
+            pages.turn(direction);
         }
         self.refresh_reading_progress();
     }
@@ -1390,18 +1395,25 @@ impl ReaderActivity {
         match event {
             Event::Action(InputEvent::Press(Button::Left | Button::Right)) => {
                 if let Some(sheet) = &mut self.reading_settings {
-                    sheet.select(
-                        self.model,
-                        matches!(event, Event::Action(InputEvent::Press(Button::Right))),
-                    );
+                    let direction =
+                        if matches!(event, Event::Action(InputEvent::Press(Button::Right))) {
+                            Direction::Forward
+                        } else {
+                            Direction::Backward
+                        };
+                    sheet.select(self.model, direction);
                 }
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Down)) => {
-                let forward = matches!(event, Event::Action(InputEvent::Press(Button::Down)));
+                let direction = if matches!(event, Event::Action(InputEvent::Press(Button::Down))) {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                };
                 let target = self
                     .reading_settings
                     .as_mut()
-                    .map(|sheet| sheet.adjust(self.model, self.settings, forward))
+                    .map(|sheet| sheet.adjust(self.model, self.settings, direction))
                     .unwrap_or(self.settings);
                 let _ =
                     self.preview_reading_settings(target, storage, ReadingSettingsFailure::Preview);
@@ -2058,17 +2070,20 @@ impl Activity for ReaderActivity {
             };
         };
 
-        let (turned, forward) = match event {
+        let (turned, direction) = match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
                     pager.refresh_tail(storage);
                 }
-                (pager.advance_if_complete(storage, decoding), true)
+                (
+                    pager.advance_if_complete(storage, decoding),
+                    Direction::Forward,
+                )
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                (pager.prev_page(storage), false)
+                (pager.prev_page(storage), Direction::Backward)
             }
             // The shell's dwell heartbeat: the user has settled on this page —
             // let the next background slice persist it even while storage is
@@ -2093,7 +2108,7 @@ impl Activity for ReaderActivity {
                 self.save.mark_due();
             }
             let _ = self.sync_page_images(storage);
-            self.note_page_turn(forward);
+            self.note_page_turn(direction);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
         // real turn swaps the whole page — a Navigate, so page turns are what
@@ -2266,8 +2281,8 @@ impl Activity for ReaderActivity {
         }
         if let Some(map) = &mut self.map_build {
             return match map.poll_step(cx) {
-                Poll::Ready(done) => {
-                    self.map_done = done;
+                Poll::Ready(state) => {
+                    self.map_done = state == StepState::Done;
                     Poll::Ready(Background {
                         repaint: false,
                         more: true,

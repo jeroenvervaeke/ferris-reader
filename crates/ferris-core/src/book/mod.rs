@@ -35,6 +35,15 @@ pub use builder::{Builder, RestoreWindow, Step};
 pub use inflate::InflatePool;
 pub mod pagemap;
 
+/// Whether a bounded worker has more slices to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    More,
+    Done,
+}
+
+const _: () = assert!(core::mem::size_of::<StepState>() == core::mem::size_of::<bool>());
+
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use core::future::Future;

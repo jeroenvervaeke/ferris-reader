@@ -8,7 +8,7 @@ use crate::doc::ImageId;
 use super::{
     coro, data_spill_path, drive, epub, fnv32, image, inflate, parse_data_href, section_file,
     target_fragment_file, write_marker, CacheFiles, CacheState, DecodeEnv, DecodeGuard, EpubError,
-    RestoreTarget, SectionPath, SectionRun, TargetFragment, TargetMode, FLUSH_BYTES,
+    RestoreTarget, SectionPath, SectionRun, StepState, TargetFragment, TargetMode, FLUSH_BYTES,
     IMAGE_JOB_SLICE_CAP,
 };
 
@@ -913,8 +913,8 @@ async fn run_build_inner<E: DecodeEnv>(
                         let (storage, pool) = g.sync_parts();
                         build.step(storage, pool)
                     };
-                    let more = matches!(result, Ok(true));
-                    let complete = matches!(result, Ok(false));
+                    let more = matches!(result, Ok(StepState::More));
+                    let complete = matches!(result, Ok(StepState::Done));
                     run.job_steps = run.job_steps.saturating_add(1);
                     // The hostage cap: a healthy multi-megabyte chart costs a
                     // few hundred slices; an image still "in progress" after
@@ -984,7 +984,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 let (storage, pool) = g.parts();
                 run.open_section(storage, pool).await?;
             }
-            let more = {
+            let state = {
                 let mut g = env.lock().await;
                 let (storage, pool) = g.parts();
                 run.pump(storage, pool).await?
@@ -1002,7 +1002,7 @@ async fn run_build_inner<E: DecodeEnv>(
             match run.discard_fast_prefix() {
                 FastScan::Seeking => {
                     // No canonical prefix bytes or image work escape this slice.
-                    if more {
+                    if state == StepState::More {
                         pause_build(io, run.slice(false, false)).await?;
                         continue;
                     }
@@ -1034,7 +1034,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 let (storage, _pool) = g.parts();
                 revealed |= run.flush_records(storage).await?;
             }
-            if more {
+            if state == StepState::More {
                 pause_build(io, run.slice(revealed, false)).await?;
                 continue;
             }
@@ -1182,15 +1182,14 @@ impl Run {
         Ok(())
     }
 
-    /// Pump one bounded chunk of the open section's text into `records` — a
-    /// cheap no-op once the section has finished (`Ok(false)`).
+    /// Pump one bounded chunk of the open section's text into `records`.
     async fn pump(
         &mut self,
         storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut inflate::InflatePool,
-    ) -> Result<bool, EpubError> {
+    ) -> Result<StepState, EpubError> {
         let Some(section) = self.section.as_mut() else {
-            return Ok(false);
+            return Ok(StepState::Done);
         };
         section.pump(storage, pool, &mut self.records).await
     }
