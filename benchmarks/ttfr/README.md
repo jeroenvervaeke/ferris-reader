@@ -184,6 +184,18 @@ Issues #133/#134's ponytail cleanup controls and candidate are:
 - `results/2026-07-26-ponytail-base-cache-enabled.json`
 - `results/2026-07-26-ponytail-candidate-cache-enabled.json`
 
+Issues #207/#208's image hot-path candidate, exact-master controls, and
+fixed-memory profiles are:
+
+- `results/2026-07-31-issue207-208-base-cache-disabled.json`
+- `results/2026-07-31-issue207-208-candidate-cache-disabled.json`
+- `results/2026-07-31-issue207-208-base-cache-enabled.json`
+- `results/2026-07-31-issue207-208-candidate-cache-enabled.json`
+- `profiles/2026-07-31-issue207-208-base-cache-disabled.json`
+- `profiles/2026-07-31-issue207-208-candidate-cache-disabled.json`
+- `profiles/2026-07-31-issue207-208-base-cache-enabled.json`
+- `profiles/2026-07-31-issue207-208-candidate-cache-enabled.json`
+
 The accompanying fixed-memory diagnostic series are:
 
 - `profiles/2026-07-22T105710Z-xteink-x3-pg30155-images-cache-disabled.json`

@@ -682,6 +682,61 @@ and
 all completed with zero Half/Full refreshes. The sub-percent TTFR and panel
 changes show no material device-performance regression.
 
+### Image scaler buckets and DC-only JPEG IDCT
+
+Issues #207 and #208 remove CPU work from image decode without adding heap
+allocations or buffers:
+`GrayWriter` sums the contiguous source spans described by its existing column
+counts instead of dividing once per source pixel, and the JPEG decoder fills an
+exactly DC-only 8×8 block from its constant sample instead of running the full
+two-pass IDCT. Non-DC blocks retain the general transform. Isolated release
+probes measured the scaler at 2.08–2.10× its old loop and the DC-only path at
+about 40.3× the general transform; both probes compare output with the old path
+on every sample.
+
+The clean X3 comparison is exact master `c3e2f89` / firmware fingerprint
+`527b689834c4cc7a` against candidate `fee1888` / fingerprint
+`b7a5a20dc56ab033`, with five runs per cache mode:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 1,937 ms | 1,938 ms | +1 ms (+0.1%) |
+| Cold TTFR complete | 4,588 ms | 4,475 ms | −113 ms (−2.5%) |
+| Cold image phase | 2,652 ms | 2,541 ms | −111 ms (−4.2%) |
+| Warm TTFR readable/complete | 1,865 ms | 1,870 ms | +5 ms (+0.3%) |
+
+The production records are the
+[cold master](../benchmarks/ttfr/results/2026-07-31-issue207-208-base-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-31-issue207-208-candidate-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-31-issue207-208-base-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-31-issue207-208-candidate-cache-enabled.json).
+The corresponding fixed-memory records are the
+[cold master profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-base-cache-disabled.json),
+[cold candidate profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-candidate-cache-disabled.json),
+[warm master profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-base-cache-enabled.json),
+and
+[warm candidate profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-candidate-cache-enabled.json).
+
+The cold profile isolates the CPU result: median `image.step` self-time fell
+from 381.163 ms to 237.595 ms (−37.7%), with identical median call counts for
+`image.step` (9), `image.load` (10), and `image.init` (1). The candidate profile
+median crossed one extra background slice (`decode.apply` 15 versus 14) and its
+I/O boundary (`sd.read_at` 31 versus 29), so the uninstrumented production TTFR
+is the cleaner user-facing comparison. Every profile used the same 596-byte
+fixed aggregate table, a zero-byte event buffer, and zero callsite, depth, or
+exit overflow.
+
+Exact scaler bytes, DC extremes/clamping, the JPEG fixture corpus, image
+allocation guards, and the 172,000-byte decode-heap ceiling all pass; the
+measured host decode peak remained 171,859 bytes. Every hardware run preserved
+the cold readable boundary (one visible image, one missing), completed with one
+visible image and none missing, and used only Fast refreshes (three cold, one
+warm; zero Half/Full). The captured candidate framebuffer hash proves that the
+complete image page reached the presented framebuffer; the exact-output host
+tests establish equality with the old paths. Neither is a direct observation
+of pigment on the glass.
+
 ## Deterministic host benchmark
 
 Run:

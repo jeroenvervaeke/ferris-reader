@@ -1262,11 +1262,12 @@ impl GrayWriter {
         if row.len() < self.src_w {
             return Err(ImageError::Corrupt);
         }
-        for (x, &luma) in row.iter().take(self.src_w).enumerate() {
-            let tx = x * self.target_w / self.src_w;
-            if let Some(slot) = self.acc.get_mut(tx) {
-                *slot += u32::from(luma);
-            }
+        let mut src_x = 0;
+        for (slot, count) in self.acc.iter_mut().zip(&self.col_count) {
+            let end = src_x + *count as usize;
+            let span = row.get(src_x..end).ok_or(ImageError::Corrupt)?;
+            *slot += span.iter().map(|&luma| u32::from(luma)).sum::<u32>();
+            src_x = end;
         }
         self.rows_in_bucket += 1;
         self.src_y += 1;
@@ -1376,6 +1377,7 @@ mod tests {
     extern crate std;
 
     use std::string::ToString;
+    use std::time::Instant;
     use std::vec::Vec;
 
     use super::*;
@@ -1412,6 +1414,91 @@ mod tests {
         }
         writer.finish(&mut storage).expect("finish");
         storage.files.get("/t.fim").expect("written").clone()
+    }
+
+    fn writer_row_output(row: &[u8], max_w: u32) -> Vec<u8> {
+        let mut storage = MemStorage::default();
+        let mut writer = GrayWriter::new(row.len(), 1, max_w, "/t.fim").expect("writer");
+        writer.push_row(row, &mut storage).expect("push");
+        writer.finish(&mut storage).expect("finish");
+        storage.files.get("/t.fim").expect("written").clone()
+    }
+
+    impl GrayWriter {
+        /// The old hot path, retained only as the release microbenchmark's
+        /// same-process reference.
+        fn push_row_per_pixel_reference(
+            &mut self,
+            row: &[u8],
+            storage: &mut dyn Storage,
+        ) -> Result<(), ImageError> {
+            if self.src_y >= self.src_h {
+                return Ok(());
+            }
+            if row.len() < self.src_w {
+                return Err(ImageError::Corrupt);
+            }
+            for (x, &luma) in row.iter().take(self.src_w).enumerate() {
+                let tx = x * self.target_w / self.src_w;
+                if let Some(slot) = self.acc.get_mut(tx) {
+                    *slot += u32::from(luma);
+                }
+            }
+            self.rows_in_bucket += 1;
+            self.src_y += 1;
+            let next_ty = if self.src_y >= self.src_h {
+                self.target_h
+            } else {
+                self.src_y * self.target_h / self.src_h
+            };
+            while self.target_y < next_ty.min(self.target_h) {
+                self.flush_row();
+            }
+            if self.out.len() >= FIM_FLUSH && !self.complete() {
+                self.flush_file(storage)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn time_horizontal_scaler(reference: bool) -> (u128, Vec<u8>) {
+        const SRC_W: usize = 1_200;
+        const SRC_H: usize = 160;
+        const TARGET_W: u32 = 480;
+
+        let row: Vec<u8> = (0..SRC_W)
+            .map(|x| ((x * 67 + x / 7) & 0xff) as u8)
+            .collect();
+        let row = std::hint::black_box(row);
+        let mut storage = MemStorage::default();
+        let mut writer = GrayWriter::new(
+            std::hint::black_box(SRC_W),
+            std::hint::black_box(SRC_H),
+            std::hint::black_box(TARGET_W),
+            "/t.fim",
+        )
+        .expect("writer");
+
+        let start = Instant::now();
+        if reference {
+            for _ in 0..SRC_H {
+                writer
+                    .push_row_per_pixel_reference(std::hint::black_box(&row), &mut storage)
+                    .expect("reference row");
+            }
+        } else {
+            for _ in 0..SRC_H {
+                writer
+                    .push_row(std::hint::black_box(&row), &mut storage)
+                    .expect("optimized row");
+            }
+        }
+        let elapsed = start.elapsed().as_nanos();
+        writer.finish(&mut storage).expect("finish");
+        (
+            std::hint::black_box(elapsed),
+            storage.files.get("/t.fim").expect("written").clone(),
+        )
     }
 
     #[test]
@@ -1617,6 +1704,67 @@ mod tests {
             parse_header(&writer_output(30, 40, 100, 128)),
             Some((30, 40)),
             "never upscale"
+        );
+    }
+
+    #[test]
+    fn writer_horizontal_buckets_preserve_exact_pixels() {
+        assert_eq!(
+            writer_row_output(&[0, 255, 0, 255], 4),
+            [b'F', 1, 4, 0, 1, 0, 0x33],
+            "no scaling"
+        );
+        assert_eq!(
+            writer_row_output(&[0, 0, 0, 255, 255, 0, 0], 3),
+            [b'F', 1, 3, 0, 1, 0, 0x30],
+            "uneven 7-to-3 buckets and packed-byte padding"
+        );
+        assert_eq!(
+            writer_row_output(&[0, 0, 0, 0, 255, 255, 255, 255], 1),
+            [b'F', 1, 1, 0, 1, 0, 0x40],
+            "all source pixels contribute to a width-one target"
+        );
+        assert_eq!(
+            writer_row_output(&[0, 0, 0, 0, 0, 0, 0, 0, 255, 255], 4),
+            [b'F', 1, 4, 0, 1, 0, 0x03],
+            "the final short source bucket is not dropped"
+        );
+    }
+
+    #[test]
+    #[ignore = "host timing probe; run with --release --ignored --nocapture"]
+    fn writer_horizontal_bucket_microbench() {
+        let mut optimized = Vec::new();
+        let mut reference = Vec::new();
+        for sample in 0..25 {
+            let ((optimized_ns, optimized_fim), (reference_ns, reference_fim)) = if sample % 2 == 0
+            {
+                (time_horizontal_scaler(false), time_horizontal_scaler(true))
+            } else {
+                let reference = time_horizontal_scaler(true);
+                let optimized = time_horizontal_scaler(false);
+                (optimized, reference)
+            };
+            assert_eq!(optimized_fim, reference_fim);
+            optimized.push(optimized_ns);
+            reference.push(reference_ns);
+        }
+        optimized.sort_unstable();
+        reference.sort_unstable();
+        let summary = |samples: &[u128]| {
+            (
+                samples[0],
+                samples[samples.len() / 2],
+                samples[samples.len() - 1],
+            )
+        };
+        let (optimized_min, optimized_median, optimized_max) = summary(&optimized);
+        let (reference_min, reference_median, reference_max) = summary(&reference);
+        std::eprintln!(
+            "horizontal scaler ns (25 samples): optimized min/median/max \
+             {optimized_min}/{optimized_median}/{optimized_max}; reference \
+             {reference_min}/{reference_median}/{reference_max}; median speedup {:.2}x",
+            reference_median as f64 / optimized_median as f64
         );
     }
 
