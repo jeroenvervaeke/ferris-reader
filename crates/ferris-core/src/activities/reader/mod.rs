@@ -59,6 +59,87 @@ use view::geometry;
 /// The most reading a crash, dead battery, or reflash can lose mid-decode.
 const AUTOSAVE_TURNS: u16 = 20;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavePhase {
+    Idle,
+    Due,
+    RetryWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Clean,
+    Dirty { turns: u16, phase: SavePhase },
+}
+
+impl SaveState {
+    fn turns(self) -> u16 {
+        match self {
+            Self::Clean => 0,
+            Self::Dirty { turns, .. } => turns,
+        }
+    }
+
+    fn is_dirty(self) -> bool {
+        matches!(self, Self::Dirty { .. })
+    }
+
+    fn is_due(self) -> bool {
+        matches!(
+            self,
+            Self::Dirty {
+                phase: SavePhase::Due,
+                ..
+            }
+        )
+    }
+
+    fn waiting_for_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Dirty {
+                phase: SavePhase::RetryWait,
+                ..
+            }
+        )
+    }
+
+    fn note_change(&mut self) {
+        *self = match *self {
+            Self::Clean => Self::Dirty {
+                turns: 1,
+                phase: SavePhase::Idle,
+            },
+            Self::Dirty { turns, phase } => Self::Dirty {
+                turns: turns.saturating_add(1),
+                phase: if phase == SavePhase::RetryWait {
+                    SavePhase::Idle
+                } else {
+                    phase
+                },
+            },
+        };
+    }
+
+    fn mark_due(&mut self) {
+        if let Self::Dirty { phase, .. } = self {
+            *phase = SavePhase::Due;
+        }
+    }
+
+    fn mark_saved(&mut self) {
+        *self = Self::Clean;
+    }
+
+    fn mark_failed(&mut self) {
+        let turns = self.turns().max(1);
+        *self = Self::Dirty {
+            turns,
+            phase: SavePhase::RetryWait,
+        };
+    }
+}
+
 /// What the reader can draw below its title. A readable book always owns a
 /// pager; an unsupported or failed book always owns exactly one notice.
 #[allow(clippy::large_enum_variant)] // ReaderActivity is already boxed; another box only adds churn.
@@ -312,19 +393,8 @@ pub struct ReaderActivity {
     /// Effective settings for this reader session, including any live sheet
     /// preview. The app's persisted copy changes only on Apply.
     settings: Settings,
-    /// Page turns since the place was last persisted. Non-zero = the on-disk
-    /// bookmark is stale; the background autosave brings it current (see
-    /// [`owes_save`](Self::owes_save)) so a reboot, a dead battery, or a
-    /// reflash mid-book can no longer roll the reader back to the last
-    /// Back-exit.
-    unsaved_turns: u16,
-    /// A save trigger fired while storage was busy (the turn cap, or the
-    /// shell's dwell heartbeat): the next background slice persists the place
-    /// even mid-decode.
-    save_due: bool,
-    /// The last save failed; wait for another heartbeat or user action before
-    /// retrying so an unavailable card cannot spin the background loop.
-    save_retry_wait: bool,
+    /// Autosave dirtiness, urgency, and failed-write backoff.
+    save: SaveState,
     /// The session-lifetime DEFLATE window pool, loaned into every build and
     /// map slice (see `book::coro`): owning it here — outside the build — is
     /// what keeps the ~43 KB window alive across build deaths, so a retry
@@ -667,9 +737,7 @@ impl ReaderActivity {
             pending_resume,
             target_mode,
             settings,
-            unsaved_turns: 0,
-            save_due: false,
-            save_retry_wait: false,
+            save: SaveState::Clean,
             env: env.clone_box(),
             content_width,
             last_decode_error: None,
@@ -909,7 +977,7 @@ impl ReaderActivity {
     /// the reader is parked, not where the user was reading, and writing now
     /// would overwrite the real bookmark.
     pub fn save_place(&mut self, storage: &mut dyn Storage) {
-        if self.unsaved_turns == 0 || self.pending_resume.is_some() {
+        if !self.save.is_dirty() || self.pending_resume.is_some() {
             return;
         }
         self.persist_place(storage);
@@ -989,8 +1057,8 @@ impl ReaderActivity {
             },
             self.map_build.is_some(),
             self.pending_resume.is_some(),
-            self.unsaved_turns,
-            self.save_due,
+            self.save.turns(),
+            self.save.is_due(),
             self.page_images
                 .iter()
                 .map(|(_, i)| i.byte_len())
@@ -1176,32 +1244,28 @@ impl ReaderActivity {
             (ReaderBody::Pager(_), None) => false,
         };
         if saved {
-            self.unsaved_turns = 0;
-            self.save_due = false;
-            self.save_retry_wait = false;
+            self.save.mark_saved();
         } else {
             // `exit` persists even without a page turn. Keep that failed intent
             // dirty too, so closing the reader cannot forget it.
-            self.unsaved_turns = self.unsaved_turns.max(1);
-            self.save_due = false;
-            self.save_retry_wait = true;
+            self.save.mark_failed();
         }
     }
 
     fn close_save_pending(&self) -> bool {
-        self.unsaved_turns > 0 && self.progress.is_some() && self.pending_resume.is_none()
+        self.save.is_dirty() && self.progress.is_some() && self.pending_resume.is_none()
     }
 
     /// The background loop owes a place-save: turns are unsaved and either a
-    /// trigger fired ([`save_due`](Self::save_due): the turn cap, the dwell
-    /// heartbeat) or storage has gone fully idle — in which case the save runs
-    /// immediately rather than waiting out the 20-turn cap.
+    /// trigger fired (the turn cap or dwell heartbeat), or storage has gone
+    /// fully idle — in which case the save runs immediately rather than waiting
+    /// out the 20-turn cap.
     fn owes_save(&self) -> bool {
-        self.unsaved_turns > 0
+        self.save.is_dirty()
             && self.progress.is_some()
-            && !self.save_retry_wait
+            && !self.save.waiting_for_retry()
             && self.pending_resume.is_none()
-            && (self.save_due
+            && (self.save.is_due()
                 || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
     }
 
@@ -1230,13 +1294,12 @@ impl ReaderActivity {
     }
 
     pub(crate) fn close_has_background_work(&self) -> bool {
-        self.build.is_some() || !self.close_save_pending() || !self.save_retry_wait
+        self.build.is_some() || !self.close_save_pending() || !self.save.waiting_for_retry()
     }
 
     pub(crate) fn rearm_close_save(&mut self) {
         if self.close_save_pending() {
-            self.save_retry_wait = false;
-            self.save_due = true;
+            self.save.mark_due();
         }
     }
 
@@ -1246,7 +1309,7 @@ impl ReaderActivity {
         if self.build.is_some() {
             return false;
         }
-        if self.close_save_pending() && !self.save_retry_wait {
+        if self.close_save_pending() && !self.save.waiting_for_retry() {
             self.persist_place(storage);
         }
         !self.close_save_pending()
@@ -1301,10 +1364,7 @@ impl ReaderActivity {
                 return self.apply_reading_settings(storage);
             }
             Event::Tick => {
-                if self.unsaved_turns > 0 {
-                    self.save_retry_wait = false;
-                    self.save_due = true;
-                }
+                self.save.mark_due();
                 if let Some(retry) = &mut self.decode_retry {
                     retry.tick();
                 }
@@ -1653,8 +1713,7 @@ impl ReaderActivity {
         self.pending_resume = None;
         let changed = pager.position() != before;
         if changed {
-            self.save_retry_wait = false;
-            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            self.save.note_change();
         }
         if changed || page.is_some() {
             self.note_jump(page);
@@ -1676,10 +1735,7 @@ impl ReaderActivity {
             return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Tick) {
-            if self.unsaved_turns > 0 {
-                self.save_retry_wait = false;
-                self.save_due = true;
-            }
+            self.save.mark_due();
             if let Some(retry) = &mut self.decode_retry {
                 retry.tick();
             }
@@ -1719,10 +1775,7 @@ impl ReaderActivity {
             return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Tick) {
-            if self.unsaved_turns > 0 {
-                self.save_retry_wait = false;
-                self.save_due = true;
-            }
+            self.save.mark_due();
             if let Some(retry) = &mut self.decode_retry {
                 retry.tick();
             }
@@ -2013,10 +2066,7 @@ impl Activity for ReaderActivity {
             // let the next background slice persist it even while storage is
             // busy with the decode.
             Event::Tick => {
-                if self.unsaved_turns > 0 {
-                    self.save_retry_wait = false;
-                    self.save_due = true;
-                }
+                self.save.mark_due();
                 if let Some(retry) = &mut self.decode_retry {
                     retry.tick();
                 }
@@ -2030,10 +2080,9 @@ impl Activity for ReaderActivity {
         // let the autosave (or exit) persist where they are.
         if turned {
             self.pending_resume = None;
-            self.save_retry_wait = false;
-            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
-            if self.unsaved_turns >= AUTOSAVE_TURNS {
-                self.save_due = true;
+            self.save.note_change();
+            if self.save.turns() >= AUTOSAVE_TURNS {
+                self.save.mark_due();
             }
             let _ = self.sync_page_images(storage);
             self.note_page_turn(forward);
@@ -2231,7 +2280,7 @@ impl Activity for ReaderActivity {
         // heartbeat) jumps the queue: one small write, so a long decode can't
         // postpone the bookmark indefinitely. The idle-instant save instead
         // waits below until nothing else is pending.
-        if self.save_due && self.owes_save() {
+        if self.save.is_due() && self.owes_save() {
             self.save_place(storage);
             return Background {
                 repaint: false,
@@ -2492,20 +2541,61 @@ mod tests {
     }
 
     #[test]
+    fn save_state_keeps_dirty_transitions_exclusive_and_compact() {
+        let mut save = SaveState::Clean;
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 1,
+                phase: SavePhase::Idle
+            }
+        );
+
+        save.mark_due();
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 2,
+                phase: SavePhase::Due
+            },
+            "another turn must not clear an already-due save"
+        );
+
+        save.mark_failed();
+        assert!(save.waiting_for_retry());
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 3,
+                phase: SavePhase::Idle
+            },
+            "user activity rearms a failed save without making it urgent"
+        );
+        save.mark_due();
+        assert!(save.is_due());
+        save.mark_saved();
+        assert_eq!(save, SaveState::Clean);
+        assert!(core::mem::size_of::<SaveState>() <= core::mem::size_of::<(u16, bool, bool)>());
+    }
+
+    #[test]
     fn failed_progress_save_waits_for_a_tick_then_retries_once() {
         let mut memory = MemStorage::default();
         memory.seed("/book.txt", b"one page");
         let mut storage = SyncEnv::new(memory);
         let mut reader = open_text(&mut storage);
-        reader.unsaved_turns = 1;
-        reader.save_due = true;
+        reader.save.note_change();
+        reader.save.mark_due();
         storage.with_sync(|memory, _| memory.fail_next_write = Some(StorageError::Io));
 
         reader.save_place(&mut storage);
 
-        assert_eq!(reader.unsaved_turns, 1);
-        assert!(!reader.save_due);
-        assert!(reader.save_retry_wait);
+        assert_eq!(reader.save.turns(), 1);
+        assert!(!reader.save.is_due());
+        assert!(reader.save.waiting_for_retry());
         assert!(!reader.has_background_work(), "a failed save must not spin");
 
         tick(&mut reader, &mut storage);
@@ -2516,9 +2606,7 @@ mod tests {
         let mut pool = InflatePool::new();
         let _ = reader.run_background(&mut storage, &mut pool);
 
-        assert_eq!(reader.unsaved_turns, 0);
-        assert!(!reader.save_due);
-        assert!(!reader.save_retry_wait);
+        assert_eq!(reader.save, SaveState::Clean);
         assert!(
             !reader.has_background_work(),
             "a successful retry is acknowledged"
