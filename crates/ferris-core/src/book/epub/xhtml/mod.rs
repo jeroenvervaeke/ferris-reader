@@ -121,6 +121,10 @@ pub struct BlockEmitter {
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: bool,
+    /// Test-only switch for comparing the optimized prose path with its former
+    /// per-character implementation.
+    #[cfg(test)]
+    reference_text: bool,
     /// Fragment ids requested by the on-demand TOC loader. Normal book decode
     /// leaves this empty. A hit records the ordinal of the next ordinary block
     /// record; the reader resolves that ordinal against the finished cache,
@@ -206,6 +210,8 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: false,
+            #[cfg(test)]
+            reference_text: false,
             tracked: Vec::new(),
             records: 0,
             mode: 0,
@@ -1092,8 +1098,74 @@ impl BlockEmitter {
             }
             return;
         }
+
+        #[cfg(test)]
+        if self.reference_text {
+            self.push_text_reference(text, out);
+            return;
+        }
+
+        if self.pre_depth > 0 {
+            self.push_text_reference(text, out);
+            return;
+        }
+
+        let mut rest = text;
+        while !rest.is_empty() {
+            let ascii = rest
+                .as_bytes()
+                .iter()
+                .position(|byte| !byte.is_ascii() || byte.is_ascii_whitespace() || *byte == b'\x0b')
+                .unwrap_or(rest.len());
+            if ascii > 0 {
+                self.push_ascii(rest.get(..ascii).unwrap_or(""), out);
+                rest = rest.get(ascii..).unwrap_or("");
+                continue;
+            }
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            self.push_char(ch, out);
+            rest = rest.get(ch.len_utf8()..).unwrap_or("");
+        }
+    }
+
+    /// The former ordinary-text loop, retained as a differential oracle in
+    /// tests and as the unchanged fallback for preformatted text.
+    fn push_text_reference(&mut self, text: &str, out: &mut Vec<u8>) {
         for ch in text.chars() {
             self.push_char(ch, out);
+        }
+    }
+
+    /// Append one borrowed run of non-whitespace ASCII bytes. The established
+    /// capacity and split helpers still define allocation failure and record
+    /// boundaries; this only replaces repeated UTF-8 decoding and one-byte
+    /// `String::push` calls with bounded `push_str` copies.
+    fn push_ascii(&mut self, mut text: &str, out: &mut Vec<u8>) {
+        self.flush_pending_separator(out);
+        let style = self.styles.current();
+        while !text.is_empty() && !self.error {
+            let room = MAX_BLOCK_TEXT.saturating_sub(self.cur.text.len());
+            if room == 0 {
+                self.split(out);
+                self.cur.started = true;
+                continue;
+            }
+            if !self.reserve_text() {
+                return;
+            }
+            self.record_mark(style);
+            let take = text.len().min(room);
+            self.cur.text.push_str(text.get(..take).unwrap_or(""));
+            self.cur.started = true;
+            text = text.get(take..).unwrap_or("");
+            if self.cur.text.len() >= MAX_BLOCK_TEXT {
+                self.split(out);
+                // `push_char` marks the block started after `append` returns,
+                // including an exact-cap split whose retained tail is empty.
+                self.cur.started = true;
+            }
         }
     }
 
@@ -1316,13 +1388,8 @@ impl BlockEmitter {
         // device surfaces an OOM notice rather than panicking (`String::push`
         // cannot fail gracefully). The buffer never exceeds one char past the
         // cap before `split` drains it, so this reserves a fixed small size.
-        if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
-            let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
-            if self.cur.text.try_reserve(want).is_err() {
-                crate::book::inflate::mark_sized(31, want);
-                self.error = true;
-                return;
-            }
+        if !self.reserve_text() {
+            return;
         }
         // Open a new run at this offset if the emphasis just changed (the styling
         // recorded alongside — not inside — the text).
@@ -1331,6 +1398,20 @@ impl BlockEmitter {
         if self.cur.text.len() >= MAX_BLOCK_TEXT {
             self.split(out);
         }
+    }
+
+    /// Ensure the bounded block buffer has the same fixed headroom before any
+    /// character or borrowed run is appended.
+    fn reserve_text(&mut self) -> bool {
+        if self.cur.text.capacity() < MAX_BLOCK_TEXT + MAX_CHAR {
+            let want = (MAX_BLOCK_TEXT + MAX_CHAR).saturating_sub(self.cur.text.len());
+            if self.cur.text.try_reserve(want).is_err() {
+                crate::book::inflate::mark_sized(31, want);
+                self.error = true;
+                return false;
+            }
+        }
+        true
     }
 
     /// Note a style boundary at the current text offset when the emphasis differs
@@ -2224,6 +2305,107 @@ mod tests {
         emitter.push(">", &mut out);
         finish_all(&mut emitter, &mut out);
         assert_eq!(decode(&out), std::vec![blk("p", "a & b")]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ExactOutput {
+        records: Vec<u8>,
+        images: Vec<(u32, u32, String, String)>,
+    }
+
+    /// Drive either ordinary-text implementation through the emitter's real
+    /// chunk/cap/finish protocol and retain its wire bytes plus image patching
+    /// metadata. This is deliberately stricter than decoding the records back.
+    fn exact_output(input: &str, chunk: usize, reference_text: bool) -> ExactOutput {
+        let mut emitter = BlockEmitter::new();
+        emitter.reference_text = reference_text;
+        let mut records = Vec::new();
+        let mut images = Vec::new();
+        let drain_images =
+            |emitter: &mut BlockEmitter, images: &mut Vec<(u32, u32, String, String)>| {
+                images.extend(
+                    emitter
+                        .take_images()
+                        .into_iter()
+                        .map(|image| (image.at, image.record_at, image.href, image.alt)),
+                );
+            };
+
+        let mut rest = input;
+        while !rest.is_empty() {
+            let mut take = chunk.min(rest.len());
+            while take > 0 && !rest.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take == 0 {
+                take = rest.chars().next().map_or(0, char::len_utf8);
+            }
+            emitter.push(rest.get(..take).unwrap_or(""), &mut records);
+            rest = rest.get(take..).unwrap_or("");
+            drain_images(&mut emitter, &mut images);
+            while emitter.backlog() {
+                emitter.resume(&mut records);
+                drain_images(&mut emitter, &mut images);
+            }
+        }
+        loop {
+            let done = emitter.finish(&mut records);
+            assert!(emitter.data_bytes().is_empty(), "fixture has no data URI");
+            drain_images(&mut emitter, &mut images);
+            if done {
+                break;
+            }
+        }
+        assert!(!emitter.out_of_memory(), "emitter must not OOM in tests");
+        ExactOutput { records, images }
+    }
+
+    #[test]
+    fn bulk_ascii_matches_the_character_loop_byte_for_byte() {
+        let exact_cap = std::format!("<p>{}</p>", "x".repeat(MAX_BLOCK_TEXT));
+        let multibyte_tail = std::format!("<p>a {}😀tail</p>", "x".repeat(4093));
+        let multi_cap = std::format!(
+            "<p>{}<b>BC<img src='inline.png' alt='inline'>{}</b> tail</p>\
+             <img src='figure.png' alt='figure'><p>end</p>",
+            "a".repeat(MAX_BLOCK_TEXT - 2),
+            "d".repeat(MAX_BLOCK_TEXT * 2 + 17),
+        );
+        let cases = [
+            "<p>  alpha\tbeta\x0bvertical &amp; <b>bold </b>plain<br>next&nbsp;word  </p>"
+                .to_string(),
+            "<pre> ASCII\tline\r\ncafé　tail</pre>\
+             <table><caption>Cap α</caption><tr><th>A\tB</th><td>café　x</td></tr></table>\
+             <p>zéro　done &#x2014; fin</p>"
+                .to_string(),
+            "<p>before <em>styled<img src='inline.png' alt='i'> after</em></p>\
+             <img src='figure.png' alt='f'><p>end</p>"
+                .to_string(),
+            exact_cap,
+            multibyte_tail,
+            multi_cap,
+        ];
+
+        for (case, input) in cases.iter().enumerate() {
+            for chunk in [usize::MAX, 7] {
+                let optimized = exact_output(input, chunk, false);
+                let reference = exact_output(input, chunk, true);
+                let first_diff = optimized
+                    .records
+                    .iter()
+                    .zip(&reference.records)
+                    .position(|(left, right)| left != right);
+                assert_eq!(
+                    optimized.images, reference.images,
+                    "case {case}, chunk {chunk}"
+                );
+                assert_eq!(
+                    optimized.records.len(),
+                    reference.records.len(),
+                    "record length: case {case}, chunk {chunk}",
+                );
+                assert_eq!(first_diff, None, "record bytes: case {case}, chunk {chunk}",);
+            }
+        }
     }
 
     /// Decode `input` into each block's `(text, style)` runs — the styling the
