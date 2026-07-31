@@ -605,7 +605,7 @@ impl Pager {
                 ordinal = ordinal.saturating_add(1);
             }
             if crate::doc::structured::split_section_position(next)
-                .is_some_and(|(next_section, _)| next_section != section)
+                .is_some_and(|position| position.section != section)
             {
                 break; // `SectionedDocument` chained through this section's EOF
             }

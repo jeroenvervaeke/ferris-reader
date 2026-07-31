@@ -105,6 +105,24 @@ pub const SECTION_POS_TAG: u64 = 1 << 63;
 /// Mask of the section-local byte offset within a tagged position.
 const LOCAL_MASK: u64 = u32::MAX as u64;
 
+/// A byte offset within one EPUB spine section.
+///
+/// This is the decoded form of a section-tagged [`Position`](super::Position)
+/// block. Keeping the two coordinates together prevents section indices and
+/// local byte offsets from being passed or unpacked in the wrong order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionOffset {
+    pub section: usize,
+    pub local: u64,
+}
+
+impl SectionOffset {
+    #[must_use]
+    pub const fn new(section: usize, local: u64) -> Self {
+        Self { section, local }
+    }
+}
+
 /// Encode `(section, local byte offset)` as a position `block` value. The
 /// start of the book — `(0, 0)` — encodes as the untagged `0`
 /// ([`Position::default`](super::Position)): the two spellings would compare
@@ -121,12 +139,12 @@ pub fn section_position(section: usize, local: u64) -> u64 {
 /// start of the book) maps to `(0, 0)`; any other untagged value is a legacy
 /// flat offset this document cannot address — `None`.
 #[must_use]
-pub fn split_section_position(block: u64) -> Option<(usize, u64)> {
+pub fn split_section_position(block: u64) -> Option<SectionOffset> {
     if block & SECTION_POS_TAG == 0 {
-        return (block == 0).then_some((0, 0));
+        return (block == 0).then_some(SectionOffset::new(0, 0));
     }
     let section = ((block & !SECTION_POS_TAG) >> 32) as usize;
-    Some((section, block & LOCAL_MASK))
+    Some(SectionOffset::new(section, block & LOCAL_MASK))
 }
 
 /// A book stored as **one file per spine section** (the incremental EPUB cache
@@ -244,9 +262,10 @@ impl Document for SectionedDocument {
         storage: &mut dyn Storage,
         buf: &'b mut [u8],
     ) -> Result<Option<Read<'b>>, DocError> {
-        let Some((section, local)) = split_section_position(at) else {
+        let Some(position) = split_section_position(at) else {
             return Ok(None); // a legacy flat offset: not addressable here
         };
+        let SectionOffset { section, local } = position;
         let located = match self.locate(section, local, storage, buf)? {
             Some(hit) => Some(hit),
             None => {
@@ -278,9 +297,13 @@ impl Document for SectionedDocument {
         buf: &'b mut [u8],
         window: &mut RecordWindow,
     ) -> Result<Option<Read<'b>>, DocError> {
-        let Some((mut section, mut local)) = split_section_position(at) else {
+        let Some(position) = split_section_position(at) else {
             return Ok(None);
         };
+        let SectionOffset {
+            mut section,
+            mut local,
+        } = position;
         let window_at = raw_section_position(section, local);
         let cached = window
             .bytes_from(window_at, buf)
@@ -317,9 +340,10 @@ impl Document for SectionedDocument {
     }
 
     fn walk_origin(&mut self, at: u64, storage: &mut dyn Storage) -> u64 {
-        let Some((mut section, _)) = split_section_position(at) else {
+        let Some(position) = split_section_position(at) else {
             return 0; // a legacy flat offset: only the full walk is meaningful
         };
+        let mut section = position.section;
         // Fresh decoded-set: the restore window may have just decoded the
         // sections *before* this one, and history should reach into them.
         self.state = crate::book::read_cache_state(&self.marker, storage);
@@ -459,13 +483,16 @@ mod tests {
         for (section, local) in [(0usize, 7u64), (3, 0), (511, 0xFFFF_0000)] {
             let block = section_position(section, local);
             assert_ne!(block & SECTION_POS_TAG, 0, "tag bit set");
-            assert_eq!(split_section_position(block), Some((section, local)));
+            assert_eq!(
+                split_section_position(block),
+                Some(SectionOffset::new(section, local))
+            );
         }
         // The book start has exactly one spelling: `(0, 0)` encodes as the
         // untagged 0 (`Position::default()`), so the two can never coexist and
         // compare unequal for the same page.
         assert_eq!(section_position(0, 0), 0);
-        assert_eq!(split_section_position(0), Some((0, 0)));
+        assert_eq!(split_section_position(0), Some(SectionOffset::new(0, 0)));
         // Any other untagged value is a legacy flat offset that must not be
         // misread as coordinates.
         assert_eq!(split_section_position(12_345), None);
@@ -672,7 +699,7 @@ mod tests {
             .unwrap()
             .expect("section 0 pages")
             .next;
-        let (_, second_local) = split_section_position(second_start).unwrap();
+        let second_local = split_section_position(second_start).unwrap().local;
 
         // A stale offset one byte into the second record snaps back to it.
         assert_eq!(
@@ -686,7 +713,7 @@ mod tests {
         );
         // Far past the end: the last record's start.
         let snapped = snap_to_record("/cache", 0, 1_000_000, &mut storage).unwrap();
-        let (_, local) = split_section_position(snapped).unwrap();
+        let local = split_section_position(snapped).unwrap().local;
         assert!(local > second_local, "snapped to the last record");
         // A section with no records: nothing to snap to.
         assert_eq!(snap_to_record("/cache", 7, 10, &mut storage), None);

@@ -42,6 +42,8 @@ use core::task::{Context, Poll, Waker};
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
+use crate::doc::structured::SectionOffset;
+
 /// Allocate and initialize the final `Box` in one fallible operation.
 #[inline(always)]
 pub(crate) fn try_boxed<T>(value: T) -> Option<Box<T>> {
@@ -343,16 +345,48 @@ pub enum CachePolicy {
     Rebuild,
 }
 
+/// How a saved section-local position may be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMode {
+    /// Decode the canonical section stream before trusting its offsets.
+    Canonical,
+    /// A current progress stamp permits a temporary stream from the target.
+    FastFragment,
+}
+
+/// A saved section-local place together with the restore policy it permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreTarget {
+    pub position: SectionOffset,
+    pub mode: TargetMode,
+}
+
+impl RestoreTarget {
+    #[must_use]
+    pub const fn canonical(section: usize, local: u64) -> Self {
+        Self {
+            position: SectionOffset::new(section, local),
+            mode: TargetMode::Canonical,
+        }
+    }
+
+    #[must_use]
+    pub const fn fast_fragment(section: usize, local: u64) -> Self {
+        Self {
+            position: SectionOffset::new(section, local),
+            mode: TargetMode::FastFragment,
+        }
+    }
+}
+
 /// Policies that steer one EPUB open.
 pub struct OpenOptions {
     /// Whether to reuse or rebuild the decoded cache.
     pub cache: CachePolicy,
     /// Widest image pixels stored by the build.
     pub image_width: u32,
-    /// Saved `(section, local byte offset)` the build should reveal first.
-    pub target: Option<(usize, u64)>,
-    /// Whether the target is trusted for a temporary section fragment.
-    pub fast_target: bool,
+    /// Saved section-local place the build should reveal first.
+    pub target: Option<RestoreTarget>,
     /// Whether opening the archive must index its images.
     pub index_images: bool,
     /// Content to decode around the target before continuing through the book.
@@ -395,10 +429,13 @@ pub fn open_epub<E: DecodeEnv>(
     let dir = cache_dir(&key);
     let marker = cache_file(&key, "don");
     let met = cache_file(&key, "met");
+    let fast_target = options
+        .target
+        .is_some_and(|target| target.mode == TargetMode::FastFragment);
 
     let (read_state, fragment_allowed, image_manifest_valid) = if force {
-        (None, options.fast_target, false)
-    } else if options.fast_target {
+        (None, fast_target, false)
+    } else if fast_target {
         read_marker_for_target(&marker, storage)
     } else {
         let (state, images_valid) = read_marker_for_open(&marker, storage);
@@ -408,7 +445,14 @@ pub fn open_epub<E: DecodeEnv>(
     // A current progress stamp is sufficient when the cache was deleted, but
     // an on-card marker explicitly stamped by another format wins: its local
     // offsets must take the safe full-section rebuild/snap path.
-    let fast_target = options.fast_target && fragment_allowed;
+    let target = options.target.map(|target| RestoreTarget {
+        mode: if fast_target && fragment_allowed {
+            TargetMode::FastFragment
+        } else {
+            TargetMode::Canonical
+        },
+        ..target
+    });
     // Fully-cached fast path: reuse without decoding anything. The metadata
     // sidecar normally already exists (written when the cache was built); a
     // cache from firmware that predates it is backfilled here with a
@@ -498,8 +542,7 @@ pub fn open_epub<E: DecodeEnv>(
         total,
         BuildPlan {
             resume,
-            target: options.target,
-            fast_target,
+            target,
             window: options.restore_window,
         },
         !force,
@@ -645,6 +688,29 @@ const MARKER_CAP: usize = 48;
 ///
 /// [`SectionedDocument`]: crate::doc::structured::SectionedDocument
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SectionRun {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl SectionRun {
+    #[must_use]
+    pub const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
+    }
+
+    #[must_use]
+    pub fn end(self) -> usize {
+        self.start + self.len
+    }
+
+    #[must_use]
+    pub fn contains(self, section: usize) -> bool {
+        section >= self.start && section < self.end()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheState {
     /// Fully-cached contiguous prefix (sections `0..complete`).
     pub complete: usize,
@@ -653,16 +719,13 @@ pub(crate) struct CacheState {
     /// An out-of-order run of cached sections `(start, len)` beyond the
     /// prefix — a targeted decode's saved-place section and what it decoded
     /// forward from there.
-    pub extra: Option<(usize, usize)>,
+    pub extra: Option<SectionRun>,
 }
 
 impl CacheState {
     /// Whether section `section` is fully decoded.
     pub fn decoded(&self, section: usize) -> bool {
-        section < self.complete
-            || self
-                .extra
-                .is_some_and(|(start, len)| section >= start && section < start + len)
+        section < self.complete || self.extra.is_some_and(|run| run.contains(section))
     }
 
     /// The section the build is currently appending to (its file is pageable as
@@ -670,7 +733,7 @@ impl CacheState {
     /// end of the book, the prefix edge otherwise (sequential or backfill).
     pub fn in_flight(&self) -> usize {
         match self.extra {
-            Some((start, len)) if start + len < self.total => start + len,
+            Some(run) if run.end() < self.total => run.end(),
             _ => self.complete,
         }
     }
@@ -822,7 +885,8 @@ fn parse_marker(bytes: &[u8]) -> Option<(CacheState, bool)> {
         (Some(start), Some(len), None) => {
             let start: usize = start.parse().ok()?;
             let len: usize = len.parse().ok()?;
-            (start > complete && start.checked_add(len)? <= total).then_some((start, len))
+            (start > complete && start.checked_add(len)? <= total)
+                .then_some(SectionRun::new(start, len))
         }
         (None, None, None) => None,
         _ => return None,
@@ -869,7 +933,7 @@ async fn write_marker(
     marker: &str,
     complete: usize,
     total: usize,
-    extra: Option<(usize, usize)>,
+    extra: Option<SectionRun>,
     images_valid: bool,
     storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<(), StorageError> {
@@ -882,8 +946,8 @@ async fn write_marker(
         FORCED_CACHE_FORMAT
     };
     write!(&mut body, "{format} {complete} {total}").map_err(|_| StorageError::Io)?;
-    if let Some((start, len)) = extra {
-        write!(&mut body, " {start} {len}").map_err(|_| StorageError::Io)?;
+    if let Some(run) = extra {
+        write!(&mut body, " {} {}", run.start, run.len).map_err(|_| StorageError::Io)?;
     }
     storage.write_file(marker, body.as_bytes()).await
 }
@@ -1101,7 +1165,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1145,7 +1208,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1164,7 +1226,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1193,7 +1254,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1220,7 +1280,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1252,7 +1311,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1271,7 +1329,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Rebuild,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1301,7 +1358,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1339,7 +1395,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Rebuild,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1383,7 +1438,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1424,7 +1478,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1474,7 +1527,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1518,7 +1570,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1555,7 +1606,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1646,7 +1696,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1702,7 +1751,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1731,7 +1779,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Rebuild,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1807,7 +1854,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1907,7 +1953,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1954,7 +1999,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -1999,7 +2043,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2094,7 +2137,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2144,7 +2186,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2185,7 +2226,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2242,7 +2282,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2339,7 +2378,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2424,7 +2462,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2499,7 +2536,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2539,7 +2575,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2580,7 +2615,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2625,7 +2659,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2653,7 +2686,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2681,17 +2713,24 @@ pub(super) mod tests {
             "/m.don",
             3,
             10,
-            Some((6, 2)),
+            Some(SectionRun::new(6, 2)),
             true,
             &mut storage,
         ))
         .unwrap();
+        let mut marker = [0; MARKER_CAP];
+        let n = Storage::read_file(&mut storage, "/m.don", &mut marker).unwrap();
+        assert_eq!(
+            marker.get(..n),
+            Some(std::format!("{CACHE_FORMAT} 3 10 6 2").as_bytes()),
+            "the typed run must not change the marker format"
+        );
         assert_eq!(
             read_marker("/m.don", &mut storage),
             Some(CacheState {
                 complete: 3,
                 total: 10,
-                extra: Some((6, 2)),
+                extra: Some(SectionRun::new(6, 2)),
             })
         );
         drive(write_marker("/m.don", 10, 10, None, true, &mut storage)).unwrap();
@@ -2728,6 +2767,22 @@ pub(super) mod tests {
                 total: 5,
                 extra: None,
             })
+        );
+    }
+
+    #[test]
+    fn typed_restore_state_adds_no_storage_overhead() {
+        assert_eq!(
+            core::mem::size_of::<SectionRun>(),
+            core::mem::size_of::<(usize, usize)>()
+        );
+        assert_eq!(
+            core::mem::size_of::<SectionOffset>(),
+            core::mem::size_of::<(usize, u64)>()
+        );
+        assert!(
+            core::mem::size_of::<Option<RestoreTarget>>()
+                <= core::mem::size_of::<(Option<(usize, u64)>, bool)>()
         );
     }
 
@@ -2773,7 +2828,7 @@ pub(super) mod tests {
         let state = CacheState {
             complete: 2,
             total: 8,
-            extra: Some((4, 2)),
+            extra: Some(SectionRun::new(4, 2)),
         };
         // Decoded: the prefix and the run, nothing else.
         for (section, decoded) in [
@@ -2798,7 +2853,7 @@ pub(super) mod tests {
         let backfilling = CacheState {
             complete: 2,
             total: 8,
-            extra: Some((4, 4)),
+            extra: Some(SectionRun::new(4, 4)),
         };
         assert_eq!(backfilling.in_flight(), 2);
     }
@@ -2830,8 +2885,7 @@ pub(super) mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((0, 1_000)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(0, 1_000)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2923,7 +2977,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2958,8 +3011,7 @@ pub(super) mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((0, boundary)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(0, boundary)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3077,8 +3129,7 @@ pub(super) mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((0, target)),
-                fast_target: true,
+                target: Some(RestoreTarget::fast_fragment(0, target)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3202,7 +3253,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3276,7 +3326,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3315,7 +3364,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3344,7 +3392,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3366,7 +3413,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3391,7 +3437,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3412,7 +3457,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3442,7 +3486,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3465,7 +3508,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3490,7 +3532,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3518,7 +3559,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -3553,7 +3593,6 @@ pub(super) mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },

@@ -34,7 +34,9 @@ use crate::activity::{
     SideButtons,
 };
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
+use crate::book::{
+    Builder, CachePolicy, InflatePool, OpenOptions, Prepared, RestoreTarget, TargetMode,
+};
 use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
@@ -303,9 +305,10 @@ pub struct ReaderActivity {
     ///
     /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
-    /// The pending EPUB offset carries this cache format's stamp (or is an
-    /// explicit benchmark override), so retries may rebuild its target fragment.
-    fast_target: bool,
+    /// Whether the pending EPUB offset carries this cache format's stamp (or
+    /// is an explicit benchmark override), so retries may rebuild its target
+    /// fragment.
+    target_mode: TargetMode,
     /// Effective settings for this reader session, including any live sheet
     /// preview. The app's persisted copy changes only on Apply.
     settings: Settings,
@@ -418,17 +421,27 @@ impl ReaderActivity {
         if let Some(progress) = &mut progress {
             progress.prepare_for(&path);
         }
-        let fast_target = resume_override.is_some()
+        let target_mode = if resume_override.is_some()
             || progress
                 .as_ref()
                 .and_then(|progress| progress.current_cache_position_for(&path))
-                .is_some();
+                .is_some()
+        {
+            TargetMode::FastFragment
+        } else {
+            TargetMode::Canonical
+        };
         let mut saved_pos = resume_override.or_else(|| {
             progress
                 .as_ref()
                 .and_then(|progress| progress.position_for(&path))
         });
-        let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
+        let target_position =
+            saved_pos.and_then(|pos| structured::split_section_position(pos.block));
+        let target = target_position.map(|position| RestoreTarget {
+            position,
+            mode: target_mode,
+        });
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
         let resolved = resolve_content(
@@ -441,7 +454,6 @@ impl ReaderActivity {
                 },
                 image_width: content_width,
                 target,
-                fast_target,
                 index_images: true,
                 restore_window: crate::book::RestoreWindow::default(),
             },
@@ -570,14 +582,16 @@ impl ReaderActivity {
                                 // (the decoder brings that section in first), falling
                                 // back to the book start if even that has nothing.
                                 let snap = structured::split_section_position(saved.block)
-                                    .filter(|&(section, _)| {
-                                        build.as_ref().is_none_or(|b| b.is_decoded(section))
+                                    .filter(|position| {
+                                        build
+                                            .as_ref()
+                                            .is_none_or(|b| b.is_decoded(position.section))
                                     })
-                                    .and_then(|(section, local)| {
+                                    .and_then(|position| {
                                         structured::snap_to_record(
                                             image_dir.as_deref()?,
-                                            section,
-                                            local,
+                                            position.section,
+                                            position.local,
                                             storage,
                                         )
                                     });
@@ -585,9 +599,9 @@ impl ReaderActivity {
                                     pager.seek(storage, Position { block, within: 0 });
                                 }
                                 if pager.item_count() == 0 {
-                                    let section_start = target
-                                        .map(|(section, _)| Position {
-                                            block: structured::section_position(section, 0),
+                                    let section_start = target_position
+                                        .map(|target| Position {
+                                            block: structured::section_position(target.section, 0),
                                             within: 0,
                                         })
                                         .unwrap_or_default();
@@ -651,7 +665,7 @@ impl ReaderActivity {
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
             pending_resume,
-            fast_target,
+            target_mode,
             settings,
             unsaved_turns: 0,
             save_due: false,

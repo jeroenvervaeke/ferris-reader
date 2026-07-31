@@ -6,6 +6,7 @@
 use ferris_hal::Storage;
 
 use crate::activity::Background;
+use crate::book::RestoreTarget;
 use crate::doc::structured;
 
 use super::ReaderActivity;
@@ -221,7 +222,11 @@ impl ReaderActivity {
         }
         let target = self
             .pending_resume
-            .and_then(|pos| structured::split_section_position(pos.block));
+            .and_then(|pos| structured::split_section_position(pos.block))
+            .map(|position| RestoreTarget {
+                position,
+                mode: self.target_mode,
+            });
         // Give the rebuild its heap back: drop every cached image first (the
         // visible ones reload within the decoding cap over the next slices).
         self.page_images.retain(|(_, image)| image.byte_len() == 0);
@@ -237,7 +242,6 @@ impl ReaderActivity {
                 },
                 image_width: self.content_width,
                 target,
-                fast_target: self.fast_target,
                 index_images: false,
                 restore_window: crate::book::RestoreWindow::default(),
             },
@@ -287,7 +291,11 @@ impl ReaderActivity {
         }
         let target = self
             .pending_resume
-            .and_then(|pos| structured::split_section_position(pos.block));
+            .and_then(|pos| structured::split_section_position(pos.block))
+            .map(|position| RestoreTarget {
+                position,
+                mode: self.target_mode,
+            });
         // Contents already bounded visible resident pixels to the decode-safe
         // cap. Keep them so closing the sheet never regresses to placeholders.
         self.prefetched_at = None;
@@ -302,7 +310,6 @@ impl ReaderActivity {
                 },
                 image_width: self.content_width,
                 target,
-                fast_target: self.fast_target,
                 index_images: false,
                 restore_window: crate::book::RestoreWindow::default(),
             },
