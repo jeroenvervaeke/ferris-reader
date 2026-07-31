@@ -245,6 +245,44 @@ none. Forced builds invalidate an existing pixel file when its image reference
 is resolved, so later runs cannot display the previous run's image while its
 replacement decode is pending.
 
+### Production-path benchmark and cold-open coalescing (#205/#206)
+
+A clean X3 build at commit `c3c755462e7bc9eb4603954f274841e4fe6e06f1`
+(`working_tree_dirty=false`, tree fingerprint `bd94d831540453d3`) produced five
+runs in each path/cache mode. The new direct
+[cold](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-direct-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-direct-cache-enabled.json)
+records compare with the latest like-for-like direct
+[cold control](../benchmarks/ttfr/results/2026-07-29T224544Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm control](../benchmarks/ttfr/results/2026-07-29T230225Z-xteink-x3-pg30155-images-cache-enabled.json):
+
+| Direct complete TTFR | Control | `c3c7554` | Change |
+| --- | ---: | ---: | ---: |
+| Cache disabled | 4,519 ms | 4,529 ms | +10 ms (+0.2%) |
+| Cache enabled | 1,881 ms | 1,882 ms | +1 ms (+0.1%) |
+
+Those deltas are not a material direct-path regression. The separately recorded
+production path measured:
+
+| Production record | Readable median | Complete median | Base refreshes per run | Missing images |
+| --- | ---: | ---: | --- | --- |
+| [Cache disabled](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-production-cache-disabled.json) | 1,610 ms | 6,464 ms | 1 Fast + 1 Full | 1 readable → 0 complete |
+| [Cache enabled](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-production-cache-enabled.json) | 4,292 ms | 4,292 ms | 1 Full | 0 readable/complete |
+
+For cold production opens, `target=0` and the first measured presentation was
+already readable: the presentation grace coalesced the transient restore-progress frame,
+so no progress-only base presentation was counted. The cold path consisted of
+a readable Fast frame followed by the normal complete Full frame. Warm
+production opens landed readable and complete together in their single normal
+Full refresh.
+
+The serial fixture/settings checks, framebuffer observations, refresh counts,
+and completed Full BUSY waits verify the measured path, but they do not replace
+a human-eye inspection of the physical glass. Visual cleanliness and residual
+ghosting therefore remain an explicit release check.
+
 ### Page-map metadata optimization
 
 Page-map v5 replaces the warm-open validation that statted every decoded

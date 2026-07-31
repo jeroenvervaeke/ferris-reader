@@ -87,6 +87,14 @@ The current X3 records are:
 - `results/2026-07-22T235000Z-xteink-x3-pg30155-images-cache-disabled.json`
 - `results/2026-07-22T235100Z-xteink-x3-pg30155-images-cache-enabled.json`
 
+Issues #205/#206's clean direct regression and production Library-path
+records are:
+
+- [direct, cache disabled](results/2026-07-31-c3c7554-x3-direct-cache-disabled.json)
+- [direct, cache enabled](results/2026-07-31-c3c7554-x3-direct-cache-enabled.json)
+- [production, cache disabled](results/2026-07-31-c3c7554-x3-production-cache-disabled.json)
+- [production, cache enabled](results/2026-07-31-c3c7554-x3-production-cache-enabled.json)
+
 Issue #79's 3,259-image corpus validation is:
 
 - `results/2026-07-22T234700Z-xteink-x3-pml-intro-chapter004-cache-disabled.json`
