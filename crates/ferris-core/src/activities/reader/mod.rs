@@ -1153,6 +1153,12 @@ impl ReaderActivity {
             && !self.wants_image_backfill()
     }
 
+    /// The book, resolved page start, and bookmark policy used by this open.
+    pub(crate) fn open_identity(&self) -> Option<(&str, Position, TargetMode)> {
+        self.pager()
+            .map(|pager| (self.path.as_str(), pager.position(), self.target_mode))
+    }
+
     pub(crate) fn contents_state(&self) -> crate::app::ReaderContentsState {
         use crate::app::ReaderContentsState;
         match &self.contents {
@@ -2561,6 +2567,31 @@ mod tests {
 
         assert_eq!(outcome, Outcome::Pop);
         storage.with_sync(|memory, _| assert_eq!(memory.files.get(PROGRESS_PATH).cloned(), saved));
+    }
+
+    #[test]
+    fn bookmark_stamp_selects_the_restore_target_mode() {
+        let position = Position {
+            block: structured::section_position(0, 42),
+            within: 0,
+        };
+        for (stamp, expected) in [
+            (String::new(), TargetMode::Canonical),
+            (
+                std::format!("@{}", crate::book::CACHE_FORMAT),
+                TargetMode::FastFragment,
+            ),
+        ] {
+            let mut memory = MemStorage::default();
+            memory.seed("/book.txt", b"one page");
+            memory.seed(
+                PROGRESS_PATH,
+                std::format!("{position}{stamp} /book.txt\n").as_bytes(),
+            );
+            let mut storage = SyncEnv::new(memory);
+            let reader = open_text(&mut storage);
+            assert_eq!(reader.target_mode, expected);
+        }
     }
 
     #[test]

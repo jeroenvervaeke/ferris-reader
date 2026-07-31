@@ -62,6 +62,7 @@ fn main() {
     let mut position: Option<String> = None;
     let mut record: Option<String> = None;
     let mut profile_record: Option<String> = None;
+    let mut production_path = false;
     let mut command_words: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -96,11 +97,12 @@ fn main() {
                         .unwrap_or_else(|| fail("--profile-record needs a path")),
                 );
             }
+            "--production-path" => production_path = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: ferris-debug [--port DEV] [--out FILE] [--raw] [--expect-cache MODE] [--book PATH --position BLOCK.WITHIN] [--record FILE] [--profile-record FILE] [command...]\n\
-                     commands: press|long <btn>, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
-                     \x20         ttfr [runs]   (five or more TTFR runs; --book PATH makes them self-contained),\n\
+                    "usage: ferris-debug [--port DEV] [--out FILE] [--raw] [--expect-cache MODE] [--book PATH --position BLOCK.WITHIN] [--production-path] [--record FILE] [--profile-record FILE] [command...]\n\
+                     commands: press|long <btn>, back, rotate portrait|inverted|cw|ccw, time HH:MM, gray, scene, tree, shot, trace on|off,\n\
+                     \x20         ttfr [runs]   (five or more TTFR runs; --production-path measures Library Confirm),\n\
                      \x20         tocbench [runs]   (forced-cold Contents benchmark; needs --book, optional --position),\n\
                      \x20         ls <device-path>, rm <device-path>, mkdir <device-path>, stat <device-path>,\n\
                      \x20         put <local-file> <device-path>   (upload a file to the SD card),\n\
@@ -170,12 +172,21 @@ fn main() {
         if record.is_some() && profile_record.is_some() {
             fail("use either --record or --profile-record, not both");
         }
+        if production_path && profile_record.is_some() {
+            fail("--production-path cannot write a profile record");
+        }
+        let measurement = if production_path || book.is_none() {
+            bench::TtfrPath::Production
+        } else {
+            bench::TtfrPath::Direct
+        };
         bench::run_ttfr(
             &mut serial,
             runs,
             raw,
             expected_cache.as_deref(),
             book.as_deref().zip(position.as_deref()),
+            measurement,
             record.as_deref(),
             profile_record.as_deref(),
         );
@@ -219,6 +230,9 @@ fn main() {
     }
     if profile_record.is_some() {
         fail("--profile-record is only valid with ttfr");
+    }
+    if production_path {
+        fail("--production-path is only valid with ttfr");
     }
 
     if command_words.is_empty() {

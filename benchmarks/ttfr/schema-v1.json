@@ -76,11 +76,15 @@
       "properties": {
         "cache": { "enum": ["disabled", "enabled"] },
         "cache_ready_at_start": { "type": "boolean" },
-        "font_size": { "const": "large" },
-        "image_tones": { "const": "gray" },
-        "rotation": { "const": "portrait" },
-        "base_refresh_policy": { "const": "fast-only" },
-        "slow_refreshes_allowed": { "const": false }
+        "measurement_path": { "enum": ["direct", "production"] },
+        "settings_source": { "enum": ["fixed-benchmark", "device-user-settings"] },
+        "restore_target_mode": { "const": "fast-fragment" },
+        "font_size": { "enum": ["small", "medium", "large", "extra-large"] },
+        "image_tones": { "enum": ["gray", "bw-small", "bw-all"] },
+        "text_antialias": { "type": "boolean" },
+        "rotation": { "enum": ["portrait", "portrait-inverted", "landscape-ccw", "landscape-cw"] },
+        "base_refresh_policy": { "enum": ["fast-only", "normal-ui"] },
+        "slow_refreshes_allowed": { "type": "boolean" }
       }
     },
     "runs": {
@@ -129,6 +133,99 @@
           "runs": {
             "items": {
               "properties": { "cache_ready_at_start": { "const": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "configuration": { "required": ["measurement_path"] }
+        }
+      },
+      "then": {
+        "properties": {
+          "configuration": {
+            "required": ["settings_source", "restore_target_mode", "text_antialias"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "configuration": {
+            "required": ["measurement_path"],
+            "properties": { "measurement_path": { "const": "production" } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "configuration": {
+            "properties": {
+              "settings_source": { "const": "device-user-settings" },
+              "base_refresh_policy": { "const": "normal-ui" },
+              "slow_refreshes_allowed": { "const": true }
+            }
+          },
+          "runs": {
+            "items": {
+              "properties": {
+                "base_refreshes": {
+                  "properties": { "full": { "minimum": 1 } }
+                }
+              }
+            }
+          },
+          "summary": {
+            "properties": {
+              "base_refreshes": {
+                "properties": {
+                  "full": {
+                    "properties": { "min": { "minimum": 1 } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "configuration": {
+            "properties": {
+              "measurement_path": { "const": "direct" },
+              "settings_source": { "const": "fixed-benchmark" },
+              "font_size": { "const": "large" },
+              "image_tones": { "const": "gray" },
+              "text_antialias": { "const": false },
+              "rotation": { "const": "portrait" },
+              "base_refresh_policy": { "const": "fast-only" },
+              "slow_refreshes_allowed": { "const": false }
+            }
+          },
+          "runs": {
+            "items": {
+              "properties": {
+                "base_refreshes": {
+                  "properties": {
+                    "half": { "const": 0 },
+                    "full": { "const": 0 }
+                  }
+                }
+              }
+            }
+          },
+          "summary": {
+            "properties": {
+              "base_refreshes": {
+                "properties": {
+                  "half": { "$ref": "#/$defs/zeroRange" },
+                  "full": { "$ref": "#/$defs/zeroRange" }
+                }
+              }
             }
           }
         }
@@ -202,8 +299,8 @@
           "required": ["fast", "half", "full"],
           "properties": {
             "fast": { "type": "integer", "minimum": 0 },
-            "half": { "const": 0 },
-            "full": { "const": 0 }
+            "half": { "type": "integer", "minimum": 0 },
+            "full": { "type": "integer", "minimum": 0 }
           }
         },
         "cache_ready_at_start": { "type": "boolean" }
@@ -250,8 +347,8 @@
       "required": ["fast", "half", "full"],
       "properties": {
         "fast": { "$ref": "#/$defs/range" },
-        "half": { "$ref": "#/$defs/zeroRange" },
-        "full": { "$ref": "#/$defs/zeroRange" }
+        "half": { "$ref": "#/$defs/range" },
+        "full": { "$ref": "#/$defs/range" }
       }
     },
     "zeroRange": {

@@ -1,7 +1,9 @@
 # Time to first restored page (TTFR)
 
-TTFR is measured from the instant Confirm is accepted for the selected Library
-book to panel completion, not to an app-state or scene change:
+Production TTFR is measured from the instant Confirm is accepted for the
+selected Library book to panel completion, not to an app-state or scene change.
+The direct engine benchmark starts at the equivalent direct-open boundary and
+deliberately excludes Library state and user display policy:
 
 - **TTFR-readable** ends after the restored page's reading-face text has been
   pushed and the panel BUSY wait has returned.
@@ -18,10 +20,11 @@ framebuffer/render/panel calls, included in the preceding wall-clock phases).
 ## Standard fixture and bookmark
 
 Use `testdata/books/pg30155-images.epub` at the device path
-`/pg30155-images.epub`. The standard X3/default-font bookmark is:
+`/pg30155-images.epub`. The standard X3/default-font encoded restore position
+is:
 
 ```text
-9223372127049092105.0 /pg30155-images.epub
+9223372127049092105.0
 ```
 
 That is page 180 of 397 in this fixture: spine section 21, local cache offset
@@ -30,26 +33,87 @@ image. The host regression proves TTFR-readable reaches it while that image is
 still a placeholder, then TTFR-complete reaches it with the image present.
 
 On a dedicated test card (or after backing up `/ferris/progress.txt`), install
-the fixture and bookmark:
+the fixture and a bookmark stamped for the current block-cache format. The
+current format is 13, so this concrete seed is:
 
 ```bash
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   testdata/books/pg30155-images.epub /pg30155-images.epub
 
 bookmark=$(mktemp)
-printf '%s\n' '9223372127049092105.0 /pg30155-images.epub' > "$bookmark"
+printf '%s\n' '9223372127049092105.0@13 /pg30155-images.epub' > "$bookmark"
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   "$bookmark" /ferris/progress.txt
 rm "$bookmark"
 ```
 
-No UI setup is required. The wrapper sends `benchmark <cache-mode> <path>` over
-serial, which opens the book directly from any screen, applies a session-only
-cache override, and restores the user's in-memory setting after the series:
+An unstamped or older-format bookmark still restores safely, but uses the
+canonical-section fallback and is not valid for the standard production TTFR
+target. To restamp an existing bookmark without hand-editing it, select the
+fixture in Library, enter it once, then leave with Back. Firmware rewrites the
+saved line with the running format (currently `@13`). Repeat this after a future
+`CACHE_FORMAT` bump; do not copy the literal 13 forward.
+
+## Direct engine path
+
+The wrapper defaults to `--path direct`. It sends `benchmark <cache-mode>
+<position> <path>` over serial, opens directly from any screen, applies fixed
+large-font/grayscale/no-text-antialias/portrait settings and a session-only
+cache override, then restores the user's in-memory state. No Library setup or
+saved bookmark is used:
 
 ```bash
 scripts/benchmark-ttfr.sh --cache disabled
+scripts/benchmark-ttfr.sh --cache enabled
 ```
+
+Every direct open requests a non-counting Fast differential, so the periodic
+ghost-clearing policy cannot promote it to Full. The host rejects the series if
+any measured Half or Full base refresh occurs. Necessary Fast and grayscale
+presentation time remains included: TTFR ends at settled panel pixels.
+
+`--cache disabled` forces a rebuild on every measured direct open. Before an
+enabled series, warm the book outside timing and wait until serial `status`
+reports `build=no`; every enabled sample must report
+`cache_ready_at_start=true`.
+
+## Production Library path
+
+Production mode sends the existing device-side `ttfr` command, which injects
+the same logical Confirm action used by Library and leaves normal UI refresh
+policy intact:
+
+```bash
+scripts/benchmark-ttfr.sh --path production --cache disabled
+scripts/benchmark-ttfr.sh --path production --cache enabled
+```
+
+Before each series:
+
+1. Leave `/pg30155-images.epub` selected in Library with the exact encoded
+   position above saved and stamped by the running `CACHE_FORMAT`.
+2. Set the live font size, image tones, text-antialias, rotation, and Settings
+   -> Disable cache state. In production mode `--cache` is an assertion; it
+   does not override the device setting.
+3. For enabled mode, finish the warm-up with `status` showing `build=no`, then
+   return to Library before starting the series.
+
+The `--book` and `--position` values remain fixture metadata and expectations;
+they do not select or reposition the production UI. For every run the host
+checks the opened path and resolved position against them, requires the
+current-format `fast-fragment` target mode, checks the reported cache mode,
+requires display settings to be present and stable across the series, and
+requires at least one normal Full base refresh. It then dispatches logical
+Back (independent of physical-button remapping), waits for cleanup, and starts
+the next run from Library.
+
+Production records store the live display settings. The standard fixture's
+encoded position, spine section, and local offset remain meaningful at any
+setting, but page number and page count depend on layout. Consequently
+`fixture.resume.page` and `page_count` are `null` when production uses a font
+size or rotation other than the direct benchmark defaults.
+
+## Records and comparison
 
 The optional arguments are serial port and run count, for example
 `scripts/benchmark-ttfr.sh /dev/ttyACM0 10`. The script prints a Markdown
@@ -66,31 +130,30 @@ scripts/compare-ttfr.py benchmarks/ttfr/results/base.json \
   benchmarks/ttfr/results/candidate.json
 ```
 
+Keep measurement paths and cache modes equal when checking a regression.
+Existing v1 records without the new path/settings fields remain schema-valid
+and retain their historical Fast-only direct-path meaning. Accordingly,
+"production record" in the dated sections below means an uninstrumented
+firmware record, not the newly named production Library path, unless stated
+otherwise.
+
 Set `FERRIS_PORT` or `FERRIS_TTFR_RUNS` to change either default without
-positional arguments; `FERRIS_TTFR_BOOK` overrides the default
-`/pg30155-images.epub` path.
-
-Each measured open requests a non-counting Fast differential, so the periodic
-ghost-clearing policy cannot promote it to Full. The device reports every base
-refresh, and the host rejects the series if any measured Half or Full occurs.
-Necessary Fast and grayscale presentation time remains included: TTFR ends at
-settled panel pixels, so removing all panel time would no longer measure TTFR.
-
-For the enabled-cache comparison, first open once with cache enabled and wait
-until `status` reports `build=no`; that warm-up is outside the timed series.
-Then run `scripts/benchmark-ttfr.sh --cache enabled`. Pass `--raw` directly to
-`ferris-debug` when the underlying wire records are useful:
+positional arguments; `FERRIS_TTFR_BOOK` and `FERRIS_TTFR_POSITION` override
+the fixture metadata. Pass `--raw` directly to `ferris-debug` when the wire
+records are useful. This example is direct because it supplies a book and
+omits `--production-path`:
 
 ```bash
 cargo run -p ferris-debug -- --raw --port /dev/ttyACM1 \
-  --expect-cache disabled --book /pg30155-images.epub ttfr 5
+  --expect-cache disabled --book /pg30155-images.epub \
+  --position 9223372127049092105.0 ttfr 5
 ```
 
 Example wire records:
 
 ```text
 [TTFR] readable ms=... images=1 missing=1 sd_r=...ms/...B sd_w=...ms/...B sd_m=...ms
-[TTFR] phases open=...ms target=...ms images=...ms present=...ms refresh_fast=... refresh_half=0 refresh_full=0 cache_ready=...
+[TTFR] phases open=...ms target=...ms images=...ms present=...ms refresh_fast=... refresh_half=... refresh_full=... cache_ready=...
 [TTFR] complete ms=... images=1 missing=0 sd_r=...ms/...B sd_w=...ms/...B sd_m=...ms
 ```
 
@@ -181,6 +244,44 @@ disabled readable sample had one missing image and every complete sample had
 none. Forced builds invalidate an existing pixel file when its image reference
 is resolved, so later runs cannot display the previous run's image while its
 replacement decode is pending.
+
+### Production-path benchmark and cold-open coalescing (#205/#206)
+
+A clean X3 build at commit `c3c755462e7bc9eb4603954f274841e4fe6e06f1`
+(`working_tree_dirty=false`, tree fingerprint `bd94d831540453d3`) produced five
+runs in each path/cache mode. The new direct
+[cold](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-direct-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-direct-cache-enabled.json)
+records compare with the latest like-for-like direct
+[cold control](../benchmarks/ttfr/results/2026-07-29T224544Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm control](../benchmarks/ttfr/results/2026-07-29T230225Z-xteink-x3-pg30155-images-cache-enabled.json):
+
+| Direct complete TTFR | Control | `c3c7554` | Change |
+| --- | ---: | ---: | ---: |
+| Cache disabled | 4,519 ms | 4,529 ms | +10 ms (+0.2%) |
+| Cache enabled | 1,881 ms | 1,882 ms | +1 ms (+0.1%) |
+
+Those deltas are not a material direct-path regression. The separately recorded
+production path measured:
+
+| Production record | Readable median | Complete median | Base refreshes per run | Missing images |
+| --- | ---: | ---: | --- | --- |
+| [Cache disabled](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-production-cache-disabled.json) | 1,610 ms | 6,464 ms | 1 Fast + 1 Full | 1 readable → 0 complete |
+| [Cache enabled](../benchmarks/ttfr/results/2026-07-31-c3c7554-x3-production-cache-enabled.json) | 4,292 ms | 4,292 ms | 1 Full | 0 readable/complete |
+
+For cold production opens, `target=0` and the first measured presentation was
+already readable: the presentation grace coalesced the transient restore-progress frame,
+so no progress-only base presentation was counted. The cold path consisted of
+a readable Fast frame followed by the normal complete Full frame. Warm
+production opens landed readable and complete together in their single normal
+Full refresh.
+
+The serial fixture/settings checks, framebuffer observations, refresh counts,
+and completed Full BUSY waits verify the measured path, but they do not replace
+a human-eye inspection of the physical glass. Visual cleanliness and residual
+ghosting therefore remain an explicit release check.
 
 ### Page-map metadata optimization
 
@@ -628,6 +729,61 @@ with `heap_free` fixed at 94,420 bytes, ending at `build=no`, `map=false`,
 `pending=false`, `retry=none`, and `last_err=none`. The firmware exposes no
 direct stack high-water mark, so runtime stack headroom remains an unmeasured
 residual.
+
+### Image scaler buckets and DC-only JPEG IDCT
+
+Issues #207 and #208 remove CPU work from image decode without adding heap
+allocations or buffers:
+`GrayWriter` sums the contiguous source spans described by its existing column
+counts instead of dividing once per source pixel, and the JPEG decoder fills an
+exactly DC-only 8×8 block from its constant sample instead of running the full
+two-pass IDCT. Non-DC blocks retain the general transform. Isolated release
+probes measured the scaler at 2.08–2.10× its old loop and the DC-only path at
+about 40.3× the general transform; both probes compare output with the old path
+on every sample.
+
+The clean X3 comparison is exact master `c3e2f89` / firmware fingerprint
+`527b689834c4cc7a` against candidate `fee1888` / fingerprint
+`b7a5a20dc56ab033`, with five runs per cache mode:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 1,937 ms | 1,938 ms | +1 ms (+0.1%) |
+| Cold TTFR complete | 4,588 ms | 4,475 ms | −113 ms (−2.5%) |
+| Cold image phase | 2,652 ms | 2,541 ms | −111 ms (−4.2%) |
+| Warm TTFR readable/complete | 1,865 ms | 1,870 ms | +5 ms (+0.3%) |
+
+The production records are the
+[cold master](../benchmarks/ttfr/results/2026-07-31-issue207-208-base-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-31-issue207-208-candidate-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-31-issue207-208-base-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-31-issue207-208-candidate-cache-enabled.json).
+The corresponding fixed-memory records are the
+[cold master profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-base-cache-disabled.json),
+[cold candidate profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-candidate-cache-disabled.json),
+[warm master profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-base-cache-enabled.json),
+and
+[warm candidate profile](../benchmarks/ttfr/profiles/2026-07-31-issue207-208-candidate-cache-enabled.json).
+
+The cold profile isolates the CPU result: median `image.step` self-time fell
+from 381.163 ms to 237.595 ms (−37.7%), with identical median call counts for
+`image.step` (9), `image.load` (10), and `image.init` (1). The candidate profile
+median crossed one extra background slice (`decode.apply` 15 versus 14) and its
+I/O boundary (`sd.read_at` 31 versus 29), so the uninstrumented production TTFR
+is the cleaner user-facing comparison. Every profile used the same 596-byte
+fixed aggregate table, a zero-byte event buffer, and zero callsite, depth, or
+exit overflow.
+
+Exact scaler bytes, DC extremes/clamping, the JPEG fixture corpus, image
+allocation guards, and the 172,000-byte decode-heap ceiling all pass; the
+measured host decode peak remained 171,859 bytes. Every hardware run preserved
+the cold readable boundary (one visible image, one missing), completed with one
+visible image and none missing, and used only Fast refreshes (three cold, one
+warm; zero Half/Full). The captured candidate framebuffer hash proves that the
+complete image page reached the presented framebuffer; the exact-output host
+tests establish equality with the old paths. Neither is a direct observation
+of pigment on the glass.
 
 ## Deterministic host benchmark
 
