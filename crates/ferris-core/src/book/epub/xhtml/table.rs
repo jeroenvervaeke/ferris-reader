@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::{TableCell as BorrowedCell, MAX_TABLE_COLUMNS};
 
+use super::tokenize::TagKind;
+
 const SAMPLE_ROWS: usize = 6;
 const GRID_ROW_TEXT_MAX: usize = 1024;
 
@@ -42,12 +44,11 @@ impl Table {
         &mut self,
         name: &str,
         attrs: &str,
-        closing: bool,
-        self_closing: bool,
+        kind: TagKind,
         out: &mut Vec<u8>,
     ) -> Result<bool, TryReserveError> {
         if name.eq_ignore_ascii_case("table") {
-            if closing {
+            if kind.is_close() {
                 if self.depth > 1 {
                     self.depth -= 1;
                     self.boundary();
@@ -57,7 +58,7 @@ impl Table {
                 return Ok(true);
             }
             self.boundary();
-            if !self_closing {
+            if kind.is_open() {
                 self.depth = self.depth.saturating_add(1);
             }
             return Ok(false);
@@ -71,20 +72,20 @@ impl Table {
         }
 
         if name.eq_ignore_ascii_case("caption") {
-            if closing {
+            if kind.is_close() {
                 self.finish_caption(out)?;
             } else {
                 self.caption = Some(Cell::new(false, 1));
             }
         } else if name.eq_ignore_ascii_case("tr") {
-            if closing {
+            if kind.is_close() {
                 self.finish_row(out)?;
             } else {
                 self.finish_row(out)?;
                 self.row = Some(Row::new(self.stacked));
             }
         } else if name.eq_ignore_ascii_case("td") || name.eq_ignore_ascii_case("th") {
-            if closing {
+            if kind.is_close() {
                 self.finish_cell(out)?;
             } else {
                 self.start_cell(name.eq_ignore_ascii_case("th"), colspan(attrs), out)?;

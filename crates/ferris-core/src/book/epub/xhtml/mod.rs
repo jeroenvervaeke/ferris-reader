@@ -56,7 +56,7 @@ use datauri::{Probe, Pump};
 use datauri::{DATA_BUF, MAX_DATA_IMAGE_BYTES};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
-use tokenize::{tag_span, RawTag};
+use tokenize::{tag_span, RawTag, TagKind};
 
 use super::css::{Emphasis, SharedEmphasis};
 
@@ -684,14 +684,12 @@ impl BlockEmitter {
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
         let (anchor, before) = match &tag {
             RawTag::Element {
-                name,
-                attrs,
-                closing: false,
-                ..
+                name, attrs, kind, ..
             } if self.skip.is_empty()
+                && !kind.is_close()
                 && self.table.is_none()
                 && !name.eq_ignore_ascii_case("table")
-                && !matches!(structure::classify(name, false), Structure::Skip(_)) =>
+                && !matches!(structure::classify(name, *kind), Structure::Skip(_)) =>
             {
                 let id = super::attr(attrs, "id")
                     .or_else(|| super::attr(attrs, "xml:id"))
@@ -704,7 +702,7 @@ impl BlockEmitter {
                     .map(|id| crate::book::fnv32(id.as_bytes()));
                 (
                     id,
-                    matches!(structure::classify(name, false), Structure::Rule),
+                    matches!(structure::classify(name, *kind), Structure::Rule),
                 )
             }
             _ => (None, false),
@@ -723,19 +721,13 @@ impl BlockEmitter {
     }
 
     fn apply_tag_inner(&mut self, tag: RawTag, out: &mut Vec<u8>) {
-        let RawTag::Element {
-            name,
-            attrs,
-            closing,
-            self_closing,
-        } = tag
-        else {
+        let RawTag::Element { name, attrs, kind } = tag else {
             return; // comment / doctype / PI: nothing
         };
         // Inside a skipped element, only its own close tag and a *nested* skip
         // element (a `<style>`/`<script>` within `<head>`) change anything.
         if let Some(&top) = self.skip.last() {
-            if closing {
+            if kind.is_close() {
                 if name.eq_ignore_ascii_case(top.name()) {
                     // A closing `</style>` hands its captured text to the CSS map.
                     if top == SkipKind::Style {
@@ -747,23 +739,23 @@ impl BlockEmitter {
                     }
                     self.skip.pop();
                 }
-            } else if !self_closing {
-                if let Structure::Skip(kind) = structure::classify(name, false) {
-                    let _ = self.skip.push(kind);
+            } else if kind.is_open() {
+                if let Structure::Skip(skip) = structure::classify(name, kind) {
+                    let _ = self.skip.push(skip);
                 }
             }
             return;
         }
         if let Some(table) = self.table.as_mut() {
-            if !closing {
-                if let Structure::Skip(kind) = structure::classify(name, false) {
-                    if !self_closing {
-                        let _ = self.skip.push(kind);
+            if !kind.is_close() {
+                if let Structure::Skip(skip) = structure::classify(name, kind) {
+                    if kind.is_open() {
+                        let _ = self.skip.push(skip);
                     }
                     return;
                 }
             }
-            match table.tag(name, attrs, closing, self_closing, out) {
+            match table.tag(name, attrs, kind, out) {
                 Ok(true) => {
                     self.table = None;
                     self.styles.clear();
@@ -774,14 +766,14 @@ impl BlockEmitter {
             }
             return;
         }
-        if name.eq_ignore_ascii_case("table") && !closing {
+        if name.eq_ignore_ascii_case("table") && !kind.is_close() {
             self.flush_block(out);
             self.styles.clear();
             let Some(mut table) = crate::book::try_boxed_with(table::Table::new) else {
                 self.error = true;
                 return;
             };
-            if self_closing {
+            if kind == TagKind::Empty {
                 if table.finish(out).is_err() {
                     self.error = true;
                 }
@@ -794,7 +786,7 @@ impl BlockEmitter {
         if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
             self.flush_block(out);
             self.styles.clear();
-            if closing {
+            if kind.is_close() {
                 let closed = if self.take_list_overflow() {
                     false
                 } else if matches!(self.tracked.last(), Some(Tracked::List(_))) {
@@ -810,7 +802,7 @@ impl BlockEmitter {
                         self.note_record();
                     }
                 }
-            } else if !self_closing {
+            } else if kind.is_open() {
                 let ordered = name.eq_ignore_ascii_case("ol");
                 let next = if ordered {
                     super::attr(attrs, "start")
@@ -838,7 +830,7 @@ impl BlockEmitter {
         if name.eq_ignore_ascii_case("li") {
             self.flush_block(out);
             self.styles.clear();
-            self.cur.kind = if closing {
+            self.cur.kind = if kind.is_close() {
                 if self.list_overflow() == 0 {
                     if let Some(list) = self.last_list_mut() {
                         list.item_open = false;
@@ -873,7 +865,7 @@ impl BlockEmitter {
                     depth,
                 }
             };
-            if !closing {
+            if !kind.is_close() {
                 let style = self.element_style(name, attrs);
                 if style != InlineStyle::PLAIN {
                     self.styles.open(style);
@@ -881,36 +873,36 @@ impl BlockEmitter {
             }
             return;
         }
-        match structure::classify(name, closing) {
+        match structure::classify(name, kind) {
             // A skip element opens a drop/capture region — but a self-closing one
             // (`<script src=… />`) has no content and no close, so it opens nothing.
-            Structure::Skip(kind) => {
-                if !self_closing {
-                    let _ = self.skip.push(kind);
+            Structure::Skip(skip) => {
+                if kind.is_open() {
+                    let _ = self.skip.push(skip);
                 }
             }
-            Structure::Quote(closing) => {
+            Structure::Quote(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                if closing {
+                if kind.is_close() {
                     self.quote_depth = self.quote_depth.saturating_sub(1);
-                } else if !self_closing {
+                } else if kind.is_open() {
                     self.quote_depth = self.quote_depth.saturating_add(1);
                 }
                 self.cur.kind = self.active_block_kind();
-                if !closing && !self_closing {
+                if kind.is_open() {
                     let style = self.element_style(name, attrs);
                     if style != InlineStyle::PLAIN {
                         self.styles.open(style);
                     }
                 }
             }
-            Structure::Pre(closing) => {
+            Structure::Pre(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                if closing {
+                if kind.is_close() {
                     self.pre_depth = self.pre_depth.saturating_sub(1);
-                } else if !self_closing {
+                } else if kind.is_open() {
                     self.pre_depth = self.pre_depth.saturating_add(1);
                 }
                 self.cur.kind = self.active_block_kind();
@@ -918,13 +910,13 @@ impl BlockEmitter {
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
-            Structure::Block(kind) => {
+            Structure::Block(block_kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                self.cur.kind = if matches!(kind, BlockKind::Paragraph) {
+                self.cur.kind = if matches!(block_kind, BlockKind::Paragraph) {
                     self.active_block_kind()
                 } else {
-                    kind
+                    block_kind
                 };
                 // A block element can itself carry emphasis via a CSS class or
                 // inline style (`<p class="verse">`, `<blockquote
@@ -932,7 +924,7 @@ impl BlockEmitter {
                 // opening it on the freshly-cleared stack. It lasts until the next
                 // block boundary clears it, so a nested styled block resets it;
                 // the flat, common case is what this covers.
-                if !closing {
+                if !kind.is_close() {
                     let style = self.element_style(name, attrs);
                     if style != InlineStyle::PLAIN {
                         self.styles.open(style);
@@ -960,15 +952,15 @@ impl BlockEmitter {
             // emphasised ones) keeps nesting like `<i><span>…</span>…</i>`
             // balanced.
             Structure::NotStructural => {
-                if !closing {
+                if !kind.is_close() {
                     self.note_image(name, attrs, out);
                 }
                 if inline::is_void(name) {
                     return;
                 }
-                if closing {
+                if kind.is_close() {
                     self.styles.close();
-                } else if !self_closing {
+                } else if kind.is_open() {
                     let style = inline::style_of(name)
                         .unwrap_or(InlineStyle::PLAIN)
                         .with(self.element_style(name, attrs));
@@ -1683,14 +1675,14 @@ const MAX_IMAGES_PER_PUSH: usize = 1;
 /// Whether a lexed tag is an image reference the emitter would collect.
 fn is_image_tag(tag: &RawTag<'_>) -> bool {
     let RawTag::Element {
-        name,
-        attrs,
-        closing: false,
-        ..
+        name, attrs, kind, ..
     } = tag
     else {
         return false;
     };
+    if kind.is_close() {
+        return false;
+    }
     if name.eq_ignore_ascii_case("img") {
         super::attr(attrs, "src").is_some_and(|href| !href.is_empty())
     } else if name.eq_ignore_ascii_case("image") {

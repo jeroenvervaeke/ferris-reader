@@ -5,6 +5,8 @@
 //! next door in [`super::inline`]. Neither allocates or holds state — they are
 //! pure name → meaning tables the streaming [`super::BlockEmitter`] consults.
 
+use super::tokenize::TagKind;
+
 /// What an element tag does to the block structure. `NotStructural` means the
 /// tag carries no block meaning — the emitter then asks [`super::inline`] whether
 /// it is an inline-style tag, and otherwise ignores it.
@@ -17,9 +19,9 @@ pub enum Structure {
     Block(BlockKind),
     /// An opening or closing `<blockquote>` boundary. The emitter owns the
     /// nesting depth because it spans child paragraphs.
-    Quote(bool),
+    Quote(TagKind),
     /// An opening or closing `<pre>` boundary.
-    Pre(bool),
+    Pre(TagKind),
     /// An `<hr>`: a horizontal rule.
     Rule,
     /// A `<br>`: a single hard line break within the current block.
@@ -65,10 +67,9 @@ impl SkipKind {
     }
 }
 
-/// Classify an element `name` (with `closing` set for a `</…>` tag) into its
-/// block-structure meaning.
-pub fn classify(name: &str, closing: bool) -> Structure {
-    if !closing {
+/// Classify an element `name` and tag kind into its block-structure meaning.
+pub fn classify(name: &str, kind: TagKind) -> Structure {
+    if !kind.is_close() {
         if let Some(kind) = SkipKind::from_name(name) {
             return Structure::Skip(kind);
         }
@@ -76,23 +77,23 @@ pub fn classify(name: &str, closing: bool) -> Structure {
     if let Some(level) = heading_level(name) {
         // Opening a heading starts a Heading block; closing one ends it and the
         // following text falls back to a paragraph.
-        return Structure::Block(if closing {
+        return Structure::Block(if kind.is_close() {
             BlockKind::Paragraph
         } else {
             BlockKind::Heading(level)
         });
     }
     if name.eq_ignore_ascii_case("blockquote") {
-        return Structure::Quote(closing);
+        return Structure::Quote(kind);
     }
     if name.eq_ignore_ascii_case("pre") {
-        return Structure::Pre(closing);
+        return Structure::Pre(kind);
     }
     if name.eq_ignore_ascii_case("br") {
         return Structure::LineBreak;
     }
     if name.eq_ignore_ascii_case("hr") {
-        return if closing {
+        return if kind.is_close() {
             Structure::NotStructural
         } else {
             Structure::Rule
@@ -152,15 +153,15 @@ mod tests {
     #[test]
     fn headings_open_a_heading_block_and_close_to_a_paragraph() {
         assert!(matches!(
-            classify("h3", false),
+            classify("h3", TagKind::Open),
             Structure::Block(BlockKind::Heading(3))
         ));
         assert!(matches!(
-            classify("H1", false),
+            classify("H1", TagKind::Open),
             Structure::Block(BlockKind::Heading(1))
         ));
         assert!(matches!(
-            classify("h2", true),
+            classify("h2", TagKind::Close),
             Structure::Block(BlockKind::Paragraph)
         ));
     }
@@ -168,11 +169,11 @@ mod tests {
     #[test]
     fn block_elements_break_on_both_open_and_close() {
         assert!(matches!(
-            classify("p", false),
+            classify("p", TagKind::Open),
             Structure::Block(BlockKind::Paragraph)
         ));
         assert!(matches!(
-            classify("div", true),
+            classify("div", TagKind::Close),
             Structure::Block(BlockKind::Paragraph)
         ));
     }
@@ -180,41 +181,62 @@ mod tests {
     #[test]
     fn blockquotes_keep_their_open_or_close_direction() {
         assert!(matches!(
-            classify("blockquote", false),
-            Structure::Quote(false)
+            classify("blockquote", TagKind::Open),
+            Structure::Quote(TagKind::Open)
         ));
         assert!(matches!(
-            classify("BLOCKQUOTE", true),
-            Structure::Quote(true)
+            classify("BLOCKQUOTE", TagKind::Close),
+            Structure::Quote(TagKind::Close)
         ));
     }
 
     #[test]
     fn pre_keeps_its_open_or_close_direction() {
-        assert!(matches!(classify("pre", false), Structure::Pre(false)));
-        assert!(matches!(classify("PRE", true), Structure::Pre(true)));
+        assert!(matches!(
+            classify("pre", TagKind::Open),
+            Structure::Pre(TagKind::Open)
+        ));
+        assert!(matches!(
+            classify("PRE", TagKind::Close),
+            Structure::Pre(TagKind::Close)
+        ));
     }
 
     #[test]
     fn rule_and_break_and_skip_are_recognised() {
-        assert!(matches!(classify("hr", false), Structure::Rule));
-        assert!(matches!(classify("hr", true), Structure::NotStructural));
-        assert!(matches!(classify("br", false), Structure::LineBreak));
+        assert!(matches!(classify("hr", TagKind::Open), Structure::Rule));
         assert!(matches!(
-            classify("style", false),
+            classify("hr", TagKind::Close),
+            Structure::NotStructural
+        ));
+        assert!(matches!(
+            classify("br", TagKind::Open),
+            Structure::LineBreak
+        ));
+        assert!(matches!(
+            classify("style", TagKind::Open),
             Structure::Skip(SkipKind::Style)
         ));
         // A skip element only opens a skip; its close is not structural (the
         // emitter matches the close by name while inside the skip).
-        assert!(matches!(classify("script", true), Structure::NotStructural));
+        assert!(matches!(
+            classify("script", TagKind::Close),
+            Structure::NotStructural
+        ));
     }
 
     #[test]
     fn inline_and_unknown_elements_are_not_structural() {
-        assert!(matches!(classify("em", false), Structure::NotStructural));
-        assert!(matches!(classify("span", true), Structure::NotStructural));
         assert!(matches!(
-            classify("frobnicate", false),
+            classify("em", TagKind::Open),
+            Structure::NotStructural
+        ));
+        assert!(matches!(
+            classify("span", TagKind::Close),
+            Structure::NotStructural
+        ));
+        assert!(matches!(
+            classify("frobnicate", TagKind::Open),
             Structure::NotStructural
         ));
     }
