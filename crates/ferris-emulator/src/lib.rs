@@ -365,6 +365,11 @@ impl Emulator {
         self.app.take_navigated()
     }
 
+    /// [`App::defer_navigation_presentation`], for paced observations.
+    pub(crate) fn defer_navigation_presentation(&self) -> bool {
+        self.app.defer_navigation_presentation()
+    }
+
     /// [`App::needs_render`], for the paced harness's observations.
     pub(crate) fn needs_render(&self) -> bool {
         self.app.needs_render()

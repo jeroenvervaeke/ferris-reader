@@ -336,6 +336,7 @@ pub(crate) fn handle_transfer(
             }
         }
         DebugCommand::Inject(_)
+        | DebugCommand::Back
         | DebugCommand::Scene
         | DebugCommand::Tree
         | DebugCommand::Shot

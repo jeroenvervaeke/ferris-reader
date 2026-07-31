@@ -310,6 +310,19 @@ impl TtfrRun {
                 self.refresh_full,
                 self.cache_ready_at_start,
             );
+            if !self.direct {
+                if let Some((path, position, target_mode)) = app.reader_open_identity() {
+                    let target_mode = match target_mode {
+                        ferris_core::book::TargetMode::Canonical => "canonical",
+                        ferris_core::book::TargetMode::FastFragment => "fast-fragment",
+                    };
+                    let _ = writeln!(
+                        tx,
+                        "[TTFR] fixture position={}.{} target={} book={}",
+                        position.block, position.within, target_mode, path,
+                    );
+                }
+            }
             // Complete is the final framed record; the host may return as soon
             // as it sees this line, so every auxiliary phase record precedes it.
             self.write_metric(tx, "complete", elapsed_ms, page.images, page.missing_images);
@@ -692,6 +705,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         let was_sleeping = app.is_sleeping();
         let wake = match &action {
             LoopAction::Event(_) => Wake::Event,
+            LoopAction::Command(Ok(DebugCommand::Ttfr)) => Wake::Event,
             LoopAction::Command(_) => Wake::Command,
             LoopAction::Background => Wake::Background,
             LoopAction::Benchmark => Wake::Command,
@@ -764,7 +778,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         // formatter measurably regresses X3 TTFR.
                         let _ = writeln!(
                             tx,
-                            "[TTFR] start cache={} refresh=fast-only book={} position={}.{} commit={} dirty={} fingerprint={}",
+                            "[TTFR] start cache={} measurement=direct refresh=fast-only font_size=2 image_tones=0 text_antialias=false rotation=Portrait book={} position={}.{} commit={} dirty={} fingerprint={}",
                             if disable_cache { "disabled" } else { "enabled" },
                             path.as_str(),
                             position.block,
@@ -831,17 +845,29 @@ pub async fn run_app<'d, P: EinkPanel>(
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
                     } else if app.current_activity() != "library" {
                         let _ = writeln!(tx, "[TTFR] error: open the Library first");
+                    } else if app.reader_cleanup_pending() {
+                        // The host retries this outside the timed interval.
+                        let _ = writeln!(tx, "[TTFR] error: reader cleanup pending");
                     } else {
+                        // This command stands in for the user's Library
+                        // Confirm, so it also restarts the inactivity window.
+                        // Direct benchmarks remain diagnostic automation.
+                        last_input = Instant::now();
+                        let settings = app.settings();
                         // Ack before starting: a slow or absent host cannot add
                         // TX backpressure to the measured interval.
                         let _ = writeln!(
                             tx,
-                            "[TTFR] start cache={} commit={} dirty={} fingerprint={}",
-                            if app.settings().disable_cache {
+                            "[TTFR] start cache={} measurement=production refresh=normal-ui font_size={} image_tones={} text_antialias={} rotation={:?} commit={} dirty={} fingerprint={}",
+                            if settings.disable_cache {
                                 "disabled"
                             } else {
                                 "enabled"
                             },
+                            settings.font_size.index(),
+                            settings.image_tones as u8,
+                            settings.text_antialias,
+                            app.rotation(),
                             GIT_COMMIT,
                             GIT_DIRTY,
                             TREE_FINGERPRINT,
@@ -1003,6 +1029,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         // bypass the debounce — see `ferris_core::present`).
         let observed = Observed {
             navigated: app.take_navigated(),
+            defer_navigation_presentation: app.defer_navigation_presentation(),
             needs_render: app.needs_render(),
             sleep_changed: app.is_sleeping() != was_sleeping,
         };
@@ -1339,6 +1366,15 @@ fn handle_command(
         DebugCommand::Inject(input) => {
             app.handle_event(Event::PhysicalInput(input), storage, pool, factory);
             let _ = writeln!(tx, "[DBG] injected {input:?}");
+        }
+        DebugCommand::Back => {
+            app.handle_event(
+                Event::Action(InputEvent::Press(Button::Back)),
+                storage,
+                pool,
+                factory,
+            );
+            let _ = writeln!(tx, "[DBG] logical back");
         }
         DebugCommand::Scene => {
             let (width, height) = fb.size();
