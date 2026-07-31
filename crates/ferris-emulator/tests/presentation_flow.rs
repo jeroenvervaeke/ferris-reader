@@ -9,11 +9,12 @@
 //! debounce window.
 
 use ferris_core::present::RENDER_DEBOUNCE_MS;
+use ferris_core::render::Element;
 use ferris_core::settings::InactivityTimeout;
 use ferris_core::state_paths::{PROGRESS_PATH, SETTINGS_PATH};
 use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage, PacedEmulator};
-use ferris_hal::Button;
+use ferris_hal::{Button, RefreshMode};
 
 mod common;
 use common::epub_bytes;
@@ -32,8 +33,8 @@ fn multi_page_book() -> String {
 }
 
 /// Boot a paced emulator on `store` and open the single book at the library
-/// root, asserting that every route change on the way presents without any
-/// virtual time passing — navigations bypass the debounce.
+/// root. Non-Reader routes and already-ready books present immediately; a cold
+/// EPUB may leave the Library frame up while its first page is prepared.
 fn open_book_paced(store: MemoryStorage) -> PacedEmulator {
     let emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
     let mut paced = PacedEmulator::new(emu);
@@ -41,13 +42,21 @@ fn open_book_paced(store: MemoryStorage) -> PacedEmulator {
     let frames = paced.frames().len();
     paced.press(Button::Confirm); // Home -> Library
     assert_eq!(paced.activity(), "library");
-    paced.press(Button::Confirm); // the one book -> reader
-    assert_eq!(paced.activity(), "reader");
     assert_eq!(
         paced.frames().len(),
-        frames + 2,
-        "route changes must present immediately, with no time advanced"
+        frames + 1,
+        "non-Reader navigation must present immediately"
     );
+    let frames = paced.frames().len();
+    paced.press(Button::Confirm); // the one book -> reader
+    assert_eq!(paced.activity(), "reader");
+    if !paced.has_background_work() {
+        assert_eq!(
+            paced.frames().len(),
+            frames + 1,
+            "an already-ready Reader navigation must present immediately"
+        );
+    }
     paced
 }
 
@@ -134,6 +143,70 @@ fn a_lone_press_presents_after_one_debounce_interval() {
 }
 
 #[test]
+fn a_short_cold_epub_skips_the_progress_frame() {
+    let store = MemoryStorage::new();
+    store.seed(
+        "/book.epub",
+        &epub_bytes(&[("chapter", "<h1>Chapter One</h1><p>Ready.</p>")]),
+    );
+    let ready_frame = {
+        let mut plain = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.fork()));
+        plain.finish_boot();
+        plain.press(Button::Confirm);
+        plain.press(Button::Confirm);
+        plain.run_background_to_idle();
+        assert!(
+            plain
+                .scene()
+                .iter()
+                .any(|element| matches!(element, Element::Text { text, .. } if text == "Ready.")),
+            "reference render must contain the readable page"
+        );
+        plain
+            .frames()
+            .last()
+            .expect("reference reader frame")
+            .bits
+            .clone()
+    };
+    let mut paced = open_book_paced(store);
+    let frames = paced.frames().len();
+    let library = paced.frames().last().expect("Library frame").bits.clone();
+
+    assert!(paced.has_background_work());
+    while paced.has_background_work() {
+        paced.step_background();
+        paced.advance_ms(1);
+        assert!(
+            paced.now_ms() < RENDER_DEBOUNCE_MS,
+            "short fixture did not become ready inside the grace period"
+        );
+    }
+    assert_eq!(
+        paced.frames().len(),
+        frames,
+        "the transient progress scene must not reach the panel"
+    );
+    assert_eq!(
+        paced.frames().last().expect("held Library frame").bits,
+        library
+    );
+
+    paced.advance_ms(RENDER_DEBOUNCE_MS - paced.now_ms());
+    assert_eq!(paced.frames().len(), frames + 1);
+    assert_eq!(
+        paced.frames().last().expect("reader frame").bits,
+        ready_frame,
+        "the recorded panel frame must match an independent ready-page render"
+    );
+    assert_eq!(
+        paced.last_refresh(),
+        Some(RefreshMode::Full),
+        "the first settled page keeps its ghost-clearing refresh"
+    );
+}
+
+#[test]
 fn background_decode_presents_progress_instead_of_starving_repaints() {
     // Regression (found on hardware, fixed in PR #25): back-to-back decode
     // slices re-armed the debounce every iteration, so no repaint landed
@@ -186,6 +259,24 @@ fn background_decode_presents_progress_instead_of_starving_repaints() {
     let store = MemoryStorage::new();
     store.seed("/book.epub", &epub);
     store.seed(PROGRESS_PATH, &progress);
+    let restoring_frame = {
+        let mut plain = Emulator::with_storage(DeviceProfile::x4(), Box::new(store.fork()));
+        plain.finish_boot();
+        plain.press(Button::Confirm);
+        plain.press(Button::Confirm);
+        assert!(
+            plain.scene().iter().any(
+                |element| matches!(element, Element::Text { text, .. } if text.contains("Restoring"))
+            ),
+            "reference render must contain restore progress"
+        );
+        plain
+            .frames()
+            .last()
+            .expect("reference restore frame")
+            .bits
+            .clone()
+    };
     let mut paced = open_book_paced(store);
     assert!(
         paced.has_background_work(),
@@ -193,12 +284,32 @@ fn background_decode_presents_progress_instead_of_starving_repaints() {
     );
 
     let frames_at_open = paced.frames().len();
+    paced.advance_ms(RENDER_DEBOUNCE_MS - 1);
+    assert_eq!(
+        paced.frames().len(),
+        frames_at_open,
+        "the cold-open grace period holds the Library frame"
+    );
+    paced.advance_ms(1);
+    assert!(
+        paced.has_background_work(),
+        "the deep restore is still cold"
+    );
+    assert_eq!(paced.frames().len(), frames_at_open + 1);
+    assert_eq!(paced.last_refresh(), Some(RefreshMode::Fast));
+    assert_eq!(
+        paced.frames().last().expect("restore frame").bits,
+        restoring_frame,
+        "the recorded panel frame must match an independent restore-progress render"
+    );
+
+    let frames_at_progress = paced.frames().len();
     let mut presented_mid_decode = false;
     // Pump slices at 50ms each, the back-to-back cadence that starved the
     // repaint on device.
     while paced.step_background() {
         paced.advance_ms(50);
-        if paced.frames().len() > frames_at_open {
+        if paced.frames().len() > frames_at_progress {
             presented_mid_decode = true;
             break;
         }

@@ -303,10 +303,10 @@ pub struct App {
     clock_write_pending: Option<Clock>,
     /// Set when an event pushed, popped, or replaced an activity — a route
     /// change, as opposed to an in-screen update. Collected by
-    /// [`take_navigated`](Self::take_navigated); shells present route changes
-    /// immediately instead of debouncing them (the debounce exists to coalesce
-    /// scroll bursts *within* a screen — holding the old screen through it
-    /// after a navigation reads as a freeze).
+    /// [`take_navigated`](Self::take_navigated); shells normally present route
+    /// changes immediately instead of debouncing them. A cold Reader open is
+    /// the exception: one debounce interval lets its transient progress scene
+    /// be replaced before it reaches the panel.
     navigated: bool,
     /// True while the device sleeps (Power short-press toggles it). The panel
     /// holds its last frame at zero power, so sleeping draws nothing: input
@@ -608,6 +608,21 @@ impl App {
     #[must_use]
     pub fn benchmark_cache_ready(&self) -> bool {
         self.top().benchmark_cache_ready()
+    }
+
+    /// The path, resolved page start, and bookmark policy of the active reader.
+    #[must_use]
+    pub fn reader_open_identity(&self) -> Option<(&str, Position, crate::book::TargetMode)> {
+        match self.top() {
+            ActivityState::Reader(reader) => reader.open_identity(),
+            _ => None,
+        }
+    }
+
+    /// Whether a retired reader still owns resources needed by the next open.
+    #[must_use]
+    pub fn reader_cleanup_pending(&self) -> bool {
+        self.closing_reader.is_some() || self.pending_reader.is_some()
     }
 
     /// Current Contents/menu state for the serial device benchmark.
@@ -976,12 +991,19 @@ impl App {
         self.refresh.needs_render()
     }
 
+    /// Whether an observed navigation is a normal cold Reader open whose
+    /// temporary progress scene may wait for the presentation deadline. Warm
+    /// opens are already ready and direct benchmark opens stay immediate.
+    #[must_use]
+    pub fn defer_navigation_presentation(&self) -> bool {
+        self.reader_open_pending && self.benchmark_rotation_original.is_none()
+    }
+
     /// Whether an event since the last call pushed, popped, or replaced an
-    /// activity — a route change. Cleared on read. Shells present a route
-    /// change immediately instead of arming the render debounce: the debounce
-    /// coalesces scroll bursts *within* a screen (cursor moves, page turns),
-    /// but a navigation is terminal, and holding the previous screen through
-    /// the debounce interval reads as a freeze.
+    /// activity — a route change. Cleared on read. Shells normally present a
+    /// route change immediately instead of arming the render debounce; see
+    /// [`defer_navigation_presentation`](Self::defer_navigation_presentation)
+    /// for the cold Reader exception.
     pub fn take_navigated(&mut self) -> bool {
         core::mem::take(&mut self.navigated)
     }
@@ -1796,6 +1818,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_normal_pending_reader_open_defers_navigation_presentation() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let mut app = app(&mut storage);
+
+        assert!(!app.defer_navigation_presentation());
+        app.reader_open_pending = true;
+        assert!(app.defer_navigation_presentation());
+
+        app.benchmark_rotation_original = Some(Rotation::Portrait);
+        assert!(!app.defer_navigation_presentation());
+
+        app.benchmark_rotation_original = None;
+        app.reader_open_pending = false;
+        assert!(!app.defer_navigation_presentation());
+    }
+
+    #[test]
     fn direct_benchmark_does_not_change_user_settings() {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let env = storage.clone();
@@ -1827,6 +1866,7 @@ mod tests {
             &mut pool,
             &env,
         ));
+        assert!(!app.defer_navigation_presentation());
         assert_eq!(app.settings(), settings);
         assert_eq!(app.rotation, Rotation::Portrait);
         assert_eq!(app.refresh.take(15), Some(RefreshMode::Fast));
@@ -1939,7 +1979,16 @@ mod tests {
             &mut pool,
             &env,
         ));
+        assert_eq!(
+            app.reader_open_identity(),
+            Some((
+                "/closing.epub",
+                Position::default(),
+                crate::book::TargetMode::FastFragment,
+            ))
+        );
         app.close_benchmark();
+        assert!(app.reader_cleanup_pending());
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert_eq!(app.poll_machines(&mut cx), Poll::Ready(true));
         assert!(
@@ -1949,6 +1998,7 @@ mod tests {
 
         app.run_background(&mut storage, &mut pool);
         assert!(app.closing_reader.is_none());
+        assert!(!app.reader_cleanup_pending());
         assert!(app.open_book_for_benchmark(
             "/closing.epub",
             Position::default(),

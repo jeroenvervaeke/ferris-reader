@@ -1,7 +1,9 @@
 # Time to first restored page (TTFR)
 
-TTFR is measured from the instant Confirm is accepted for the selected Library
-book to panel completion, not to an app-state or scene change:
+Production TTFR is measured from the instant Confirm is accepted for the
+selected Library book to panel completion, not to an app-state or scene change.
+The direct engine benchmark starts at the equivalent direct-open boundary and
+deliberately excludes Library state and user display policy:
 
 - **TTFR-readable** ends after the restored page's reading-face text has been
   pushed and the panel BUSY wait has returned.
@@ -18,10 +20,11 @@ framebuffer/render/panel calls, included in the preceding wall-clock phases).
 ## Standard fixture and bookmark
 
 Use `testdata/books/pg30155-images.epub` at the device path
-`/pg30155-images.epub`. The standard X3/default-font bookmark is:
+`/pg30155-images.epub`. The standard X3/default-font encoded restore position
+is:
 
 ```text
-9223372127049092105.0 /pg30155-images.epub
+9223372127049092105.0
 ```
 
 That is page 180 of 397 in this fixture: spine section 21, local cache offset
@@ -30,26 +33,87 @@ image. The host regression proves TTFR-readable reaches it while that image is
 still a placeholder, then TTFR-complete reaches it with the image present.
 
 On a dedicated test card (or after backing up `/ferris/progress.txt`), install
-the fixture and bookmark:
+the fixture and a bookmark stamped for the current block-cache format. The
+current format is 13, so this concrete seed is:
 
 ```bash
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   testdata/books/pg30155-images.epub /pg30155-images.epub
 
 bookmark=$(mktemp)
-printf '%s\n' '9223372127049092105.0 /pg30155-images.epub' > "$bookmark"
+printf '%s\n' '9223372127049092105.0@13 /pg30155-images.epub' > "$bookmark"
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   "$bookmark" /ferris/progress.txt
 rm "$bookmark"
 ```
 
-No UI setup is required. The wrapper sends `benchmark <cache-mode> <path>` over
-serial, which opens the book directly from any screen, applies a session-only
-cache override, and restores the user's in-memory setting after the series:
+An unstamped or older-format bookmark still restores safely, but uses the
+canonical-section fallback and is not valid for the standard production TTFR
+target. To restamp an existing bookmark without hand-editing it, select the
+fixture in Library, enter it once, then leave with Back. Firmware rewrites the
+saved line with the running format (currently `@13`). Repeat this after a future
+`CACHE_FORMAT` bump; do not copy the literal 13 forward.
+
+## Direct engine path
+
+The wrapper defaults to `--path direct`. It sends `benchmark <cache-mode>
+<position> <path>` over serial, opens directly from any screen, applies fixed
+large-font/grayscale/no-text-antialias/portrait settings and a session-only
+cache override, then restores the user's in-memory state. No Library setup or
+saved bookmark is used:
 
 ```bash
 scripts/benchmark-ttfr.sh --cache disabled
+scripts/benchmark-ttfr.sh --cache enabled
 ```
+
+Every direct open requests a non-counting Fast differential, so the periodic
+ghost-clearing policy cannot promote it to Full. The host rejects the series if
+any measured Half or Full base refresh occurs. Necessary Fast and grayscale
+presentation time remains included: TTFR ends at settled panel pixels.
+
+`--cache disabled` forces a rebuild on every measured direct open. Before an
+enabled series, warm the book outside timing and wait until serial `status`
+reports `build=no`; every enabled sample must report
+`cache_ready_at_start=true`.
+
+## Production Library path
+
+Production mode sends the existing device-side `ttfr` command, which injects
+the same logical Confirm action used by Library and leaves normal UI refresh
+policy intact:
+
+```bash
+scripts/benchmark-ttfr.sh --path production --cache disabled
+scripts/benchmark-ttfr.sh --path production --cache enabled
+```
+
+Before each series:
+
+1. Leave `/pg30155-images.epub` selected in Library with the exact encoded
+   position above saved and stamped by the running `CACHE_FORMAT`.
+2. Set the live font size, image tones, text-antialias, rotation, and Settings
+   -> Disable cache state. In production mode `--cache` is an assertion; it
+   does not override the device setting.
+3. For enabled mode, finish the warm-up with `status` showing `build=no`, then
+   return to Library before starting the series.
+
+The `--book` and `--position` values remain fixture metadata and expectations;
+they do not select or reposition the production UI. For every run the host
+checks the opened path and resolved position against them, requires the
+current-format `fast-fragment` target mode, checks the reported cache mode,
+requires display settings to be present and stable across the series, and
+requires at least one normal Full base refresh. It then dispatches logical
+Back (independent of physical-button remapping), waits for cleanup, and starts
+the next run from Library.
+
+Production records store the live display settings. The standard fixture's
+encoded position, spine section, and local offset remain meaningful at any
+setting, but page number and page count depend on layout. Consequently
+`fixture.resume.page` and `page_count` are `null` when production uses a font
+size or rotation other than the direct benchmark defaults.
+
+## Records and comparison
 
 The optional arguments are serial port and run count, for example
 `scripts/benchmark-ttfr.sh /dev/ttyACM0 10`. The script prints a Markdown
@@ -66,31 +130,30 @@ scripts/compare-ttfr.py benchmarks/ttfr/results/base.json \
   benchmarks/ttfr/results/candidate.json
 ```
 
+Keep measurement paths and cache modes equal when checking a regression.
+Existing v1 records without the new path/settings fields remain schema-valid
+and retain their historical Fast-only direct-path meaning. Accordingly,
+"production record" in the dated sections below means an uninstrumented
+firmware record, not the newly named production Library path, unless stated
+otherwise.
+
 Set `FERRIS_PORT` or `FERRIS_TTFR_RUNS` to change either default without
-positional arguments; `FERRIS_TTFR_BOOK` overrides the default
-`/pg30155-images.epub` path.
-
-Each measured open requests a non-counting Fast differential, so the periodic
-ghost-clearing policy cannot promote it to Full. The device reports every base
-refresh, and the host rejects the series if any measured Half or Full occurs.
-Necessary Fast and grayscale presentation time remains included: TTFR ends at
-settled panel pixels, so removing all panel time would no longer measure TTFR.
-
-For the enabled-cache comparison, first open once with cache enabled and wait
-until `status` reports `build=no`; that warm-up is outside the timed series.
-Then run `scripts/benchmark-ttfr.sh --cache enabled`. Pass `--raw` directly to
-`ferris-debug` when the underlying wire records are useful:
+positional arguments; `FERRIS_TTFR_BOOK` and `FERRIS_TTFR_POSITION` override
+the fixture metadata. Pass `--raw` directly to `ferris-debug` when the wire
+records are useful. This example is direct because it supplies a book and
+omits `--production-path`:
 
 ```bash
 cargo run -p ferris-debug -- --raw --port /dev/ttyACM1 \
-  --expect-cache disabled --book /pg30155-images.epub ttfr 5
+  --expect-cache disabled --book /pg30155-images.epub \
+  --position 9223372127049092105.0 ttfr 5
 ```
 
 Example wire records:
 
 ```text
 [TTFR] readable ms=... images=1 missing=1 sd_r=...ms/...B sd_w=...ms/...B sd_m=...ms
-[TTFR] phases open=...ms target=...ms images=...ms present=...ms refresh_fast=... refresh_half=0 refresh_full=0 cache_ready=...
+[TTFR] phases open=...ms target=...ms images=...ms present=...ms refresh_fast=... refresh_half=... refresh_full=... cache_ready=...
 [TTFR] complete ms=... images=1 missing=0 sd_r=...ms/...B sd_w=...ms/...B sd_m=...ms
 ```
 

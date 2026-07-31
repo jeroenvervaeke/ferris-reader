@@ -12,12 +12,37 @@ scripts/benchmark-ttfr.sh --cache disabled
 scripts/benchmark-ttfr.sh --cache enabled
 ```
 
-The cache-enabled command is accepted only when the complete cache was already
-ready at the start of every measured run. Both commands reject any measured
-Half or Full panel refresh. The scripts pass an explicit resume position and
-the host verifies the standard book's device size against the repository copy;
-the user's saved progress and settings are untouched. Source metadata is
-stamped into the flashed firmware, not inferred from the host checkout.
+This defaults to the **direct** engine path: explicit book/position, fixed
+large-font/grayscale/portrait settings, a forced cache mode, and Fast-only base
+refreshes. It runs from any screen and does not persist benchmark progress or
+settings. A cache-enabled series is accepted only when the complete cache was
+ready at the start of every measured run.
+
+Record the real Library path separately:
+
+```bash
+scripts/benchmark-ttfr.sh --path production --cache disabled
+scripts/benchmark-ttfr.sh --path production --cache enabled
+```
+
+Production mode uses the selected Library book, saved position, live display
+settings, live Disable cache setting, and normal UI Full refresh. Before
+running, leave the standard fixture selected in Library with position
+`9223372127049092105.0` stamped by the running `CACHE_FORMAT`. A legacy
+unstamped bookmark is not sufficient: enter the book and leave it with Back to
+restamp it (currently `@13`). For enabled mode, also finish the warm-up before
+returning to Library.
+
+Here `--book`, `--position`, and `--cache` are expectations, not production UI
+overrides. The host checks the opened path/position and current-format target
+mode, cache mode, stable reported settings, and required Full refresh, then
+uses logical Back and waits for reader cleanup between samples. Non-default
+font size or rotation makes the record's layout-dependent `page` and
+`page_count` fields `null`; its encoded position remains authoritative.
+
+Both paths verify the standard book's device size against the repository copy.
+Source metadata is stamped into the flashed firmware, not inferred from the
+host checkout.
 Override the output path with `--record FILE` or
 `FERRIS_TTFR_RECORD`; existing files are never overwritten.
 
@@ -28,9 +53,9 @@ scripts/compare-ttfr.py benchmarks/ttfr/results/base.json \
   benchmarks/ttfr/results/candidate.json
 ```
 
-The comparison's delta is always candidate minus base. Keep cache modes equal
-when checking a code regression; comparing different modes is useful for
-quantifying the cache behavior itself.
+The comparison's delta is always candidate minus base. Keep measurement paths
+and cache modes equal when checking a regression. Historical v1 records remain
+schema-valid and retain their Fast-only direct-path meaning.
 
 Function-level profiles live separately in `profiles/` and use
 `ferris-reader.ttfr-profile.v1`, defined by `profile-schema-v1.json`. Build and

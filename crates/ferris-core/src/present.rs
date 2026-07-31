@@ -16,9 +16,9 @@
 //!
 //! The rules, in the order [`decide`](Presenter::decide) applies them:
 //! - the **deadline** firing presents the coalesced frame;
-//! - a **navigation** (route change) presents immediately — the debounce
-//!   exists to coalesce scroll bursts *within* a screen, and holding the old
-//!   screen after a navigation reads as a freeze;
+//! - a **navigation** (route change) presents immediately, except a cold
+//!   Reader open may wait one debounce interval so background work can replace
+//!   its transient progress screen with readable content;
 //! - a **sleep/wake** transition presents immediately — a mode change must
 //!   show at once;
 //! - a **command** that changed state presents immediately — scripted serial
@@ -49,6 +49,9 @@ pub struct Observed {
     /// [`App::take_navigated`](crate::App::take_navigated) — the wake pushed,
     /// popped, or replaced an activity.
     pub navigated: bool,
+    /// [`App::defer_navigation_presentation`](crate::App::defer_navigation_presentation)
+    /// — this navigation is a cold Reader open whose page is not ready yet.
+    pub defer_navigation_presentation: bool,
     /// [`App::needs_render`](crate::App::needs_render) — an un-presented
     /// change exists.
     pub needs_render: bool,
@@ -106,7 +109,7 @@ impl<T: Copy> Presenter<T> {
     /// `now` is only stored (never compared), so any monotonic instant works.
     pub fn decide(&mut self, wake: Wake, observed: Observed, now: T) -> Decision {
         let present = wake == Wake::Deadline
-            || observed.navigated
+            || (observed.navigated && !observed.defer_navigation_presentation)
             || observed.sleep_changed
             || (wake == Wake::Command && observed.needs_render);
         if present {
@@ -176,6 +179,34 @@ mod tests {
     }
 
     #[test]
+    fn cold_reader_navigation_waits_for_the_deadline() {
+        let mut p = Presenter::new();
+        let observed = Observed {
+            navigated: true,
+            defer_navigation_presentation: true,
+            needs_render: true,
+            ..Observed::default()
+        };
+        assert_eq!(p.decide(Wake::Event, observed, 0u64), Decision::Dirty);
+        assert_eq!(p.pending_since(), Some(0));
+        assert_eq!(p.decide(Wake::Deadline, changed(), 300), Decision::Present);
+        assert_eq!(p.pending_since(), None);
+    }
+
+    #[test]
+    fn command_keeps_a_cold_reader_navigation_immediate() {
+        let mut p = Presenter::new();
+        let observed = Observed {
+            navigated: true,
+            defer_navigation_presentation: true,
+            needs_render: true,
+            ..Observed::default()
+        };
+        assert_eq!(p.decide(Wake::Command, observed, 0u64), Decision::Present);
+        assert_eq!(p.pending_since(), None);
+    }
+
+    #[test]
     fn navigation_consumes_a_pending_debounce() {
         let mut p = Presenter::new();
         // A scroll armed the debounce, then the user navigated away: the
@@ -241,6 +272,7 @@ mod tests {
     fn sleep_transition_presents_immediately() {
         let mut p = Presenter::new();
         let observed = Observed {
+            defer_navigation_presentation: true,
             needs_render: true,
             sleep_changed: true,
             ..Observed::default()
