@@ -38,6 +38,7 @@ use ferris_hal::{Storage, StorageError};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
+use crate::doc::ImageRef;
 use crate::render::{GrayImage, ToneMap};
 
 /// Why an image could not be decoded. Every variant degrades to "this image
@@ -489,7 +490,7 @@ pub fn bucket_dir(dir: &str, id: u32) -> String {
 /// resets the derived index and lets the normal decode path rebuild it.
 pub(super) struct Manifest {
     path: String,
-    entries: Vec<(u32, u16, u16)>,
+    entries: Vec<ImageRef>,
     persisted: bool,
 }
 
@@ -573,7 +574,7 @@ impl Manifest {
         self.entries
             .iter()
             .rev()
-            .find_map(|&(known, width, height)| (known == id).then_some((width, height)))
+            .find_map(|entry| (entry.id == id).then_some((entry.width, entry.height)))
     }
 
     pub(super) async fn record(
@@ -610,7 +611,7 @@ impl Manifest {
             storage.write_file(&self.path, &first).await
         };
         self.persisted = written.is_ok();
-        self.entries.push((id, width, height));
+        self.entries.push(ImageRef { id, width, height });
     }
 
     fn reset(&mut self, storage: &mut dyn Storage) {
@@ -629,7 +630,7 @@ impl Manifest {
     }
 }
 
-fn parse_manifest_record(record: &[u8]) -> Option<(u32, u16, u16)> {
+fn parse_manifest_record(record: &[u8]) -> Option<ImageRef> {
     let id = u32::from_le_bytes(record.get(..4)?.try_into().ok()?);
     let width = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
     let height = u16::from_le_bytes(record.get(6..8)?.try_into().ok()?);
@@ -637,7 +638,7 @@ fn parse_manifest_record(record: &[u8]) -> Option<(u32, u16, u16)> {
     let checksum = u32::from_le_bytes(record.get(12..)?.try_into().ok()?);
     (stored_len(width, height) == Some(file_len)
         && manifest_checksum(record.get(..12)?) == checksum)
-        .then_some((id, width, height))
+        .then_some(ImageRef { id, width, height })
 }
 
 fn manifest_path(dir: &str) -> String {

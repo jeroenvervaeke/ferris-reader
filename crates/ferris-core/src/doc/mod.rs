@@ -339,6 +339,13 @@ impl InlineStyle {
     }
 }
 
+/// An inline-style boundary: `style` applies from byte offset `at` onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleMark {
+    pub at: u32,
+    pub style: InlineStyle,
+}
+
 /// A list item's leading marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListMarker {
@@ -473,6 +480,18 @@ mod tests {
         assert_eq!(
             InlineStyle::CODE.font(crate::typography::Font::Body),
             crate::typography::Font::ReadingCode
+        );
+    }
+
+    #[test]
+    fn named_ir_records_cost_no_more_than_their_old_tuples() {
+        assert_eq!(
+            core::mem::size_of::<StyleMark>(),
+            core::mem::size_of::<(u32, InlineStyle)>()
+        );
+        assert_eq!(
+            core::mem::size_of::<ImageRef>(),
+            core::mem::size_of::<(u32, u16, u16)>()
         );
     }
 }

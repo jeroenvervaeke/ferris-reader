@@ -21,7 +21,7 @@ use ferris_hal::DeviceModel;
 use crate::doc::paginate::{LineFragment, PageItem, Pager};
 use crate::doc::{InlineStyle, ListMarker};
 use crate::layout::{BookThumbnail, LineFrag, MainAlign, Segment, TableLineCell, Widget};
-use crate::render::RenderCtx;
+use crate::render::{Dimensions, RenderCtx};
 use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
 
@@ -541,7 +541,7 @@ fn banner_text(args: core::fmt::Arguments<'_>) -> Option<String> {
 /// budget leaves room for the title strip, the bottom gap, and the end marker so
 /// content never collides with the button sheet. `body_font` is the reading face
 /// the page is measured against, so the budget floor tracks the chosen size.
-pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
+pub(super) fn geometry(model: DeviceModel, body_font: Font) -> Dimensions {
     let g = model.geometry();
     let screen_w = g.height(); // portrait width
     let screen_h = g.width(); // portrait height
@@ -552,7 +552,10 @@ pub(super) fn geometry(model: DeviceModel, body_font: Font) -> (u32, u32) {
     let page_height = screen_h
         .saturating_sub(reserved)
         .max(body_font.line_advance());
-    (content_width, page_height)
+    Dimensions {
+        width: content_width,
+        height: page_height,
+    }
 }
 
 /// Build the widget for one display line, borrowing the pager's page buffer.
@@ -651,16 +654,24 @@ mod tests {
 
     #[test]
     fn geometry_gives_a_sane_page_on_both_devices() {
+        assert_eq!(
+            core::mem::size_of::<Dimensions>(),
+            core::mem::size_of::<(u32, u32)>()
+        );
         let body_font = Font::Reading(ReadSize::default());
         for model in [DeviceModel::X3, DeviceModel::X4] {
-            let (width, page_height) = geometry(model, body_font);
-            assert!(width > 200, "content width too small: {width}");
+            let dimensions = geometry(model, body_font);
+            assert!(
+                dimensions.width > 200,
+                "content width too small: {}",
+                dimensions.width
+            );
             // The budget must hold a screenful of body lines, but not the whole
             // panel (the sheet, title strip and margins are reserved).
-            let rows = page_height / body_font.line_advance();
+            let rows = dimensions.height / body_font.line_advance();
             assert!((10..40).contains(&rows), "unexpected rows-per-page: {rows}");
             assert!(
-                page_height < model.geometry().width(),
+                dimensions.height < model.geometry().width(),
                 "budget leaves no chrome room"
             );
         }
@@ -669,8 +680,8 @@ mod tests {
     #[test]
     fn x3_default_page_fits_nineteen_lines() {
         let body_font = Font::Reading(ReadSize::default());
-        let (_, page_height) = geometry(DeviceModel::X3, body_font);
-        assert_eq!(page_height / body_font.line_advance(), 19);
+        let dimensions = geometry(DeviceModel::X3, body_font);
+        assert_eq!(dimensions.height / body_font.line_advance(), 19);
     }
 
     #[test]

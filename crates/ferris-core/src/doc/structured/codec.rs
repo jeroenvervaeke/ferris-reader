@@ -37,8 +37,8 @@ use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use super::super::{
-    Block, ImageRef, InlineImage, InlineStyle, ListMarker, Run, TableCell, TableRow, Text,
-    MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
+    Block, ImageRef, InlineImage, InlineStyle, ListMarker, Run, StyleMark, TableCell, TableRow,
+    Text, MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS,
 };
 
 /// Largest text payload a single record carries. Sized so a whole record stays
@@ -51,14 +51,13 @@ pub const MAX_BLOCK_TEXT: usize = 4096;
 /// non-final piece of a block too long for one record (its text flows into the
 /// next), so the reader draws no paragraph break between them.
 ///
-/// `marks` are inline-style boundaries over `text`: each `(offset, style)` means
-/// "from this byte offset onward the run style is `style`", so the payload is
-/// written as one run per span (see [`write_text_block`]). Pass `&[]` for
-/// uniformly plain text.
+/// `marks` are inline-style boundaries over `text`, so the payload is written
+/// as one run per span (see [`write_text_block`]). Pass `&[]` for uniformly
+/// plain text.
 pub fn write_paragraph(
     out: &mut Vec<u8>,
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
@@ -77,7 +76,7 @@ pub fn write_paragraph(
 pub fn write_pre(
     out: &mut Vec<u8>,
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
@@ -99,7 +98,7 @@ pub fn write_heading(
     out: &mut Vec<u8>,
     level: u8,
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
@@ -120,7 +119,7 @@ pub fn write_quote(
     out: &mut Vec<u8>,
     depth: u8,
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
@@ -142,7 +141,7 @@ pub fn write_list_item(
     marker: Option<ListMarker>,
     depth: u8,
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     continues: bool,
 ) -> Result<(), TryReserveError> {
@@ -226,7 +225,10 @@ pub fn write_table_cell(
     header: bool,
     continues: bool,
 ) -> Result<(), TryReserveError> {
-    let marks = [(0, InlineStyle::BOLD)];
+    let marks = [StyleMark {
+        at: 0,
+        style: InlineStyle::BOLD,
+    }];
     write_text_block(
         out,
         KIND_TABLE_CELL,
@@ -349,7 +351,7 @@ fn write_text_block(
     kind: u8,
     header: &[u8],
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
     inline: &[InlineImage],
     flags: u8,
 ) -> Result<(), TryReserveError> {
@@ -395,7 +397,7 @@ fn write_text_block(
 /// [`PLAIN`]: InlineStyle::PLAIN
 fn run_bounds(
     text: &str,
-    marks: &[(u32, InlineStyle)],
+    marks: &[StyleMark],
 ) -> heapless::Vec<(usize, usize, InlineStyle), MAX_RUNS> {
     let mut runs: heapless::Vec<(usize, usize, InlineStyle), MAX_RUNS> = heapless::Vec::new();
     let len = text.len();
@@ -414,7 +416,11 @@ fn run_bounds(
 
     let mut start = 0usize;
     let mut style = InlineStyle::PLAIN;
-    for &(at, next_style) in marks {
+    for &StyleMark {
+        at,
+        style: next_style,
+    } in marks
+    {
         let at = (at as usize).min(len);
         push(start, at, style);
         start = at;
@@ -892,9 +898,18 @@ mod tests {
         // "plain BOLD plain" — marks at the emphasis boundaries.
         let text = "a bold c";
         let marks = [
-            (0, InlineStyle::PLAIN),
-            (2, InlineStyle::BOLD),
-            (6, InlineStyle::PLAIN),
+            StyleMark {
+                at: 0,
+                style: InlineStyle::PLAIN,
+            },
+            StyleMark {
+                at: 2,
+                style: InlineStyle::BOLD,
+            },
+            StyleMark {
+                at: 6,
+                style: InlineStyle::PLAIN,
+            },
         ];
         let mut out = Vec::new();
         write_paragraph(&mut out, text, &marks, &[], false).unwrap();
@@ -914,7 +929,10 @@ mod tests {
         write_paragraph(
             &mut out,
             "hi there",
-            &[(3, InlineStyle::ITALIC)],
+            &[StyleMark {
+                at: 3,
+                style: InlineStyle::ITALIC,
+            }],
             &[],
             false,
         )
@@ -944,14 +962,17 @@ mod tests {
         // be decodable (run_count <= MAX_RUNS) with the overflow merged, not
         // rejected as corrupt.
         let text: std::string::String = "x".repeat(MAX_RUNS * 2);
-        let marks: Vec<(u32, InlineStyle)> = (0..text.len())
+        let marks: Vec<StyleMark> = (0..text.len())
             .map(|i| {
                 let style = if i % 2 == 0 {
                     InlineStyle::BOLD
                 } else {
                     InlineStyle::PLAIN
                 };
-                (i as u32, style)
+                StyleMark {
+                    at: i as u32,
+                    style,
+                }
             })
             .collect();
         let mut out = Vec::new();
@@ -1073,7 +1094,16 @@ mod tests {
         write_paragraph(
             &mut out,
             "aB",
-            &[(0, InlineStyle::PLAIN), (1, InlineStyle::BOLD)],
+            &[
+                StyleMark {
+                    at: 0,
+                    style: InlineStyle::PLAIN,
+                },
+                StyleMark {
+                    at: 1,
+                    style: InlineStyle::BOLD,
+                },
+            ],
             &[inline(1, 0x1122_3344, 0x5566, 0x7788)],
             true,
         )

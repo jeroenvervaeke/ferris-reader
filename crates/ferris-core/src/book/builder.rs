@@ -68,6 +68,14 @@ struct DataFile {
     path: String,
 }
 
+/// One zeroed image slot waiting for its paced dimension probe.
+struct PendingProbe {
+    field_at: usize,
+    record_at: usize,
+    href: String,
+    alt: String,
+}
+
 /// Most closed `data:` source files held while their pending entries are in
 /// flight. A record holds at most [`MAX_INLINE_IMAGES`](crate::doc) inline
 /// slots before it splits, so the genuine backlog is small; past the cap the
@@ -246,16 +254,16 @@ struct Run {
     /// the same pictures across sections (decorations, repeated figures), and
     /// on the device every on-disk probe still costs a FAT walk to the bucket —
     /// this makes each unique image pay that at most once per session.
-    resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
+    resolved_images: alloc::vec::Vec<crate::doc::ImageRef>,
     /// Image slots awaiting a dimension probe — inline entries *and* block-level
-    /// figures — as `(id-field offset, record start, raw href, alt)` in `records`.
+    /// figures — with their id-field offset, record start, raw href, and alt.
     /// Each is a zeroed placeholder already written into its record;
     /// [`resolve_probe`](Run::resolve_probe) probes one per slice (a probe costs
     /// a directory scan on device, so an equation- or chart-dense chunk must not
     /// burst dozens into one slice) and patches the dimensions in place. A
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
-    pending_probes: alloc::collections::VecDeque<(usize, usize, String, String)>,
+    pending_probes: alloc::collections::VecDeque<PendingProbe>,
     /// The in-flight image job's id and how many slices it has consumed —
     /// surfaced through [`BuildYield`] to the `status` debug line.
     job_id: u32,
@@ -1259,7 +1267,7 @@ impl Run {
         }
         let base = self.section_flushed;
         self.pending_probes
-            .retain(|&(_, record_at, _, _)| base + record_at as u64 >= target);
+            .retain(|probe| base + probe.record_at as u64 >= target);
     }
 
     /// Count then discard complete canonical records before the target. The
@@ -1286,9 +1294,9 @@ impl Run {
             return FastScan::Invalid;
         }
         self.records.drain(..cut);
-        for (off, record_at, _, _) in &mut self.pending_probes {
-            *off -= cut;
-            *record_at -= cut;
+        for probe in &mut self.pending_probes {
+            probe.field_at -= cut;
+            probe.record_at -= cut;
         }
         self.section_flushed = target;
         FastScan::Ready
@@ -1355,7 +1363,7 @@ impl Run {
     fn flush_len(&self) -> usize {
         self.pending_probes
             .iter()
-            .map(|&(_, record_at, _, _)| record_at)
+            .map(|probe| probe.record_at)
             .min()
             .unwrap_or(self.records.len())
     }
@@ -1474,12 +1482,12 @@ impl Run {
                 .map(|&(_, len)| len)
                 .sum();
             if self.pending_probes.try_reserve(1).is_ok() {
-                self.pending_probes.push_back((
-                    at + shift,
-                    record_at + shift,
-                    image.href,
-                    image.alt,
-                ));
+                self.pending_probes.push_back(PendingProbe {
+                    field_at: at + shift,
+                    record_at: record_at + shift,
+                    href: image.href,
+                    alt: image.alt,
+                });
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
@@ -1551,12 +1559,12 @@ impl Run {
             if self.pending_probes.try_reserve(1).is_ok() {
                 // The href *moves* into the queue — its owned copy was made
                 // once, bounded, at parse time (see the emitter's MAX_HREF).
-                self.pending_probes.push_back((
-                    end + rank * record.len() + 2,
-                    end + rank * record.len(),
-                    core::mem::take(&mut image.href),
-                    core::mem::take(&mut image.alt),
-                ));
+                self.pending_probes.push_back(PendingProbe {
+                    field_at: end + rank * record.len() + 2,
+                    record_at: end + rank * record.len(),
+                    href: core::mem::take(&mut image.href),
+                    alt: core::mem::take(&mut image.alt),
+                });
             }
             // On OOM the probe slot stays unqueued and the placeholder a
             // zeroed tombstone — the image is dropped, the prose keeps
@@ -1571,12 +1579,18 @@ impl Run {
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
     async fn resolve_probe<G: DecodeGuard>(&mut self, g: &mut G) {
-        let Some((off, _, href, alt)) = self.pending_probes.pop_front() else {
+        let Some(PendingProbe {
+            field_at,
+            href,
+            alt,
+            ..
+        }) = self.pending_probes.pop_front()
+        else {
             return;
         };
-        let at = self.section_flushed + off as u64;
+        let at = self.section_flushed + field_at as u64;
         if let Some(reference) = self.image_ref(&href, alt, at, g).await {
-            crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
+            crate::doc::structured::patch_inline_dims(&mut self.records, field_at, reference);
         }
     }
 
@@ -1609,12 +1623,12 @@ impl Run {
                 len,
             })
         });
-        if let Some(&(_, width, height)) = self
+        if let Some(reference) = self
             .resolved_images
             .iter()
-            .find(|&&(known, _, _)| known == id)
+            .find(|reference| reference.id == id)
         {
-            return Some(crate::doc::ImageRef { id, width, height });
+            return Some(*reference);
         }
         if self.reuse_images {
             if let Some((width, height)) = self.image_manifest.get(id) {
@@ -1755,7 +1769,7 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|&(known, _, _)| known == id)
+            .any(|reference| reference.id == id)
             || (self.reuse_images && self.image_manifest.get(id).is_some());
         if known {
             let mut pathless = String::new();
@@ -1775,7 +1789,7 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|&(known, _, _)| known == id)
+            .any(|reference| reference.id == id)
             || (self.reuse_images && self.image_manifest.get(id).is_some());
         if known {
             if let Some(section) = self.section.as_mut() {
@@ -1849,7 +1863,8 @@ impl Run {
     /// growth: on OOM the next reference just re-probes storage).
     fn remember_image(&mut self, id: u32, width: u16, height: u16) {
         if self.resolved_images.try_reserve(1).is_ok() {
-            self.resolved_images.push((id, width, height));
+            self.resolved_images
+                .push(crate::doc::ImageRef { id, width, height });
         }
     }
 
@@ -1883,9 +1898,9 @@ impl Run {
             self.records.clear();
         } else {
             self.records.drain(..len);
-            for (off, record_at, _, _) in &mut self.pending_probes {
-                *off -= len;
-                *record_at -= len;
+            for probe in &mut self.pending_probes {
+                probe.field_at -= len;
+                probe.record_at -= len;
             }
         }
         Ok(true)
@@ -1922,7 +1937,17 @@ mod tests {
         decoded, decoded_blocks, drain, noise_png, reveal_first_page, tiny_png,
     };
     use super::super::*;
+    use super::PendingProbe;
     use crate::test_support::MemStorage;
+
+    #[test]
+    fn pending_probe_costs_no_more_than_the_old_tuple() {
+        assert_eq!(
+            core::mem::size_of::<PendingProbe>(),
+            core::mem::size_of::<(usize, usize, String, String)>()
+        );
+    }
+
     /// A four-section EPUB whose sections are labelled for order assertions.
     fn four_section_epub() -> std::vec::Vec<u8> {
         epub::tests::build_epub(&[

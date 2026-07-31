@@ -48,7 +48,8 @@ use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::{
-    ImageRef, InlineImage, InlineStyle, ListMarker, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
+    ImageRef, InlineImage, InlineStyle, ListMarker, StyleMark, MAX_INLINE_IMAGES,
+    OBJECT_REPLACEMENT,
 };
 pub use datauri::DATA_HREF_PREFIX;
 use datauri::{Probe, Pump};
@@ -1338,7 +1339,7 @@ impl BlockEmitter {
     /// without bound — past the cap the boundary is dropped and the prior run's
     /// style bleeds, a graceful loss only pathological markup reaches.
     fn record_mark(&mut self, style: InlineStyle) {
-        if self.cur.marks.last().map(|&(_, s)| s) == Some(style) {
+        if self.cur.marks.last().map(|mark| mark.style) == Some(style) {
             return;
         }
         if self.cur.marks.len() >= MAX_MARKS {
@@ -1347,7 +1348,7 @@ impl BlockEmitter {
         let at = self.cur.text.len() as u32;
         match self.cur.marks.try_reserve(1) {
             Ok(()) => {
-                self.cur.marks.push((at, style));
+                self.cur.marks.push(StyleMark { at, style });
             }
             Err(_) => self.error = true,
         }
@@ -1382,7 +1383,7 @@ impl BlockEmitter {
         }
         tail.push_str(self.cur.text.get(keep..).unwrap_or(""));
         self.cur.text.truncate(cut);
-        self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
+        self.cur.marks.retain(|mark| (mark.at as usize) < cut);
         self.emit_current(true, out);
         if let BlockKind::ListItem { depth, .. } = self.cur.kind {
             self.cur.kind = BlockKind::ListItem {
@@ -1425,11 +1426,11 @@ impl BlockEmitter {
     }
 
     /// Build the retained tail's style marks after a [`split`] at `keep`: the
-    /// style active at the seam (as the leading `(0, …)` mark) followed by every
-    /// original mark past `keep`, re-based to the tail's start.
+    /// style active at the seam (as the leading offset-zero mark) followed by
+    /// every original mark past `keep`, re-based to the tail's start.
     ///
     /// [`split`]: Self::split
-    fn tail_marks(&mut self, keep: usize) -> Vec<(u32, InlineStyle)> {
+    fn tail_marks(&mut self, keep: usize) -> Vec<StyleMark> {
         let mut marks = Vec::new();
         if marks.try_reserve(MAX_MARKS + 1).is_err() {
             // Degrade to unstyled tail rather than panic; `run_bounds` reads empty
@@ -1437,10 +1438,16 @@ impl BlockEmitter {
             self.error = true;
             return marks;
         }
-        marks.push((0, self.style_at(keep)));
-        for &(at, style) in &self.cur.marks {
-            if (at as usize) > keep {
-                marks.push((at - keep as u32, style));
+        marks.push(StyleMark {
+            at: 0,
+            style: self.style_at(keep),
+        });
+        for mark in &self.cur.marks {
+            if (mark.at as usize) > keep {
+                marks.push(StyleMark {
+                    at: mark.at - keep as u32,
+                    style: mark.style,
+                });
             }
         }
         marks
@@ -1451,9 +1458,9 @@ impl BlockEmitter {
         self.cur
             .marks
             .iter()
-            .take_while(|&&(at, _)| (at as usize) <= offset)
+            .take_while(|mark| (mark.at as usize) <= offset)
             .last()
-            .map_or(InlineStyle::PLAIN, |&(_, style)| style)
+            .map_or(InlineStyle::PLAIN, |mark| mark.style)
     }
 
     /// The byte index to cut the current text at, and where the remainder
@@ -1732,10 +1739,10 @@ struct CurBlock {
     ///
     /// [`split`]: BlockEmitter::split
     text: String,
-    /// Inline-style boundaries over `text`: `(byte offset, style from here on)`,
-    /// coalesced and capped at [`MAX_MARKS`]. The styling kept beside the text,
+    /// Inline-style boundaries over `text`, coalesced and capped at
+    /// [`MAX_MARKS`]. The styling kept beside the text,
     /// not woven into it, so the whitespace/split logic stays text-only.
-    marks: Vec<(u32, InlineStyle)>,
+    marks: Vec<StyleMark>,
     /// A collapsed space is pending before the next visible char.
     space: bool,
     /// A `<br>` hard break is pending before the next visible char.

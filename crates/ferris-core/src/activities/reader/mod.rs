@@ -483,7 +483,9 @@ impl ReaderActivity {
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
         let body_font = Font::Reading(font_size);
-        let (content_width, page_height) = geometry(model, body_font);
+        let dimensions = geometry(model, body_font);
+        let content_width = dimensions.width;
+        let page_height = dimensions.height;
         // The saved place is loaded *before* the EPUB is opened: its section
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
@@ -1476,7 +1478,7 @@ impl ReaderActivity {
             let position = self.pager().map(Pager::position);
             let reflowed = position.is_some_and(|position| {
                 self.pager_mut().is_some_and(|pager| {
-                    pager.reflow(storage, geometry.0, geometry.1, font, position)
+                    pager.reflow(storage, geometry.width, geometry.height, font, position)
                 })
             });
             if !reflowed {
@@ -1485,7 +1487,7 @@ impl ReaderActivity {
                 }
                 return Outcome::Stay(RenderRequest::Fast);
             }
-            self.content_width = geometry.0;
+            self.content_width = geometry.width;
         }
 
         self.settings = original;
@@ -1541,7 +1543,13 @@ impl ReaderActivity {
             let position = self.pager().map(Pager::position);
             let reflowed = position.is_some_and(|position| {
                 self.pager_mut().is_some_and(|pager| {
-                    pager.reflow(storage, new_geometry.0, new_geometry.1, new_font, position)
+                    pager.reflow(
+                        storage,
+                        new_geometry.width,
+                        new_geometry.height,
+                        new_font,
+                        position,
+                    )
                 })
             });
             if !reflowed {
@@ -1554,7 +1562,7 @@ impl ReaderActivity {
                 }
                 return false;
             }
-            self.content_width = new_geometry.0;
+            self.content_width = new_geometry.width;
         }
 
         self.settings = target;
@@ -1609,8 +1617,8 @@ impl ReaderActivity {
             }
             self.have_map = false;
             if let Some(ctx) = &mut self.map_ctx {
-                ctx.content_width = new_geometry.0;
-                ctx.page_height = new_geometry.1;
+                ctx.content_width = new_geometry.width;
+                ctx.page_height = new_geometry.height;
                 ctx.font_size = draft.font_size;
             }
             if let Some(details) = self.menu_details.as_deref_mut() {
@@ -2631,12 +2639,12 @@ mod tests {
         let mut storage = SyncEnv::new(memory);
         let mut reader = open_text(&mut storage);
         let font = Font::Reading(reader.settings.font_size);
-        let (content_width, page_height) = geometry(DeviceModel::X4, font);
+        let dimensions = geometry(DeviceModel::X4, font);
         reader.map_ctx = Some(MapCtx {
             cache_dir: String::from("/cache"),
             marker: String::from("/cache.don"),
-            content_width,
-            page_height,
+            content_width: dimensions.width,
+            page_height: dimensions.height,
             font_size: reader.settings.font_size,
         });
 
