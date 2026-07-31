@@ -121,10 +121,6 @@ pub struct BlockEmitter {
     /// Set if appending a record failed to allocate; the driver turns it into an
     /// `OutOfMemory` notice (mirroring the OPF parser) rather than panicking.
     error: bool,
-    /// Test-only switch for comparing the optimized prose path with its former
-    /// per-character implementation.
-    #[cfg(test)]
-    reference_text: bool,
     /// Fragment ids requested by the on-demand TOC loader. Normal book decode
     /// leaves this empty. A hit records the ordinal of the next ordinary block
     /// record; the reader resolves that ordinal against the finished cache,
@@ -210,8 +206,6 @@ impl BlockEmitter {
             capped: false,
             finishing: false,
             error: false,
-            #[cfg(test)]
-            reference_text: false,
             tracked: Vec::new(),
             records: 0,
             mode: 0,
@@ -1099,14 +1093,8 @@ impl BlockEmitter {
             return;
         }
 
-        #[cfg(test)]
-        if self.reference_text {
-            self.push_text_reference(text, out);
-            return;
-        }
-
         if self.pre_depth > 0 {
-            self.push_text_reference(text, out);
+            self.push_text_chars(text, out);
             return;
         }
 
@@ -1130,9 +1118,8 @@ impl BlockEmitter {
         }
     }
 
-    /// The former ordinary-text loop, retained as a differential oracle in
-    /// tests and as the unchanged fallback for preformatted text.
-    fn push_text_reference(&mut self, text: &str, out: &mut Vec<u8>) {
+    /// Preserve character-wise whitespace handling for preformatted text.
+    fn push_text_chars(&mut self, text: &str, out: &mut Vec<u8>) {
         for ch in text.chars() {
             self.push_char(ch, out);
         }
@@ -2313,12 +2300,35 @@ mod tests {
         images: Vec<(u32, u32, String, String)>,
     }
 
-    /// Drive either ordinary-text implementation through the emitter's real
-    /// chunk/cap/finish protocol and retain its wire bytes plus image patching
-    /// metadata. This is deliberately stricter than decoding the records back.
-    fn exact_output(input: &str, chunk: usize, reference_text: bool) -> ExactOutput {
+    #[derive(Clone, Copy)]
+    enum TextPath {
+        Bulk,
+        Character,
+    }
+
+    enum ExactStep<'a> {
+        Markup(&'a str),
+        Text(&'a str),
+    }
+
+    /// The pre-optimization text path, kept entirely in the test module as the
+    /// byte-for-byte differential oracle.
+    fn push_text_character(emitter: &mut BlockEmitter, text: &str, out: &mut Vec<u8>) {
+        if let Some(table) = emitter.table.as_mut() {
+            if table.push_text(text, out).is_err() {
+                emitter.error = true;
+            }
+            return;
+        }
+        for ch in text.chars() {
+            emitter.push_char(ch, out);
+        }
+    }
+
+    /// Drive text through either implementation while tags and entities use
+    /// the real parser, retaining exact record bytes and image patch metadata.
+    fn exact_output(steps: &[ExactStep<'_>], chunk: usize, path: TextPath) -> ExactOutput {
         let mut emitter = BlockEmitter::new();
-        emitter.reference_text = reference_text;
         let mut records = Vec::new();
         let mut images = Vec::new();
         let drain_images =
@@ -2331,17 +2341,30 @@ mod tests {
                 );
             };
 
-        let mut rest = input;
-        while !rest.is_empty() {
-            let mut take = chunk.min(rest.len());
-            while take > 0 && !rest.is_char_boundary(take) {
-                take -= 1;
+        for step in steps {
+            match step {
+                ExactStep::Markup(markup) => emitter.push(markup, &mut records),
+                ExactStep::Text(text) => {
+                    let mut rest = *text;
+                    while !rest.is_empty() {
+                        let mut take = chunk.min(rest.len());
+                        while take > 0 && !rest.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        if take == 0 {
+                            take = rest.chars().next().map_or(0, char::len_utf8);
+                        }
+                        let piece = rest.get(..take).unwrap_or("");
+                        match path {
+                            TextPath::Bulk => emitter.push_text(piece, &mut records),
+                            TextPath::Character => {
+                                push_text_character(&mut emitter, piece, &mut records);
+                            }
+                        }
+                        rest = rest.get(take..).unwrap_or("");
+                    }
+                }
             }
-            if take == 0 {
-                take = rest.chars().next().map_or(0, char::len_utf8);
-            }
-            emitter.push(rest.get(..take).unwrap_or(""), &mut records);
-            rest = rest.get(take..).unwrap_or("");
             drain_images(&mut emitter, &mut images);
             while emitter.backlog() {
                 emitter.resume(&mut records);
@@ -2362,33 +2385,75 @@ mod tests {
 
     #[test]
     fn bulk_ascii_matches_the_character_loop_byte_for_byte() {
-        let exact_cap = std::format!("<p>{}</p>", "x".repeat(MAX_BLOCK_TEXT));
-        let multibyte_tail = std::format!("<p>a {}😀tail</p>", "x".repeat(4093));
-        let multi_cap = std::format!(
-            "<p>{}<b>BC<img src='inline.png' alt='inline'>{}</b> tail</p>\
-             <img src='figure.png' alt='figure'><p>end</p>",
-            "a".repeat(MAX_BLOCK_TEXT - 2),
-            "d".repeat(MAX_BLOCK_TEXT * 2 + 17),
-        );
-        let cases = [
-            "<p>  alpha\tbeta\x0bvertical &amp; <b>bold </b>plain<br>next&nbsp;word  </p>"
-                .to_string(),
-            "<pre> ASCII\tline\r\ncafé　tail</pre>\
-             <table><caption>Cap α</caption><tr><th>A\tB</th><td>café　x</td></tr></table>\
-             <p>zéro　done &#x2014; fin</p>"
-                .to_string(),
-            "<p>before <em>styled<img src='inline.png' alt='i'> after</em></p>\
-             <img src='figure.png' alt='f'><p>end</p>"
-                .to_string(),
-            exact_cap,
-            multibyte_tail,
-            multi_cap,
+        use ExactStep::{Markup, Text};
+
+        let exact_cap = "x".repeat(MAX_BLOCK_TEXT);
+        let multibyte_tail = std::format!("a {}😀tail", "x".repeat(4093));
+        let multi_prefix = "a".repeat(MAX_BLOCK_TEXT - 2);
+        let multi_body = "d".repeat(MAX_BLOCK_TEXT * 2 + 17);
+        let cases = std::vec![
+            std::vec![
+                Markup("<p>"),
+                Text("  alpha\tbeta\x0bvertical "),
+                Markup("&amp;"),
+                Text(" "),
+                Markup("<b>"),
+                Text("bold "),
+                Markup("</b>"),
+                Text("plain"),
+                Markup("<br>"),
+                Text("next"),
+                Markup("&nbsp;"),
+                Text("word  "),
+                Markup("</p>"),
+            ],
+            std::vec![
+                Markup("<pre>"),
+                Text(" ASCII\tline\r\ncafé　tail"),
+                Markup("</pre><table><caption>"),
+                Text("Cap α"),
+                Markup("</caption><tr><th>"),
+                Text("A\tB"),
+                Markup("</th><td>"),
+                Text("café　x"),
+                Markup("</td></tr></table><p>"),
+                Text("zéro　done "),
+                Markup("&#x2014;"),
+                Text(" fin"),
+                Markup("</p>"),
+            ],
+            std::vec![
+                Markup("<p>"),
+                Text("before "),
+                Markup("<em>"),
+                Text("styled"),
+                Markup("<img src='inline.png' alt='i'>"),
+                Text(" after"),
+                Markup("</em></p><img src='figure.png' alt='f'><p>"),
+                Text("end"),
+                Markup("</p>"),
+            ],
+            std::vec![Markup("<p>"), Text(&exact_cap), Markup("</p>")],
+            std::vec![Markup("<p>"), Text(&multibyte_tail), Markup("</p>")],
+            std::vec![
+                Markup("<p>"),
+                Text(&multi_prefix),
+                Markup("<b>"),
+                Text("BC"),
+                Markup("<img src='inline.png' alt='inline'>"),
+                Text(&multi_body),
+                Markup("</b>"),
+                Text(" tail"),
+                Markup("</p><img src='figure.png' alt='figure'><p>"),
+                Text("end"),
+                Markup("</p>"),
+            ],
         ];
 
-        for (case, input) in cases.iter().enumerate() {
+        for (case, steps) in cases.iter().enumerate() {
             for chunk in [usize::MAX, 7] {
-                let optimized = exact_output(input, chunk, false);
-                let reference = exact_output(input, chunk, true);
+                let optimized = exact_output(steps, chunk, TextPath::Bulk);
+                let reference = exact_output(steps, chunk, TextPath::Character);
                 let first_diff = optimized
                     .records
                     .iter()
