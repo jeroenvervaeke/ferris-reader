@@ -408,6 +408,29 @@ const IDCT: [[i32; 8]; 8] = [
 /// Inverse-transform a dequantised block and write its 8×8 samples (+128,
 /// clamped) into the luma buffer at `(x0, y0)`.
 fn idct_into(block: &[i32; 64], luma: &mut [u8], stride: usize, x0: usize, y0: usize) {
+    if block[1..].iter().all(|&coefficient| coefficient == 0) {
+        // Match the two signed shifts in the general transform exactly. In
+        // particular, negative values round toward negative infinity.
+        let pass_one = ((i64::from(block[0]) * i64::from(IDCT[0][0])) >> 11) as i32;
+        let sample =
+            (((i64::from(pass_one) * i64::from(IDCT[0][0])) >> 13) + 128).clamp(0, 255) as u8;
+        for y in 0..8 {
+            for x in 0..8 {
+                let index = (y0 + y) * stride + x0 + x;
+                if let Some(slot) = luma.get_mut(index) {
+                    *slot = sample;
+                }
+            }
+        }
+        return;
+    }
+
+    idct_general_into(block, luma, stride, x0, y0);
+}
+
+/// The full two-pass transform, kept separate as the non-flat implementation
+/// and as the exact test/benchmark reference for the DC-only path.
+fn idct_general_into(block: &[i32; 64], luma: &mut [u8], stride: usize, x0: usize, y0: usize) {
     // Pass 1: for each column x, transform over u (vertical frequencies).
     let mut tmp = [0i32; 64];
     for x in 0..8 {
@@ -610,6 +633,7 @@ mod tests {
     extern crate std;
 
     use std::path::PathBuf;
+    use std::time::Instant;
     use std::vec::Vec;
 
     use super::super::{store, Source, FIM_HEADER};
@@ -848,6 +872,103 @@ mod tests {
                 "flat DC block sample {sample}"
             );
         }
+    }
+
+    #[test]
+    fn dc_only_idct_matches_the_general_transform_exactly() {
+        for dc in [
+            i32::MIN,
+            -8_192,
+            -1_024,
+            -8,
+            -1,
+            0,
+            1,
+            8,
+            1_024,
+            8_192,
+            i32::MAX,
+        ] {
+            let mut block = [0i32; 64];
+            block[0] = dc;
+            let mut fast = [0x5a; 13 * 12];
+            let mut general = fast;
+            idct_into(&block, &mut fast, 13, 3, 2);
+            idct_general_into(&block, &mut general, 13, 3, 2);
+            assert_eq!(fast, general, "DC coefficient {dc}");
+        }
+
+        for (dc, expected) in [(-8_192, 0), (8_192, 255)] {
+            let mut block = [0i32; 64];
+            block[0] = dc;
+            let mut luma = [128u8; 64];
+            idct_into(&block, &mut luma, 8, 0, 0);
+            assert_eq!(luma, [expected; 64], "DC clamp for {dc}");
+        }
+    }
+
+    fn time_dc_only_idct(general: bool) -> (u128, [u8; 64]) {
+        const ITERATIONS: usize = 10_000;
+
+        let mut blocks = [[0i32; 64]; 5];
+        for (block, dc) in blocks.iter_mut().zip([-8_192, -512, 0, 512, 8_192]) {
+            block[0] = dc;
+        }
+        let blocks = std::hint::black_box(blocks);
+        let mut luma = [0u8; 64];
+        let start = Instant::now();
+        if general {
+            for iteration in 0..ITERATIONS {
+                idct_general_into(
+                    std::hint::black_box(&blocks[iteration % blocks.len()]),
+                    &mut luma,
+                    8,
+                    0,
+                    0,
+                );
+                std::hint::black_box(&mut luma);
+            }
+        } else {
+            for iteration in 0..ITERATIONS {
+                idct_into(
+                    std::hint::black_box(&blocks[iteration % blocks.len()]),
+                    &mut luma,
+                    8,
+                    0,
+                    0,
+                );
+                std::hint::black_box(&mut luma);
+            }
+        }
+        (std::hint::black_box(start.elapsed().as_nanos()), luma)
+    }
+
+    #[test]
+    #[ignore = "host timing probe; run with --release --ignored --nocapture"]
+    fn dc_only_idct_microbench() {
+        let mut dispatched = Vec::new();
+        let mut general = Vec::new();
+        for sample in 0..15 {
+            let ((dispatch_ns, dispatch_luma), (general_ns, general_luma)) = if sample % 2 == 0 {
+                (time_dc_only_idct(false), time_dc_only_idct(true))
+            } else {
+                let general = time_dc_only_idct(true);
+                let dispatch = time_dc_only_idct(false);
+                (dispatch, general)
+            };
+            assert_eq!(dispatch_luma, general_luma);
+            dispatched.push(dispatch_ns);
+            general.push(general_ns);
+        }
+        dispatched.sort_unstable();
+        general.sort_unstable();
+        let median = |samples: &[u128]| samples[samples.len() / 2];
+        std::eprintln!(
+            "DC-only IDCT ns (15 samples): dispatcher median {}; general median {}; speedup {:.2}x",
+            median(&dispatched),
+            median(&general),
+            median(&general) as f64 / median(&dispatched) as f64
+        );
     }
 
     #[test]
