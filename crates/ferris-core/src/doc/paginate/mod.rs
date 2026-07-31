@@ -25,8 +25,8 @@ use alloc::vec::Vec;
 use ferris_hal::{Storage, StorageError};
 
 use super::{
-    Block, Document, ImageRef, InlineStyle, ListMarker, Position, RecordWindow, MAX_INLINE_IMAGES,
-    MAX_RUNS, MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
+    Block, Document, ImageRef, InlineStyle, ListMarker, Position, RecordWindow, StyleMark,
+    MAX_INLINE_IMAGES, MAX_RUNS, MAX_TABLE_COLUMNS, OBJECT_REPLACEMENT,
 };
 use crate::typography::{Align, Font};
 use place::{place_image, place_rule, place_spacer, place_text, Metrics, Packer};
@@ -84,15 +84,6 @@ pub struct TableLineCell<'a> {
     pub x: u16,
     pub width: u16,
     pub header: bool,
-}
-
-/// An inline-style boundary over the page buffer: the run style from byte offset
-/// `at` until the next mark. Built as text is placed, read back to split a
-/// wrapped line into [`Span`]s.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct StyleMark {
-    pub at: u32,
-    pub style: InlineStyle,
 }
 
 /// An inline image placed *within* a display line, at the byte offset into the
@@ -605,7 +596,7 @@ impl Pager {
                 ordinal = ordinal.saturating_add(1);
             }
             if crate::doc::structured::split_section_position(next)
-                .is_some_and(|(next_section, _)| next_section != section)
+                .is_some_and(|position| position.section != section)
             {
                 break; // `SectionedDocument` chained through this section's EOF
             }
@@ -1694,7 +1685,7 @@ mod tests {
                 1 => read(Block::Rule, 2),
                 2 => read(
                     Block::Image(ImageRef {
-                        id: 7,
+                        id: crate::doc::ImageId::from_raw(7),
                         width: 100,
                         height: 60,
                     }),
@@ -1756,7 +1747,7 @@ mod tests {
             use super::super::{Block, ImageRef, Read};
             Ok((at == 0).then_some(Read {
                 block: Block::Image(ImageRef {
-                    id: 0,
+                    id: crate::doc::ImageId::NONE,
                     width: 0,
                     height: 0,
                 }),
@@ -1787,12 +1778,7 @@ mod tests {
 
     /// A pager over a single styled paragraph, built straight from a cache record
     /// so the style marks flow through the real decode + placement path.
-    fn styled_pager(
-        text: &str,
-        marks: &[(u32, InlineStyle)],
-        width: u32,
-        rows: u32,
-    ) -> (Pager, MemStorage) {
+    fn styled_pager(text: &str, marks: &[StyleMark], width: u32, rows: u32) -> (Pager, MemStorage) {
         use crate::doc::structured::{write_paragraph, StructuredDocument};
         let mut records = std::vec::Vec::new();
         write_paragraph(&mut records, text, marks, &[], false).unwrap();
@@ -2116,7 +2102,7 @@ mod tests {
         crate::doc::InlineImage {
             at,
             image: ImageRef {
-                id: 1,
+                id: crate::doc::ImageId::from_raw(1),
                 width,
                 height,
             },
@@ -2214,9 +2200,18 @@ mod tests {
     fn line_spans_split_a_line_at_its_style_boundaries() {
         // "aaa " plain, "bbb" bold, " ccc" plain — one wide line.
         let marks = [
-            (0, InlineStyle::PLAIN),
-            (4, InlineStyle::BOLD),
-            (7, InlineStyle::PLAIN),
+            StyleMark {
+                at: 0,
+                style: InlineStyle::PLAIN,
+            },
+            StyleMark {
+                at: 4,
+                style: InlineStyle::BOLD,
+            },
+            StyleMark {
+                at: 7,
+                style: InlineStyle::PLAIN,
+            },
         ];
         let (p, _) = styled_pager("aaa bbb ccc", &marks, 100_000, 10);
         assert_eq!(
@@ -2234,9 +2229,18 @@ mod tests {
         // Narrow enough to wrap "aaa bbb ccc" after "bbb"; the bold run ends on
         // the first line and the plain tail opens the second.
         let marks = [
-            (0, InlineStyle::PLAIN),
-            (4, InlineStyle::BOLD),
-            (7, InlineStyle::PLAIN),
+            StyleMark {
+                at: 0,
+                style: InlineStyle::PLAIN,
+            },
+            StyleMark {
+                at: 4,
+                style: InlineStyle::BOLD,
+            },
+            StyleMark {
+                at: 7,
+                style: InlineStyle::PLAIN,
+            },
         ];
         let (p, _) = styled_pager("aaa bbb ccc", &marks, 120, 10);
         assert!(p.item_count() >= 2, "must wrap onto a second line");

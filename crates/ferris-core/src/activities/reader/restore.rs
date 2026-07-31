@@ -52,14 +52,14 @@ impl ReaderActivity {
         }
         pager.refresh_tail(storage);
         if pager.item_count() == 0 {
-            if let Some((section, _)) = self
+            if let Some(position) = self
                 .pending_resume
                 .and_then(|pos| structured::split_section_position(pos.block))
             {
                 pager.seek(
                     storage,
                     Position {
-                        block: structured::section_position(section, 0),
+                        block: structured::section_position(position.section, 0),
                         within: 0,
                     },
                 );
@@ -106,10 +106,16 @@ impl ReaderActivity {
         // fails (the section decoded to nothing) — give the restore up and stay.
         let section_done = structured::split_section_position(target.block)
             .zip(self.image_dir.as_deref())
-            .filter(|&((section, _), _)| self.build.as_ref().is_none_or(|b| b.is_decoded(section)));
-        if let Some(((section, local), dir)) = section_done {
+            .filter(|(position, _)| {
+                self.build
+                    .as_ref()
+                    .is_none_or(|b| b.is_decoded(position.section))
+            });
+        if let Some((position, dir)) = section_done {
             self.pending_resume = None; // resolved either way below
-            if let Some(block) = structured::snap_to_record(dir, section, local, storage) {
+            if let Some(block) =
+                structured::snap_to_record(dir, position.section, position.local, storage)
+            {
                 pager.seek(storage, Position { block, within: 0 });
                 if pager.item_count() > 0 {
                     return true;

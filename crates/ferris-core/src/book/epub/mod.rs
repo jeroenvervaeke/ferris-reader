@@ -26,13 +26,15 @@ use alloc::vec::Vec;
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
+use crate::doc::ImageId;
+
 use self::css::{Emphasis, SharedEmphasis};
 pub use self::navigation::{Toc, TocEntry};
 use self::xhtml::{entity_span, BlockEmitter};
 pub use self::zip::ZipError;
 use self::zip::{Archive, EntryReader, RawEntry, RawEntryLocation};
 pub(crate) use self::zip::{IN_CHUNK as ZIP_IN_CHUNK, OUT_CHUNK as ZIP_OUT_CHUNK};
-use super::image;
+use super::{image, StepState};
 
 pub use self::xhtml::{PendingImage, DATA_HREF_PREFIX};
 
@@ -344,7 +346,7 @@ pub fn backfill_image(
     epub_path: &str,
     cache_dir: &str,
     content_width: u32,
-    id: u32,
+    id: ImageId,
     pool: &mut crate::book::inflate::InflatePool,
     storage: &mut dyn Storage,
 ) -> Backfill {
@@ -357,7 +359,7 @@ pub fn backfill_image(
         let Ok(archive) = crate::book::drive(Archive::open(epub_path, storage)) else {
             return Backfill::ArchiveError;
         };
-        match crate::book::drive(archive.raw_entry_by_id(image::source_id(id), storage)) {
+        match crate::book::drive(archive.raw_entry_by_id(id.source(), storage)) {
             Ok(Some(RawEntry::Stored(w))) => image::Source::File {
                 path: w.path,
                 offset: w.offset,
@@ -384,8 +386,8 @@ pub fn backfill_image(
     // now, so this is the fast path, not a trough. Bounded by the one image.
     loop {
         match build.step(storage, pool) {
-            Ok(true) => {}
-            Ok(false) => break,
+            Ok(StepState::More) => {}
+            Ok(StepState::Done) => break,
             Err(_) => {
                 build.reclaim(pool);
                 return Backfill::DecodeFailed;
@@ -401,7 +403,13 @@ pub fn backfill_image(
     }
 }
 
-fn remember_image(cache_dir: &str, id: u32, width: u16, height: u16, storage: &mut dyn Storage) {
+fn remember_image(
+    cache_dir: &str,
+    id: ImageId,
+    width: u16,
+    height: u16,
+    storage: &mut dyn Storage,
+) {
     let mut manifest = image::Manifest::load(cache_dir, false, storage);
     crate::book::drive(manifest.record(id, width, height, storage));
 }
@@ -475,9 +483,6 @@ impl SectionText {
         self.emitter.take_data_completed()
     }
 
-    /// Decode one step, appending completed block records to `out`. Returns
-    /// `Ok(true)` while more of the section remains, `Ok(false)` at its end, and
-    /// `Err(OutOfMemory)` if a record could not be allocated.
     /// Retire the section, returning its inflate window (still held when the
     /// text never finished — an interrupted build) to the pool.
     pub fn reclaim(self, pool: &mut crate::book::inflate::InflatePool) {
@@ -486,14 +491,15 @@ impl SectionText {
         }
     }
 
+    /// Decode one step, appending completed block records to `out`.
     pub async fn pump(
         &mut self,
         storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
         out: &mut Vec<u8>,
-    ) -> Result<bool, EpubError> {
+    ) -> Result<StepState, EpubError> {
         if self.finished {
-            return Ok(false);
+            return Ok(StepState::Done);
         }
         // A previous pump stopped at the emitter's per-push image cap (or a
         // `data:` image drain point): consume the parked markup instead of
@@ -506,7 +512,7 @@ impl SectionText {
             if self.emitter.out_of_memory() {
                 return Err(EpubError::OutOfMemory);
             }
-            return Ok(true);
+            return Ok(StepState::More);
         }
         if !self.text_drained {
             // Split the borrow so the sink can touch the other fields while
@@ -519,7 +525,7 @@ impl SectionText {
             } = self;
             let Some(entry_reader) = reader.as_mut() else {
                 self.finished = true;
-                return Ok(false);
+                return Ok(StepState::Done);
             };
             let mut feed_oom = false;
             let more = entry_reader
@@ -540,7 +546,7 @@ impl SectionText {
                 return Err(EpubError::OutOfMemory);
             }
             if more {
-                return Ok(true);
+                return Ok(StepState::More);
             }
             self.utf8.finish();
             self.text_drained = true;
@@ -550,7 +556,7 @@ impl SectionText {
             // ordinary image-cap backlog stays: the final flush below
             // consumes it in one go, exactly as before #55.
             if self.emitter.data_backlog() {
-                return Ok(true);
+                return Ok(StepState::More);
             }
         }
         // End of the entry's bytes: the emitter's final flush. Re-entrant — it
@@ -561,7 +567,7 @@ impl SectionText {
             return Err(EpubError::OutOfMemory);
         }
         if !done {
-            return Ok(true);
+            return Ok(StepState::More);
         }
         self.finished = true;
         // Return the ~44 KB inflate window to the pool before the image
@@ -569,7 +575,7 @@ impl SectionText {
         if let Some(reader) = self.reader.take() {
             reader.reclaim(pool);
         }
-        Ok(false)
+        Ok(StepState::Done)
     }
 
     /// The section's decode progress as `(consumed, total)` compressed bytes,
@@ -785,7 +791,7 @@ fn resolve_toc_anchors(
             let all_found = toc
                 .anchor_hashes(section)
                 .all(|hash| text.anchor_record(hash).is_some());
-            if all_found || !matches!(more, Ok(true)) {
+            if all_found || !matches!(more, Ok(StepState::More)) {
                 break;
             }
         }
@@ -1733,7 +1739,7 @@ pub(crate) mod tests {
         let cache = "/cache";
 
         for name in ["OPS/cover.jpg", "OPS/fig.jpg"] {
-            let id = fnv1a(name);
+            let id = ImageId::from_source(fnv1a(name), false);
             let fim = image::fim_path(cache, id);
             assert!(
                 image::stored_dims(&fim, &mut storage).is_none(),
@@ -1751,14 +1757,14 @@ pub(crate) mod tests {
         }
 
         // Already decoded: idempotent, still reports Ok without redoing.
-        let id = fnv1a("OPS/cover.jpg");
+        let id = ImageId::from_source(fnv1a("OPS/cover.jpg"), false);
         assert_eq!(
             backfill_image("/book.epub", cache, 480, id, &mut pool, &mut storage),
             Backfill::Ok
         );
 
         // An id no entry hashes to fails cleanly — NotIndexed, no panic, no file.
-        let bogus = 0xDEAD_BEEF;
+        let bogus = ImageId::from_raw(0xDEAD_BEEF);
         assert_eq!(
             backfill_image("/book.epub", cache, 480, bogus, &mut pool, &mut storage),
             Backfill::NotIndexed
@@ -1817,7 +1823,9 @@ pub(crate) mod tests {
         let mut pool = crate::book::inflate::InflatePool::new();
         let mut section =
             crate::book::drive(epub.section_text(idx, storage, &mut pool)).expect("section");
-        while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump") {}
+        while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump")
+            == StepState::More
+        {}
         let mut decode_storage = MemStorage::default();
         decode_storage.seed("/d.fbk", &records);
         let mut doc = StructuredDocument::new("/d.fbk".to_string());
@@ -1967,8 +1975,8 @@ pub(crate) mod tests {
             let mut section =
                 crate::book::drive(epub.section_text(idx, storage, &mut pool)).expect("section");
             while crate::book::drive(section.pump(storage, &mut pool, &mut records)).expect("pump")
-            {
-            }
+                == StepState::More
+            {}
         }
 
         let mut decode_storage = MemStorage::default();

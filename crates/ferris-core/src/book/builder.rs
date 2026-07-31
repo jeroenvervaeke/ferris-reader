@@ -2,10 +2,14 @@ use alloc::string::String;
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
+use crate::doc::structured::SectionOffset;
+use crate::doc::ImageId;
+
 use super::{
     coro, data_spill_path, drive, epub, fnv32, image, inflate, parse_data_href, section_file,
     target_fragment_file, write_marker, CacheFiles, CacheState, DecodeEnv, DecodeGuard, EpubError,
-    SectionPath, TargetFragment, FLUSH_BYTES, IMAGE_JOB_SLICE_CAP,
+    RestoreTarget, SectionPath, SectionRun, StepState, TargetFragment, TargetMode, FLUSH_BYTES,
+    IMAGE_JOB_SLICE_CAP,
 };
 
 /// One bounded outcome of [`Builder::step`].
@@ -26,7 +30,7 @@ pub struct Step {
 /// decoder state is a local of [`run_build`], built when the job reaches the
 /// front.
 struct ImageJob {
-    id: u32,
+    id: ImageId,
     width: u16,
     height: u16,
     alt: String,
@@ -63,6 +67,14 @@ struct DataFile {
     id: u32,
     len: u64,
     path: String,
+}
+
+/// One zeroed image slot waiting for its paced dimension probe.
+struct PendingProbe {
+    field_at: usize,
+    record_at: usize,
+    href: String,
+    alt: String,
 }
 
 /// Most closed `data:` source files held while their pending entries are in
@@ -134,7 +146,7 @@ pub struct Builder {
     complete: usize,
     /// The out-of-order run of cached sections `(start, len)` beyond the
     /// prefix, as of the last slice.
-    run: Option<(usize, usize)>,
+    run: Option<SectionRun>,
     /// `(image id, slices spent)` of the in-flight image job as of the last
     /// slice — the `status` debug line's runaway-decode detector.
     image: (u32, u32),
@@ -158,7 +170,7 @@ pub struct Builder {
 struct BuildYield {
     step: Step,
     complete: usize,
-    run: Option<(usize, usize)>,
+    run: Option<SectionRun>,
     /// `(image id, slices spent on it)` for the in-flight image job — the
     /// `status` debug line's view into a decode that stops progressing (a
     /// runaway single-image decode stalls exactly here).
@@ -181,13 +193,13 @@ struct Schedule {
     /// The out-of-order run of cached sections `(start, len)` beyond the
     /// prefix, if a targeted decode started one. Absorbed into `complete` when
     /// the backfill reaches `start`.
-    run: Option<(usize, usize)>,
+    run: Option<SectionRun>,
     /// The section currently being decoded.
     cursor: usize,
     /// The saved place steering this build: `(section, local offset)`. Fixed at
     /// open; only orders work (which section first, which images first), never
     /// what is decoded.
-    target: Option<(usize, u64)>,
+    target: Option<SectionOffset>,
     /// How many pages around the place decode ahead of the far tail.
     window: RestoreWindow,
     /// Remaining `(after, before)` byte budgets of the restore window, once the
@@ -243,16 +255,16 @@ struct Run {
     /// the same pictures across sections (decorations, repeated figures), and
     /// on the device every on-disk probe still costs a FAT walk to the bucket —
     /// this makes each unique image pay that at most once per session.
-    resolved_images: alloc::vec::Vec<(u32, u16, u16)>,
+    resolved_images: alloc::vec::Vec<crate::doc::ImageRef>,
     /// Image slots awaiting a dimension probe — inline entries *and* block-level
-    /// figures — as `(id-field offset, record start, raw href, alt)` in `records`.
+    /// figures — with their id-field offset, record start, raw href, and alt.
     /// Each is a zeroed placeholder already written into its record;
     /// [`resolve_probe`](Run::resolve_probe) probes one per slice (a probe costs
     /// a directory scan on device, so an equation- or chart-dense chunk must not
     /// burst dozens into one slice) and patches the dimensions in place. A
     /// record with any unresolved slot is held back from flushing; a slot whose
     /// probe fails stays a zeroed tombstone the reader skips.
-    pending_probes: alloc::collections::VecDeque<(usize, usize, String, String)>,
+    pending_probes: alloc::collections::VecDeque<PendingProbe>,
     /// The in-flight image job's id and how many slices it has consumed —
     /// surfaced through [`BuildYield`] to the `status` debug line.
     job_id: u32,
@@ -278,8 +290,7 @@ struct Run {
 /// the saved place (plus its restore window) to prioritise, if any.
 pub(super) struct BuildPlan {
     pub(super) resume: CacheState,
-    pub(super) target: Option<(usize, u64)>,
-    pub(super) fast_target: bool,
+    pub(super) target: Option<RestoreTarget>,
     pub(super) window: RestoreWindow,
 }
 
@@ -309,7 +320,9 @@ impl Builder {
         env: E,
     ) -> Result<Self, EpubError> {
         let CacheFiles { dir, marker } = files;
-        let fast_target = plan.fast_target;
+        let fast_target = plan
+            .target
+            .is_some_and(|target| target.mode == TargetMode::FastFragment);
         let sched = Schedule::new(total, plan, &dir, storage);
         let (complete, run) = (sched.complete, sched.run);
         let fresh_start = sched.cursor_is_fresh_start();
@@ -318,13 +331,13 @@ impl Builder {
             .flatten()
             // Inside the first ordinary flush, a second file can only add FAT
             // work; the canonical stream reaches the bookmark just as soon.
-            .filter(|&(section, local)| {
-                fresh_start && section == sched.cursor && local >= FLUSH_BYTES as u64
+            .filter(|target| {
+                fresh_start && target.section == sched.cursor && target.local >= FLUSH_BYTES as u64
             })
-            .map(|(section, start)| TargetFragment {
-                section,
-                start,
-                path: target_fragment_file(&dir, section),
+            .map(|target| TargetFragment {
+                section: target.section,
+                start: target.local,
+                path: target_fragment_file(&dir, target.section),
             });
         let mut section_path =
             SectionPath::from_dir(dir, total.saturating_sub(1)).ok_or(EpubError::OutOfMemory)?;
@@ -469,7 +482,7 @@ impl Builder {
     /// steps as each finishes. Counts the out-of-order run alongside the prefix.
     #[must_use]
     pub fn progress(&self) -> (usize, usize) {
-        let run_len = self.run.map_or(0, |(_, len)| len);
+        let run_len = self.run.map_or(0, |run| run.len);
         (self.complete + run_len, self.total)
     }
 
@@ -508,10 +521,7 @@ impl Builder {
     /// Whether the cache already holds section `section` in full.
     #[must_use]
     pub fn is_decoded(&self, section: usize) -> bool {
-        section < self.complete
-            || self
-                .run
-                .is_some_and(|(start, len)| section >= start && section < start + len)
+        section < self.complete || self.run.is_some_and(|run| run.contains(section))
     }
 
     /// Whether the cursor section had nothing cached yet at open — a fresh
@@ -561,7 +571,6 @@ impl Schedule {
         let BuildPlan {
             resume,
             target,
-            fast_target: _,
             window,
         } = plan;
         let complete = resume.complete.min(total);
@@ -569,18 +578,23 @@ impl Schedule {
         // from a shrunk book must not seed a cursor past the end).
         let mut run = resume
             .extra
-            .filter(|&(start, len)| start > complete && start + len <= total);
+            .filter(|run| run.start > complete && run.end() <= total);
         // A saved place in a section the cache doesn't hold yet (and that the
         // schedule isn't already about to decode) starts a fresh run there,
         // replacing any stale one — its sections stay on disk and simply
         // re-decode when the backfill passes them.
-        let target = target.filter(|&(section, _)| section < total);
-        if let Some((section, _)) = target {
-            let already = section < complete
-                || run.is_some_and(|(start, len)| section >= start && section < start + len);
+        let target = target
+            .map(|target| target.position)
+            .filter(|target| target.section < total);
+        if let Some(target) = target {
+            let section = target.section;
+            let already = section < complete || run.is_some_and(|run| run.contains(section));
             let resumes_here = run.is_none() && section == complete;
             if !already && !resumes_here {
-                run = Some((section, 0));
+                run = Some(SectionRun {
+                    start: section,
+                    len: 0,
+                });
             }
         }
         let mut sched = Self {
@@ -605,10 +619,7 @@ impl Schedule {
 
     /// Whether the cache already holds section `section` in full.
     fn is_decoded(&self, section: usize) -> bool {
-        section < self.complete
-            || self
-                .run
-                .is_some_and(|(start, len)| section >= start && section < start + len)
+        section < self.complete || self.run.is_some_and(|run| run.contains(section))
     }
 
     /// Whether the cursor section has nothing cached yet — a fresh build at
@@ -618,7 +629,7 @@ impl Schedule {
             && (self.cursor == 0
                 || self
                     .run
-                    .is_some_and(|(start, len)| len == 0 && start == self.cursor))
+                    .is_some_and(|run| run.len == 0 && run.start == self.cursor))
     }
 
     /// Advance the schedule past the just-completed cursor section: record it
@@ -637,17 +648,17 @@ impl Schedule {
     ) {
         let flushed = flushed as i64;
         match &mut self.run {
-            Some((start, len)) if self.cursor == *start + *len => {
-                *len += 1;
+            Some(run) if self.cursor == run.end() => {
+                run.len += 1;
                 if let Some((after, _)) = &mut self.window_budgets {
                     if *after > 0 {
                         *after -= flushed;
                     }
                 }
             }
-            Some((start, len)) if self.cursor + 1 == *start => {
-                *start -= 1;
-                *len += 1;
+            Some(run) if self.cursor + 1 == run.start => {
+                run.start -= 1;
+                run.len += 1;
                 if let Some((_, before)) = &mut self.window_budgets {
                     *before -= flushed;
                 }
@@ -656,11 +667,11 @@ impl Schedule {
                 self.complete += 1;
             }
         }
-        if let Some((start, len)) = self.run {
-            if self.complete >= start {
+        if let Some(run) = self.run {
+            if self.complete >= run.start {
                 // The prefix met the run: everything through its end is now
                 // contiguous.
-                self.complete = self.complete.max(start + len);
+                self.complete = self.complete.max(run.end());
                 self.run = None;
             }
         }
@@ -677,34 +688,35 @@ impl Schedule {
         dir: &str,
         storage: &mut (impl AsyncStorage + ?Sized),
     ) -> usize {
-        let Some((start, len)) = self.run else {
+        let Some(run) = self.run else {
             return self.complete; // sequential decode, or pure backfill
         };
-        let run_end = start + len;
+        let run_end = run.end();
         // A run from a previous session with no saved place steering *this* one
         // (the bookmark was evicted or lost, or it points into the prefix): the
         // reader is at the book start, so the prefix must decode first — the
         // run's sections are skipped when the backfill absorbs them. Marching
         // the run first here left the open synchronously decoding away from
         // page 1 before it could show.
-        let target_in_run = self.target.is_some_and(|(section, _)| {
-            section >= start && (section < run_end || (len == 0 && section == start))
+        let target_in_run = self.target.is_some_and(|target| {
+            target.section >= run.start
+                && (target.section < run_end || (run.len == 0 && target.section == run.start))
         });
         if !target_in_run {
             return self.complete;
         }
-        if len == 0 {
-            return start; // a fresh run: the target section comes first
+        if run.len == 0 {
+            return run.start; // a fresh run: the target section comes first
         }
         self.ensure_window_budgets(dir, storage).await;
         let (after, before) = self.window_budgets.unwrap_or((0, 0));
         if after > 0 && run_end < self.total {
             return run_end;
         }
-        if before > 0 && start > self.complete {
+        if before > 0 && run.start > self.complete {
             // The backward step: the section just below the run. When that is
             // the prefix edge the bookkeeping's absorption unifies the two.
-            return start - 1;
+            return run.start - 1;
         }
         if run_end < self.total {
             return run_end;
@@ -724,20 +736,21 @@ impl Schedule {
         if self.window_budgets.is_some() {
             return;
         }
-        let (Some((section, local)), Some((start, len))) = (self.target, self.run) else {
+        let (Some(target), Some(run)) = (self.target, self.run) else {
             return;
         };
-        if section < start || section >= start + len {
+        if !run.contains(target.section) {
             return; // the run doesn't cover the place (e.g. a stale marker run)
         }
+        let SectionOffset { section, local } = target;
         let page = APPROX_PAGE_BYTES as i64;
         let mut after = self.window.pages_after as i64 * page
             - (section_len(storage, dir, section).await - local as i64).max(0);
-        for s in section + 1..start + len {
+        for s in section + 1..run.end() {
             after -= section_len(storage, dir, s).await;
         }
         let mut before = self.window.pages_before as i64 * page - local as i64;
-        for s in start..section {
+        for s in run.start..section {
             before -= section_len(storage, dir, s).await;
         }
         self.window_budgets = Some((after, before));
@@ -892,7 +905,7 @@ async fn run_build_inner<E: DecodeEnv>(
                     pause_build(io, run.quiet()).await?;
                     continue;
                 };
-                run.job_id = run.image_jobs.front().map_or(0, |job| job.id);
+                run.job_id = run.image_jobs.front().map_or(0, |job| job.id.raw());
                 run.job_steps = 0;
                 loop {
                     let result = {
@@ -900,8 +913,8 @@ async fn run_build_inner<E: DecodeEnv>(
                         let (storage, pool) = g.sync_parts();
                         build.step(storage, pool)
                     };
-                    let more = matches!(result, Ok(true));
-                    let complete = matches!(result, Ok(false));
+                    let more = matches!(result, Ok(StepState::More));
+                    let complete = matches!(result, Ok(StepState::Done));
                     run.job_steps = run.job_steps.saturating_add(1);
                     // The hostage cap: a healthy multi-megabyte chart costs a
                     // few hundred slices; an image still "in progress" after
@@ -971,7 +984,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 let (storage, pool) = g.parts();
                 run.open_section(storage, pool).await?;
             }
-            let more = {
+            let state = {
                 let mut g = env.lock().await;
                 let (storage, pool) = g.parts();
                 run.pump(storage, pool).await?
@@ -989,7 +1002,7 @@ async fn run_build_inner<E: DecodeEnv>(
             match run.discard_fast_prefix() {
                 FastScan::Seeking => {
                     // No canonical prefix bytes or image work escape this slice.
-                    if more {
+                    if state == StepState::More {
                         pause_build(io, run.slice(false, false)).await?;
                         continue;
                     }
@@ -1021,7 +1034,7 @@ async fn run_build_inner<E: DecodeEnv>(
                 let (storage, _pool) = g.parts();
                 revealed |= run.flush_records(storage).await?;
             }
-            if more {
+            if state == StepState::More {
                 pause_build(io, run.slice(revealed, false)).await?;
                 continue;
             }
@@ -1169,15 +1182,14 @@ impl Run {
         Ok(())
     }
 
-    /// Pump one bounded chunk of the open section's text into `records` — a
-    /// cheap no-op once the section has finished (`Ok(false)`).
+    /// Pump one bounded chunk of the open section's text into `records`.
     async fn pump(
         &mut self,
         storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut inflate::InflatePool,
-    ) -> Result<bool, EpubError> {
+    ) -> Result<StepState, EpubError> {
         let Some(section) = self.section.as_mut() else {
-            return Ok(false);
+            return Ok(StepState::Done);
         };
         section.pump(storage, pool, &mut self.records).await
     }
@@ -1240,7 +1252,7 @@ impl Run {
             && self
                 .sched
                 .target
-                .is_some_and(|(section, _)| section == self.sched.cursor)
+                .is_some_and(|target| target.section == self.sched.cursor)
     }
 
     /// Drop every image operation whose containing record precedes the saved
@@ -1255,7 +1267,7 @@ impl Run {
         }
         let base = self.section_flushed;
         self.pending_probes
-            .retain(|&(_, record_at, _, _)| base + record_at as u64 >= target);
+            .retain(|probe| base + probe.record_at as u64 >= target);
     }
 
     /// Count then discard complete canonical records before the target. The
@@ -1282,9 +1294,9 @@ impl Run {
             return FastScan::Invalid;
         }
         self.records.drain(..cut);
-        for (off, record_at, _, _) in &mut self.pending_probes {
-            *off -= cut;
-            *record_at -= cut;
+        for probe in &mut self.pending_probes {
+            probe.field_at -= cut;
+            probe.record_at -= cut;
         }
         self.section_flushed = target;
         FastScan::Ready
@@ -1324,7 +1336,7 @@ impl Run {
     /// still being established. A record with an unresolved image slot and
     /// everything after it stay buffered until the probe runs.
     fn target_flush_ready(&self, target_page_complete: bool) -> bool {
-        let Some((section, local)) = self.sched.target else {
+        let Some(target) = self.sched.target else {
             return false;
         };
         let safe = self.flush_len();
@@ -1342,16 +1354,16 @@ impl Run {
         // Before the first normal flush there is no batch boundary to recover
         // from. Let that flush carry the target too, avoiding a split write and
         // a second pagination pass for short sections.
-        if target_page_complete || !self.section_written || section != self.sched.cursor {
+        if target_page_complete || !self.section_written || target.section != self.sched.cursor {
             return false;
         }
-        safe > 0 && self.section_flushed + safe as u64 > local
+        safe > 0 && self.section_flushed + safe as u64 > target.local
     }
 
     fn flush_len(&self) -> usize {
         self.pending_probes
             .iter()
-            .map(|&(_, record_at, _, _)| record_at)
+            .map(|probe| probe.record_at)
             .min()
             .unwrap_or(self.records.len())
     }
@@ -1365,13 +1377,16 @@ impl Run {
             return;
         }
         self.jobs_rotated = true;
-        let Some((section, local)) = self.sched.target else {
+        let Some(target) = self.sched.target else {
             return;
         };
-        if section != self.sched.cursor {
+        if target.section != self.sched.cursor {
             return;
         }
-        let first_at_or_past = self.image_jobs.iter().position(|job| job.at >= local);
+        let first_at_or_past = self
+            .image_jobs
+            .iter()
+            .position(|job| job.at >= target.local);
         if let Some(index) = first_at_or_past {
             self.image_jobs.rotate_left(index);
         }
@@ -1467,12 +1482,12 @@ impl Run {
                 .map(|&(_, len)| len)
                 .sum();
             if self.pending_probes.try_reserve(1).is_ok() {
-                self.pending_probes.push_back((
-                    at + shift,
-                    record_at + shift,
-                    image.href,
-                    image.alt,
-                ));
+                self.pending_probes.push_back(PendingProbe {
+                    field_at: at + shift,
+                    record_at: record_at + shift,
+                    href: image.href,
+                    alt: image.alt,
+                });
             }
             // On OOM the slot stays a zeroed tombstone — the image is dropped,
             // the prose keeps flowing.
@@ -1513,7 +1528,7 @@ impl Run {
         // deep-restore decode of an image-dense section on device
         // (alloc_site=7).
         let placeholder = crate::doc::ImageRef {
-            id: 0,
+            id: ImageId::NONE,
             width: 0,
             height: 0,
         };
@@ -1544,12 +1559,12 @@ impl Run {
             if self.pending_probes.try_reserve(1).is_ok() {
                 // The href *moves* into the queue — its owned copy was made
                 // once, bounded, at parse time (see the emitter's MAX_HREF).
-                self.pending_probes.push_back((
-                    end + rank * record.len() + 2,
-                    end + rank * record.len(),
-                    core::mem::take(&mut image.href),
-                    core::mem::take(&mut image.alt),
-                ));
+                self.pending_probes.push_back(PendingProbe {
+                    field_at: end + rank * record.len() + 2,
+                    record_at: end + rank * record.len(),
+                    href: core::mem::take(&mut image.href),
+                    alt: core::mem::take(&mut image.alt),
+                });
             }
             // On OOM the probe slot stays unqueued and the placeholder a
             // zeroed tombstone — the image is dropped, the prose keeps
@@ -1564,12 +1579,18 @@ impl Run {
     /// tombstone the reader skips. One per step, so a probe burst can't stall
     /// the loop.
     async fn resolve_probe<G: DecodeGuard>(&mut self, g: &mut G) {
-        let Some((off, _, href, alt)) = self.pending_probes.pop_front() else {
+        let Some(PendingProbe {
+            field_at,
+            href,
+            alt,
+            ..
+        }) = self.pending_probes.pop_front()
+        else {
             return;
         };
-        let at = self.section_flushed + off as u64;
+        let at = self.section_flushed + field_at as u64;
         if let Some(reference) = self.image_ref(&href, alt, at, g).await {
-            crate::doc::structured::patch_inline_dims(&mut self.records, off, reference);
+            crate::doc::structured::patch_inline_dims(&mut self.records, field_at, reference);
         }
     }
 
@@ -1595,19 +1616,19 @@ impl Run {
             alt.clear();
         }
         let source_id = data.map_or_else(|| fnv32(href.as_bytes()), |(id, _, _)| id);
-        let id = image::cache_id(source_id, !alt.is_empty());
+        let id = ImageId::from_source(source_id, !alt.is_empty());
         let data_source = data.and_then(|(_, len, spill)| {
             spill.map(|path| JobSource::Data {
                 path: String::from(path),
                 len,
             })
         });
-        if let Some(&(_, width, height)) = self
+        if let Some(reference) = self
             .resolved_images
             .iter()
-            .find(|&&(known, _, _)| known == id)
+            .find(|reference| reference.id == id)
         {
-            return Some(crate::doc::ImageRef { id, width, height });
+            return Some(*reference);
         }
         if self.reuse_images {
             if let Some((width, height)) = self.image_manifest.get(id) {
@@ -1677,8 +1698,8 @@ impl Run {
         Some(crate::doc::ImageRef { id, width, height })
     }
 
-    fn ensure_image_bucket(&mut self, id: u32, storage: &mut dyn Storage) -> bool {
-        let bucket = 1u16 << (id & 0xF);
+    fn ensure_image_bucket(&mut self, id: ImageId, storage: &mut dyn Storage) -> bool {
+        let bucket = 1u16 << (id.raw() & 0xF);
         if self.created_buckets & bucket != 0 {
             return true;
         }
@@ -1692,7 +1713,7 @@ impl Run {
         true
     }
 
-    fn store_alt(&mut self, id: u32, alt: &str, storage: &mut dyn Storage) -> bool {
+    fn store_alt(&mut self, id: ImageId, alt: &str, storage: &mut dyn Storage) -> bool {
         !alt.is_empty()
             && self.ensure_image_bucket(id, storage)
             && storage
@@ -1705,7 +1726,7 @@ impl Run {
 
     fn fallback_image_ref<G: DecodeGuard>(
         &mut self,
-        id: u32,
+        id: ImageId,
         alt: &str,
         g: &mut G,
     ) -> Option<crate::doc::ImageRef> {
@@ -1748,8 +1769,8 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|&(known, _, _)| known == id)
-            || (self.reuse_images && self.image_manifest.get(id).is_some());
+            .any(|reference| reference.id.raw() == id)
+            || (self.reuse_images && self.image_manifest.get(ImageId::from_raw(id)).is_some());
         if known {
             let mut pathless = String::new();
             pathless.try_reserve_exact(href.len()).ok()?;
@@ -1768,8 +1789,8 @@ impl Run {
         let known = self
             .resolved_images
             .iter()
-            .any(|&(known, _, _)| known == id)
-            || (self.reuse_images && self.image_manifest.get(id).is_some());
+            .any(|reference| reference.id.raw() == id)
+            || (self.reuse_images && self.image_manifest.get(ImageId::from_raw(id)).is_some());
         if known {
             if let Some(section) = self.section.as_mut() {
                 section.clear_data();
@@ -1840,9 +1861,10 @@ impl Run {
 
     /// Record a resolved image's dims for the rest of the session (fallible
     /// growth: on OOM the next reference just re-probes storage).
-    fn remember_image(&mut self, id: u32, width: u16, height: u16) {
+    fn remember_image(&mut self, id: ImageId, width: u16, height: u16) {
         if self.resolved_images.try_reserve(1).is_ok() {
-            self.resolved_images.push((id, width, height));
+            self.resolved_images
+                .push(crate::doc::ImageRef { id, width, height });
         }
     }
 
@@ -1876,9 +1898,9 @@ impl Run {
             self.records.clear();
         } else {
             self.records.drain(..len);
-            for (off, record_at, _, _) in &mut self.pending_probes {
-                *off -= len;
-                *record_at -= len;
+            for probe in &mut self.pending_probes {
+                probe.field_at -= len;
+                probe.record_at -= len;
             }
         }
         Ok(true)
@@ -1886,7 +1908,7 @@ impl Run {
 }
 
 fn fallback_image_ref(
-    id: u32,
+    id: ImageId,
     alt: &str,
     max_width: u32,
     stored: bool,
@@ -1915,7 +1937,17 @@ mod tests {
         decoded, decoded_blocks, drain, noise_png, reveal_first_page, tiny_png,
     };
     use super::super::*;
+    use super::PendingProbe;
     use crate::test_support::MemStorage;
+
+    #[test]
+    fn pending_probe_costs_no_more_than_the_old_tuple() {
+        assert_eq!(
+            core::mem::size_of::<PendingProbe>(),
+            core::mem::size_of::<(usize, usize, String, String)>()
+        );
+    }
+
     /// A four-section EPUB whose sections are labelled for order assertions.
     fn four_section_epub() -> std::vec::Vec<u8> {
         epub::tests::build_epub(&[
@@ -1946,8 +1978,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((2, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(2, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2075,8 +2106,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((3, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(3, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2111,8 +2141,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((3, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(3, 0)),
                 index_images: true,
                 restore_window: RestoreWindow {
                     pages_before: 50,
@@ -2151,8 +2180,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((3, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(3, 0)),
                 index_images: true,
                 restore_window: RestoreWindow {
                     pages_before: 2,
@@ -2168,7 +2196,7 @@ mod tests {
             let mut guard = 0;
             while read_marker(&prepared.marker, &mut storage)
                 .and_then(|m| m.extra)
-                .is_none_or(|(start, _)| start > 2)
+                .is_none_or(|run| run.start > 2)
             {
                 builder.step().expect("step");
                 guard += 1;
@@ -2194,8 +2222,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((3, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(3, 0)),
                 index_images: true,
                 restore_window: RestoreWindow {
                     pages_before: 2,
@@ -2242,8 +2269,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((3, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(3, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2270,7 +2296,6 @@ mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2316,8 +2341,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((2, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(2, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2331,7 +2355,7 @@ mod tests {
             let mut guard = 0;
             while read_marker(&prepared.marker, &mut storage)
                 .and_then(|m| m.extra)
-                .is_none_or(|(_, len)| len < 1)
+                .is_none_or(|run| run.len < 1)
             {
                 builder.step().expect("step");
                 guard += 1;
@@ -2351,8 +2375,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((2, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(2, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2385,7 +2408,6 @@ mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2412,8 +2434,7 @@ mod tests {
             OpenOptions {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
-                target: Some((1, 0)),
-                fast_target: false,
+                target: Some(RestoreTarget::canonical(1, 0)),
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2457,7 +2478,6 @@ mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2501,7 +2521,6 @@ mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },
@@ -2547,7 +2566,6 @@ mod tests {
                 cache: CachePolicy::Reuse,
                 image_width: 480,
                 target: None,
-                fast_target: false,
                 index_images: true,
                 restore_window: RestoreWindow::default(),
             },

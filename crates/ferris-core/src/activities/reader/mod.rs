@@ -34,17 +34,20 @@ use crate::activity::{
     SideButtons,
 };
 use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{Builder, CachePolicy, InflatePool, OpenOptions, Prepared};
+use crate::book::{
+    Builder, CachePolicy, InflatePool, OpenOptions, Prepared, RestoreTarget, StepState, TargetMode,
+};
 use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
 use crate::doc::structured::{self, SectionedDocument};
 use crate::doc::text::TextDocument;
-use crate::doc::{Document, ImageRef, Position};
+use crate::doc::{Document, ImageId, ImageRef, Position};
 use crate::layout::Widget;
 use crate::progress::{PageProgress, Progress};
 use crate::render::RenderCtx;
 use crate::settings::{cycle, ImageTones, Settings};
 use crate::typography::{Font, ReadSize};
+use crate::Direction;
 
 use content::{display_name, resolve_content, Content, ResolvedContent};
 use decode::DecodeRetry;
@@ -56,6 +59,87 @@ use view::geometry;
 /// (the cold-decode session, where the idle-instant save never gets a slot).
 /// The most reading a crash, dead battery, or reflash can lose mid-decode.
 const AUTOSAVE_TURNS: u16 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavePhase {
+    Idle,
+    Due,
+    RetryWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Clean,
+    Dirty { turns: u16, phase: SavePhase },
+}
+
+impl SaveState {
+    fn turns(self) -> u16 {
+        match self {
+            Self::Clean => 0,
+            Self::Dirty { turns, .. } => turns,
+        }
+    }
+
+    fn is_dirty(self) -> bool {
+        matches!(self, Self::Dirty { .. })
+    }
+
+    fn is_due(self) -> bool {
+        matches!(
+            self,
+            Self::Dirty {
+                phase: SavePhase::Due,
+                ..
+            }
+        )
+    }
+
+    fn waiting_for_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Dirty {
+                phase: SavePhase::RetryWait,
+                ..
+            }
+        )
+    }
+
+    fn note_change(&mut self) {
+        *self = match *self {
+            Self::Clean => Self::Dirty {
+                turns: 1,
+                phase: SavePhase::Idle,
+            },
+            Self::Dirty { turns, phase } => Self::Dirty {
+                turns: turns.saturating_add(1),
+                phase: if phase == SavePhase::RetryWait {
+                    SavePhase::Idle
+                } else {
+                    phase
+                },
+            },
+        };
+    }
+
+    fn mark_due(&mut self) {
+        if let Self::Dirty { phase, .. } = self {
+            *phase = SavePhase::Due;
+        }
+    }
+
+    fn mark_saved(&mut self) {
+        *self = Self::Clean;
+    }
+
+    fn mark_failed(&mut self) {
+        let turns = self.turns().max(1);
+        *self = Self::Dirty {
+            turns,
+            phase: SavePhase::RetryWait,
+        };
+    }
+}
 
 /// What the reader can draw below its title. A readable book always owns a
 /// pager; an unsupported or failed book always owns exactly one notice.
@@ -143,7 +227,7 @@ struct ReadingSettingsSheet {
     original: Settings,
     // Keep the Vec header off the always-live X3 ReaderActivity allocation.
     #[allow(clippy::box_collection)]
-    original_page_images: Option<Box<Vec<(u32, images::PageImage)>>>,
+    original_page_images: Option<Box<Vec<(ImageId, images::PageImage)>>>,
     draft_font: ReadSize,
     draft_tones: ImageTones,
     selected: u8,
@@ -173,27 +257,31 @@ impl ReadingSettingsSheet {
         self.failure != ReadingSettingsFailure::None
     }
 
-    fn select(&mut self, model: DeviceModel, forward: bool) {
+    fn select(&mut self, model: DeviceModel, direction: Direction) {
         let count = if model == DeviceModel::X3 { 2 } else { 3 };
-        self.selected = if forward {
-            (self.selected + 1) % count
-        } else {
-            (self.selected + count - 1) % count
+        self.selected = match direction {
+            Direction::Forward => (self.selected + 1) % count,
+            Direction::Backward => (self.selected + count - 1) % count,
         };
         self.failure = ReadingSettingsFailure::None;
     }
 
-    fn adjust(&mut self, model: DeviceModel, mut settings: Settings, forward: bool) -> Settings {
+    fn adjust(
+        &mut self,
+        model: DeviceModel,
+        mut settings: Settings,
+        direction: Direction,
+    ) -> Settings {
         match (model, self.selected) {
             (_, 0) => {
-                self.draft_font = cycle(&ReadSize::ALL, self.draft_font, forward);
+                self.draft_font = cycle(&ReadSize::ALL, self.draft_font, direction);
                 settings.font_size = self.draft_font;
             }
             (DeviceModel::X4, 1) => {
                 settings.text_antialias = !settings.text_antialias;
             }
             _ => {
-                self.draft_tones = cycle(&ImageTones::ALL, self.draft_tones, forward);
+                self.draft_tones = cycle(&ImageTones::ALL, self.draft_tones, direction);
                 settings.image_tones = self.draft_tones;
             }
         }
@@ -274,10 +362,10 @@ pub struct ReaderActivity {
     /// placeholder box.
     ///
     /// [`prefetch_neighbor_images`]: Self::prefetch_neighbor_images
-    page_images: Vec<(u32, images::PageImage)>,
+    page_images: Vec<(ImageId, images::PageImage)>,
     /// Checked fallback sidecars for visible images without pixels. `None`
     /// remembers that no sidecar exists, avoiding one SD lookup per build slice.
-    page_alts: Vec<(u32, Option<String>)>,
+    page_alts: Vec<(ImageId, Option<String>)>,
     /// Image ids on the visible page, reused by every sync. The pager bounds
     /// this to 64 page items plus 64 inline-image anchors; keeping the
     /// 516-byte device buffer in this existing heap box avoids both recurring
@@ -303,25 +391,15 @@ pub struct ReaderActivity {
     ///
     /// [`retranslate_pending`]: Self::retranslate_pending
     pending_resume: Option<Position>,
-    /// The pending EPUB offset carries this cache format's stamp (or is an
-    /// explicit benchmark override), so retries may rebuild its target fragment.
-    fast_target: bool,
+    /// Whether the pending EPUB offset carries this cache format's stamp (or
+    /// is an explicit benchmark override), so retries may rebuild its target
+    /// fragment.
+    target_mode: TargetMode,
     /// Effective settings for this reader session, including any live sheet
     /// preview. The app's persisted copy changes only on Apply.
     settings: Settings,
-    /// Page turns since the place was last persisted. Non-zero = the on-disk
-    /// bookmark is stale; the background autosave brings it current (see
-    /// [`owes_save`](Self::owes_save)) so a reboot, a dead battery, or a
-    /// reflash mid-book can no longer roll the reader back to the last
-    /// Back-exit.
-    unsaved_turns: u16,
-    /// A save trigger fired while storage was busy (the turn cap, or the
-    /// shell's dwell heartbeat): the next background slice persists the place
-    /// even mid-decode.
-    save_due: bool,
-    /// The last save failed; wait for another heartbeat or user action before
-    /// retrying so an unavailable card cannot spin the background loop.
-    save_retry_wait: bool,
+    /// Autosave dirtiness, urgency, and failed-write backoff.
+    save: SaveState,
     /// The session-lifetime DEFLATE window pool, loaned into every build and
     /// map slice (see `book::coro`): owning it here — outside the build — is
     /// what keeps the ~43 KB window alive across build deaths, so a retry
@@ -372,11 +450,11 @@ pub struct ReaderActivity {
     /// Image ids a post-decode backfill already tried and failed (a hash miss,
     /// an unindexed entry, a genuinely broken image) — skipped so the loop
     /// never re-attempts them forever. Bounded by the book's image count.
-    backfill_failed: Vec<u32>,
+    backfill_failed: Vec<ImageId>,
     /// The last backfill attempt's `(id, outcome)` — for the `status` debug
     /// line, so a cover that won't backfill names its failure without a device
     /// in the loop.
-    backfill_diag: (u32, crate::book::Backfill),
+    backfill_diag: (ImageId, crate::book::Backfill),
 }
 
 impl ReaderActivity {
@@ -410,7 +488,9 @@ impl ReaderActivity {
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
         let body_font = Font::Reading(font_size);
-        let (content_width, page_height) = geometry(model, body_font);
+        let dimensions = geometry(model, body_font);
+        let content_width = dimensions.width;
+        let page_height = dimensions.height;
         // The saved place is loaded *before* the EPUB is opened: its section
         // (when section-encoded) steers the decoder to decode that section
         // first, so a deeply-read book restores without decoding the prefix.
@@ -418,17 +498,27 @@ impl ReaderActivity {
         if let Some(progress) = &mut progress {
             progress.prepare_for(&path);
         }
-        let fast_target = resume_override.is_some()
+        let target_mode = if resume_override.is_some()
             || progress
                 .as_ref()
                 .and_then(|progress| progress.current_cache_position_for(&path))
-                .is_some();
+                .is_some()
+        {
+            TargetMode::FastFragment
+        } else {
+            TargetMode::Canonical
+        };
         let mut saved_pos = resume_override.or_else(|| {
             progress
                 .as_ref()
                 .and_then(|progress| progress.position_for(&path))
         });
-        let target = saved_pos.and_then(|pos| structured::split_section_position(pos.block));
+        let target_position =
+            saved_pos.and_then(|pos| structured::split_section_position(pos.block));
+        let target = target_position.map(|position| RestoreTarget {
+            position,
+            mode: target_mode,
+        });
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
         let resolved = resolve_content(
@@ -441,7 +531,6 @@ impl ReaderActivity {
                 },
                 image_width: content_width,
                 target,
-                fast_target,
                 index_images: true,
                 restore_window: crate::book::RestoreWindow::default(),
             },
@@ -570,14 +659,16 @@ impl ReaderActivity {
                                 // (the decoder brings that section in first), falling
                                 // back to the book start if even that has nothing.
                                 let snap = structured::split_section_position(saved.block)
-                                    .filter(|&(section, _)| {
-                                        build.as_ref().is_none_or(|b| b.is_decoded(section))
+                                    .filter(|position| {
+                                        build
+                                            .as_ref()
+                                            .is_none_or(|b| b.is_decoded(position.section))
                                     })
-                                    .and_then(|(section, local)| {
+                                    .and_then(|position| {
                                         structured::snap_to_record(
                                             image_dir.as_deref()?,
-                                            section,
-                                            local,
+                                            position.section,
+                                            position.local,
                                             storage,
                                         )
                                     });
@@ -585,9 +676,9 @@ impl ReaderActivity {
                                     pager.seek(storage, Position { block, within: 0 });
                                 }
                                 if pager.item_count() == 0 {
-                                    let section_start = target
-                                        .map(|(section, _)| Position {
-                                            block: structured::section_position(section, 0),
+                                    let section_start = target_position
+                                        .map(|target| Position {
+                                            block: structured::section_position(target.section, 0),
                                             within: 0,
                                         })
                                         .unwrap_or_default();
@@ -651,11 +742,9 @@ impl ReaderActivity {
             page_image_ids: images::PageImageIds::new(),
             prefetched_at: None,
             pending_resume,
-            fast_target,
+            target_mode,
             settings,
-            unsaved_turns: 0,
-            save_due: false,
-            save_retry_wait: false,
+            save: SaveState::Clean,
             env: env.clone_box(),
             content_width,
             last_decode_error: None,
@@ -666,7 +755,7 @@ impl ReaderActivity {
             map_done: false,
             backfilled_at: None,
             backfill_failed: Vec::new(),
-            backfill_diag: (0, crate::book::Backfill::Ok),
+            backfill_diag: (ImageId::NONE, crate::book::Backfill::Ok),
         };
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
@@ -852,9 +941,9 @@ impl ReaderActivity {
         self.reading_progress.set(percent);
     }
 
-    fn note_page_turn(&mut self, forward: bool) {
+    fn note_page_turn(&mut self, direction: Direction) {
         if let ProgressBasis::Pages(pages) = &mut self.progress_basis {
-            pages.turn(forward);
+            pages.turn(direction);
         }
         self.refresh_reading_progress();
     }
@@ -895,7 +984,7 @@ impl ReaderActivity {
     /// the reader is parked, not where the user was reading, and writing now
     /// would overwrite the real bookmark.
     pub fn save_place(&mut self, storage: &mut dyn Storage) {
-        if self.unsaved_turns == 0 || self.pending_resume.is_some() {
+        if !self.save.is_dirty() || self.pending_resume.is_some() {
             return;
         }
         self.persist_place(storage);
@@ -975,8 +1064,8 @@ impl ReaderActivity {
             },
             self.map_build.is_some(),
             self.pending_resume.is_some(),
-            self.unsaved_turns,
-            self.save_due,
+            self.save.turns(),
+            self.save.is_due(),
             self.page_images
                 .iter()
                 .map(|(_, i)| i.byte_len())
@@ -1015,7 +1104,7 @@ impl ReaderActivity {
             " backfill={} wants={} id={:08x}:{:?}",
             self.backfilled_at.is_some(),
             self.wants_image_backfill(),
-            self.backfill_diag.0,
+            self.backfill_diag.0.raw(),
             self.backfill_diag.1,
         );
         out
@@ -1162,32 +1251,28 @@ impl ReaderActivity {
             (ReaderBody::Pager(_), None) => false,
         };
         if saved {
-            self.unsaved_turns = 0;
-            self.save_due = false;
-            self.save_retry_wait = false;
+            self.save.mark_saved();
         } else {
             // `exit` persists even without a page turn. Keep that failed intent
             // dirty too, so closing the reader cannot forget it.
-            self.unsaved_turns = self.unsaved_turns.max(1);
-            self.save_due = false;
-            self.save_retry_wait = true;
+            self.save.mark_failed();
         }
     }
 
     fn close_save_pending(&self) -> bool {
-        self.unsaved_turns > 0 && self.progress.is_some() && self.pending_resume.is_none()
+        self.save.is_dirty() && self.progress.is_some() && self.pending_resume.is_none()
     }
 
     /// The background loop owes a place-save: turns are unsaved and either a
-    /// trigger fired ([`save_due`](Self::save_due): the turn cap, the dwell
-    /// heartbeat) or storage has gone fully idle — in which case the save runs
-    /// immediately rather than waiting out the 20-turn cap.
+    /// trigger fired (the turn cap or dwell heartbeat), or storage has gone
+    /// fully idle — in which case the save runs immediately rather than waiting
+    /// out the 20-turn cap.
     fn owes_save(&self) -> bool {
-        self.unsaved_turns > 0
+        self.save.is_dirty()
             && self.progress.is_some()
-            && !self.save_retry_wait
+            && !self.save.waiting_for_retry()
             && self.pending_resume.is_none()
-            && (self.save_due
+            && (self.save.is_due()
                 || (self.build.is_none() && self.map_build.is_none() && !self.wants_prefetch()))
     }
 
@@ -1216,13 +1301,12 @@ impl ReaderActivity {
     }
 
     pub(crate) fn close_has_background_work(&self) -> bool {
-        self.build.is_some() || !self.close_save_pending() || !self.save_retry_wait
+        self.build.is_some() || !self.close_save_pending() || !self.save.waiting_for_retry()
     }
 
     pub(crate) fn rearm_close_save(&mut self) {
         if self.close_save_pending() {
-            self.save_retry_wait = false;
-            self.save_due = true;
+            self.save.mark_due();
         }
     }
 
@@ -1232,7 +1316,7 @@ impl ReaderActivity {
         if self.build.is_some() {
             return false;
         }
-        if self.close_save_pending() && !self.save_retry_wait {
+        if self.close_save_pending() && !self.save.waiting_for_retry() {
             self.persist_place(storage);
         }
         !self.close_save_pending()
@@ -1287,10 +1371,7 @@ impl ReaderActivity {
                 return self.apply_reading_settings(storage);
             }
             Event::Tick => {
-                if self.unsaved_turns > 0 {
-                    self.save_retry_wait = false;
-                    self.save_due = true;
-                }
+                self.save.mark_due();
                 if let Some(retry) = &mut self.decode_retry {
                     retry.tick();
                 }
@@ -1314,18 +1395,25 @@ impl ReaderActivity {
         match event {
             Event::Action(InputEvent::Press(Button::Left | Button::Right)) => {
                 if let Some(sheet) = &mut self.reading_settings {
-                    sheet.select(
-                        self.model,
-                        matches!(event, Event::Action(InputEvent::Press(Button::Right))),
-                    );
+                    let direction =
+                        if matches!(event, Event::Action(InputEvent::Press(Button::Right))) {
+                            Direction::Forward
+                        } else {
+                            Direction::Backward
+                        };
+                    sheet.select(self.model, direction);
                 }
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Down)) => {
-                let forward = matches!(event, Event::Action(InputEvent::Press(Button::Down)));
+                let direction = if matches!(event, Event::Action(InputEvent::Press(Button::Down))) {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                };
                 let target = self
                     .reading_settings
                     .as_mut()
-                    .map(|sheet| sheet.adjust(self.model, self.settings, forward))
+                    .map(|sheet| sheet.adjust(self.model, self.settings, direction))
                     .unwrap_or(self.settings);
                 let _ =
                     self.preview_reading_settings(target, storage, ReadingSettingsFailure::Preview);
@@ -1402,7 +1490,7 @@ impl ReaderActivity {
             let position = self.pager().map(Pager::position);
             let reflowed = position.is_some_and(|position| {
                 self.pager_mut().is_some_and(|pager| {
-                    pager.reflow(storage, geometry.0, geometry.1, font, position)
+                    pager.reflow(storage, geometry.width, geometry.height, font, position)
                 })
             });
             if !reflowed {
@@ -1411,7 +1499,7 @@ impl ReaderActivity {
                 }
                 return Outcome::Stay(RenderRequest::Fast);
             }
-            self.content_width = geometry.0;
+            self.content_width = geometry.width;
         }
 
         self.settings = original;
@@ -1467,7 +1555,13 @@ impl ReaderActivity {
             let position = self.pager().map(Pager::position);
             let reflowed = position.is_some_and(|position| {
                 self.pager_mut().is_some_and(|pager| {
-                    pager.reflow(storage, new_geometry.0, new_geometry.1, new_font, position)
+                    pager.reflow(
+                        storage,
+                        new_geometry.width,
+                        new_geometry.height,
+                        new_font,
+                        position,
+                    )
                 })
             });
             if !reflowed {
@@ -1480,7 +1574,7 @@ impl ReaderActivity {
                 }
                 return false;
             }
-            self.content_width = new_geometry.0;
+            self.content_width = new_geometry.width;
         }
 
         self.settings = target;
@@ -1535,8 +1629,8 @@ impl ReaderActivity {
             }
             self.have_map = false;
             if let Some(ctx) = &mut self.map_ctx {
-                ctx.content_width = new_geometry.0;
-                ctx.page_height = new_geometry.1;
+                ctx.content_width = new_geometry.width;
+                ctx.page_height = new_geometry.height;
                 ctx.font_size = draft.font_size;
             }
             if let Some(details) = self.menu_details.as_deref_mut() {
@@ -1639,8 +1733,7 @@ impl ReaderActivity {
         self.pending_resume = None;
         let changed = pager.position() != before;
         if changed {
-            self.save_retry_wait = false;
-            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            self.save.note_change();
         }
         if changed || page.is_some() {
             self.note_jump(page);
@@ -1662,10 +1755,7 @@ impl ReaderActivity {
             return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Tick) {
-            if self.unsaved_turns > 0 {
-                self.save_retry_wait = false;
-                self.save_due = true;
-            }
+            self.save.mark_due();
             if let Some(retry) = &mut self.decode_retry {
                 retry.tick();
             }
@@ -1705,10 +1795,7 @@ impl ReaderActivity {
             return Outcome::Stay(RenderRequest::Fast);
         }
         if matches!(event, Event::Tick) {
-            if self.unsaved_turns > 0 {
-                self.save_retry_wait = false;
-                self.save_due = true;
-            }
+            self.save.mark_due();
             if let Some(retry) = &mut self.decode_retry {
                 retry.tick();
             }
@@ -1983,26 +2070,26 @@ impl Activity for ReaderActivity {
             };
         };
 
-        let (turned, forward) = match event {
+        let (turned, direction) = match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 // Pick up any page the background decode produced silently, then
                 // advance only onto a fully-decoded page — never a half-drawn one.
                 if pager.at_end() {
                     pager.refresh_tail(storage);
                 }
-                (pager.advance_if_complete(storage, decoding), true)
+                (
+                    pager.advance_if_complete(storage, decoding),
+                    Direction::Forward,
+                )
             }
             Event::Action(InputEvent::Press(Button::Up | Button::Left)) => {
-                (pager.prev_page(storage), false)
+                (pager.prev_page(storage), Direction::Backward)
             }
             // The shell's dwell heartbeat: the user has settled on this page —
             // let the next background slice persist it even while storage is
             // busy with the decode.
             Event::Tick => {
-                if self.unsaved_turns > 0 {
-                    self.save_retry_wait = false;
-                    self.save_due = true;
-                }
+                self.save.mark_due();
                 if let Some(retry) = &mut self.decode_retry {
                     retry.tick();
                 }
@@ -2016,13 +2103,12 @@ impl Activity for ReaderActivity {
         // let the autosave (or exit) persist where they are.
         if turned {
             self.pending_resume = None;
-            self.save_retry_wait = false;
-            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
-            if self.unsaved_turns >= AUTOSAVE_TURNS {
-                self.save_due = true;
+            self.save.note_change();
+            if self.save.turns() >= AUTOSAVE_TURNS {
+                self.save.mark_due();
             }
             let _ = self.sync_page_images(storage);
-            self.note_page_turn(forward);
+            self.note_page_turn(direction);
         }
         // A move at the first/last page changes nothing, so don't repaint. A
         // real turn swaps the whole page — a Navigate, so page turns are what
@@ -2195,8 +2281,8 @@ impl Activity for ReaderActivity {
         }
         if let Some(map) = &mut self.map_build {
             return match map.poll_step(cx) {
-                Poll::Ready(done) => {
-                    self.map_done = done;
+                Poll::Ready(state) => {
+                    self.map_done = state == StepState::Done;
                     Poll::Ready(Background {
                         repaint: false,
                         more: true,
@@ -2217,7 +2303,7 @@ impl Activity for ReaderActivity {
         // heartbeat) jumps the queue: one small write, so a long decode can't
         // postpone the bookmark indefinitely. The idle-instant save instead
         // waits below until nothing else is pending.
-        if self.save_due && self.owes_save() {
+        if self.save.is_due() && self.owes_save() {
             self.save_place(storage);
             return Background {
                 repaint: false,
@@ -2478,20 +2564,61 @@ mod tests {
     }
 
     #[test]
+    fn save_state_keeps_dirty_transitions_exclusive_and_compact() {
+        let mut save = SaveState::Clean;
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 1,
+                phase: SavePhase::Idle
+            }
+        );
+
+        save.mark_due();
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 2,
+                phase: SavePhase::Due
+            },
+            "another turn must not clear an already-due save"
+        );
+
+        save.mark_failed();
+        assert!(save.waiting_for_retry());
+        save.note_change();
+        assert_eq!(
+            save,
+            SaveState::Dirty {
+                turns: 3,
+                phase: SavePhase::Idle
+            },
+            "user activity rearms a failed save without making it urgent"
+        );
+        save.mark_due();
+        assert!(save.is_due());
+        save.mark_saved();
+        assert_eq!(save, SaveState::Clean);
+        assert!(core::mem::size_of::<SaveState>() <= core::mem::size_of::<(u16, bool, bool)>());
+    }
+
+    #[test]
     fn failed_progress_save_waits_for_a_tick_then_retries_once() {
         let mut memory = MemStorage::default();
         memory.seed("/book.txt", b"one page");
         let mut storage = SyncEnv::new(memory);
         let mut reader = open_text(&mut storage);
-        reader.unsaved_turns = 1;
-        reader.save_due = true;
+        reader.save.note_change();
+        reader.save.mark_due();
         storage.with_sync(|memory, _| memory.fail_next_write = Some(StorageError::Io));
 
         reader.save_place(&mut storage);
 
-        assert_eq!(reader.unsaved_turns, 1);
-        assert!(!reader.save_due);
-        assert!(reader.save_retry_wait);
+        assert_eq!(reader.save.turns(), 1);
+        assert!(!reader.save.is_due());
+        assert!(reader.save.waiting_for_retry());
         assert!(!reader.has_background_work(), "a failed save must not spin");
 
         tick(&mut reader, &mut storage);
@@ -2502,9 +2629,7 @@ mod tests {
         let mut pool = InflatePool::new();
         let _ = reader.run_background(&mut storage, &mut pool);
 
-        assert_eq!(reader.unsaved_turns, 0);
-        assert!(!reader.save_due);
-        assert!(!reader.save_retry_wait);
+        assert_eq!(reader.save, SaveState::Clean);
         assert!(
             !reader.has_background_work(),
             "a successful retry is acknowledged"
@@ -2529,12 +2654,12 @@ mod tests {
         let mut storage = SyncEnv::new(memory);
         let mut reader = open_text(&mut storage);
         let font = Font::Reading(reader.settings.font_size);
-        let (content_width, page_height) = geometry(DeviceModel::X4, font);
+        let dimensions = geometry(DeviceModel::X4, font);
         reader.map_ctx = Some(MapCtx {
             cache_dir: String::from("/cache"),
             marker: String::from("/cache.don"),
-            content_width,
-            page_height,
+            content_width: dimensions.width,
+            page_height: dimensions.height,
             font_size: reader.settings.font_size,
         });
 

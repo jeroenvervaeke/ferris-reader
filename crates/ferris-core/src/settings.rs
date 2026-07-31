@@ -12,6 +12,7 @@ use ferris_hal::{Button, InputEvent, Storage, StorageError, SETTINGS_MAX_BYTES};
 
 use crate::state_paths::{FERRIS_DIR, SETTINGS_PATH};
 use crate::typography::ReadSize;
+use crate::Direction;
 
 /// The four physical front-button positions, in hardware order. Used to
 /// index [`FrontButtonMap`] and to place button-sheet tabs.
@@ -214,14 +215,14 @@ impl InactivityTimeout {
 
 /// Cycle to the next value in `all`, wrapping. Shared by the settings UI so
 /// every enum cycles the same way and can't skip variants.
-pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -> T {
+pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, direction: Direction) -> T {
     let index = all.iter().position(|&v| v == current).unwrap_or(0);
     let last = all.len() - 1;
-    let next = match (forward, index) {
-        (true, i) if i == last => 0,
-        (true, i) => i + 1,
-        (false, 0) => last,
-        (false, i) => i - 1,
+    let next = match (direction, index) {
+        (Direction::Forward, i) if i == last => 0,
+        (Direction::Forward, i) => i + 1,
+        (Direction::Backward, 0) => last,
+        (Direction::Backward, i) => i - 1,
     };
     // `next` is in range for any non-empty `all`; fall back to the current value.
     all.get(next).copied().unwrap_or(current)
@@ -687,8 +688,8 @@ mod tests {
     #[test]
     fn cycle_wraps_both_directions() {
         let all = RefreshFrequency::ALL;
-        assert_eq!(cycle(&all, all[4], true), all[0]);
-        assert_eq!(cycle(&all, all[0], false), all[4]);
-        assert_eq!(cycle(&all, all[1], true), all[2]);
+        assert_eq!(cycle(&all, all[4], Direction::Forward), all[0]);
+        assert_eq!(cycle(&all, all[0], Direction::Backward), all[4]);
+        assert_eq!(cycle(&all, all[1], Direction::Forward), all[2]);
     }
 }

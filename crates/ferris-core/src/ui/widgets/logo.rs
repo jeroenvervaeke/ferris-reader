@@ -1,5 +1,6 @@
 //! Ferris logo sized for the Home layout.
 
+use crate::doc::ImageId;
 use crate::layout::Widget;
 use crate::render::{ImageData, StaticBwImage};
 use crate::typography::Align;
@@ -10,7 +11,7 @@ const HOME_LOGO: StaticBwImage =
 #[must_use]
 pub fn home_logo() -> Widget<'static> {
     Widget::Image {
-        id: 0,
+        id: ImageId::NONE,
         w: u32::from(HOME_LOGO.width()),
         h: u32::from(HOME_LOGO.height()),
         align: Align::Center,

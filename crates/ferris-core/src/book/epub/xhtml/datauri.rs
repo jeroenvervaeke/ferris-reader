@@ -232,7 +232,7 @@ impl Stream {
         if state.dropped || state.len == 0 {
             return None;
         }
-        let id = crate::book::image::source_id(fnv_update(state.hash, &state.len.to_le_bytes()));
+        let id = crate::doc::ImageId::source_hash(fnv_update(state.hash, &state.len.to_le_bytes()));
         let Some(href) = data_href(id, state.len) else {
             self.abandoned = true;
             self.out.clear();

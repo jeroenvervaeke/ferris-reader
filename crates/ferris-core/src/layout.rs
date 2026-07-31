@@ -27,6 +27,7 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
+use crate::doc::ImageId;
 use crate::render::{Element, EntryIconKind, ImageData, Ink};
 use crate::typography::{text_width_styled, Align, Font, Slant, Weight};
 use crate::ui::METRICS;
@@ -134,7 +135,7 @@ pub enum Widget<'a> {
     /// disk, or missing — see [`ImageData`]); missing, the painter draws a
     /// placeholder box of the same laid-out size.
     Image {
-        id: u32,
+        id: ImageId,
         w: u32,
         h: u32,
         align: Align,
@@ -217,7 +218,7 @@ pub enum Widget<'a> {
 /// A draw-time view of the reader menu's cover image.
 #[derive(Clone, Copy)]
 pub struct BookThumbnail<'a> {
-    pub id: u32,
+    pub id: ImageId,
     pub width: u32,
     pub height: u32,
     pub data: ImageData<'a>,
@@ -231,7 +232,7 @@ pub enum LineFrag<'a> {
     /// `data` names where the pixels come from (see [`ImageData`]); missing,
     /// the painter draws a placeholder box of the same size.
     Image {
-        id: u32,
+        id: ImageId,
         w: u32,
         h: u32,
         data: ImageData<'a>,
@@ -1419,7 +1420,7 @@ mod tests {
     fn image_scales_down_to_the_content_width() {
         // 200x100 image in a 100px-wide rect scales to 100x50.
         let w = Widget::Image {
-            id: 1,
+            id: ImageId::from_raw(1),
             w: 200,
             h: 100,
             align: Align::Left,
@@ -1452,7 +1453,7 @@ mod tests {
                     slant: Slant::Regular,
                 }),
                 LineFrag::Image {
-                    id: 1,
+                    id: ImageId::from_raw(1),
                     w: 18,
                     h: 20,
                     data: ImageData::Missing,
@@ -1490,7 +1491,7 @@ mod tests {
             marker: None,
             quote_depth: 0,
             fragments: vec![LineFrag::Image {
-                id: 1,
+                id: ImageId::from_raw(1),
                 w: 18,
                 h: tall,
                 data: ImageData::Missing,

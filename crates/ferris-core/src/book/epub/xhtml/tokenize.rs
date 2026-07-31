@@ -5,19 +5,37 @@
 //! ([`super::structure`], [`super::inline`]); the streaming assembly that routes
 //! between them lives in the parent [`super`] module.
 
+/// Whether an element tag opens, closes, or immediately ends an element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagKind {
+    Open,
+    Close,
+    Empty,
+}
+
+impl TagKind {
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    #[must_use]
+    pub const fn is_close(self) -> bool {
+        matches!(self, Self::Close)
+    }
+}
+
 /// A lexed `<…>` tag, before any meaning is attached to its name.
 pub enum RawTag<'a> {
     /// An element start or close tag, with its name (`p`, `h2`, `em`, `br`), the
     /// raw attribute text after the name (`class="i" style="…"`, empty for a
-    /// close tag), and whether it is self-closing (`<br/>`, `<img … />`). The
-    /// attributes let the styling pass resolve CSS class / inline emphasis
-    /// (see [`super::super::css`]); `self_closing` keeps the emphasis element
-    /// stack balanced (a void element opens no span to later close).
+    /// close tag), and its [`TagKind`]. The attributes let the styling pass
+    /// resolve CSS class / inline emphasis (see [`super::super::css`]);
+    /// [`TagKind::Empty`] keeps the emphasis stack balanced.
     Element {
         name: &'a str,
         attrs: &'a str,
-        closing: bool,
-        self_closing: bool,
+        kind: TagKind,
     },
     /// Comment, doctype, processing instruction, or `<?xml …?>`: contributes
     /// nothing and is dropped whole.
@@ -70,19 +88,18 @@ pub fn tag_span(s: &str, is_final: bool) -> Option<(usize, RawTag<'_>)> {
     // not one buried in an unquoted value like `<a href=http://x/>`. So it only
     // counts when the `/` follows the name, whitespace, or a closed quote — the
     // only places a real self-close marker sits — never an unquoted value char.
-    let self_closing = attrs
+    let empty = attrs
         .trim_end()
         .strip_suffix('/')
         .is_some_and(|before| before.is_empty() || before.ends_with(['"', '\'', ' ', '\t']));
-    Some((
-        end,
-        RawTag::Element {
-            name,
-            attrs,
-            closing,
-            self_closing,
-        },
-    ))
+    let kind = if closing {
+        TagKind::Close
+    } else if empty {
+        TagKind::Empty
+    } else {
+        TagKind::Open
+    };
+    Some((end, RawTag::Element { name, attrs, kind }))
 }
 
 /// Decode the entity at `s[0] == '&'`. Returns the bytes consumed and the
@@ -137,4 +154,31 @@ pub fn entity_span(s: &str, is_final: bool) -> Option<(usize, Option<char>)> {
         _ => None,
     };
     Some((consumed, decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(source: &str) -> TagKind {
+        let (_, RawTag::Element { kind, .. }) = tag_span(source, true).expect("complete element")
+        else {
+            panic!("not an element");
+        };
+        kind
+    }
+
+    #[test]
+    fn element_syntax_has_one_exclusive_kind() {
+        assert_eq!(
+            core::mem::size_of::<TagKind>(),
+            core::mem::size_of::<bool>()
+        );
+        assert_eq!(kind("<p>"), TagKind::Open);
+        assert_eq!(kind("</p>"), TagKind::Close);
+        assert_eq!(kind("<br/>"), TagKind::Empty);
+        assert_eq!(kind("<img src='cover.jpg' />"), TagKind::Empty);
+        assert_eq!(kind("</p/>"), TagKind::Close);
+        assert_eq!(kind("<a href=http://example.test/>"), TagKind::Open);
+    }
 }

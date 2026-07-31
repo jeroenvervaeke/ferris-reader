@@ -48,7 +48,8 @@ use alloc::vec::Vec;
 
 use crate::doc::structured::{self, MAX_BLOCK_TEXT};
 use crate::doc::{
-    ImageRef, InlineImage, InlineStyle, ListMarker, MAX_INLINE_IMAGES, OBJECT_REPLACEMENT,
+    ImageId, ImageRef, InlineImage, InlineStyle, ListMarker, StyleMark, MAX_INLINE_IMAGES,
+    OBJECT_REPLACEMENT,
 };
 pub use datauri::DATA_HREF_PREFIX;
 use datauri::{Probe, Pump};
@@ -56,7 +57,7 @@ use datauri::{Probe, Pump};
 use datauri::{DATA_BUF, MAX_DATA_IMAGE_BYTES};
 use inline::StyleStack;
 use structure::{BlockKind, SkipKind, Structure};
-use tokenize::{tag_span, RawTag};
+use tokenize::{tag_span, RawTag, TagKind};
 
 use super::css::{Emphasis, SharedEmphasis};
 
@@ -684,14 +685,12 @@ impl BlockEmitter {
     fn apply_tag(&mut self, tag: RawTag, out: &mut Vec<u8>) {
         let (anchor, before) = match &tag {
             RawTag::Element {
-                name,
-                attrs,
-                closing: false,
-                ..
+                name, attrs, kind, ..
             } if self.skip.is_empty()
+                && !kind.is_close()
                 && self.table.is_none()
                 && !name.eq_ignore_ascii_case("table")
-                && !matches!(structure::classify(name, false), Structure::Skip(_)) =>
+                && !matches!(structure::classify(name, *kind), Structure::Skip(_)) =>
             {
                 let id = super::attr(attrs, "id")
                     .or_else(|| super::attr(attrs, "xml:id"))
@@ -704,7 +703,7 @@ impl BlockEmitter {
                     .map(|id| crate::book::fnv32(id.as_bytes()));
                 (
                     id,
-                    matches!(structure::classify(name, false), Structure::Rule),
+                    matches!(structure::classify(name, *kind), Structure::Rule),
                 )
             }
             _ => (None, false),
@@ -723,19 +722,13 @@ impl BlockEmitter {
     }
 
     fn apply_tag_inner(&mut self, tag: RawTag, out: &mut Vec<u8>) {
-        let RawTag::Element {
-            name,
-            attrs,
-            closing,
-            self_closing,
-        } = tag
-        else {
+        let RawTag::Element { name, attrs, kind } = tag else {
             return; // comment / doctype / PI: nothing
         };
         // Inside a skipped element, only its own close tag and a *nested* skip
         // element (a `<style>`/`<script>` within `<head>`) change anything.
         if let Some(&top) = self.skip.last() {
-            if closing {
+            if kind.is_close() {
                 if name.eq_ignore_ascii_case(top.name()) {
                     // A closing `</style>` hands its captured text to the CSS map.
                     if top == SkipKind::Style {
@@ -747,23 +740,23 @@ impl BlockEmitter {
                     }
                     self.skip.pop();
                 }
-            } else if !self_closing {
-                if let Structure::Skip(kind) = structure::classify(name, false) {
-                    let _ = self.skip.push(kind);
+            } else if kind.is_open() {
+                if let Structure::Skip(skip) = structure::classify(name, kind) {
+                    let _ = self.skip.push(skip);
                 }
             }
             return;
         }
         if let Some(table) = self.table.as_mut() {
-            if !closing {
-                if let Structure::Skip(kind) = structure::classify(name, false) {
-                    if !self_closing {
-                        let _ = self.skip.push(kind);
+            if !kind.is_close() {
+                if let Structure::Skip(skip) = structure::classify(name, kind) {
+                    if kind.is_open() {
+                        let _ = self.skip.push(skip);
                     }
                     return;
                 }
             }
-            match table.tag(name, attrs, closing, self_closing, out) {
+            match table.tag(name, attrs, kind, out) {
                 Ok(true) => {
                     self.table = None;
                     self.styles.clear();
@@ -774,14 +767,14 @@ impl BlockEmitter {
             }
             return;
         }
-        if name.eq_ignore_ascii_case("table") && !closing {
+        if name.eq_ignore_ascii_case("table") && !kind.is_close() {
             self.flush_block(out);
             self.styles.clear();
             let Some(mut table) = crate::book::try_boxed_with(table::Table::new) else {
                 self.error = true;
                 return;
             };
-            if self_closing {
+            if kind == TagKind::Empty {
                 if table.finish(out).is_err() {
                     self.error = true;
                 }
@@ -794,7 +787,7 @@ impl BlockEmitter {
         if name.eq_ignore_ascii_case("ul") || name.eq_ignore_ascii_case("ol") {
             self.flush_block(out);
             self.styles.clear();
-            if closing {
+            if kind.is_close() {
                 let closed = if self.take_list_overflow() {
                     false
                 } else if matches!(self.tracked.last(), Some(Tracked::List(_))) {
@@ -810,7 +803,7 @@ impl BlockEmitter {
                         self.note_record();
                     }
                 }
-            } else if !self_closing {
+            } else if kind.is_open() {
                 let ordered = name.eq_ignore_ascii_case("ol");
                 let next = if ordered {
                     super::attr(attrs, "start")
@@ -838,7 +831,7 @@ impl BlockEmitter {
         if name.eq_ignore_ascii_case("li") {
             self.flush_block(out);
             self.styles.clear();
-            self.cur.kind = if closing {
+            self.cur.kind = if kind.is_close() {
                 if self.list_overflow() == 0 {
                     if let Some(list) = self.last_list_mut() {
                         list.item_open = false;
@@ -873,7 +866,7 @@ impl BlockEmitter {
                     depth,
                 }
             };
-            if !closing {
+            if !kind.is_close() {
                 let style = self.element_style(name, attrs);
                 if style != InlineStyle::PLAIN {
                     self.styles.open(style);
@@ -881,36 +874,36 @@ impl BlockEmitter {
             }
             return;
         }
-        match structure::classify(name, closing) {
+        match structure::classify(name, kind) {
             // A skip element opens a drop/capture region — but a self-closing one
             // (`<script src=… />`) has no content and no close, so it opens nothing.
-            Structure::Skip(kind) => {
-                if !self_closing {
-                    let _ = self.skip.push(kind);
+            Structure::Skip(skip) => {
+                if kind.is_open() {
+                    let _ = self.skip.push(skip);
                 }
             }
-            Structure::Quote(closing) => {
+            Structure::Quote(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                if closing {
+                if kind.is_close() {
                     self.quote_depth = self.quote_depth.saturating_sub(1);
-                } else if !self_closing {
+                } else if kind.is_open() {
                     self.quote_depth = self.quote_depth.saturating_add(1);
                 }
                 self.cur.kind = self.active_block_kind();
-                if !closing && !self_closing {
+                if kind.is_open() {
                     let style = self.element_style(name, attrs);
                     if style != InlineStyle::PLAIN {
                         self.styles.open(style);
                     }
                 }
             }
-            Structure::Pre(closing) => {
+            Structure::Pre(kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                if closing {
+                if kind.is_close() {
                     self.pre_depth = self.pre_depth.saturating_sub(1);
-                } else if !self_closing {
+                } else if kind.is_open() {
                     self.pre_depth = self.pre_depth.saturating_add(1);
                 }
                 self.cur.kind = self.active_block_kind();
@@ -918,13 +911,13 @@ impl BlockEmitter {
             // A block boundary (open or close) ends the current block and sets
             // the kind of the next one; the writer drops an empty block. Emphasis
             // never crosses the boundary, so any still-open inline span is closed.
-            Structure::Block(kind) => {
+            Structure::Block(block_kind) => {
                 self.flush_block(out);
                 self.styles.clear();
-                self.cur.kind = if matches!(kind, BlockKind::Paragraph) {
+                self.cur.kind = if matches!(block_kind, BlockKind::Paragraph) {
                     self.active_block_kind()
                 } else {
-                    kind
+                    block_kind
                 };
                 // A block element can itself carry emphasis via a CSS class or
                 // inline style (`<p class="verse">`, `<blockquote
@@ -932,7 +925,7 @@ impl BlockEmitter {
                 // opening it on the freshly-cleared stack. It lasts until the next
                 // block boundary clears it, so a nested styled block resets it;
                 // the flat, common case is what this covers.
-                if !closing {
+                if !kind.is_close() {
                     let style = self.element_style(name, attrs);
                     if style != InlineStyle::PLAIN {
                         self.styles.open(style);
@@ -960,15 +953,15 @@ impl BlockEmitter {
             // emphasised ones) keeps nesting like `<i><span>…</span>…</i>`
             // balanced.
             Structure::NotStructural => {
-                if !closing {
+                if !kind.is_close() {
                     self.note_image(name, attrs, out);
                 }
                 if inline::is_void(name) {
                     return;
                 }
-                if closing {
+                if kind.is_close() {
                     self.styles.close();
-                } else if !self_closing {
+                } else if kind.is_open() {
                     let style = inline::style_of(name)
                         .unwrap_or(InlineStyle::PLAIN)
                         .with(self.element_style(name, attrs));
@@ -1346,7 +1339,7 @@ impl BlockEmitter {
     /// without bound — past the cap the boundary is dropped and the prior run's
     /// style bleeds, a graceful loss only pathological markup reaches.
     fn record_mark(&mut self, style: InlineStyle) {
-        if self.cur.marks.last().map(|&(_, s)| s) == Some(style) {
+        if self.cur.marks.last().map(|mark| mark.style) == Some(style) {
             return;
         }
         if self.cur.marks.len() >= MAX_MARKS {
@@ -1355,7 +1348,7 @@ impl BlockEmitter {
         let at = self.cur.text.len() as u32;
         match self.cur.marks.try_reserve(1) {
             Ok(()) => {
-                self.cur.marks.push((at, style));
+                self.cur.marks.push(StyleMark { at, style });
             }
             Err(_) => self.error = true,
         }
@@ -1390,7 +1383,7 @@ impl BlockEmitter {
         }
         tail.push_str(self.cur.text.get(keep..).unwrap_or(""));
         self.cur.text.truncate(cut);
-        self.cur.marks.retain(|&(at, _)| (at as usize) < cut);
+        self.cur.marks.retain(|mark| (mark.at as usize) < cut);
         self.emit_current(true, out);
         if let BlockKind::ListItem { depth, .. } = self.cur.kind {
             self.cur.kind = BlockKind::ListItem {
@@ -1433,11 +1426,11 @@ impl BlockEmitter {
     }
 
     /// Build the retained tail's style marks after a [`split`] at `keep`: the
-    /// style active at the seam (as the leading `(0, …)` mark) followed by every
-    /// original mark past `keep`, re-based to the tail's start.
+    /// style active at the seam (as the leading offset-zero mark) followed by
+    /// every original mark past `keep`, re-based to the tail's start.
     ///
     /// [`split`]: Self::split
-    fn tail_marks(&mut self, keep: usize) -> Vec<(u32, InlineStyle)> {
+    fn tail_marks(&mut self, keep: usize) -> Vec<StyleMark> {
         let mut marks = Vec::new();
         if marks.try_reserve(MAX_MARKS + 1).is_err() {
             // Degrade to unstyled tail rather than panic; `run_bounds` reads empty
@@ -1445,10 +1438,16 @@ impl BlockEmitter {
             self.error = true;
             return marks;
         }
-        marks.push((0, self.style_at(keep)));
-        for &(at, style) in &self.cur.marks {
-            if (at as usize) > keep {
-                marks.push((at - keep as u32, style));
+        marks.push(StyleMark {
+            at: 0,
+            style: self.style_at(keep),
+        });
+        for mark in &self.cur.marks {
+            if (mark.at as usize) > keep {
+                marks.push(StyleMark {
+                    at: mark.at - keep as u32,
+                    style: mark.style,
+                });
             }
         }
         marks
@@ -1459,9 +1458,9 @@ impl BlockEmitter {
         self.cur
             .marks
             .iter()
-            .take_while(|&&(at, _)| (at as usize) <= offset)
+            .take_while(|mark| (mark.at as usize) <= offset)
             .last()
-            .map_or(InlineStyle::PLAIN, |&(_, style)| style)
+            .map_or(InlineStyle::PLAIN, |mark| mark.style)
     }
 
     /// The byte index to cut the current text at, and where the remainder
@@ -1512,7 +1511,7 @@ impl BlockEmitter {
             let _ = inline.push(InlineImage {
                 at,
                 image: ImageRef {
-                    id: 0,
+                    id: ImageId::NONE,
                     width: 0,
                     height: 0,
                 },
@@ -1683,14 +1682,14 @@ const MAX_IMAGES_PER_PUSH: usize = 1;
 /// Whether a lexed tag is an image reference the emitter would collect.
 fn is_image_tag(tag: &RawTag<'_>) -> bool {
     let RawTag::Element {
-        name,
-        attrs,
-        closing: false,
-        ..
+        name, attrs, kind, ..
     } = tag
     else {
         return false;
     };
+    if kind.is_close() {
+        return false;
+    }
     if name.eq_ignore_ascii_case("img") {
         super::attr(attrs, "src").is_some_and(|href| !href.is_empty())
     } else if name.eq_ignore_ascii_case("image") {
@@ -1740,10 +1739,10 @@ struct CurBlock {
     ///
     /// [`split`]: BlockEmitter::split
     text: String,
-    /// Inline-style boundaries over `text`: `(byte offset, style from here on)`,
-    /// coalesced and capped at [`MAX_MARKS`]. The styling kept beside the text,
+    /// Inline-style boundaries over `text`, coalesced and capped at
+    /// [`MAX_MARKS`]. The styling kept beside the text,
     /// not woven into it, so the whitespace/split logic stays text-only.
-    marks: Vec<(u32, InlineStyle)>,
+    marks: Vec<StyleMark>,
     /// A collapsed space is pending before the next visible char.
     space: bool,
     /// A `<br>` hard break is pending before the next visible char.

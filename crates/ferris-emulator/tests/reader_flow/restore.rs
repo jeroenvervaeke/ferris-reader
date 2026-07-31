@@ -628,8 +628,9 @@ fn a_legacy_flat_bookmark_past_the_decoded_prefix_restores_once_decode_reaches_i
         .0
         .parse()
         .unwrap();
-    let (section, local) =
+    let position =
         ferris_core::doc::structured::split_section_position(block).expect("tagged place");
+    let (section, local) = (position.section, position.local);
     let cache_dir = {
         let fbk = store
             .paths()

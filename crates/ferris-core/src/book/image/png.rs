@@ -1246,7 +1246,7 @@ mod tests {
             core::alloc::Layout::new::<InflateState>(),
             || {
                 let mut build = ImageBuild::new(source, &mut storage, 1000, "/t.fim", &mut pool)?;
-                while build.step(&mut storage, &mut pool)? {}
+                while build.step(&mut storage, &mut pool)? == crate::book::StepState::More {}
                 let dims = build.dims();
                 build.reclaim(&mut pool);
                 Ok::<_, ImageError>(dims)

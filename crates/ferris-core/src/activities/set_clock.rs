@@ -25,6 +25,7 @@ use crate::layout::Widget;
 use crate::render::{Dimensions, Element, RenderCtx, RoundedCorners};
 use crate::typography::{Align, Font, Slant, Weight};
 use crate::ui::{widgets, METRICS};
+use crate::Direction;
 
 /// Which field the Up/Down buttons currently adjust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,15 +75,21 @@ impl SetClockActivity {
 
     /// Big step on the highlighted field — ±12 hours or ±10 minutes, wrapping
     /// within the field so fewer presses reach a target (e.g. `04:00 - 12h =
-    /// 16:00`, `00:50 + 10m = 00:00`). `forward` = `+`, else `-`.
-    fn big_step(&mut self, forward: bool) -> Outcome {
+    /// 16:00`, `00:50 + 10m = 00:00`).
+    fn big_step(&mut self, direction: Direction) -> Outcome {
         match self.field {
             Field::Hour => {
-                let delta: i16 = if forward { 12 } else { -12 };
+                let delta: i16 = match direction {
+                    Direction::Forward => 12,
+                    Direction::Backward => -12,
+                };
                 self.hour = (self.hour as i16 + delta).rem_euclid(24) as u8;
             }
             Field::Minute => {
-                let delta: i16 = if forward { 10 } else { -10 };
+                let delta: i16 = match direction {
+                    Direction::Forward => 10,
+                    Direction::Backward => -10,
+                };
                 self.minute = (self.minute as i16 + delta).rem_euclid(60) as u8;
             }
         }
@@ -117,8 +124,8 @@ impl Activity for SetClockActivity {
             Event::PhysicalInput(InputEvent::Press(Button::Down)) => self.adjust(1),
             Event::PhysicalInput(InputEvent::Press(Button::Up)) => self.adjust(-1),
             // Front Left/Right are the big-step buttons (±12h / ±10m).
-            Event::Action(InputEvent::Press(Button::Left)) => self.big_step(false),
-            Event::Action(InputEvent::Press(Button::Right)) => self.big_step(true),
+            Event::Action(InputEvent::Press(Button::Left)) => self.big_step(Direction::Backward),
+            Event::Action(InputEvent::Press(Button::Right)) => self.big_step(Direction::Forward),
             Event::Action(InputEvent::Press(Button::Confirm)) => self.confirm(),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
             _ => Outcome::Stay(RenderRequest::None),

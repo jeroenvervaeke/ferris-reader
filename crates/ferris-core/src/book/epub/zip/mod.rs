@@ -96,7 +96,7 @@ fn name_hash(name: &str) -> u32 {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    crate::book::image::source_id(hash)
+    crate::doc::ImageId::source_hash(hash)
 }
 
 fn bin_key(hash: u32, name_len: u16) -> u64 {
