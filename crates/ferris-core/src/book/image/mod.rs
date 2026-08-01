@@ -1208,6 +1208,9 @@ impl GrayWriter {
         let (target_w, target_h) = scaled_dims(src_w, src_h, max_width)?;
         let (target_w, target_h) = (target_w as usize, target_h as usize);
         crate::book::inflate::mark(5);
+        let mut path_owned = String::new();
+        path_owned.try_reserve_exact(path.len())?;
+        path_owned.push_str(path);
         let alloc_u32 = |len: usize| -> Result<Vec<u32>, ImageError> {
             let mut v = Vec::new();
             v.try_reserve_exact(len)?;
@@ -1234,7 +1237,7 @@ impl GrayWriter {
             (target_h as u16).to_le_bytes()[1],
         ]);
         Ok(Self {
-            path: String::from(path),
+            path: path_owned,
             created: false,
             src_w,
             src_h,
@@ -1630,6 +1633,18 @@ mod tests {
 
         assert!(refused, "test allocator did not see the JPEG build layout");
         assert!(matches!(build, Err(ImageError::OutOfMemory)));
+    }
+
+    #[test]
+    fn gray_writer_path_allocation_failure_is_recoverable() {
+        let path = "/out.fim";
+        let layout = core::alloc::Layout::array::<u8>(path.len()).expect("path layout");
+        let (writer, refused) = crate::book::epub::tests::with_refused_layout(layout, || {
+            GrayWriter::new(8, 8, 8, path)
+        });
+
+        assert!(refused, "test allocator did not see the writer path layout");
+        assert!(matches!(writer, Err(ImageError::OutOfMemory)));
     }
 
     #[test]

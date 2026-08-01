@@ -21,7 +21,7 @@ mod navigation;
 mod xhtml;
 mod zip;
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
@@ -254,11 +254,15 @@ impl Epub {
             .archive
             .open_entry_at(entry_index, storage, pool)
             .await?;
+        let base = try_string(parent_dir(
+            self.archive.entry_name(entry_index).unwrap_or(""),
+        ))
+        .ok_or(EpubError::OutOfMemory)?;
         Ok(SectionText {
             reader: Some(reader),
             emitter: BlockEmitter::with_css(self.emphasis.clone()),
             utf8: Utf8Reassembler::new(),
-            base: parent_dir(self.archive.entry_name(entry_index).unwrap_or("")).to_string(),
+            base,
             text_drained: false,
             finished: false,
         })
@@ -299,21 +303,16 @@ impl Epub {
     }
 
     /// Turn a retained locator into the decoder's streaming source.
-    pub fn image_source(&self, entry: ImageEntry) -> image::Source {
+    pub fn image_source(&self, entry: ImageEntry) -> Option<image::Source> {
+        let path = try_string(self.archive.path())?;
         // Either way the decoder gets a streaming byte window — a DEFLATEd
         // multi-megabyte chart is inflated as it is pulled, never buffered.
-        match entry.0 {
-            RawEntryLocation::Stored { offset, len } => image::Source::File {
-                path: String::from(self.archive.path()),
-                offset,
-                len,
-            },
-            RawEntryLocation::Deflated { offset, len } => image::Source::Deflated {
-                path: String::from(self.archive.path()),
-                offset,
-                len,
-            },
-        }
+        Some(match entry.0 {
+            RawEntryLocation::Stored { offset, len } => image::Source::File { path, offset, len },
+            RawEntryLocation::Deflated { offset, len } => {
+                image::Source::Deflated { path, offset, len }
+            }
+        })
     }
 }
 
@@ -933,6 +932,44 @@ impl Utf8Reassembler {
     fn finish(&mut self) {
         self.carry.clear();
     }
+}
+
+#[cfg(feature = "fuzzing")]
+pub(super) fn fuzz_utf8_feed(input: &[u8], mut seed: u64, out: &mut Vec<u8>) -> bool {
+    let mut utf8 = Utf8Reassembler::new();
+    let mut at = 0;
+    while at < input.len() {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let width = 1 + (seed as usize % 257);
+        let end = at.saturating_add(width).min(input.len());
+        let Some(chunk) = input.get(at..end) else {
+            return false;
+        };
+        let mut consumed = 0;
+        while consumed < chunk.len() {
+            let Some(used) = utf8.feed_partial(chunk.get(consumed..).unwrap_or(&[]), &mut |text| {
+                out.extend_from_slice(text.as_bytes());
+                text.len()
+            }) else {
+                return false;
+            };
+            if used == 0 {
+                return false;
+            }
+            consumed += used;
+        }
+        at = end;
+    }
+    utf8.finish();
+    true
+}
+
+#[cfg(feature = "fuzzing")]
+pub(super) fn fuzz_css_parse(css: &mut [u8]) -> bool {
+    let valid_before = core::str::from_utf8(css).is_ok();
+    let mut emphasis = Emphasis::default();
+    emphasis.parse_into_bytes(css);
+    !valid_before || core::str::from_utf8(css).is_ok()
 }
 
 /// The OPF path named in `container.xml`'s `<rootfile full-path="…"/>`.
@@ -1624,6 +1661,26 @@ pub(crate) mod tests {
         // The stream ends mid-character: the fragment must not leak as text.
         let bytes = "a🎈".as_bytes();
         assert_eq!(reassemble(&[&bytes[..3]]), "a");
+    }
+
+    #[test]
+    fn refused_section_base_allocation_is_recoverable() {
+        let epub = build_epub(&[("chapter", "<p>text</p>")]);
+        let mut storage = MemStorage::default();
+        storage.seed("/book.epub", &epub);
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let book = crate::book::drive(Epub::open("/book.epub", &mut storage, &mut pool))
+            .expect("valid EPUB");
+
+        let layout = Layout::array::<u8>(3).expect("OPS layout");
+        let (section, refused) = with_refused_layout(layout, || {
+            crate::book::drive(book.section_text(0, &mut storage, &mut pool))
+        });
+        assert!(
+            refused,
+            "test allocator did not see the section base layout"
+        );
+        assert!(matches!(section, Err(EpubError::OutOfMemory)));
     }
 
     #[test]

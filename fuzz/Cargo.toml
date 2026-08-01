@@ -1,0 +1,59 @@
+[package]
+name = "ferris-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+ferris-core = { path = "../crates/ferris-core", features = ["fuzzing"] }
+ferris-emulator = { path = "../crates/ferris-emulator" }
+ferris-hal = { path = "../crates/ferris-hal" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "epub_open"
+path = "fuzz_targets/epub_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "section_decode"
+path = "fuzz_targets/section_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utf8_feed"
+path = "fuzz_targets/utf8_feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css_parse"
+path = "fuzz_targets/css_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png_decode"
+path = "fuzz_targets/png_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jpeg_decode"
+path = "fuzz_targets/jpeg_decode.rs"
+test = false
+doc = false
+bench = false

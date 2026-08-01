@@ -1204,7 +1204,7 @@ impl Run {
         self.epub.release_large_image_index();
         let job = self.image_jobs.front()?;
         let source = match &job.source {
-            JobSource::Entry(entry) => self.epub.image_source(*entry),
+            JobSource::Entry(entry) => self.epub.image_source(*entry)?,
             JobSource::Data { path, len } => image::Source::File {
                 path: path.clone(),
                 offset: 0,
@@ -1652,7 +1652,10 @@ impl Run {
         // built); the pixel decode runs later as bounded background slices,
         // one job's state alive at a time.
         let probe_source = match &source {
-            JobSource::Entry(entry) => self.epub.image_source(*entry),
+            JobSource::Entry(entry) => match self.epub.image_source(*entry) {
+                Some(source) => source,
+                None => return self.fallback_image_ref(id, &alt, g),
+            },
             JobSource::Data { path, len } => image::Source::File {
                 path: path.clone(),
                 offset: 0,
