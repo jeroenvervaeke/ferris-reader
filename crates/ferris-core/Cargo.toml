@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 default = []
 bench-profile = ["dep:critical-section"]
+fuzzing = []
 
 [dependencies]
 allocator-api2 = { version = "0.3.1", default-features = false, features = ["alloc"] }

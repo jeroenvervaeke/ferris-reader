@@ -35,6 +35,10 @@ pub use builder::{Builder, RestoreWindow, Step};
 pub use inflate::InflatePool;
 pub mod pagemap;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+
 /// Whether a bounded worker has more slices to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {

@@ -166,6 +166,15 @@ fn reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), ZipError> {
     })
 }
 
+fn try_string(value: &str) -> Result<String, ZipError> {
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(value.len())
+        .map_err(|_| ZipError::OutOfMemory)?;
+    owned.push_str(value);
+    Ok(owned)
+}
+
 /// Allocate a zeroed byte buffer of `len` fallibly.
 fn alloc_bytes(len: usize) -> Result<Vec<u8>, ZipError> {
     crate::book::inflate::mark_sized(2, len);
@@ -210,7 +219,7 @@ impl Archive {
         let eocd = find_eocd(path, size, storage).await?;
         let (entries, binary_index) = read_directory(path, &eocd, storage, index_binaries).await?;
         Ok(Self {
-            path: String::from(path),
+            path: try_string(path)?,
             entries,
             eocd,
             binary_index,
@@ -336,7 +345,7 @@ impl Archive {
         }
         let data_start = self.entry_data_start(entry, storage).await?;
         EntryReader::new(
-            self.path.clone(),
+            try_string(&self.path)?,
             entry.method,
             entry.comp_size,
             data_start,
@@ -539,7 +548,7 @@ impl Archive {
         };
         let offset = self.entry_data_start(&entry, storage).await?;
         Ok(Some(make(EntryWindow {
-            path: self.path.clone(),
+            path: try_string(&self.path)?,
             offset,
             len: hit.comp_size(),
         })))
@@ -570,7 +579,7 @@ impl Archive {
             };
             return Ok(Some((
                 Entry {
-                    name: String::from(name),
+                    name: try_string(name)?,
                     method: hit.method(),
                     encrypted: false,
                     comp_size: hit.comp_size(),
@@ -820,8 +829,14 @@ async fn read_directory(
                 failure = Some(ZipError::OutOfMemory);
                 return false;
             }
+            let mut owned = String::new();
+            if owned.try_reserve_exact(name.len()).is_err() {
+                failure = Some(ZipError::OutOfMemory);
+                return false;
+            }
+            owned.push_str(name);
             entries.push(Entry {
-                name: String::from(name),
+                name: owned,
                 ..entry
             });
         } else if index_binaries && is_decodable_image(name) && index.len() < MAX_BINARY_INDEX {
@@ -854,17 +869,26 @@ async fn scan_for(
     storage: &mut (impl AsyncStorage + ?Sized),
 ) -> Result<Option<Entry>, ZipError> {
     let mut hit = None;
+    let mut failure = None;
     scan_directory(path, eocd, storage, &mut |name, entry| {
         if name == wanted {
-            hit = Some(Entry {
-                name: String::from(name),
-                ..entry
-            });
+            match try_string(name) {
+                Ok(owned) => {
+                    hit = Some(Entry {
+                        name: owned,
+                        ..entry
+                    })
+                }
+                Err(error) => failure = Some(error),
+            }
             return false; // stop the walk
         }
         true
     })
     .await?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
     Ok(hit)
 }
 
@@ -1443,5 +1467,16 @@ pub(crate) mod tests {
         assert_eq!(alloc_bytes(usize::MAX), Err(ZipError::OutOfMemory));
         let mut v: Vec<u8> = Vec::new();
         assert_eq!(reserve(&mut v, usize::MAX), Err(ZipError::OutOfMemory));
+    }
+
+    #[test]
+    fn entry_name_allocation_failure_is_recoverable() {
+        let name = "OPS/long-content-name.xhtml";
+        let layout = core::alloc::Layout::array::<u8>(name.len()).expect("name layout");
+        let (owned, refused) =
+            crate::book::epub::tests::with_refused_layout(layout, || try_string(name));
+
+        assert!(refused, "test allocator did not see the entry-name layout");
+        assert_eq!(owned, Err(ZipError::OutOfMemory));
     }
 }

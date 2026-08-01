@@ -231,12 +231,8 @@ impl InflatePool {
 // slot from a much deeper decoder stack.
 #[inline(never)]
 fn new_inflate(format: DataFormat) -> Option<Box<InflateState>> {
-    // `new_boxed` constructs this ~44 KiB value in place. Preflight the same
-    // global allocation first so its otherwise-infallible API remains
-    // recoverable on the fragmented device heap.
-    let allocation = allocator_api2::boxed::Box::<InflateState>::try_new_uninit().ok()?;
-    drop(allocation);
-    Some(InflateState::new_boxed(format))
+    // Construct the ~44 KiB value only after its final allocation succeeds.
+    super::try_boxed_with(|| InflateState::new(format))
 }
 
 /// The last big-allocation site attempted (see [`mark`]) — read by the
