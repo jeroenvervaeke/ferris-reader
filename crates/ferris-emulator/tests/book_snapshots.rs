@@ -216,6 +216,20 @@ fn einstein_relativity_pg30155_greek_symbol_page_matches_golden() {
 }
 
 #[test]
+fn einstein_relativity_formula_pages_match_goldens() {
+    let mut emu = open_corpus_book("pg30155-images.epub");
+    for _ in 0..90 {
+        emu.press(Button::Down);
+    }
+    snapshot_page(&emu, "pg30155-images-formula");
+
+    for _ in 90..127 {
+        emu.press(Button::Down);
+    }
+    snapshot_page(&emu, "pg30155-images-energy-formula");
+}
+
+#[test]
 fn epub_heading_and_code_typography_matches_golden() {
     use ferris_core::typography::{Font, ReadSize};
 
@@ -250,6 +264,67 @@ fn epub_heading_and_code_typography_matches_golden() {
         "pre indentation did not reach the monospace renderer"
     );
     snapshot_page(&emu, "epub-heading-code");
+}
+
+#[test]
+fn inline_delta_and_options_table_match_golden() {
+    let delta = delta_png();
+    let bytes = common::epub_bytes_with_images(
+        &[(
+            "options",
+            "<h2>7.3 Selecting a 16 Delta Put</h2>\
+             <p>For the model portfolio, compare one 45 DTE put near <img src=\"delta.png\"/> = -0.16.</p>\
+             <table><caption>Table 7.2 — Short-put entry worksheet</caption>\
+             <tr><th>Field</th><th>Example</th><th>Purpose</th></tr>\
+             <tr><td>Position</td><td>Short put</td><td>Credit received</td></tr>\
+             <tr><td>Put delta</td><td>-0.16</td><td>OTM strike</td></tr>\
+             <tr><td>Expiry</td><td>45 DTE</td><td>Time horizon</td></tr>\
+             <tr><td>Review</td><td>21 DTE</td><td>Recheck risk</td></tr></table>\
+             <p><b>Risk note.</b> Losses can be substantial if the underlying falls; assignment remains possible. This example is illustrative, not a recommendation.</p>",
+        )],
+        &[("delta.png", &delta)],
+    );
+    let emu = open_book("The Volatility Field Manual.epub", &bytes);
+    assert!(
+        emu.scene()
+            .iter()
+            .any(|element| matches!(element, Element::Image { .. })),
+        "inline delta is rendered as an image"
+    );
+    assert!(
+        emu.scene()
+            .iter()
+            .any(|element| matches!(element, Element::TableBorders { .. })),
+        "entry sheet is rendered as a table"
+    );
+    snapshot_page(&emu, "options-inline-delta-table");
+}
+
+fn delta_png() -> Vec<u8> {
+    const SIZE: u32 = 28;
+    let mut pixels = vec![255; (SIZE * SIZE) as usize];
+    for y in 3..24 {
+        let half = (y - 3) / 2;
+        let left = 14 - half;
+        let right = 14 + half;
+        for x in 0..SIZE {
+            if x.abs_diff(left) <= 1
+                || x.abs_diff(right) <= 1
+                || (y >= 22 && left <= x && x <= right)
+            {
+                pixels[(y * SIZE + x) as usize] = 0;
+            }
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, SIZE, SIZE);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("PNG header");
+        writer.write_image_data(&pixels).expect("PNG pixels");
+    }
+    png
 }
 
 /// Snapshot each of the first [`PAGES`] pages of `file`, plus the

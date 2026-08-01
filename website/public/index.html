@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#15458f">
+  <meta name="description" content="Ferris Reader firmware for technical books on the Xteink X3.">
+  <title>Ferris Reader — blueprint concept</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.13.0/lottie_light.min.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="site-nav">
+    <a class="brand" href="#top" aria-label="Ferris Reader home">
+      <img class="brand-logo" src="assets/ferris-reader-logo.svg" alt="">
+      <span>ferris-reader</span>
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="#emulator">Try it</a>
+      <a href="#technical">Technical reading</a>
+      <a href="#features">Features</a>
+      <a href="#pipeline">How it works</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="https://github.com/jeroenvervaeke/ferris-reader">GitHub ↗</a>
+    </nav>
+    <a class="nav-install" href="#install">Install on X3</a>
+  </header>
+
+  <main id="top">
+    <section class="hero blueprint-grid" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="status-dot"></span> Open-source firmware · Xteink X3</p>
+        <h1 id="hero-title">Technical books deserve <em>better firmware.</em></h1>
+        <p class="hero-summary">Tables stay structured. Formulas stay legible. Books open before they finish decoding.</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#install">Install on X3 <span>→</span></a>
+          <a class="button button-secondary" href="#emulator">Try live emulator <span>↗</span></a>
+        </div>
+        <dl class="hero-facts">
+          <div><dt>Target</dt><dd>ESP32-C3</dd></div>
+          <div><dt>Memory</dt><dd>256 KB heap</dd></div>
+          <div><dt>Panel</dt><dd>792 × 528</dd></div>
+          <div><dt>Engine</dt><dd>Async + cached</dd></div>
+        </dl>
+      </div>
+
+      <div class="hero-visual" aria-label="Instrument blueprint of the Xteink X3">
+        <div class="drawing-meta drawing-meta-top"><span>DEVICE PROFILE</span><b>XTEINK_X3 / REV.01</b></div>
+        <svg class="dimension dimension-width" viewBox="0 0 540 26" aria-hidden="true">
+          <path d="M1 24V3M539 24V3M1 10h538"/><circle cx="1" cy="10" r="2"/><circle cx="539" cy="10" r="2"/>
+          <text x="270" y="8">528 PX ACTIVE WIDTH</text>
+        </svg>
+        <svg class="x3-blueprint" viewBox="0 0 710 1035" role="img" aria-labelledby="x3-title x3-desc">
+          <title id="x3-title">Xteink X3 technical drawing</title>
+          <desc id="x3-desc">Front elevation with screen, buttons, dimensions, and construction lines.</desc>
+          <defs>
+            <pattern id="hatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+              <path d="M0 0V12"/>
+            </pattern>
+            <clipPath id="screen-clip"><rect x="97" y="80" width="528" height="792" rx="3"/></clipPath>
+          </defs>
+          <g class="construction">
+            <path d="M0 25H710M0 997H710M35 0V1035M675 0V1035M355 0V1035"/>
+            <circle cx="355" cy="511" r="330"/><circle cx="355" cy="511" r="250"/>
+          </g>
+          <g class="device-shell">
+            <rect class="case" x="35" y="25" width="640" height="972" rx="30"/>
+            <rect class="case-hatch" x="35" y="25" width="640" height="972" rx="30"/>
+            <rect class="bezel" x="82" y="65" width="558" height="822" rx="12"/>
+            <rect class="screen-outline" x="97" y="80" width="528" height="792" rx="3"/>
+            <circle cx="160" cy="27" r="3"/>
+            <rect x="295" y="20" width="120" height="10" rx="4"/>
+            <rect class="key" x="535" y="17" width="80" height="13" rx="5"/>
+            <rect class="key" x="27" y="194" width="12" height="82" rx="5"/>
+            <rect class="key" x="671" y="194" width="12" height="82" rx="5"/>
+            <rect class="key" x="177" y="987" width="42" height="11" rx="5"/>
+            <rect class="key" x="272" y="987" width="42" height="11" rx="5"/>
+            <rect class="key" x="397" y="987" width="42" height="11" rx="5"/>
+            <rect class="key" x="492" y="987" width="42" height="11" rx="5"/>
+          </g>
+          <g class="screen-ui" clip-path="url(#screen-clip)">
+            <rect x="97" y="80" width="528" height="792"/>
+            <image href="assets/einstein-energy-formula.png"
+                   x="97" y="80" width="528" height="792" preserveAspectRatio="xMidYMid slice"/>
+          </g>
+          <g class="callouts">
+            <path d="M97 332H-36V258"/>
+            <path d="M625 564H746V490"/>
+            <rect class="callout-label" x="-76" y="202" width="126" height="40" rx="2"/>
+            <rect class="callout-label" x="682" y="434" width="132" height="40" rx="2"/>
+            <g class="callout-marker"><rect x="85" y="320" width="24" height="24" rx="12"/><text x="97" y="337">01</text></g>
+            <g class="callout-marker"><rect x="613" y="552" width="24" height="24" rx="12"/><text x="625" y="569">02</text></g>
+            <text x="-66" y="218">01 / E-INK</text><text x="-66" y="234">ACTIVE PANEL</text>
+            <text x="692" y="450">02 / IMAGE</text><text x="692" y="466">FOUR TONES</text>
+          </g>
+        </svg>
+
+        <svg class="dimension dimension-height" viewBox="0 0 26 620" aria-hidden="true">
+          <path d="M2 1h21M2 619h21M13 1v618"/><circle cx="13" cy="1" r="2"/><circle cx="13" cy="619" r="2"/>
+          <text x="7" y="310" transform="rotate(-90 7 310)">792 PX ACTIVE HEIGHT</text>
+        </svg>
+        <div class="drawing-meta drawing-meta-bottom"><span>FR-X3-792</span></div>
+      </div>
+
+      <a class="scroll-cue" href="#emulator"><span></span> Try before flashing</a>
+    </section>
+
+    <section class="emulator" id="emulator">
+      <div class="emulator-copy reveal">
+        <p class="eyebrow">01 / TRY BEFORE FLASHING</p>
+        <h2>Try the reader before you install it.</h2>
+        <p>The emulator runs the same deterministic application state machine as the firmware. Browse a library, open a technical EPUB, and test the controls without touching your X3.</p>
+        <a class="button button-primary" href="#">Launch live emulator <span>↗</span></a>
+      </div>
+      <div class="emulator-window reveal" aria-label="Ferris Reader emulator preview">
+        <div class="window-bar"><i></i><i></i><i></i><span>localhost / ferris-emulator / x3</span></div>
+        <div class="emulated-device">
+          <div class="emulated-screen"><img src="assets/einstein-cover.png" alt="Ferris Reader emulator showing an illustrated EPUB cover"></div>
+          <div class="device-controls"><span></span><span></span><span></span><span></span></div>
+        </div>
+        <div class="emulator-readout"><span>ACTIVITY reader</span><span>ROTATION portrait</span><span>REFRESH fast</span></div>
+      </div>
+    </section>
+
+    <section class="technical" id="technical">
+      <div class="section-heading reveal">
+        <p class="eyebrow">02 / THE READING ENGINE</p>
+        <h2>Built for the pages that break other firmware.</h2>
+        <p>Ferris Reader treats technical material as first-class content—not an edge case.</p>
+      </div>
+      <div class="proof-gallery">
+        <figure class="page-proof proof-primary reveal">
+          <div class="page-frame">
+            <img src="assets/einstein-energy-formula.png" alt="Ferris Reader rendering Einstein's kinetic-energy equation inline with text">
+            <span class="measure measure-x">528 px</span>
+            <span class="measure measure-y">792 px</span>
+          </div>
+          <figcaption><b>REAL EMULATOR OUTPUT / 01</b><span>Inline equation · surrounding text</span></figcaption>
+        </figure>
+        <figure class="page-proof proof-secondary reveal">
+          <div class="page-frame">
+            <img src="assets/einstein-coordinate-figure.png" alt="Ferris Reader rendering a coordinate-system diagram from Einstein's Relativity">
+          </div>
+          <figcaption><b>REAL EMULATOR OUTPUT / 02</b><span>Figure · labels · Greek symbols</span></figcaption>
+        </figure>
+        <figure class="page-proof proof-secondary reveal">
+          <div class="page-frame">
+            <img src="assets/volatility-field-manual.png" alt="Ferris Reader rendering an inline delta image and a 16-delta put entry table">
+          </div>
+          <figcaption><b>REAL EMULATOR OUTPUT / 03</b><span>Inline Δ image · table grid · risk note</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="features blueprint-grid" id="features">
+      <div class="section-heading reveal">
+        <p class="eyebrow">03 / READER CAPABILITIES</p>
+        <h2>Technical books are the baseline.</h2>
+        <p>Concrete support across parsing, layout, navigation, display, and reopen.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="feature-card feature-card-wide reveal"><span>FORMAT / 01</span><h3>Technical EPUB support</h3><p>Tables with captions and colspan, image-based formulas, figures, headings, nested lists, blockquotes, emphasis, Greek symbols, and exact fragment targets.</p><ul><li>EPUB 2 + EPUB 3</li><li>Four-tone images</li><li>Inline formulas</li></ul></article>
+        <article class="feature-card reveal"><span>OPEN / 02</span><h3>Resume-first loading</h3><p>The saved section becomes readable first. Nearby pages and the remaining book decode afterward in bounded background slices.</p></article>
+        <article class="feature-card reveal"><span>NAVIGATION / 03</span><h3>EPUB contents and targets</h3><p>Nested chapters, breadcrumbs, page jumps, current-chapter feedback, and links to exact EPUB fragments.</p></article>
+        <article class="feature-card reveal"><span>STORAGE / 04</span><h3>SD-card library and cache</h3><p>Folder browsing, recent books, per-book progress, missing-file cleanup, and cached reopen.</p></article>
+        <article class="feature-card reveal"><span>DISPLAY / 05</span><h3>X3 e-ink rendering</h3><p>Reading refreshes, periodic ghosting scrubs, four image tones, text smoothing, sleep/wake, clock, and battery status.</p></article>
+        <article class="feature-card reveal"><span>SETTINGS / 06</span><h3>Fonts, keys, and refresh</h3><p>Four font sizes, front-button remapping, refresh cadence, image tones, inactivity timeout, and boot orientation.</p></article>
+        <article class="feature-card feature-card-wide reveal"><span>VERIFICATION / 07</span><h3>Emulator and device checks</h3><p>The same deterministic Rust application core runs in the browser emulator and on the X3. UI snapshots cover rendered pixels; hardware benchmarks cover the device.</p></article>
+      </div>
+    </section>
+
+    <section class="benchmarks" id="benchmarks">
+      <div class="section-heading reveal">
+        <p class="eyebrow">04 / MEASURED ON THE GLASS</p>
+        <h2>No synthetic victory laps.</h2>
+        <p>Same X3. Same SD card. Same technical EPUB. User-visible timings over repeated runs.</p>
+      </div>
+      <div class="benchmark-panel reveal">
+        <div class="benchmark-title">
+          <div><span>BENCHMARK PLAN / TTFR</span><b>Deep-book resume → readable pixels</b></div>
+          <span class="pending">DATA PENDING</span>
+        </div>
+        <div class="chart" aria-label="Placeholder comparison chart pending measurements">
+          <div class="chart-scale"><span>0</span><span>time to readable page →</span><span>MAX</span></div>
+          <div class="chart-row"><b>Stock Xteink</b><i style="--bar:82%"><span>Benchmark</span></i></div>
+          <div class="chart-row"><b>CrossPoint</b><i style="--bar:62%"><span>Benchmark</span></i></div>
+          <div class="chart-row ferris-row"><b>Ferris Reader</b><i style="--bar:34%"><span>Benchmark</span></i></div>
+        </div>
+        <p class="benchmark-note">Bars are layout placeholders—not performance claims. Final results will publish firmware versions, cache state, median, and range.</p>
+      </div>
+    </section>
+
+    <section class="pipeline blueprint-grid" id="pipeline">
+      <div class="pipeline-intro reveal">
+        <p class="eyebrow">05 / ASYNC DECODE PIPELINE</p>
+        <h2>Start reading now.<br>The rest catches up.</h2>
+        <p>Work is split into bounded slices. The foreground stays responsive while Ferris builds a reusable SD-card cache behind it.</p>
+      </div>
+
+      <p class="mobile-swipe" aria-hidden="true">Swipe diagram to inspect →</p>
+      <div class="pipeline-machine reveal" aria-label="Ferris Reader foreground priority and resume-first decoding">
+        <div class="combo-header"><span>ONE CORE / ASYNC PIPELINE</span><b>Readable first. Then decoding keeps advancing behind the page.</b><code>FOREGROUND ALWAYS GOES FIRST</code></div>
+
+        <div class="combo-lane combo-foreground">
+          <div class="lane-label"><b>01</b><span>OPEN BURST</span><small>foreground priority</small></div>
+          <div class="foreground-flow">
+            <span><small>OPEN</small>Read package</span><i>→</i>
+            <span class="target-stage"><small>RESUME</small>Section 21 text</span><i>→</i>
+            <span class="ready-stage"><small>TTFR</small>Readable page</span>
+            <strong><small>FOREGROUND</small>You start reading</strong>
+          </div>
+        </div>
+
+        <div class="yield-rail"><span>PAGE PRESENTED</span><i></i><b>↓ BACKGROUND LOOP STARTS HERE ↓</b><i></i><span>YIELDS ON INPUT</span></div>
+
+        <div class="combo-lane combo-background">
+          <div class="lane-label"><b>02 → ∞</b><span>BACKGROUND LOOP</span><small>keeps advancing</small></div>
+          <div class="combo-book-map" aria-label="Book sections decoded in resume-first order">
+            <span class="remaining">0<small>5</small></span><span class="remaining">…</span>
+            <span class="backfill">19<small>4</small></span><span class="backfill">20<small>4</small></span>
+            <span class="target">21<small>2</small><em>IMAGES</em></span>
+            <span class="forward">22<small>3</small></span><span class="forward">23<small>3</small></span><span class="forward interrupt-point">24<small>3</small><em>↑ INPUT / YIELD</em></span><span class="forward">25<small>3</small></span><span class="forward">26<small>3</small></span>
+            <span class="remaining">…</span><span class="remaining">END<small>5</small></span>
+          </div>
+          <div id="lottie-flow" aria-hidden="true"></div>
+        </div>
+
+        <ol class="decode-order"><li><b>1</b> Saved section text → readable</li><li><b>2</b> Saved-page images</li><li><b>3</b> ~5 pages forward</li><li><b>4</b> ~2 pages back</li><li><b>5</b> Remaining book → SD cache</li></ol>
+        <p class="combo-note"><b>YOU KEEP READING WHILE THE LOOP ADVANCES.</b> Input pauses the current slice, gets the foreground, then background decoding resumes where it stopped.</p>
+      </div>
+    </section>
+
+    <section class="roadmap">
+      <div class="roadmap-head reveal"><span>06 / ACTIVE DEVELOPMENT</span><h2>Next on the drawing board.</h2></div>
+      <div class="roadmap-items reveal">
+        <article><span>WIP / 01</span><h3>Xteink X4</h3><p>Emulator support exists. Physical-device validation and the grayscale driver are in progress.</p></article>
+        <article><span>WIP / 02</span><h3>Wi-Fi + Calibre</h3><p>Wireless library syncing through a companion Calibre plugin is under development.</p></article>
+      </div>
+    </section>
+
+    <section class="install blueprint-grid" id="install">
+      <div class="install-copy reveal">
+        <p class="eyebrow">07 / WEB FLASHER</p>
+        <h2>From browser to book<br>in one cable.</h2>
+        <p>Connect an unlocked Xteink X3 over USB-C. The installer verifies compatibility before it writes anything.</p>
+        <div class="safety-note"><b>Locked device?</b><span>The installer refuses to flash. Ferris Reader does not yet provide a safe recovery path for USB-locked units.</span></div>
+      </div>
+      <div class="flasher reveal">
+        <div class="flasher-head"><span>FERRIS FLASH / WEB SERIAL</span><i>SECURE STATE: IDLE</i></div>
+        <div class="flasher-body">
+          <div class="flash-step done"><b>01</b><span><strong>Browser check</strong><small>Web Serial available</small></span><i>READY</i></div>
+          <div class="flash-step"><b>02</b><span><strong>Connect X3</strong><small>USB-C data cable · device awake</small></span><i>WAITING</i></div>
+          <div class="flash-step muted"><b>03</b><span><strong>Verify + install</strong><small>Unavailable until device check passes</small></span><i>LOCKED</i></div>
+          <button class="connect-button" type="button">Connect X3 <span>→</span></button>
+          <p class="flasher-message" role="status">Prototype only—no device access is requested.</p>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <img src="assets/ferris-reader-logo.svg" alt="Ferris reading a book">
+    <div><b>ferris-reader</b><span>Fast, open-source Rust firmware for technical reading.</span></div>
+    <div class="footer-links"><a href="https://github.com/jeroenvervaeke/ferris-reader">GitHub</a><a href="#top">Back to top ↑</a></div>
+  </footer>
+</body>
+</html>
