@@ -1,0 +1,48 @@
+---
+source: crates/ferris-emulator/tests/book_snapshots.rs
+expression: scene
+---
+[SCENE] begin count=42
+[SCENE] 0 Text { text: "The Volatility Field Manual", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
+[SCENE] 1 Text { text: "7.3 Selecting a 16 Delta Put", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
+[SCENE] 2 Text { text: "For the model portfolio, compare one", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
+[SCENE] 3 Text { text: "45 DTE put near ", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 191, color: Black }
+[SCENE] 4 Image { x: 232, y: 174, w: 28, h: 28, id: 1995063147, data: Resident(GrayImage(28x28)) }
+[SCENE] 5 Text { text: " = -0.16.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 260, y: 191, color: Black }
+[SCENE] 6 Text { text: "Table 7.2 — Short-put entry", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Center, x: 264, y: 259, color: Black }
+[SCENE] 7 Text { text: "worksheet", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Center, x: 264, y: 293, color: Black }
+[SCENE] 8 TableBorders { xs: [24, 156, 288, 504, 0, 0, 0, 0, 0], count: 4, y: 344, h: 38, top: true, bottom: true }
+[SCENE] 9 Text { text: "Field", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 90, y: 363, color: Black }
+[SCENE] 10 Text { text: "Example", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 222, y: 363, color: Black }
+[SCENE] 11 Text { text: "Purpose", font: Reading(Large), weight: Bold, slant: Regular, align: Center, x: 396, y: 363, color: Black }
+[SCENE] 12 TableBorders { xs: [24, 156, 288, 504, 0, 0, 0, 0, 0], count: 4, y: 382, h: 38, top: true, bottom: true }
+[SCENE] 13 Text { text: "Position", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 401, color: Black }
+[SCENE] 14 Text { text: "Short put", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 159, y: 401, color: Black }
+[SCENE] 15 Text { text: "Credit received", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 291, y: 401, color: Black }
+[SCENE] 16 TableBorders { xs: [24, 156, 288, 504, 0, 0, 0, 0, 0], count: 4, y: 420, h: 38, top: true, bottom: true }
+[SCENE] 17 Text { text: "Put delta", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 439, color: Black }
+[SCENE] 18 Text { text: "-0.16", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 159, y: 439, color: Black }
+[SCENE] 19 Text { text: "OTM strike", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 291, y: 439, color: Black }
+[SCENE] 20 TableBorders { xs: [24, 156, 288, 504, 0, 0, 0, 0, 0], count: 4, y: 458, h: 38, top: true, bottom: true }
+[SCENE] 21 Text { text: "Expiry", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 477, color: Black }
+[SCENE] 22 Text { text: "45 DTE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 159, y: 477, color: Black }
+[SCENE] 23 Text { text: "Time horizon", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 291, y: 477, color: Black }
+[SCENE] 24 TableBorders { xs: [24, 156, 288, 504, 0, 0, 0, 0, 0], count: 4, y: 496, h: 38, top: true, bottom: true }
+[SCENE] 25 Text { text: "Review", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 27, y: 515, color: Black }
+[SCENE] 26 Text { text: "21 DTE", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 159, y: 515, color: Black }
+[SCENE] 27 Text { text: "Recheck risk", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 291, y: 515, color: Black }
+[SCENE] 28 Text { text: "Risk note.", font: Reading(Large), weight: Bold, slant: Regular, align: Left, x: 24, y: 585, color: Black }
+[SCENE] 29 Text { text: " Losses can be substantial if", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 148, y: 585, color: Black }
+[SCENE] 30 Text { text: "the underlying falls; assignment", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 619, color: Black }
+[SCENE] 31 Text { text: "remains possible. This example is", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 653, color: Black }
+[SCENE] 32 Text { text: "illustrative, not a recommendation.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 687, color: Black }
+[SCENE] 33 Text { text: "· End ·", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 722, color: Black }
+[SCENE] 34 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 35 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 36 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 37 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 38 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 39 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 40 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 41 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] end
