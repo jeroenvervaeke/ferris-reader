@@ -184,6 +184,13 @@ Issues #133/#134's ponytail cleanup controls and candidate are:
 - `results/2026-07-26-ponytail-base-cache-enabled.json`
 - `results/2026-07-26-ponytail-candidate-cache-enabled.json`
 
+Issue #211's bulk-XHTML-text candidate and exact-master controls are:
+
+- `results/2026-07-31-issue211-base-cache-disabled.json`
+- `results/2026-07-31-issue211-candidate-cache-disabled.json`
+- `results/2026-07-31-issue211-base-cache-enabled.json`
+- `results/2026-07-31-issue211-candidate-cache-enabled.json`
+
 Issues #209/#210's pagination hot-path candidate and exact-master controls are:
 
 - `results/2026-07-31-issue209-210-base-cache-disabled.json`

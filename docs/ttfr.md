@@ -682,6 +682,64 @@ and
 all completed with zero Half/Full refreshes. The sub-percent TTFR and panel
 changes show no material device-performance regression.
 
+### Bulk XHTML prose copies
+
+Issue #211 copies contiguous ordinary ASCII prose into the emitter's existing
+bounded text buffer while retaining the character path for whitespace,
+Unicode, and preformatted text. The differential regression exercises the real
+chunk, cap, image, and finish protocol and produces byte-identical cache records
+and image metadata; `CACHE_FORMAT` therefore remains 13.
+
+The clean host baseline and post-review candidate measured:
+
+| Scenario | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Standard cold readable | 720.05 µs | 690.21 µs | −4.1% |
+| Standard cold complete | — | — | Statistically unchanged |
+| Generated >500 KiB section, cold readable | 34.620 ms | 26.895 ms | −22.3% |
+| Generated >500 KiB section, cold complete | — | — | −20.1% |
+
+The standard full-book heap regression remained at 171,859 bytes against its
+172,000-byte ceiling. The release app-partition image grew by 864 bytes.
+
+The 2026-07-31 X3 comparison uses clean release firmware: exact master
+`c3e2f89` / fingerprint `527b689834c4cc7a` against candidate `a2ffad4` /
+fingerprint `587d3c453718c935`. Each cache mode has five valid production runs:
+
+| Metric | Master | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Cold TTFR readable | 1,989 ms | 1,975 ms | −14 ms (−0.7%) |
+| Cold TTFR complete | 4,513 ms | 4,484 ms | −29 ms (−0.6%) |
+| Cold target phase | 920 ms | 915 ms | −5 ms (−0.5%) |
+| Cold image phase | 2,522 ms | 2,512 ms | −10 ms (−0.4%) |
+| Cold present (cumulative) | 2,337 ms | 2,338 ms | +1 ms (<0.1%) |
+| Cold complete SD read / write / metadata | 801 / 686 / 231 ms | 783 / 684 / 227 ms | −18 / −2 / −4 ms |
+| Warm TTFR readable/complete | 1,875 ms | 1,865 ms | −10 ms (−0.5%) |
+
+The records are the
+[cold master](../benchmarks/ttfr/results/2026-07-31-issue211-base-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/results/2026-07-31-issue211-candidate-cache-disabled.json),
+[warm master](../benchmarks/ttfr/results/2026-07-31-issue211-base-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/results/2026-07-31-issue211-candidate-cache-enabled.json).
+Every cold sample preserved the readable image boundary and used three Fast
+refreshes; every warm sample started cache-ready and used one Fast refresh.
+All 20 samples had zero Half/Full refreshes. Phases and SD timings were neutral
+or faster except for the 1 ms cumulative-present difference.
+
+During a full decode, status polling observed the same 23,188-byte heap trough
+and 42,500-byte settled value on both builds, with no retry, decode error, or
+out-of-memory report. Those are sampled minima at the host polling cadence, not
+an instantaneous heap high-water measurement. A candidate framebuffer capture
+also completed the restored-page smoke check; it does not directly observe the
+glass.
+
+The canonical hardware fixture is dominated by SD and panel time and does not
+stress long ordinary text runs as strongly as the generated >500 KiB host
+fixture. The sub-percent X3 improvements are therefore treated as run variance:
+the device evidence establishes no performance regression, while the isolated
+host stress case demonstrates the CPU gain.
+
 ### Validated text and cached glyph advances
 
 Issues #209 and #210 validate each structured text span or table cell once per
