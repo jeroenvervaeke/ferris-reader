@@ -350,9 +350,16 @@ fn respond(
 }
 
 fn index_html(emu: &Emulator) -> String {
-    // The page is a plain HTML asset (syntax-highlightable, no brace
-    // escaping) with one placeholder token substituted at serve time.
-    include_str!("index.html").replace("__DEVICE__", emu.profile().model.name())
+    include_str!("index.html")
+        .replace("__DEVICE__", emu.profile().model.name())
+        .replace(
+            "__DEVICE_CLASS__",
+            if emu.profile().model == ferris_hal::DeviceModel::X3 {
+                "x3"
+            } else {
+                "x4"
+            },
+        )
 }
 
 #[cfg(test)]
@@ -361,6 +368,21 @@ mod tests {
     use ferris_emulator::MemoryStorage;
 
     const EPUB: &[u8] = include_bytes!("../../../testdata/books/test_tables_torture.epub");
+
+    #[test]
+    fn x3_front_end_uses_the_device_svg_controls() {
+        let html = index_html(&Emulator::new(DeviceProfile::x3()));
+
+        assert!(html.contains("<body class=\"x3\">"));
+        assert!(html.contains("aria-label=\"Xteink X3 emulator\""));
+        for button in ["power", "up", "down", "back", "confirm", "left", "right"] {
+            assert!(html.contains(&format!("<g data-b=\"{button}\"")));
+        }
+        assert!(html.contains("s.refreshes !== requestedRefreshes"));
+        assert!(html.contains("width:min(710px,95vw)"));
+        assert!(!html.contains("Date.now()"));
+        assert!(!html.contains("__DEVICE"));
+    }
 
     #[test]
     fn interactive_idle_path_advances_a_cold_epub_to_readable_content() {

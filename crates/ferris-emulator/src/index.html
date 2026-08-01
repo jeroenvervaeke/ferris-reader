@@ -1,23 +1,94 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>__DEVICE__ — ferris-reader emulator</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#2b2b2b; color:#ddd;
-         display:flex; flex-direction:column; align-items:center; gap:12px; padding:24px; }
-  .device { background:#111; padding:26px 20px; border-radius:18px; box-shadow:0 8px 30px #0008; }
-  /* Render at the panel's native pixel size (X3 528x792, X4 480x800) so
-     text is crisp; scale down only when the window is narrower. */
-  img { image-rendering:pixelated; background:#fff; display:block; border-radius:2px;
-        max-width:95vw; height:auto; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:#292a2d; color:#ddd;
+         display:flex; flex-direction:column; align-items:center; gap:12px; padding:20px; }
+  h3 { margin:0; }
+  .device { filter:drop-shadow(0 10px 18px #0008); }
+  .x3-device { display:none; width:min(710px,95vw); }
+  .x3 .x3-device { display:block; }
+  .x3.landscape .x3-device { width:min(1035px,95vw); }
+  .x3-device svg { display:block; width:100%; height:auto; }
+  .x3-device .screen { image-rendering:pixelated; }
+  .x3-device .case { fill:#17181a; stroke:#777b80; stroke-width:3; }
+  .x3-device .bezel { fill:#090a0b; stroke:#3b3d40; stroke-width:3; }
+  .x3-device .key { fill:#202124; stroke:#73767b; stroke-width:2; }
+  .x3-device [data-b] { cursor:pointer; outline:none; }
+  .x3-device [data-b]:hover .key,
+  .x3-device [data-b]:focus .key { fill:#555a60; stroke:#c9cdd2; }
+  .x3-device [data-b]:active .key { fill:#8b9096; }
+  .hit { fill:transparent; }
+  .x4-device { display:none; background:#111; padding:26px 20px; border-radius:18px; }
+  .x4 .x4-device { display:block; }
+  .x4-device img { image-rendering:pixelated; background:#fff; display:block;
+                   border-radius:2px; max-width:95vw; height:auto; }
   .row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
   button { background:#444; color:#eee; border:1px solid #666; border-radius:8px;
-            padding:8px 14px; cursor:pointer; font-size:14px; }
+           padding:8px 14px; cursor:pointer; font-size:14px; }
   button:active { background:#777; }
-  #status { font-size:12px; color:#999; }
+  .x3 .generic-buttons { display:none; }
+  #status { font-size:12px; color:#aaa; }
+  #hint { font-size:12px; color:#888; }
 </style></head>
-<body>
+<body class="__DEVICE_CLASS__">
   <h3>__DEVICE__ &mdash; ferris-reader emulator</h3>
-  <div class="device"><img id="screen" src="/frame.png" alt="screen"></div>
-  <div class="row">
+
+  <div class="device x3-device">
+    <svg id="x3-svg" viewBox="0 0 710 1035" role="img" aria-label="Xteink X3 emulator">
+      <g id="x3-body">
+      <rect class="case" x="35" y="25" width="640" height="972" rx="30"/>
+      <rect class="bezel" x="82" y="65" width="558" height="822" rx="12"/>
+      <image id="x3-screen" class="screen" x="97" y="80" width="528" height="792"
+             href="/frame.png" preserveAspectRatio="none"/>
+
+      <circle cx="160" cy="27" r="3" fill="#08090a"/>
+      <rect x="295" y="20" width="120" height="10" rx="4" fill="#08090a"/>
+
+      <g data-b="power" role="button" tabindex="0" aria-label="Power button">
+        <title>Power (P)</title>
+        <rect class="hit" x="515" y="0" width="120" height="60"/>
+        <rect class="key" x="535" y="17" width="80" height="13" rx="5"/>
+      </g>
+
+      <g data-b="up" role="button" tabindex="0" aria-label="Previous page side button">
+        <title>Previous page (Arrow Up)</title>
+        <rect class="hit" x="0" y="170" width="80" height="130"/>
+        <rect class="key" x="27" y="194" width="12" height="82" rx="5"/>
+      </g>
+
+      <g data-b="down" role="button" tabindex="0" aria-label="Next page side button">
+        <title>Next page (Arrow Down)</title>
+        <rect class="hit" x="630" y="170" width="80" height="130"/>
+        <rect class="key" x="671" y="194" width="12" height="82" rx="5"/>
+      </g>
+
+      <g data-b="back" role="button" tabindex="0" aria-label="Back button">
+        <title>Back (Backspace / Esc)</title>
+        <rect class="hit" x="150" y="930" width="95" height="90"/>
+        <rect class="key" x="177" y="987" width="42" height="11" rx="5"/>
+      </g>
+      <g data-b="confirm" role="button" tabindex="0" aria-label="Confirm button">
+        <title>OK / Confirm (Enter)</title>
+        <rect class="hit" x="245" y="930" width="95" height="90"/>
+        <rect class="key" x="272" y="987" width="42" height="11" rx="5"/>
+      </g>
+      <g data-b="left" role="button" tabindex="0" aria-label="Previous page bottom button">
+        <title>Previous page (Arrow Left)</title>
+        <rect class="hit" x="370" y="930" width="95" height="90"/>
+        <rect class="key" x="397" y="987" width="42" height="11" rx="5"/>
+      </g>
+      <g data-b="right" role="button" tabindex="0" aria-label="Next page bottom button">
+        <title>Next page (Arrow Right)</title>
+        <rect class="hit" x="465" y="930" width="95" height="90"/>
+        <rect class="key" x="492" y="987" width="42" height="11" rx="5"/>
+      </g>
+      </g>
+    </svg>
+  </div>
+
+  <div class="device x4-device"><img class="screen" src="/frame.png" alt="screen"></div>
+  <div class="row generic-buttons">
     <button data-b="back" title="Backspace / Esc">Back</button>
     <button data-b="confirm" title="Enter">Confirm</button>
     <button data-b="left" title="ArrowLeft">&larr;</button>
@@ -33,26 +104,78 @@
     <button data-b="rot_portrait_inv">Portrait 180&deg;</button>
   </div>
   <div id="status"></div>
-  <div id="hint" style="font-size:12px;color:#777">shift+click / shift+key = long press</div>
+  <div id="hint">shift+click / shift+key = long press</div>
 <script>
-  // Shift+click (or Shift+key) sends a long-press.
-  const send = (b, long) => fetch('/input?b=' + (long ? 'long_' + b : b), {method:'POST'}).then(refresh);
+  const setPose = rotation => {
+    const svg = document.getElementById('x3-svg');
+    const body = document.getElementById('x3-body');
+    const screen = document.getElementById('x3-screen');
+    if (!svg) return;
+    const landscape = rotation.startsWith('Landscape');
+    document.body.classList.toggle('landscape', landscape);
+    svg.setAttribute('viewBox', landscape ? '0 0 1035 710' : '0 0 710 1035');
+    const poses = {
+      Portrait: ['', 97, 80, 528, 792, ''],
+      PortraitInverted: ['rotate(180 355 511)', 0, 0, 528, 792,
+                         'translate(625 872) rotate(180)'],
+      LandscapeCcw: ['translate(0 710) rotate(-90)', 0, 0, 792, 528,
+                     'translate(625 80) rotate(90)'],
+      LandscapeCw: ['translate(1035 0) rotate(90)', 0, 0, 792, 528,
+                    'translate(97 872) rotate(-90)']
+    };
+    const [deviceTransform, x, y, width, height, screenTransform] = poses[rotation];
+    body.setAttribute('transform', deviceTransform);
+    Object.entries({x, y, width, height}).forEach(([name, value]) =>
+      screen.setAttribute(name, value));
+    screen.setAttribute('transform', screenTransform);
+  };
+  let requestedRefreshes = -1;
+  let frameUrl;
+  const updateFrame = async refreshes => {
+    const nextUrl = URL.createObjectURL(await fetch('/frame.png').then(r => r.blob()));
+    const preview = new Image();
+    preview.src = nextUrl;
+    await preview.decode();
+    if (refreshes !== requestedRefreshes) {
+      URL.revokeObjectURL(nextUrl);
+      return;
+    }
+    document.querySelectorAll('.screen').forEach(el =>
+      el.tagName === 'image' ? el.setAttribute('href', nextUrl) : el.src = nextUrl);
+    if (frameUrl) URL.revokeObjectURL(frameUrl);
+    frameUrl = nextUrl;
+  };
   const refresh = () => {
-    document.getElementById('screen').src = '/frame.png?t=' + Date.now();
     fetch('/status').then(r => r.json()).then(s => {
+      setPose(s.rotation);
+      if (s.refreshes !== requestedRefreshes) {
+        requestedRefreshes = s.refreshes;
+        updateFrame(s.refreshes);
+      }
       document.getElementById('status').textContent =
         s.activity + ' | ' + s.rotation + ' | ' + s.refreshes + ' refreshes | ' +
         s.busy_ms + 'ms display-busy' + (s.sleeping ? ' | SLEEPING' : '');
     });
   };
-  document.querySelectorAll('button').forEach(el =>
+  const send = (b, long) => fetch('/input?b=' + (long ? 'long_' + b : b),
+                                  {method:'POST'}).then(refresh);
+  document.querySelectorAll('[data-b]').forEach(el =>
     el.addEventListener('click', e => send(el.dataset.b, e.shiftKey)));
+  document.querySelectorAll('.x3-device [data-b]').forEach(el =>
+    el.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        send(el.dataset.b, e.shiftKey);
+      }
+    }));
   const keys = {ArrowLeft:'left', ArrowRight:'right', ArrowUp:'up', ArrowDown:'down',
-               Enter:'confirm', Backspace:'back', Escape:'back', p:'power', P:'power'};
+                Enter:'confirm', Backspace:'back', Escape:'back', p:'power', P:'power'};
   window.addEventListener('keydown', e => {
     const k = keys[e.key];
     if (k) { e.preventDefault(); send(k, e.shiftKey); }
   });
+  refresh();
   setInterval(refresh, 400);
 </script>
 </body></html>
