@@ -76,7 +76,14 @@ impl BookMeta {
 /// a [`SectionText`] is alive.
 pub struct Epub {
     archive: Archive,
-    spine: Vec<usize>,
+    spine: Vec<SpineItem>,
+    /// Paths for the rare image selected directly into the spine. Ordinary
+    /// XHTML entries stay compact archive indices.
+    spine_images: Vec<String>,
+    /// Manifest fallbacks from unsupported image paths to formats the decoder
+    /// can render. Only actual chains are retained, never the full image-heavy
+    /// manifest.
+    image_fallbacks: Vec<ResourceFallback>,
     /// Book-wide CSS emphasis map (which classes/elements/inline styles render
     /// bold or italic), parsed once from every stylesheet the manifest lists.
     /// Shared by section decoders, each of which keeps in-document `<style>`
@@ -98,6 +105,9 @@ pub enum EpubError {
     Zip(ZipError),
     /// The EPUB structure is missing or unusable (no container, OPF, or spine).
     Malformed,
+    /// A present `mimetype` entry does not contain `application/epub+zip`.
+    /// Missing entries remain accepted for legacy EPUB compatibility.
+    InvalidMimetype,
     /// The book is too large to decode within the free heap. Surfaced (as a
     /// reader notice) instead of panicking on allocation failure.
     OutOfMemory,
@@ -143,11 +153,12 @@ impl Epub {
         pool: &mut crate::book::inflate::InflatePool,
         index_images: bool,
     ) -> Result<Self, EpubError> {
-        let archive = if index_images {
+        let mut archive = if index_images {
             Archive::open(path, storage).await?
         } else {
             Archive::open_unindexed(path, storage).await?
         };
+        validate_mimetype(&archive, storage, pool).await?;
 
         // The container is tiny; read it whole. It names the OPF file.
         let container = archive
@@ -176,7 +187,7 @@ impl Epub {
             return Err(EpubError::OutOfMemory);
         }
         let OpfDoc {
-            items,
+            mut items,
             idrefs,
             css_hrefs,
             meta,
@@ -185,12 +196,15 @@ impl Epub {
             crate::book::inflate::mark(20);
             EpubError::OutOfMemory
         })?;
+        collect_fallback_targets(&archive, opf_path, &mut items, storage, pool).await?;
 
         let base = parent_dir(opf_path);
-        let spine = resolve_spine(&archive, base, &items, &idrefs)?;
+        let (spine, spine_images) =
+            resolve_spine(&mut archive, base, &items, &idrefs, storage).await?;
         if spine.is_empty() {
             return Err(EpubError::Malformed);
         }
+        let image_fallbacks = resolve_image_fallbacks(base, &items)?;
 
         // Parse every stylesheet the manifest lists into one book-wide emphasis
         // map. A sheet that is missing, too big, or malformed is skipped (it only
@@ -220,6 +234,8 @@ impl Epub {
         Ok(Self {
             archive,
             spine,
+            spine_images,
+            image_fallbacks,
             emphasis,
             meta,
         })
@@ -249,20 +265,39 @@ impl Epub {
         storage: &mut (impl AsyncStorage + ?Sized),
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<SectionText, EpubError> {
-        let &entry_index = self.spine.get(idx).ok_or(EpubError::Malformed)?;
-        let reader = self
-            .archive
-            .open_entry_at(entry_index, storage, pool)
-            .await?;
-        let base = try_string(parent_dir(
-            self.archive.entry_name(entry_index).unwrap_or(""),
-        ))
-        .ok_or(EpubError::OutOfMemory)?;
+        let item = *self.spine.get(idx).ok_or(EpubError::Malformed)?;
+        let (reader, base, image) = match item {
+            SpineItem::Xhtml(entry_index) => {
+                let reader = self
+                    .archive
+                    .open_entry_at(usize::from(entry_index), storage, pool)
+                    .await?;
+                let base = try_string(parent_dir(
+                    self.archive
+                        .entry_name(usize::from(entry_index))
+                        .unwrap_or(""),
+                ))
+                .ok_or(EpubError::OutOfMemory)?;
+                (Some(reader), base, None)
+            }
+            SpineItem::Image(index) => {
+                let name = self
+                    .spine_images
+                    .get(usize::from(index))
+                    .ok_or(EpubError::Malformed)?;
+                (
+                    None,
+                    String::new(),
+                    Some(try_string(name).ok_or(EpubError::OutOfMemory)?),
+                )
+            }
+        };
         Ok(SectionText {
-            reader: Some(reader),
+            reader,
             emitter: BlockEmitter::with_css(self.emphasis.clone()),
             utf8: Utf8Reassembler::new(),
             base,
+            image,
             text_drained: false,
             finished: false,
         })
@@ -274,7 +309,11 @@ impl Epub {
     /// image when the final owned name cannot be allocated.
     #[must_use]
     pub fn image_name(&self, base: &str, href: &str) -> Option<String> {
-        resolve(base, href)
+        let name = resolve(base, href)?;
+        self.image_fallbacks
+            .iter()
+            .find(|fallback| fallback.from == name)
+            .map_or(Some(name), |fallback| try_string(&fallback.to))
     }
 
     /// Refill the fixed-capacity binary index for one pending image batch. A
@@ -429,6 +468,9 @@ pub struct SectionText {
     /// The section document's directory in the archive — what its image hrefs
     /// resolve against.
     base: String,
+    /// A manifest image selected directly for this spine section. It enters
+    /// the ordinary image pipeline as one synthetic block-level figure.
+    image: Option<String>,
     /// The entry's compressed bytes are fully pumped; only the emitter's
     /// (re-entrant) final flush remains — it can stop at `data:` image drain
     /// points, so the section may take several more pumps to finish.
@@ -499,6 +541,11 @@ impl SectionText {
     ) -> Result<StepState, EpubError> {
         if self.finished {
             return Ok(StepState::Done);
+        }
+        if let Some(href) = self.image.take() {
+            self.emitter.push_figure(href, out);
+            self.text_drained = true;
+            return Ok(StepState::More);
         }
         // A previous pump stopped at the emitter's per-push image cap (or a
         // `data:` image drain point): consume the parked markup instead of
@@ -594,6 +641,7 @@ pub(crate) fn read_meta(path: &str, storage: &mut dyn Storage) -> Result<BookMet
     // A transient sidecar-backfill read at open time: a throwaway pool is fine.
     let mut pool = crate::book::inflate::InflatePool::new();
     let archive = crate::book::drive(Archive::open(path, storage))?;
+    crate::book::drive(validate_mimetype(&archive, storage, &mut pool))?;
     let container =
         crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, &mut pool))?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
@@ -631,7 +679,8 @@ pub(crate) fn read_toc(
 ) -> Result<Toc, EpubError> {
     use self::navigation::{Kind, Parser};
 
-    let archive = crate::book::drive(Archive::open_unindexed(path, storage))?;
+    let mut archive = crate::book::drive(Archive::open_unindexed(path, storage))?;
+    crate::book::drive(validate_mimetype(&archive, storage, pool))?;
     let container = crate::book::drive(archive.read_small(CONTAINER, SMALL_CAP, storage, pool))?;
     let opf_path = find_opf(&container).ok_or(EpubError::Malformed)?;
     if !archive.has(opf_path) {
@@ -649,14 +698,18 @@ pub(crate) fn read_toc(
     }))?;
     utf8.finish();
     let OpfDoc {
-        items,
+        mut items,
         idrefs,
         nav_href,
         ncx_href,
         ..
     } = opf.finish().ok_or(EpubError::OutOfMemory)?;
+    crate::book::drive(collect_fallback_targets(
+        &archive, opf_path, &mut items, storage, pool,
+    ))?;
     let base = parent_dir(opf_path);
-    let spine = resolve_spine(&archive, base, &items, &idrefs)?;
+    let (spine, spine_images) =
+        crate::book::drive(resolve_spine(&mut archive, base, &items, &idrefs, storage))?;
     drop((items, idrefs));
     let (href, kind) = if let Some(href) = nav_href {
         (href, Kind::Epub3)
@@ -682,10 +735,10 @@ pub(crate) fn read_toc(
                     nav_oom = true;
                     return;
                 };
-                let Some(entry) = archive.entry_index(&name) else {
-                    return;
-                };
-                let Some(section) = spine.iter().position(|&candidate| candidate == entry) else {
+                let Some(section) = spine
+                    .iter()
+                    .position(|candidate| candidate.matches(&archive, &spine_images, &name))
+                else {
                     return;
                 };
                 let anchor_hash = fragment_hash(&link.href);
@@ -743,7 +796,7 @@ fn fragment_hash(href: &str) -> Option<u32> {
 /// through the real XHTML emitter.
 fn resolve_toc_anchors(
     archive: &Archive,
-    spine: &[usize],
+    spine: &[SpineItem],
     toc: &mut Toc,
     storage: &mut dyn Storage,
     pool: &mut crate::book::inflate::InflatePool,
@@ -765,10 +818,11 @@ fn resolve_toc_anchors(
         {
             continue;
         }
-        let Some(&entry_index) = spine.get(section) else {
+        let Some(SpineItem::Xhtml(entry_index)) = spine.get(section) else {
             continue;
         };
-        let Ok(reader) = crate::book::drive(archive.open_entry_at(entry_index, storage, pool))
+        let Ok(reader) =
+            crate::book::drive(archive.open_entry_at(usize::from(*entry_index), storage, pool))
         else {
             continue;
         };
@@ -777,6 +831,7 @@ fn resolve_toc_anchors(
             emitter: BlockEmitter::with_anchor_hashes(None, toc.anchor_hashes(section)),
             utf8: Utf8Reassembler::new(),
             base: String::new(),
+            image: None,
             text_drained: false,
             finished: false,
         };
@@ -802,9 +857,50 @@ fn resolve_toc_anchors(
 
 /// Fixed path of the EPUB container manifest.
 const CONTAINER: &str = "META-INF/container.xml";
+const MIMETYPE: &str = "mimetype";
+const EPUB_MIMETYPE: &[u8] = b"application/epub+zip";
 /// Cap for whole-in-memory manifest reads (container/OPF header). The OPF is
 /// *streamed*, not read through this, so a huge manifest can't blow it.
 const SMALL_CAP: usize = 64 * 1024;
+
+/// Validate a present EPUB media-type marker in one fixed-size streaming
+/// buffer. Old but otherwise readable books that omit the marker remain
+/// accepted; a present value must be exact per OCF (no BOM or whitespace).
+async fn validate_mimetype(
+    archive: &Archive,
+    storage: &mut (impl AsyncStorage + ?Sized),
+    pool: &mut crate::book::inflate::InflatePool,
+) -> Result<(), EpubError> {
+    if !archive.has(MIMETYPE) {
+        return Ok(());
+    }
+    if let Some(valid) = archive.stored_mimetype_is_valid(storage).await? {
+        return valid.then_some(()).ok_or(EpubError::InvalidMimetype);
+    }
+    let mut value = [0; EPUB_MIMETYPE.len()];
+    let mut len: usize = 0;
+    let mut valid = true;
+    archive
+        .stream(MIMETYPE, storage, pool, &mut |bytes| {
+            let Some(end) = len.checked_add(bytes.len()) else {
+                valid = false;
+                return false;
+            };
+            let Some(out) = value.get_mut(len..end) else {
+                valid = false;
+                return false;
+            };
+            out.copy_from_slice(bytes);
+            len = end;
+            true
+        })
+        .await?;
+    if valid && len == value.len() && value == EPUB_MIMETYPE {
+        Ok(())
+    } else {
+        Err(EpubError::InvalidMimetype)
+    }
+}
 
 /// Reassembles UTF-8 across arbitrary byte-chunk boundaries: an inflate block
 /// can split a multi-byte character, and the downstream text parsers want
@@ -1006,26 +1102,109 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
-fn resolve_spine(
-    archive: &Archive,
+#[derive(Clone, Copy)]
+enum SpineItem {
+    Xhtml(u16),
+    Image(u16),
+}
+
+impl SpineItem {
+    fn matches(&self, archive: &Archive, images: &[String], name: &str) -> bool {
+        match self {
+            Self::Xhtml(index) => archive.entry_name(usize::from(*index)) == Some(name),
+            Self::Image(index) => images
+                .get(usize::from(*index))
+                .is_some_and(|path| path == name),
+        }
+    }
+}
+
+struct ResourceFallback {
+    from: String,
+    to: String,
+}
+
+async fn resolve_spine(
+    archive: &mut Archive,
     base: &str,
     items: &[Item],
     idrefs: &[String],
-) -> Result<Vec<usize>, EpubError> {
+    storage: &mut (impl AsyncStorage + ?Sized),
+) -> Result<(Vec<SpineItem>, Vec<String>), EpubError> {
     let mut spine = Vec::new();
+    let mut images = Vec::new();
     for idref in idrefs {
-        if let Some(item) = items.iter().find(|item| item.id == *idref) {
-            let name = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
-            if let Some(index) = archive.entry_index(&name) {
-                spine.try_reserve(1).map_err(|_| {
-                    crate::book::inflate::mark(21);
-                    EpubError::OutOfMemory
-                })?;
-                spine.push(index);
+        let Some(item) = supported_fallback(items, idref, |href| {
+            is_content_href(href) || is_supported_image_href(href)
+        }) else {
+            continue;
+        };
+        let name = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
+        let selected = if is_content_href(&item.href) {
+            archive
+                .entry_index(&name)
+                .and_then(|index| u16::try_from(index).ok())
+                .map(SpineItem::Xhtml)
+        } else if archive.raw_entry_location(&name, storage).await.is_ok() {
+            let index = u16::try_from(images.len()).ok();
+            if index.is_some() {
+                images.try_reserve(1).map_err(|_| EpubError::OutOfMemory)?;
+                images.push(name);
             }
+            index.map(SpineItem::Image)
+        } else {
+            None
+        };
+        if let Some(selected) = selected {
+            spine.try_reserve(1).map_err(|_| {
+                crate::book::inflate::mark(21);
+                EpubError::OutOfMemory
+            })?;
+            spine.push(selected);
         }
     }
-    Ok(spine)
+    Ok((spine, images))
+}
+
+fn resolve_image_fallbacks(base: &str, items: &[Item]) -> Result<Vec<ResourceFallback>, EpubError> {
+    let mut fallbacks = Vec::new();
+    for item in items
+        .iter()
+        .filter(|item| item.fallback.is_some() && !is_supported_image_href(&item.href))
+    {
+        let Some(target) = item
+            .fallback
+            .as_deref()
+            .and_then(|id| supported_fallback(items, id, is_supported_image_href))
+        else {
+            continue;
+        };
+        let from = resolve(base, &item.href).ok_or(EpubError::OutOfMemory)?;
+        let to = resolve(base, &target.href).ok_or(EpubError::OutOfMemory)?;
+        fallbacks
+            .try_reserve(1)
+            .map_err(|_| EpubError::OutOfMemory)?;
+        fallbacks.push(ResourceFallback { from, to });
+    }
+    Ok(fallbacks)
+}
+
+/// Follow one manifest chain with an item-count bound: missing ids and cycles
+/// simply select nothing.
+fn supported_fallback<'a>(
+    items: &'a [Item],
+    start: &str,
+    supported: impl Fn(&str) -> bool,
+) -> Option<&'a Item> {
+    let mut id = start;
+    for _ in 0..=items.len() {
+        let item = items.iter().find(|item| item.id == id)?;
+        if supported(&item.href) {
+            return Some(item);
+        }
+        id = item.fallback.as_deref()?;
+    }
+    None
 }
 
 /// Resolve a manifest `href` (relative to the OPF directory `base`) to a ZIP
@@ -1135,10 +1314,11 @@ fn normalize(path: &mut Vec<u8>) {
     path.truncate(write);
 }
 
-/// A manifest `<item>` we keep: a content document's id and href.
+/// A manifest `<item>` needed by the spine or a fallback chain.
 struct Item {
     id: String,
     href: String,
+    fallback: Option<String>,
 }
 
 /// Which OPF metadata element's text a capture collects.
@@ -1171,6 +1351,9 @@ struct OpfDoc {
 struct OpfParser {
     items: Vec<Item>,
     idrefs: Vec<String>,
+    /// A second streaming pass keeps only image endpoints named by fallback
+    /// chains. `None` is the ordinary package parse.
+    target_ids: Option<Vec<String>>,
     /// Hrefs of stylesheet manifest items, parsed for class/element emphasis.
     css_hrefs: Vec<String>,
     nav_href: Option<String>,
@@ -1191,6 +1374,7 @@ impl OpfParser {
         Self {
             items: Vec::new(),
             idrefs: Vec::new(),
+            target_ids: None,
             css_hrefs: Vec::new(),
             nav_href: None,
             ncx_href: None,
@@ -1199,6 +1383,13 @@ impl OpfParser {
             meta_done: false,
             carry: String::new(),
             out_of_memory: false,
+        }
+    }
+
+    fn for_targets(target_ids: Vec<String>) -> Self {
+        Self {
+            target_ids: Some(target_ids),
+            ..Self::new()
         }
     }
 
@@ -1259,7 +1450,14 @@ impl OpfParser {
         let name_end = body
             .find(|c: char| c.is_whitespace() || c == '/')
             .unwrap_or(body.len());
-        match body.get(..name_end).unwrap_or("") {
+        let name = body.get(..name_end).unwrap_or("");
+        if self.target_ids.is_some() {
+            if name == "item" {
+                self.target_item(body);
+            }
+            return;
+        }
+        match name {
             "item" => {
                 if let Some(href) = attr(body, "href") {
                     if self.nav_href.is_none()
@@ -1284,23 +1482,13 @@ impl OpfParser {
                             return;
                         }
                     }
-                    if is_content_href(href) {
+                    let fallback = attr(body, "fallback");
+                    if is_content_href(href) || fallback.is_some() {
                         if let Some(id) = attr(body, "id") {
-                            let Some(id) = try_string(id) else {
-                                self.out_of_memory = true;
-                                return;
-                            };
-                            let Some(href) = try_string(href) else {
-                                self.out_of_memory = true;
-                                return;
-                            };
-                            if self.items.try_reserve(1).is_err() {
-                                self.out_of_memory = true;
-                                return;
-                            }
-                            self.items.push(Item { id, href });
+                            self.store_item(id, href, fallback);
                         }
-                    } else if is_css_href(href) {
+                    }
+                    if is_css_href(href) {
                         let Some(href) = try_string(href) else {
                             self.out_of_memory = true;
                             return;
@@ -1314,6 +1502,9 @@ impl OpfParser {
                 }
             }
             "itemref" => {
+                if attr(body, "linear").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                    return;
+                }
                 if let Some(idref) = attr(body, "idref") {
                     let Some(idref) = try_string(idref) else {
                         self.out_of_memory = true;
@@ -1337,6 +1528,46 @@ impl OpfParser {
                 self.begin_capture(field, body);
             }
         }
+    }
+
+    fn target_item(&mut self, body: &str) {
+        let (Some(id), Some(href)) = (attr(body, "id"), attr(body, "href")) else {
+            return;
+        };
+        if is_supported_image_href(href)
+            && self
+                .target_ids
+                .as_ref()
+                .is_some_and(|targets| targets.iter().any(|target| target == id))
+        {
+            self.store_item(id, href, None);
+        }
+    }
+
+    fn store_item(&mut self, id: &str, href: &str, fallback: Option<&str>) {
+        let Some(id) = try_string(id) else {
+            self.out_of_memory = true;
+            return;
+        };
+        let Some(href) = try_string(href) else {
+            self.out_of_memory = true;
+            return;
+        };
+        let fallback = match fallback {
+            Some(value) => match try_string(value) {
+                Some(value) => Some(value),
+                None => {
+                    self.out_of_memory = true;
+                    return;
+                }
+            },
+            None => None,
+        };
+        if self.items.try_reserve(1).is_err() {
+            self.out_of_memory = true;
+            return;
+        }
+        self.items.push(Item { id, href, fallback });
     }
 
     /// Start collecting text for `field` — unless it already holds a value
@@ -1392,6 +1623,50 @@ impl OpfParser {
             meta: self.meta,
         })
     }
+}
+
+/// Resolve backward manifest references without retaining every image entry:
+/// most packages finish in one pass; books with image fallbacks stream the OPF
+/// once more and keep only the named endpoints.
+async fn collect_fallback_targets(
+    archive: &Archive,
+    opf_path: &str,
+    items: &mut Vec<Item>,
+    storage: &mut (impl AsyncStorage + ?Sized),
+    pool: &mut crate::book::inflate::InflatePool,
+) -> Result<(), EpubError> {
+    let mut targets = Vec::new();
+    for fallback in items.iter().filter_map(|item| item.fallback.as_deref()) {
+        if items.iter().any(|item| item.id == fallback)
+            || targets.iter().any(|target: &String| target == fallback)
+        {
+            continue;
+        }
+        targets.try_reserve(1).map_err(|_| EpubError::OutOfMemory)?;
+        targets.push(try_string(fallback).ok_or(EpubError::OutOfMemory)?);
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let mut parser = OpfParser::for_targets(targets);
+    let mut utf8 = Utf8Reassembler::new();
+    archive
+        .stream(opf_path, storage, pool, &mut |bytes| {
+            if !utf8.feed(bytes, &mut |text| parser.push(text)) {
+                parser.out_of_memory = true;
+                return false;
+            }
+            true
+        })
+        .await?;
+    utf8.finish();
+    let extra = parser.finish().ok_or(EpubError::OutOfMemory)?.items;
+    items
+        .try_reserve(extra.len())
+        .map_err(|_| EpubError::OutOfMemory)?;
+    items.extend(extra);
+    Ok(())
 }
 
 /// Byte bound for one captured metadata text ([`OpfParser::capture_text`]).
@@ -1458,6 +1733,10 @@ const MAX_STYLESHEETS: usize = 32;
 /// spine ever references that we care to keep).
 fn is_content_href(href: &str) -> bool {
     has_extension(href, &[".xhtml", ".html", ".htm"])
+}
+
+fn is_supported_image_href(href: &str) -> bool {
+    has_extension(href, &[".jpg", ".jpeg", ".png", ".gif"])
 }
 
 /// Whether a manifest href points at a stylesheet (parsed for class emphasis).
@@ -1756,6 +2035,20 @@ pub(crate) mod tests {
             .map(|(n, d)| (n.as_str(), d.as_slice()))
             .collect();
         super::zip::tests::build_zip(&refs)
+    }
+
+    fn build_package(mimetype: Option<&[u8]>, opf: &str, resources: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut entries: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(mimetype) = mimetype {
+            entries.push((MIMETYPE, mimetype));
+        }
+        entries.push((
+            CONTAINER,
+            b"<container><rootfiles><rootfile full-path='OPS/content.opf'/></rootfiles></container>",
+        ));
+        entries.push(("OPS/content.opf", opf.as_bytes()));
+        entries.extend_from_slice(resources);
+        super::zip::tests::build_zip(&entries)
     }
 
     /// FNV-1a over a byte string — the image content id is this over the
@@ -2081,6 +2374,149 @@ pub(crate) mod tests {
         let one = text.find("First body.").unwrap();
         let two = text.find("Second body & more.").unwrap();
         assert!(one < two, "spine order must be preserved");
+    }
+
+    #[test]
+    fn mimetype_accepts_valid_and_missing_legacy_entries_but_rejects_bad_data() {
+        let opf = "<package><manifest><item id='s' href='s.xhtml'/></manifest>\
+                   <spine><itemref idref='s'/></spine></package>";
+        let resources = [("OPS/s.xhtml", b"<p>Readable.</p>".as_slice())];
+        for (mimetype, valid) in [
+            (Some(EPUB_MIMETYPE), true),
+            (None, true),
+            (Some(b"application/epub+zip\n".as_slice()), false),
+            (Some(b"application/zip".as_slice()), false),
+        ] {
+            let mut storage = MemStorage::default();
+            storage.seed("/book.epub", &build_package(mimetype, opf, &resources));
+            let result = crate::book::drive(Epub::open(
+                "/book.epub",
+                &mut storage,
+                &mut crate::book::inflate::InflatePool::new(),
+            ));
+            if valid {
+                assert!(result.is_ok(), "mimetype: {mimetype:?}");
+            } else {
+                assert!(matches!(result, Err(EpubError::InvalidMimetype)));
+            }
+        }
+    }
+
+    #[test]
+    fn nonlinear_spine_items_are_omitted_from_normal_reading_order() {
+        let opf = "<package><manifest>\
+            <item id='one' href='one.xhtml'/><item id='notes' href='notes.xhtml'/>\
+            <item id='two' href='two.xhtml'/></manifest><spine>\
+            <itemref idref='one'/><itemref idref='notes' linear='no'/>\
+            <itemref idref='two'/></spine></package>";
+        let resources = [
+            ("OPS/one.xhtml", b"<p>One.</p>".as_slice()),
+            ("OPS/notes.xhtml", b"<p>Auxiliary.</p>".as_slice()),
+            ("OPS/two.xhtml", b"<p>Two.</p>".as_slice()),
+        ];
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_package(Some(EPUB_MIMETYPE), opf, &resources),
+        );
+        let epub = crate::book::drive(Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        ))
+        .expect("open");
+
+        assert_eq!(epub.section_count(), 2);
+        let text = full_text(&epub, &mut storage);
+        assert!(text.contains("One.") && text.contains("Two."));
+        assert!(!text.contains("Auxiliary."), "got: {text:?}");
+    }
+
+    #[test]
+    fn streamed_manifest_fallbacks_select_xhtml_and_supported_images() {
+        let mut manifest = String::from(
+            "<item id='png' href='cover.png' media-type='image/png'/>\
+             <item id='chapter' href='chapter.xhtml' media-type='application/xhtml+xml'/>",
+        );
+        for index in 0..1800 {
+            manifest.push_str(&std::format!(
+                "<item id='unused{index}' href='unused{index}.bin'/>"
+            ));
+        }
+        manifest.push_str(
+            "<item id='foreign-doc' href='chapter.bin' fallback='chapter'/>\
+             <item id='foreign-cover' href='cover.avif' fallback='png'/>\
+             <item id='foreign-image' href='cover.webp' fallback='png'/>",
+        );
+        let opf = std::format!(
+            "<package><manifest>{manifest}</manifest><spine>\
+             <itemref idref='foreign-doc'/><itemref idref='foreign-cover'/>\
+             </spine></package>"
+        );
+        assert!(
+            opf.len() > SMALL_CAP,
+            "fixture must exceed the small-read cap"
+        );
+        let resources = [
+            (
+                "OPS/chapter.xhtml",
+                b"<p>Fallback chapter.</p><img src='cover.webp'/>".as_slice(),
+            ),
+            ("OPS/cover.png", b"png".as_slice()),
+        ];
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_package(Some(EPUB_MIMETYPE), &opf, &resources),
+        );
+        let mut pool = crate::book::inflate::InflatePool::new();
+        let epub = crate::book::drive(Epub::open("/book.epub", &mut storage, &mut pool))
+            .expect("open streamed package");
+
+        assert_eq!(epub.section_count(), 2);
+        assert_eq!(
+            epub.image_name("OPS", "cover.webp").as_deref(),
+            Some("OPS/cover.png")
+        );
+        assert!(full_text(&epub, &mut storage).contains("Fallback chapter."));
+
+        let mut section = crate::book::drive(epub.section_text(1, &mut storage, &mut pool))
+            .expect("image fallback section");
+        let mut records = Vec::new();
+        assert_eq!(
+            crate::book::drive(section.pump(&mut storage, &mut pool, &mut records))
+                .expect("pump image"),
+            StepState::More
+        );
+        let images = section.take_images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].href, "OPS/cover.png");
+    }
+
+    #[test]
+    fn malformed_fallback_references_are_skipped_without_losing_valid_spine() {
+        let opf = "<package><manifest>\
+            <item id='valid' href='valid.xhtml'/>\
+            <item id='a' href='a.bin' fallback='b'/>\
+            <item id='b' href='b.bin' fallback='a'/>\
+            <item id='ghost' href='ghost.bin' fallback='missing'/>\
+            </manifest><spine><itemref idref='valid'/><itemref idref='a'/>\
+            <itemref idref='ghost'/><itemref idref='absent'/></spine></package>";
+        let resources = [("OPS/valid.xhtml", b"<p>Still readable.</p>".as_slice())];
+        let mut storage = MemStorage::default();
+        storage.seed(
+            "/book.epub",
+            &build_package(Some(EPUB_MIMETYPE), opf, &resources),
+        );
+        let epub = crate::book::drive(Epub::open(
+            "/book.epub",
+            &mut storage,
+            &mut crate::book::inflate::InflatePool::new(),
+        ))
+        .expect("valid section survives");
+
+        assert_eq!(epub.section_count(), 1);
+        assert!(full_text(&epub, &mut storage).contains("Still readable."));
     }
 
     #[test]

@@ -30,7 +30,7 @@ settings, live Disable cache setting, and normal UI Full refresh. Before
 running, leave the standard fixture selected in Library with position
 `9223372127049092105.0` stamped by the running `CACHE_FORMAT`. A legacy
 unstamped bookmark is not sufficient: enter the book and leave it with Back to
-restamp it (currently `@13`). For enabled mode, also finish the warm-up before
+restamp it (currently `@14`). For enabled mode, also finish the warm-up before
 returning to Library.
 
 Here `--book`, `--position`, and `--cache` are expectations, not production UI

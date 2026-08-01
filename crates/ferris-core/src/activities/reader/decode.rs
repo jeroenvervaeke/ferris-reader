@@ -353,6 +353,7 @@ fn epub_error_name(error: &crate::book::EpubError) -> &'static str {
         crate::book::EpubError::Zip(ZipError::Storage(_)) => "storage",
         crate::book::EpubError::Zip(_) => "zip",
         crate::book::EpubError::Malformed => "malformed",
+        crate::book::EpubError::InvalidMimetype => "mimetype",
         crate::book::EpubError::OutOfMemory => "out-of-memory",
     }
 }
@@ -436,6 +437,7 @@ mod tests {
         );
         assert_eq!(epub_error_name(&EpubError::Zip(ZipError::Corrupt)), "zip");
         assert_eq!(epub_error_name(&EpubError::Malformed), "malformed");
+        assert_eq!(epub_error_name(&EpubError::InvalidMimetype), "mimetype");
         assert_eq!(epub_error_name(&EpubError::OutOfMemory), "out-of-memory");
     }
 }

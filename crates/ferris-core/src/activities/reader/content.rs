@@ -66,6 +66,10 @@ pub(super) fn resolve_content(
                     message: "Book too large to open",
                     retryable: false,
                 },
+                Err(EpubError::InvalidMimetype) => ResolvedContent::Notice {
+                    message: "Invalid EPUB file",
+                    retryable: false,
+                },
                 Err(_) => ResolvedContent::Notice {
                     message: "Can't open this EPUB",
                     retryable: false,
