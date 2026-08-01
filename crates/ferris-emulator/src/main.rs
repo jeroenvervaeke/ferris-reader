@@ -379,6 +379,7 @@ mod tests {
             assert!(html.contains(&format!("<g data-b=\"{button}\"")));
         }
         assert!(html.contains("s.refreshes !== requestedRefreshes"));
+        assert!(html.contains("width:min(710px,95vw)"));
         assert!(!html.contains("Date.now()"));
         assert!(!html.contains("__DEVICE"));
     }
