@@ -311,6 +311,14 @@ impl BlockEmitter {
         core::mem::swap(&mut self.images, batch);
     }
 
+    /// Queue an image selected directly by a manifest fallback as a standalone
+    /// figure, without manufacturing XHTML around an arbitrary archive path.
+    pub(super) fn push_figure(&mut self, href: String, out: &mut Vec<u8>) {
+        if !href.is_empty() && href.len() <= MAX_HREF {
+            self.note_figure_image(href, String::new(), out);
+        }
+    }
+
     /// Feed one chunk of XHTML, appending any completed block records to `out`. A
     /// tag or entity cut by the chunk boundary is buffered until the next `push`.
     #[cfg(test)]

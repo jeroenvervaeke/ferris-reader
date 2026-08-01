@@ -117,7 +117,7 @@ Also record the **production** Library-Confirm path. First leave the standard
 fixture selected in Library at the exact position above, with a bookmark
 stamped by the running cache format. An old line without a format stamp is not
 valid setup: open the selected book once and leave it with Back so firmware
-rewrites it (the current format appears as `@13`). Set the live font/image/
+rewrites it (the current format appears as `@14`). Set the live font/image/
 text-antialias/rotation options and Settings -> Disable cache for the series,
 then run:
 

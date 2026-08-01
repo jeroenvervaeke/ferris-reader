@@ -683,12 +683,13 @@ const IMAGE_JOB_SLICE_CAP: u32 = 8192;
 /// cell, caption, and boundary records, so older flattened XHTML must rebuild;
 /// v10 adds list-item markers, nesting, and boundaries, so flattened lists must
 /// rebuild; v13 preserves image `alt` fallbacks beside the pixel cache, so older
-/// image tombstones must rebuild.)
+/// image tombstones must rebuild; v14 omits non-linear spine items and honors
+/// manifest fallbacks, so older caches must rebuild with the corrected flow.)
 ///
 /// The marker's optional trailing `<extra_start> <extra_len>` pair (an
 /// out-of-order decode run) is **not** a format break: a marker without it
 /// reads as "no run", so v6 caches stay valid and no bump is needed.
-pub(crate) const CACHE_FORMAT: u8 = 13;
+pub(crate) const CACHE_FORMAT: u8 = 14;
 const FORCED_CACHE_FORMAT: u8 = CACHE_FORMAT | 0x80;
 
 /// Upper bound on the marker's size — it holds

@@ -34,14 +34,14 @@ still a placeholder, then TTFR-complete reaches it with the image present.
 
 On a dedicated test card (or after backing up `/ferris/progress.txt`), install
 the fixture and a bookmark stamped for the current block-cache format. The
-current format is 13, so this concrete seed is:
+current format is 14, so this concrete seed is:
 
 ```bash
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   testdata/books/pg30155-images.epub /pg30155-images.epub
 
 bookmark=$(mktemp)
-printf '%s\n' '9223372127049092105.0@13 /pg30155-images.epub' > "$bookmark"
+printf '%s\n' '9223372127049092105.0@14 /pg30155-images.epub' > "$bookmark"
 cargo run -p ferris-debug -- --port /dev/ttyACM1 put \
   "$bookmark" /ferris/progress.txt
 rm "$bookmark"
@@ -51,8 +51,8 @@ An unstamped or older-format bookmark still restores safely, but uses the
 canonical-section fallback and is not valid for the standard production TTFR
 target. To restamp an existing bookmark without hand-editing it, select the
 fixture in Library, enter it once, then leave with Back. Firmware rewrites the
-saved line with the running format (currently `@13`). Repeat this after a future
-`CACHE_FORMAT` bump; do not copy the literal 13 forward.
+saved line with the running format (currently `@14`). Repeat this after a future
+`CACHE_FORMAT` bump; do not copy the literal 14 forward.
 
 ## Direct engine path
 

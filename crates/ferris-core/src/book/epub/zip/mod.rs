@@ -248,6 +248,42 @@ impl Archive {
         self.entries.get(index).map(|e| e.name.as_str())
     }
 
+    /// Validate the ordinary spec-shaped `mimetype` entry in one storage read.
+    /// `None` asks the caller to use the general stream for a compressed or
+    /// nonstandard legacy entry.
+    pub async fn stored_mimetype_is_valid(
+        &self,
+        storage: &mut (impl AsyncStorage + ?Sized),
+    ) -> Result<Option<bool>, ZipError> {
+        const NAME: &[u8] = b"mimetype";
+        const VALUE: &[u8] = b"application/epub+zip";
+        const LEN: usize = LOCAL_HEADER_LEN + NAME.len() + VALUE.len();
+
+        let Some(entry) = self.entry("mimetype") else {
+            return Ok(None);
+        };
+        if entry.encrypted || entry.method != METHOD_STORE || entry.comp_size != VALUE.len() as u64
+        {
+            return Ok(None);
+        }
+        let mut bytes = [0; LEN];
+        if storage
+            .read_at(&self.path, entry.local_offset, &mut bytes)
+            .await?
+            != bytes.len()
+            || u32_le(&bytes, 0) != Some(SIG_LOCAL)
+            || u16_le(&bytes, 8) != Some(METHOD_STORE)
+            || u16_le(&bytes, 26) != u16::try_from(NAME.len()).ok()
+            || u16_le(&bytes, 28) != Some(0)
+            || bytes.get(LOCAL_HEADER_LEN..LOCAL_HEADER_LEN + NAME.len()) != Some(NAME)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            bytes.get(LOCAL_HEADER_LEN + NAME.len()..) == Some(VALUE),
+        ))
+    }
+
     /// Read a whole (small) entry into memory — for the container manifest and
     /// the OPF, which are a few KB. `cap` bounds the decompressed size so a
     /// hostile entry can't exhaust the heap.
@@ -1056,7 +1092,7 @@ async fn fill(
 /// the rest are simply never looked up.
 fn is_content(name: &str) -> bool {
     const EXTS: &[&str] = &[".xhtml", ".html", ".htm", ".opf", ".xml", ".ncx", ".css"];
-    EXTS.iter().any(|ext| ends_with_ci(name, ext))
+    name == "mimetype" || EXTS.iter().any(|ext| ends_with_ci(name, ext))
 }
 
 /// Whether a name looks like an image the decode pipeline handles — what the
