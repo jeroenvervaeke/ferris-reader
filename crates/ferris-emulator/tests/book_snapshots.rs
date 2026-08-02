@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use ferris_core::render::Element;
 use ferris_emulator::{DeviceProfile, Emulator, MemoryStorage};
-use ferris_hal::Button;
+use ferris_hal::{BatteryReading, Button, Clock};
 
 mod common;
 
@@ -268,22 +268,7 @@ fn epub_heading_and_code_typography_matches_golden() {
 
 #[test]
 fn inline_delta_and_options_table_match_golden() {
-    let delta = delta_png();
-    let bytes = common::epub_bytes_with_images(
-        &[(
-            "options",
-            "<h2>7.3 Selecting a 16 Delta Put</h2>\
-             <p>For the model portfolio, compare one 45 DTE put near <img src=\"delta.png\"/> = -0.16.</p>\
-             <table><caption>Table 7.2 — Short-put entry worksheet</caption>\
-             <tr><th>Field</th><th>Example</th><th>Purpose</th></tr>\
-             <tr><td>Position</td><td>Short put</td><td>Credit received</td></tr>\
-             <tr><td>Put delta</td><td>-0.16</td><td>OTM strike</td></tr>\
-             <tr><td>Expiry</td><td>45 DTE</td><td>Time horizon</td></tr>\
-             <tr><td>Review</td><td>21 DTE</td><td>Recheck risk</td></tr></table>\
-             <p><b>Risk note.</b> Losses can be substantial if the underlying falls; assignment remains possible. This example is illustrative, not a recommendation.</p>",
-        )],
-        &[("delta.png", &delta)],
-    );
+    let bytes = options_epub();
     let emu = open_book("The Volatility Field Manual.epub", &bytes);
     assert!(
         emu.scene()
@@ -298,6 +283,75 @@ fn inline_delta_and_options_table_match_golden() {
         "entry sheet is rendered as a table"
     );
     snapshot_page(&emu, "options-inline-delta-table");
+}
+
+#[test]
+fn website_screenshots_match_x3_output_with_status_bar() {
+    let mut einstein = open_corpus_book("pg30155-images.epub");
+    add_demo_status(&mut einstein);
+    assert_website_asset(&einstein, "einstein-cover.png");
+
+    for _ in 0..90 {
+        einstein.press(Button::Down);
+    }
+    assert_website_asset(&einstein, "einstein-coordinate-figure.png");
+
+    for _ in 90..127 {
+        einstein.press(Button::Down);
+    }
+    assert_website_asset(&einstein, "einstein-energy-formula.png");
+    drop(einstein);
+
+    let bytes = options_epub();
+    let mut options = open_book("The Volatility Field Manual.epub", &bytes);
+    add_demo_status(&mut options);
+    assert_website_asset(&options, "volatility-field-manual.png");
+}
+
+fn options_epub() -> Vec<u8> {
+    let delta = delta_png();
+    common::epub_bytes_with_images(
+        &[(
+            "options",
+            "<h2>7.3 Selecting a 16 Delta Put</h2>\
+             <p>For the model portfolio, compare one 45 DTE put near <img src=\"delta.png\"/> = -0.16.</p>\
+             <table><caption>Table 7.2 — Short-put entry worksheet</caption>\
+             <tr><th>Field</th><th>Example</th><th>Purpose</th></tr>\
+             <tr><td>Position</td><td>Short put</td><td>Credit received</td></tr>\
+             <tr><td>Put delta</td><td>-0.16</td><td>OTM strike</td></tr>\
+             <tr><td>Expiry</td><td>45 DTE</td><td>Time horizon</td></tr>\
+             <tr><td>Review</td><td>21 DTE</td><td>Recheck risk</td></tr></table>\
+             <p><b>Risk note.</b> Losses can be substantial if the underlying falls; assignment remains possible. This example is illustrative, not a recommendation.</p>\
+             <p><b>Position sizing.</b> Keep exposure small enough to carry assignment without forced selling.</p>",
+        )],
+        &[("delta.png", &delta)],
+    )
+}
+
+fn add_demo_status(emu: &mut Emulator) {
+    emu.set_battery(BatteryReading {
+        percent: 76,
+        millivolts: 3900,
+        milliamps: -120,
+    })
+    .expect("X3 has a fuel gauge");
+    emu.set_clock(Clock::new(10, 30).expect("valid demo time"))
+        .expect("X3 has an RTC");
+}
+
+fn assert_website_asset(emu: &Emulator, name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../website/public/assets")
+        .join(name);
+    let actual = emu.gray_frame().to_png();
+    if std::env::var_os("UPDATE_WEBSITE_SCREENSHOTS").is_some() {
+        std::fs::write(&path, &actual).expect("update website screenshot");
+    }
+    assert_eq!(
+        std::fs::read(&path).expect("read website screenshot"),
+        actual,
+        "{name} is stale; rerun with UPDATE_WEBSITE_SCREENSHOTS=1"
+    );
 }
 
 fn delta_png() -> Vec<u8> {

@@ -11,6 +11,7 @@
   <script defer src="app.js"></script>
 </head>
 <body>
+  <div class="release-banner" role="status"><div class="release-banner-copy"><strong>Website in progress</strong><span>Firmware coming soon</span></div></div>
   <header class="site-nav">
     <a class="brand" href="#top" aria-label="Ferris Reader home">
       <img class="brand-logo" src="assets/ferris-reader-logo.svg" alt="">
@@ -157,16 +158,21 @@
       <div class="section-heading reveal">
         <p class="eyebrow">03 / READER CAPABILITIES</p>
         <h2>Technical books are the baseline.</h2>
-        <p>Concrete support across parsing, layout, navigation, display, and reopen.</p>
+        <p>Concrete support for structure, code, tables, figures, navigation, large-book resume, and constrained-device reliability.</p>
       </div>
       <div class="feature-grid">
-        <article class="feature-card feature-card-wide reveal"><span>FORMAT / 01</span><h3>Technical EPUB support</h3><p>Tables with captions and colspan, image-based formulas, figures, headings, nested lists, blockquotes, emphasis, Greek symbols, and exact fragment targets.</p><ul><li>EPUB 2 + EPUB 3</li><li>Four-tone images</li><li>Inline formulas</li></ul></article>
-        <article class="feature-card reveal"><span>OPEN / 02</span><h3>Resume-first loading</h3><p>The saved section becomes readable first. Nearby pages and the remaining book decode afterward in bounded background slices.</p></article>
-        <article class="feature-card reveal"><span>NAVIGATION / 03</span><h3>EPUB contents and targets</h3><p>Nested chapters, breadcrumbs, page jumps, current-chapter feedback, and links to exact EPUB fragments.</p></article>
-        <article class="feature-card reveal"><span>STORAGE / 04</span><h3>SD-card library and cache</h3><p>Folder browsing, recent books, per-book progress, missing-file cleanup, and cached reopen.</p></article>
-        <article class="feature-card reveal"><span>DISPLAY / 05</span><h3>X3 e-ink rendering</h3><p>Reading refreshes, periodic ghosting scrubs, four image tones, text smoothing, sleep/wake, clock, and battery status.</p></article>
-        <article class="feature-card reveal"><span>SETTINGS / 06</span><h3>Fonts, keys, and refresh</h3><p>Four font sizes, front-button remapping, refresh cadence, image tones, inactivity timeout, and boot orientation.</p></article>
-        <article class="feature-card feature-card-wide reveal"><span>VERIFICATION / 07</span><h3>Emulator and device checks</h3><p>The same deterministic Rust application core runs in the browser emulator and on the X3. UI snapshots cover rendered pixels; hardware benchmarks cover the device.</p></article>
+        <article class="feature-card feature-card-wide reveal"><span>FORMATS / 01</span><h3>EPUB, Markdown, and plain text</h3><p>Reflowable EPUB 2 and EPUB 3 books share the reader with UTF-8 text and bounded Markdown rendering for headings, emphasis, lists, quotes, rules, and fenced or indented code.</p><ul><li>EPUB 2 + EPUB 3</li><li>Markdown</li><li>Plain text</li></ul></article>
+        <article class="feature-card reveal"><span>PACKAGE / 02</span><h3>Package semantics, not filename guesses</h3><p>Ferris follows the EPUB container, OPF manifest, and spine; validates present <code>mimetype</code> markers, omits non-linear reading-order items, and follows bounded fallbacks to readable documents or supported images.</p></article>
+        <article class="feature-card feature-card-wide reveal"><span>STRUCTURE / 03</span><h3>Semantic technical pages</h3><p>Heading hierarchy, paragraphs and line breaks, horizontal rules, nested numbered and bulleted lists, indented nested blockquotes, and fresh-page chapter starts.</p><ul><li>Reflowable layout</li><li>Structured cache</li><li>Stable positions</li></ul></article>
+        <article class="feature-card reveal"><span>TABLES / 04</span><h3>Tables built for narrow screens</h3><p>Centered bordered grids with captions, bold headers, <code>colspan</code>, wrapped cells, multi-page rows, and a stacked fallback for wide tables. Nested tables keep their text.</p></article>
+        <article class="feature-card reveal"><span>CODE / 05</span><h3>Code remains code</h3><p>Preformatted blocks preserve indentation and line breaks, wrap safely, and use a built-in monospace face. Inline code stays distinct inside prose.</p></article>
+        <article class="feature-card reveal"><span>FIGURES / 06</span><h3>Equations, figures, and inline images</h3><p>Image-based equations and diagrams render in four tones from sequential or progressive JPEG, PNG including Adam7, first-frame GIF, and base64 data images, with bounded alt-text fallback.</p></article>
+        <article class="feature-card reveal"><span>TYPE / 07</span><h3>Technical text and emphasis</h3><p>UTF-8 text, Latin accents, General Punctuation, Greek, character entities, and true bold, italic, and bold-italic from semantic markup or CSS emphasis.</p></article>
+        <article class="feature-card reveal"><span>NAVIGATION / 08</span><h3>Nested contents and exact targets</h3><p>EPUB 3 navigation documents and EPUB 2 NCX with nested drill-down, breadcrumbs, page jumps, current-chapter feedback, and TOC entries that land on exact EPUB fragments.</p></article>
+        <article class="feature-card reveal"><span>POSITION / 09</span><h3>Reading position survives reflow</h3><p>Content-based positions remain meaningful when font size moves page boundaries. Per-book progress, page-history Back, whole-book page mapping, and exact page resume use the same model.</p></article>
+        <article class="feature-card reveal"><span>OPEN / 10</span><h3>Resume-first loading</h3><p>The saved section becomes readable first. Nearby pages and the remaining book decode afterward in bounded background slices; completed caches reopen immediately.</p></article>
+        <article class="feature-card reveal"><span>MEMORY / 11</span><h3>Bounded on difficult books</h3><p>ZIP, XHTML, CSS, tables, and images stream through fixed-size work. Long chapters, giant cells, large images, malformed content, and allocation failures take bounded or fallible paths.</p></article>
+        <article class="feature-card feature-card-wide reveal"><span>ROBUSTNESS / 12</span><h3>Tested from parser to glass</h3><p>An ever-growing suite covers parsers, codecs, pagination, memory pressure, deterministic emulator flows, and rendered-pixel snapshots. X3 hardware checks, TTFR benchmarks, and profiling verify the same application core on the actual device.</p><ul><li>Emulator tests</li><li>Snapshot testing</li><li>X3 hardware</li><li>TTFR benchmarks</li></ul></article>
       </div>
     </section>
 

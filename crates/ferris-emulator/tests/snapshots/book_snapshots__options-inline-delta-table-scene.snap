@@ -2,7 +2,7 @@
 source: crates/ferris-emulator/tests/book_snapshots.rs
 expression: scene
 ---
-[SCENE] begin count=42
+[SCENE] begin count=41
 [SCENE] 0 Text { text: "The Volatility Field Manual", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 38, color: Black }
 [SCENE] 1 Text { text: "7.3 Selecting a 16 Delta Put", font: ReadingHeading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 89, color: Black }
 [SCENE] 2 Text { text: "For the model portfolio, compare one", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 157, color: Black }
@@ -36,13 +36,12 @@ expression: scene
 [SCENE] 30 Text { text: "the underlying falls; assignment", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 619, color: Black }
 [SCENE] 31 Text { text: "remains possible. This example is", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 653, color: Black }
 [SCENE] 32 Text { text: "illustrative, not a recommendation.", font: Reading(Large), weight: Regular, slant: Regular, align: Left, x: 24, y: 687, color: Black }
-[SCENE] 33 Text { text: "· End ·", font: Small, weight: Regular, slant: Regular, align: Center, x: 264, y: 722, color: Black }
-[SCENE] 34 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 35 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
-[SCENE] 36 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 37 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
-[SCENE] 38 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 39 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
-[SCENE] 40 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
-[SCENE] 41 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
+[SCENE] 33 TabOutline { x: 65, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 34 Text { text: "Back", font: Small, weight: Regular, slant: Regular, align: Center, x: 105, y: 768, color: Black }
+[SCENE] 35 TabOutline { x: 157, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 36 Text { text: "Menu", font: Small, weight: Regular, slant: Regular, align: Center, x: 197, y: 768, color: Black }
+[SCENE] 37 TabOutline { x: 291, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 38 Text { text: "Prev", font: Small, weight: Regular, slant: Regular, align: Center, x: 331, y: 768, color: Black }
+[SCENE] 39 TabOutline { x: 383, y: 752, w: 80, h: 41, radius: 6, corners: Top }
+[SCENE] 40 Text { text: "Next", font: Small, weight: Regular, slant: Regular, align: Center, x: 423, y: 768, color: Black }
 [SCENE] end

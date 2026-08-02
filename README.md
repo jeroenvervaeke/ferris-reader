@@ -44,7 +44,7 @@ and informed by the stock
 | ✅ | **Library browser** with directory prefetch, directories-first sorting, wrap-around selection, and held-button page jumps |
 | ✅ | **Recent books** with missing-file cleanup and long-press removal |
 | ✅ | **Reader settings** for font size, image tones, text anti-aliasing, refresh frequency, and front-button remapping |
-| 🟡 | **Markdown** files appear in the library, but opening one still shows “coming soon” |
+| ✅ | **Markdown reading** with headings, emphasis, nested lists and quotes, horizontal rules, fenced/indented code, reflow, page history, and per-book progress |
 | 🧭 | **IMU-driven auto-rotate** is tracked in [#17](https://github.com/jeroenvervaeke/ferris-reader/issues/17) |
 | 🚫 | PDF, MOBI/AZW, CBZ/CBR, and other document formats |
 
@@ -74,13 +74,14 @@ an ebook that matter most on a small monochrome screen.
 | ✅ | Book metadata | First OPF title and creator shown in the reader and Recent Books |
 | ✅ | Images | Sequential/progressive JPEG, PNG including Adam7, and first-frame GIF covers and figures, including base64 `data:` images; scaled/dithered to four gray levels, with bounded `alt` fallback |
 | ✅ | Reader behavior | Reflowable pagination, adjustable font size, resume, page-history Back, fallible oversized-book handling, instant cache reopen, and page-map resume |
-| 🟡 | Heading and code styling | Heading levels are preserved but share one visual size; preformatted and code blocks keep their text but collapse whitespace and use the regular reading face. Completion is tracked in [#149](https://github.com/jeroenvervaeke/ferris-reader/issues/149) |
-| 🟡 | Package edge cases | The first rendition is opened; `mimetype`, non-linear spine items, and manifest fallbacks are not fully honored. Completion is tracked in [#152](https://github.com/jeroenvervaeke/ferris-reader/issues/152) |
+| ✅ | Heading and code styling | A compact heading hierarchy; preformatted blocks preserve whitespace, wrap safely, and use the code face; inline code remains distinct in prose |
+| ✅ | Package semantics | Validates present `mimetype` markers, omits non-linear spine items, and follows bounded manifest fallback chains to supported content and images |
 | 🟡 | CSS | `font-weight` and `font-style` emphasis work; colors, margins, sizing, alignment, and layout rules are ignored |
 | 🧭 | In-book links, cross-references, and footnotes | [#148](https://github.com/jeroenvervaeke/ferris-reader/issues/148) |
 | 🧭 | EPUB page-list, landmarks, and EPUB 2 guide navigation | [#153](https://github.com/jeroenvervaeke/ferris-reader/issues/153) |
+| 🧭 | Presentation MathML | [#226](https://github.com/jeroenvervaeke/ferris-reader/issues/226) |
 | 🚫 | Advanced typography | Embedded fonts, complex-script shaping, kerning, bidirectional/vertical text, ruby annotations, and drop caps |
-| 🚫 | Other graphics and layouts | WebP, vector SVG, GIF frames after the first, MathML, and fixed-layout EPUB |
+| 🚫 | Other graphics and layouts | WebP, vector SVG, GIF frames after the first, and fixed-layout EPUB |
 | 🚫 | Interactive or protected content | Audio/video, media overlays, scripting, remote resources, ZIP encryption/DRM, and font obfuscation |
 | 🚫 | Unneeded container extremes | Multiple renditions and ZIP64 archives |
 
