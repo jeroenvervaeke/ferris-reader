@@ -1,7 +1,7 @@
 //! Grayscale pipeline flow tests: the gray test card driven through the real
 //! `App`, asserting the 4-level composition on the emulated glass, the panel
 //! sequence economics (one gray refresh per present, zero scrub reverts), and
-//! the residue policy (the next refresh after gray is the Half scrub).
+//! the X3 fast-BB cleanup policy (the next refresh after gray stays Fast).
 
 use std::path::PathBuf;
 
@@ -89,14 +89,14 @@ fn gray_card_base_frame_paints_grays_black() {
 }
 
 #[test]
-fn leaving_the_card_scrubs_with_half_and_clears_the_overlay() {
+fn leaving_the_card_uses_reinforced_fast_and_clears_the_overlay() {
     let mut emu = card(DeviceProfile::x3());
     emu.press(Button::Back);
     assert_eq!(emu.activity(), "home");
     assert_eq!(
         emu.last_refresh(),
-        Some(RefreshMode::Half),
-        "the first refresh after gray is the residue-clearing scrub"
+        Some(RefreshMode::Fast),
+        "X3's reinforced Fast bank clears gray residue without a Half scrub"
     );
     assert_eq!(emu.gray_reverts(), 0, "rebase means no scrub revert");
     let (w, h) = emu.screen_size();

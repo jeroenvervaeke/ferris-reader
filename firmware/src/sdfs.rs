@@ -80,9 +80,14 @@ const SD_MHZ: u32 = 40;
 const SD_MISO_DELAY_MODE: u8 = 1;
 const SD_MISO_DELAY_NUM: u8 = 0;
 
-/// Longest path we keep a sticky read handle or stat memo for (same bound as
+/// Longest path we keep a sticky read handle for (same bound as
 /// the old driver; a longer path just skips the optimisation).
 const MAX_STICKY_PATH: usize = 256;
+
+/// Read-only resume tokens cover state and cache paths without paying the RAM
+/// for arbitrary user paths. Longer paths still use the normal FAT lookup.
+const MAX_RESUME_PATH: usize = 64;
+const MAX_READ_RESUMES: usize = 8;
 
 /// Cache paths are short (`/ferris/cache/<key>/...`); longer generic storage
 /// paths use the old open-and-seek append without growing decode futures.
@@ -112,6 +117,16 @@ struct ReadHandle {
     pos: u64,
 }
 
+/// Allocation-free FAT entry metadata for reopening a read-only file at
+/// offset zero without walking every path component again.
+struct ReadResume {
+    path: heapless::String<MAX_RESUME_PATH>,
+    entry: FsEntry,
+    size: u64,
+}
+
+type ReadResumes = heapless::Vec<ReadResume, MAX_READ_RESUMES>;
+
 /// A closed file ready for the next append. Unlike [`ReadHandle`], this keeps
 /// no [`File`] open. Drop it before mutating any other path: its cached FAT
 /// directory entry can be invalidated by that mutation.
@@ -132,11 +147,8 @@ pub struct Ready {
     fs: &'static Fs,
     /// Sticky read handles, most recently used first.
     reads: heapless::Vec<ReadHandle, MAX_STICKY_READS>,
-    /// Path and length of the last one-shot `read_file` target — the image
-    /// reuse probe reads a `.fim` header then immediately `len`s the same
-    /// path; this memo spares the second directory walk (measured ~2s of a
-    /// cold image-heavy open on the old stack).
-    last_stat: Option<(heapless::String<MAX_STICKY_PATH>, u64)>,
+    /// Closed read-only entries, most recently used first.
+    resumes: &'static mut ReadResumes,
     /// The most recently written file, closed at all times between calls.
     append: Option<AppendContext>,
 }
@@ -144,6 +156,9 @@ pub struct Ready {
 /// The one [`Fs`] this firmware ever mounts, made `'static` so sticky
 /// [`File`] handles (which borrow the filesystem) can live in [`SdFs`].
 static FS: StaticCell<Fs> = StaticCell::new();
+/// Kept out of the SD-init future: its task stack has no room for eight FAT
+/// entry tokens, while fixed BSS costs no heap and cannot fragment.
+static READ_RESUMES: StaticCell<ReadResumes> = StaticCell::new();
 
 impl SdFs {
     /// Bring up the card and mount its first FAT partition (or the whole
@@ -241,7 +256,7 @@ impl SdFs {
                 ready: Some(Ready {
                     fs: FS.init(fs),
                     reads: heapless::Vec::new(),
-                    last_stat: None,
+                    resumes: READ_RESUMES.init_with(heapless::Vec::new),
                     append: None,
                 }),
             },
@@ -269,7 +284,34 @@ fn configure_sd_miso_delay(high_speed: bool) {
 }
 
 impl Ready {
-    async fn open_file_with_size(&self, path: &str) -> Result<(FsFile, u64), StorageError> {
+    fn resume_file(&mut self, path: &str) -> Option<(FsFile, u64)> {
+        let index = self
+            .resumes
+            .iter()
+            .position(|cached| cached.path.as_str() == path)?;
+        let cached = self.resumes.remove(index);
+        let file = cached.entry.to_file();
+        let size = cached.size;
+        let _ = self.resumes.insert(0, cached);
+        Some((file, size))
+    }
+
+    fn remember_resume(&mut self, path: &str, entry: FsEntry, size: u64) {
+        let Ok(path) = heapless::String::try_from(path) else {
+            return;
+        };
+        if let Some(index) = self.resumes.iter().position(|cached| cached.path == path) {
+            self.resumes.remove(index);
+        } else if self.resumes.is_full() {
+            self.resumes.pop();
+        }
+        let _ = self.resumes.insert(0, ReadResume { path, entry, size });
+    }
+
+    async fn open_file_with_size(&mut self, path: &str) -> Result<(FsFile, u64), StorageError> {
+        if let Some(cached) = self.resume_file(path) {
+            return Ok(cached);
+        }
         let entry = self
             .fs
             .root_dir()
@@ -280,7 +322,9 @@ impl Ready {
             return Err(StorageError::Io);
         }
         let size = entry.len();
-        Ok((entry.to_file(), size))
+        let (file, entry) = entry.into_file_with_resume();
+        self.remember_resume(path, entry, size);
+        Ok((file, size))
     }
 
     /// Close the sticky read handle of `path` alone, if held — a write to
@@ -292,14 +336,16 @@ impl Ready {
         }
     }
 
-    /// Forget the remembered length for `path` — any write makes it stale.
-    fn forget_stat(&mut self, path: &str) {
-        if self
-            .last_stat
-            .as_ref()
-            .is_some_and(|(known, _)| known.as_str() == path)
+    /// Forget read-only metadata for a path before mutating it.
+    fn forget_resume(&mut self, path: &str) {
+        // FAT does not relocate existing directory entries when a sibling is
+        // changed, so only an exact-path mutation invalidates this token.
+        if let Some(index) = self
+            .resumes
+            .iter()
+            .position(|cached| cached.path.as_str() == path)
         {
-            self.last_stat = None;
+            self.resumes.remove(index);
         }
     }
 
@@ -354,26 +400,24 @@ impl Ready {
         // One-shot open, deliberately not inserted into the sticky table
         // (`stored_dims` probes a different `.fim` per image reference —
         // inserting each would churn the hot handles out). Remember the
-        // length for the `len` that follows a probe.
-        let (mut file, length) = self.open_file_with_size(path).await?;
-        let filled = fill(&mut file, buf).await?;
-        if let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) {
-            self.last_stat = Some((key, length));
-        }
-        Ok(filled)
+        // entry for the `len` that follows a probe.
+        let (mut file, _) = self.open_file_with_size(path).await?;
+        fill(&mut file, buf).await
     }
 
     async fn len_inner(&mut self, path: &str) -> Result<u64, StorageError> {
         // Serve from an open handle's cached size first (no seek — that would
         // move the cursor and defeat the sequential-read fast path), then the
-        // probe memo, then a directory walk.
+        // resume cache, then a directory walk.
         if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
             return Ok(handle.size);
         }
-        if let Some((known, length)) = &self.last_stat {
-            if known.as_str() == path {
-                return Ok(*length);
-            }
+        if let Some(cached) = self
+            .resumes
+            .iter()
+            .find(|cached| cached.path.as_str() == path)
+        {
+            return Ok(cached.size);
         }
         let entry = self
             .fs
@@ -381,11 +425,16 @@ impl Ready {
             .open_meta(rel(path))
             .await
             .map_err(map_err)?;
-        Ok(entry.len())
+        let size = entry.len();
+        if entry.is_file() {
+            let (_, entry) = entry.into_file_with_resume();
+            self.remember_resume(path, entry, size);
+        }
+        Ok(size)
     }
 
     async fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         self.append = None;
         if path.len() > MAX_APPEND_PATH {
@@ -423,7 +472,7 @@ impl Ready {
     }
 
     async fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         let cached = self
             .append
@@ -489,7 +538,7 @@ impl Ready {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         let cached = self
             .append
@@ -591,8 +640,8 @@ impl Ready {
     }
 
     async fn remove_file_inner(&mut self, path: &str) -> Result<(), StorageError> {
-        // A delete invalidates any warm handle/length memo for the path.
-        self.forget_stat(path);
+        // A delete invalidates any warm handle/resume token for the path.
+        self.forget_resume(path);
         self.close_read_of(path);
         self.append = None;
         // `Dir::remove` would silently drop an empty directory; the trait
@@ -612,6 +661,13 @@ impl Ready {
     }
 
     async fn exists_inner(&mut self, path: &str) -> bool {
+        if self
+            .resumes
+            .iter()
+            .any(|cached| cached.path.as_str() == path)
+        {
+            return true;
+        }
         self.fs.root_dir().exists(rel(path)).await.unwrap_or(false)
     }
 }

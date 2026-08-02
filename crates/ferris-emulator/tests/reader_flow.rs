@@ -1154,39 +1154,44 @@ fn reader_lays_out_in_the_configured_font_size() {
 }
 
 #[test]
-fn book_open_keeps_progress_fast_then_full_refreshes_the_reading_page() {
+fn book_open_keeps_progress_fast_then_scrubs_the_reading_page() {
     use ferris_hal::RefreshMode;
 
-    let store = MemoryStorage::new();
-    store.seed(
-        "/book.epub",
-        &epub_bytes(&[("chapter.xhtml", "<h1>Chapter One</h1><p>Ready.</p>")]),
-    );
+    for (profile, settled) in [
+        (DeviceProfile::x4(), RefreshMode::Full),
+        (DeviceProfile::x3(), RefreshMode::Half),
+    ] {
+        let store = MemoryStorage::new();
+        store.seed(
+            "/book.epub",
+            &epub_bytes(&[("chapter.xhtml", "<h1>Chapter One</h1><p>Ready.</p>")]),
+        );
 
-    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
-    emu.finish_boot();
-    emu.press(Button::Confirm); // Library
-    emu.press(Button::Confirm); // cold EPUB -> reader
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Fast),
-        "the temporary cold-open progress screen stays fast"
-    );
+        let mut emu = Emulator::with_storage(profile, Box::new(store));
+        emu.finish_boot();
+        emu.press(Button::Confirm); // Library
+        emu.press(Button::Confirm); // cold EPUB -> reader
+        assert_eq!(
+            emu.last_refresh(),
+            Some(RefreshMode::Fast),
+            "the temporary cold-open progress screen stays fast"
+        );
 
-    emu.run_background_to_idle();
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "the settled first page clears the previous screen"
-    );
+        emu.run_background_to_idle();
+        assert_eq!(
+            emu.last_refresh(),
+            Some(settled),
+            "the settled first page clears the previous screen"
+        );
 
-    emu.press(Button::Back);
-    emu.press(Button::Confirm); // warm EPUB -> reader
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "a ready warm page clears the previous screen immediately"
-    );
+        emu.press(Button::Back);
+        emu.press(Button::Confirm); // warm EPUB -> reader
+        assert_eq!(
+            emu.last_refresh(),
+            Some(settled),
+            "a ready warm page clears the previous screen immediately"
+        );
+    }
 }
 
 /// Every text run currently on screen, for asserting on labels.

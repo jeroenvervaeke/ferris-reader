@@ -103,7 +103,7 @@ they do not select or reposition the production UI. For every run the host
 checks the opened path and resolved position against them, requires the
 current-format `fast-fragment` target mode, checks the reported cache mode,
 requires display settings to be present and stable across the series, and
-requires at least one normal Full base refresh. It then dispatches logical
+requires at least one normal ghost-clearing Half or Full base refresh. It then dispatches logical
 Back (independent of physical-button remapping), waits for cleanup, and starts
 the next run from Library.
 
@@ -890,6 +890,52 @@ production spends 3.563 s presenting the panel and about 0.72 s in all SD
 operations, while FAT path walking and small fragmented transfers dominate
 the storage share. It does make the SD transport faster, and removing needless
 FAT operations produces the larger repeatable storage-side gain.
+
+### FAT resume cache and shorter X3 grayscale transitions
+
+The next storage change retains up to eight read-only FAT entry tokens in
+fixed BSS. Reopening a known cache/state file starts at its first cluster
+without walking the path again; exact-path writes and deletes invalidate the
+token. The buffer adds no heap use and moving it out of the SD-init future was
+required to preserve the X3 task stack.
+
+Against the preceding 40 MHz profiles, median `sd.read_file` self-time fell
+from 573.799 to 49.862 ms cold (−91.3%) and from 247.590 to 62.381 ms warm
+(−74.8%). `reader.open` inclusive time fell 25.6% cold and 35.3% warm. The
+records are the
+[cold baseline](../benchmarks/ttfr/profiles/2026-08-02T204215Z-xteink-x3-pg30155-images-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/profiles/2026-08-02T215004Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm baseline](../benchmarks/ttfr/profiles/2026-08-02T203834Z-xteink-x3-pg30155-images-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/profiles/2026-08-02T214942Z-xteink-x3-pg30155-images-cache-enabled.json).
+
+Five-run production firmware medians are 1,824/3,904 ms direct cold
+readable/complete and 1,723 ms direct warm, versus 2,021/4,416 and 1,900 ms
+before the resume cache. The final direct records are
+[cold](../benchmarks/ttfr/results/2026-08-02T222211Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-08-02T222437Z-xteink-x3-pg30155-images-cache-enabled.json).
+
+The panel then became the dominant cost. On X3 only, the first settled Reader
+frame now uses the Half scrub bank, which drives every pixel to target but
+does not run Full's extra settle refresh. X4 retains Full. After a grayscale
+present, X3 also uses its black-pixel-reinforced Fast bank instead of forcing
+another Half scrub; the grayscale bank's unused WB transition uses the active
+ground hold from CrossPoint's physically tested X3 LUT. Four-level grayscale
+still uses one black/white base refresh plus one single-phase gray nudge.
+
+With identical storage code, warm production TTFR fell from 4,126 to 2,180 ms
+(−47.2%) and cumulative panel presentation from 3,549 to 1,597 ms (−55.0%).
+Cold production readable was unchanged within noise (1,420→1,425 ms), while
+complete fell from 5,770 to 3,842 ms (−33.4%). The before/after records are
+[cold Full](../benchmarks/ttfr/results/2026-08-02T220342Z-xteink-x3-pg30155-images-cache-disabled-production.json),
+[cold Half](../benchmarks/ttfr/results/2026-08-02T222728Z-xteink-x3-pg30155-images-cache-disabled-production.json),
+[warm Full](../benchmarks/ttfr/results/2026-08-02T221021Z-xteink-x3-pg30155-images-cache-enabled-production.json),
+and
+[warm Half](../benchmarks/ttfr/results/2026-08-02T222124Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+All five-run series used the expected base modes, completed the visible image,
+and preserved the standard bookmark/settings invariants. Five additional
+four-tone-card entry/exit cycles completed on X3 without a panel error.
 
 ## Deterministic host benchmark
 

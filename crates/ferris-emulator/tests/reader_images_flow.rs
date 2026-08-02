@@ -169,7 +169,7 @@ fn a_base64_data_uri_figure_reaches_the_glass() {
 }
 
 #[test]
-fn text_pages_keep_the_bw_cadence_and_returning_pays_gray_again() {
+fn text_pages_use_reinforced_fast_and_returning_pays_gray_again() {
     let long_tail: String = (0..40).map(|i| format!("<p>Paragraph {i}.</p>")).collect();
     let mut emu = open_book(&common::epub_bytes_with_images(
         &[("s", &format!("<img src=\"tones.png\"/>{long_tail}"))],
@@ -177,8 +177,8 @@ fn text_pages_keep_the_bw_cadence_and_returning_pays_gray_again() {
     ));
     assert_eq!(emu.gray_refreshes(), 1, "the image page paid one gray pass");
 
-    // Forward to a text-only page: no further gray refresh, and the first
-    // refresh after gray is the residue-clearing Half scrub.
+    // Forward to a text-only page: X3's reinforced Fast bank clears the gray
+    // base without another Half scrub or gray refresh.
     emu.press(Button::Down);
     assert!(
         emu.scene()
@@ -186,7 +186,7 @@ fn text_pages_keep_the_bw_cadence_and_returning_pays_gray_again() {
             .all(|e| !matches!(e, Element::Image { .. })),
         "page 1 is text-only"
     );
-    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Fast));
     assert_eq!(emu.gray_refreshes(), 1, "text pages stay BW");
 
     // Back to the image page: the gray pass fires again.

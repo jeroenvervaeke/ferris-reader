@@ -1,5 +1,5 @@
-//! UC8253 (Xteink X3) waveform LUTs, relocated verbatim from
-//! freeink-sdk `libs/display/FreeInkDisplay/src/lut/Uc8253X3Luts.h`
+//! UC8253 (Xteink X3) waveform LUTs, based on freeink-sdk and the tuned X3
+//! grayscale bank from open-x4-epaper/community-sdk commit `a64a3c2`.
 //! (43-byte OEM tables; the controller accepts the first 42 bytes, so the
 //! arrays here are the 42 bytes the driver actually sends).
 //!
@@ -9,7 +9,8 @@
 //!   HALF   : scrub bank (WW==BW, WB==BB) — drives every pixel to target
 //!   FAST   : papyrix turbo (full voltages, shortened timing)
 //!   FULL   : OEM stock full/quality image-write (load with CDI 0x29,0x07)
-//!   GC     : community 4-level grayscale nudge (load with CDI 0x29,0x07) —
+//!   GC     : CrossPoint's single-phase 4-level grayscale nudge (load with
+//!            CDI 0x29,0x07) —
 //!            fired over a displayed BW frame with the nudge planes in
 //!            DTM1/DTM2; the (old,new) pair selects the cell: (1,1)=WW a
 //!            short white-ward drive (dark gray), (0,1)=BW a longer one
@@ -156,7 +157,7 @@ const BW_GC: [u8; 42] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 const WB_GC: [u8; 42] = [
-    0x54, 0x03, 0x02, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x03, 0x02, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];

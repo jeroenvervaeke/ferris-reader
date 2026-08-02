@@ -331,7 +331,7 @@ pub struct App {
     /// Reader state from the exact scene whose panel present completed.
     presented_reader_page: Option<ReaderPageState>,
     /// A normal book open still showing a temporary decode/restore screen.
-    /// Cleared when the first settled page receives its clean Full refresh.
+    /// Cleared when the first settled page receives its ghost-clearing refresh.
     reader_open_pending: bool,
     /// The reader's explicit Refresh button requested the panel's strongest
     /// cleaning sequence for the next Full presentation.
@@ -343,6 +343,14 @@ pub struct App {
 }
 
 impl App {
+    fn reader_open_refresh_mode(&self) -> RefreshMode {
+        if self.model == DeviceModel::X3 {
+            RefreshMode::Half
+        } else {
+            RefreshMode::Full
+        }
+    }
+
     /// `ctx` supplies the device model and the storage medium; `settings`
     /// is whatever the shell loaded from storage (or `Settings::default()`
     /// on first boot / corrupt blob). Storage is only borrowed to construct
@@ -850,7 +858,7 @@ impl App {
                         && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
                     if open_ready {
                         self.reader_open_pending = false;
-                        self.refresh.request(Some(RefreshMode::Full));
+                        self.refresh.request(Some(self.reader_open_refresh_mode()));
                     } else {
                         self.refresh.request(Some(RefreshMode::Fast));
                     }
@@ -862,8 +870,9 @@ impl App {
             },
             Outcome::Push(kind) => {
                 // A cold book open first paints its temporary progress screen
-                // quickly. A ready warm page gets the Full white-baseline pass
-                // immediately so the previous Library frame cannot ghost through.
+                // quickly. A ready warm page gets a scrub immediately so the
+                // previous Library frame cannot ghost through. X3's Half bank
+                // drives every pixel to target without Full's extra settle pass.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 if opening_book {
                     if let Some(reader) = &mut self.closing_reader {
@@ -898,7 +907,7 @@ impl App {
                         let open_ready = matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
                         if open_ready {
                             self.reader_open_pending = false;
-                            self.refresh.request(Some(RefreshMode::Full));
+                            self.refresh.request(Some(self.reader_open_refresh_mode()));
                         } else {
                             self.refresh.request_quiet();
                         }
@@ -937,7 +946,7 @@ impl App {
                     if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready())
                     {
                         self.reader_open_pending = false;
-                        self.refresh.request(Some(RefreshMode::Full));
+                        self.refresh.request(Some(self.reader_open_refresh_mode()));
                     } else {
                         self.refresh.request_quiet();
                     }
@@ -1088,7 +1097,7 @@ impl App {
                 self.reader_open_pending = true;
                 if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready()) {
                     self.reader_open_pending = false;
-                    self.refresh.request(Some(RefreshMode::Full));
+                    self.refresh.request(Some(self.reader_open_refresh_mode()));
                 } else {
                     self.refresh.request_quiet();
                 }
@@ -1101,7 +1110,7 @@ impl App {
                 && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
             if open_ready {
                 self.reader_open_pending = false;
-                self.refresh.request(Some(RefreshMode::Full));
+                self.refresh.request(Some(self.reader_open_refresh_mode()));
             } else {
                 // Decode-progress repaints stay quiet: dozens of slices must not
                 // drive the periodic ghost-clearing counter.
@@ -1413,7 +1422,10 @@ impl App {
         if state.clean {
             self.clean_refresh_pending = false;
         }
-        if state.gray {
+        // X3's Fast BB reinforcement drives unchanged black base pixels back
+        // to black before the next gray nudge. Other panels retain the
+        // conservative residue scrub.
+        if state.gray && self.model != DeviceModel::X3 {
             self.refresh.note_gray_presented();
         }
         self.end_present_snapshot();
