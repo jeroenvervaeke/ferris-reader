@@ -41,6 +41,35 @@ a { color: inherit; text-decoration: none; }
 button { color: inherit; font: inherit; }
 img { display: block; max-width: 100%; }
 
+.release-banner {
+  --banner-size: 300px;
+  position: fixed;
+  z-index: 30;
+  bottom: 0;
+  right: 0;
+  width: var(--banner-size);
+  height: var(--banner-size);
+  background: var(--orange);
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  color: #1d2a3c;
+  font: 10px/1.25 var(--mono);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.release-banner-copy {
+  position: absolute;
+  top: 66.667%;
+  left: 66.667%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  transform: translate(-50%, -50%) rotate(-45deg);
+  text-align: center;
+  white-space: nowrap;
+}
+.release-banner strong { font-size: 11px; }
+
 .blueprint-grid {
   background-image:
     linear-gradient(var(--line) 1px, transparent 1px),
@@ -386,6 +415,8 @@ footer span { color: #849bb2; font-size: 12px; }
 }
 
 @media (max-width: 740px) {
+  .release-banner { --banner-size: 230px; font-size: 8px; }
+  .release-banner strong { font-size: 9px; }
   .site-nav { height: 64px; padding: 0 18px; }
   .brand-logo { width: 34px; height: 28px; }
   .nav-install { padding: 8px 9px; }
