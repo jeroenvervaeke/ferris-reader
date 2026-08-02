@@ -72,9 +72,13 @@ type IoError = <Disk as embedded_io_async::ErrorType>::Error;
 /// SD cards must be acquired below 400kHz (SD physical spec); after init the
 /// card runs at the SPI-mode ceiling.
 const SD_INIT_KHZ: u32 = 400;
-/// X3 default-speed ceiling. CMD6 high-speed mode is left disabled because
-/// on-device CRC checks show unstable MISO sampling after the switch.
-const SD_MHZ: u32 = 25;
+/// X3 high-speed clock after CMD6 negotiation.
+const SD_MHZ: u32 = 40;
+/// ESP32-C3 SPI2 MISO delay: one APB-clock step moves sampling away from the
+/// GPIO-matrix-delayed transition at 40 MHz. Keep these explicit: board trace
+/// timing, not the SD protocol, determines the working point.
+const SD_MISO_DELAY_MODE: u8 = 1;
+const SD_MISO_DELAY_NUM: u8 = 0;
 
 /// Longest path we keep a sticky read handle or stat memo for (same bound as
 /// the old driver; a longer path just skips the optimisation).
@@ -189,18 +193,18 @@ impl SdFs {
         let mut ok = false;
         for _ in 0..3 {
             match card
-                // The protocol core supports CMD6 negotiation, but the X3's
-                // shared SPI wiring does not pass CRC at high-speed timing.
-                .init_after_preamble(false, |speed, spi| {
+                .init_after_preamble(true, |speed, spi| {
                     let mhz = match speed {
                         ferris_sdspi::Speed::Identification => return,
-                        ferris_sdspi::Speed::Default | ferris_sdspi::Speed::High => SD_MHZ,
+                        ferris_sdspi::Speed::Default => 25,
+                        ferris_sdspi::Speed::High => SD_MHZ,
                     };
                     spi.set_config(
                         Config::default()
                             .with_frequency(Rate::from_mhz(mhz))
                             .with_mode(Mode::_0),
                     );
+                    configure_sd_miso_delay(speed == ferris_sdspi::Speed::High);
                 })
                 .await
             {
@@ -249,7 +253,36 @@ impl SdFs {
     }
 }
 
+fn configure_sd_miso_delay(high_speed: bool) {
+    let (mode, number) = if high_speed {
+        (SD_MISO_DELAY_MODE, SD_MISO_DELAY_NUM)
+    } else {
+        (0, 0)
+    };
+    let registers = esp_hal::peripherals::SPI2::regs();
+    registers
+        .din_mode()
+        .modify(|_, w| unsafe { w.din1_mode().bits(mode).timing_hclk_active().clear_bit() });
+    registers
+        .din_num()
+        .modify(|_, w| unsafe { w.din1_num().bits(number) });
+}
+
 impl Ready {
+    async fn open_file_with_size(&self, path: &str) -> Result<(FsFile, u64), StorageError> {
+        let entry = self
+            .fs
+            .root_dir()
+            .open_meta(rel(path))
+            .await
+            .map_err(map_err)?;
+        if !entry.is_file() {
+            return Err(StorageError::Io);
+        }
+        let size = entry.len();
+        Ok((entry.to_file(), size))
+    }
+
     /// Close the sticky read handle of `path` alone, if held — a write to
     /// the path invalidates that handle's cached cluster chain and length.
     fn close_read_of(&mut self, path: &str) {
@@ -278,13 +311,8 @@ impl Ready {
     ) -> Result<usize, StorageError> {
         // A path too long for the sticky table reads one-shot.
         let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) else {
-            let mut file = self
-                .fs
-                .root_dir()
-                .open_file(rel(path))
-                .await
-                .map_err(map_err)?;
-            return read_span(&mut file, offset, buf).await;
+            let (mut file, size) = self.open_file_with_size(path).await?;
+            return read_span(&mut file, size, offset, buf).await;
         };
         // Reuse a warm handle, promoting it to most-recent; otherwise evict
         // the least-recent slot and open fresh.
@@ -299,22 +327,14 @@ impl Ready {
                 if self.reads.is_full() {
                     self.reads.pop();
                 }
-                let mut file = self
-                    .fs
-                    .root_dir()
-                    .open_file(rel(path))
-                    .await
-                    .map_err(map_err)?;
-                // One seek at open to learn (and cache) the size; the cursor
-                // is left at the end, so `pos` starts there.
-                let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                let (file, size) = self.open_file_with_size(path).await?;
                 let _ = self.reads.insert(
                     0,
                     ReadHandle {
                         path: key,
                         file,
                         size,
-                        pos: size,
+                        pos: 0,
                     },
                 );
             }
@@ -335,14 +355,7 @@ impl Ready {
         // (`stored_dims` probes a different `.fim` per image reference —
         // inserting each would churn the hot handles out). Remember the
         // length for the `len` that follows a probe.
-        let mut file = self
-            .fs
-            .root_dir()
-            .open_file(rel(path))
-            .await
-            .map_err(map_err)?;
-        let length = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
-        file.rewind().await.map_err(map_err)?;
+        let (mut file, length) = self.open_file_with_size(path).await?;
         let filled = fill(&mut file, buf).await?;
         if let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) {
             self.last_stat = Some((key, length));
@@ -782,8 +795,12 @@ fn rel(path: &str) -> &str {
 /// EOF must read 0 bytes, not error — the reader self-heals on it; and a
 /// garbled offset past 4GiB would otherwise be a seek error, not a clamp),
 /// then fill `buf`. The one-shot path (no sticky handle to remember position).
-async fn read_span(file: &mut FsFile, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
-    let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+async fn read_span(
+    file: &mut FsFile,
+    size: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, StorageError> {
     let want = offset.min(size);
     file.seek(SeekFrom::Start(want)).await.map_err(map_err)?;
     fill(file, buf).await

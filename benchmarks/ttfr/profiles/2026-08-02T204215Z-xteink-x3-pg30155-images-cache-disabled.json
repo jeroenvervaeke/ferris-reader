@@ -1,0 +1,1561 @@
+{
+  "configuration": {
+    "base_refresh_policy": "fast-only",
+    "cache": "disabled",
+    "cache_ready_at_start": false,
+    "font_size": "large",
+    "image_tones": "gray",
+    "rotation": "portrait",
+    "slow_refreshes_allowed": false
+  },
+  "device": {
+    "model": "xteink-x3",
+    "panel": "uc8253"
+  },
+  "fixture": {
+    "device_path": "/pg30155-images.epub",
+    "repository_path": "testdata/books/pg30155-images.epub",
+    "resume": {
+      "encoded_position": "9223372127049092105.0",
+      "local_offset": 3081,
+      "page": 180,
+      "page_count": 397,
+      "spine_section": 21
+    },
+    "size_bytes": 1060153
+  },
+  "profiler": {
+    "aggregate_ram_bytes": 596,
+    "clock": "embassy-monotonic-us",
+    "collector": "fixed-aggregate-raii-spans",
+    "event_buffer_bytes": 0,
+    "max_depth": 8,
+    "protocol_version": 1,
+    "stage_capacity": 24
+  },
+  "recorded_unix_ms": 1785703360291,
+  "runs": [
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4600,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 380,
+        "sd_read_bytes": 49598,
+        "sd_read_ms": 840,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 711
+      },
+      "phases_ms": {
+        "images": 2517,
+        "open": 1246,
+        "present": 2337,
+        "target": 837
+      },
+      "profile": {
+        "overflow": {
+          "callsite": 0,
+          "depth": 0,
+          "mismatched_exits": 0
+        },
+        "stages": [
+          {
+            "calls": 1,
+            "inclusive_us": 752747,
+            "max_us": 752747,
+            "min_us": 752747,
+            "name": "app.open_book",
+            "self_us": 202
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 752545,
+            "max_us": 752545,
+            "min_us": 752545,
+            "name": "reader.open",
+            "self_us": 1872
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 543669,
+            "max_us": 543669,
+            "min_us": 543669,
+            "name": "content.resolve",
+            "self_us": 220
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 543449,
+            "max_us": 543449,
+            "min_us": 543449,
+            "name": "book.open_epub",
+            "self_us": 50419
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 13115,
+            "max_us": 13115,
+            "min_us": 13115,
+            "name": "progress.load",
+            "self_us": 773
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 31098,
+            "max_us": 31098,
+            "min_us": 31098,
+            "name": "pager.open",
+            "self_us": 891
+          },
+          {
+            "calls": 4,
+            "inclusive_us": 174176,
+            "max_us": 66173,
+            "min_us": 32122,
+            "name": "pager.seek",
+            "self_us": 8618
+          },
+          {
+            "calls": 206,
+            "inclusive_us": 1012482,
+            "max_us": 97782,
+            "min_us": 515,
+            "name": "build.poll",
+            "self_us": 577715
+          },
+          {
+            "calls": 15,
+            "inclusive_us": 546614,
+            "max_us": 124362,
+            "min_us": 214,
+            "name": "decode.apply",
+            "self_us": 2625
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 17394,
+            "max_us": 17394,
+            "min_us": 17394,
+            "name": "image.init",
+            "self_us": 2609
+          },
+          {
+            "calls": 9,
+            "inclusive_us": 322497,
+            "max_us": 70042,
+            "min_us": 8632,
+            "name": "image.step",
+            "self_us": 235929
+          },
+          {
+            "calls": 10,
+            "inclusive_us": 132178,
+            "max_us": 87748,
+            "min_us": 451,
+            "name": "image.load",
+            "self_us": 5206
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 501246,
+            "max_us": 88548,
+            "min_us": 64,
+            "name": "page_images.sync",
+            "self_us": 10984
+          },
+          {
+            "calls": 6,
+            "inclusive_us": 13395,
+            "max_us": 2379,
+            "min_us": 1812,
+            "name": "app.scene",
+            "self_us": 13395
+          },
+          {
+            "calls": 3,
+            "inclusive_us": 221165,
+            "max_us": 116127,
+            "min_us": 34389,
+            "name": "render.execute",
+            "self_us": 221165
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 572846,
+            "max_us": 46411,
+            "min_us": 12342,
+            "name": "sd.read_file",
+            "self_us": 572846
+          },
+          {
+            "calls": 32,
+            "inclusive_us": 262365,
+            "max_us": 37059,
+            "min_us": 24,
+            "name": "sd.read_at",
+            "self_us": 262365
+          },
+          {
+            "calls": 11,
+            "inclusive_us": 710829,
+            "max_us": 84819,
+            "min_us": 46566,
+            "name": "sd.write_file",
+            "self_us": 710829
+          },
+          {
+            "calls": 18,
+            "inclusive_us": 378667,
+            "max_us": 198571,
+            "min_us": 48,
+            "name": "sd.metadata",
+            "self_us": 378667
+          }
+        ]
+      },
+      "readable": {
+        "elapsed_ms": 2083,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 339,
+        "sd_read_bytes": 24973,
+        "sd_read_ms": 405,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 282
+      },
+      "run": 1
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4457,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 243,
+        "sd_read_bytes": 49598,
+        "sd_read_ms": 823,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 721
+      },
+      "phases_ms": {
+        "images": 2524,
+        "open": 1099,
+        "present": 2338,
+        "target": 834
+      },
+      "profile": {
+        "overflow": {
+          "callsite": 0,
+          "depth": 0,
+          "mismatched_exits": 0
+        },
+        "stages": [
+          {
+            "calls": 1,
+            "inclusive_us": 605193,
+            "max_us": 605193,
+            "min_us": 605193,
+            "name": "app.open_book",
+            "self_us": 238
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 604955,
+            "max_us": 604955,
+            "min_us": 604955,
+            "name": "reader.open",
+            "self_us": 1860
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 396806,
+            "max_us": 396806,
+            "min_us": 396806,
+            "name": "content.resolve",
+            "self_us": 225
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 396581,
+            "max_us": 396581,
+            "min_us": 396581,
+            "name": "book.open_epub",
+            "self_us": 49917
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 13659,
+            "max_us": 13659,
+            "min_us": 13659,
+            "name": "progress.load",
+            "self_us": 793
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 31489,
+            "max_us": 31489,
+            "min_us": 31489,
+            "name": "pager.open",
+            "self_us": 899
+          },
+          {
+            "calls": 4,
+            "inclusive_us": 172258,
+            "max_us": 65816,
+            "min_us": 31579,
+            "name": "pager.seek",
+            "self_us": 8630
+          },
+          {
+            "calls": 206,
+            "inclusive_us": 1014614,
+            "max_us": 97276,
+            "min_us": 513,
+            "name": "build.poll",
+            "self_us": 575796
+          },
+          {
+            "calls": 15,
+            "inclusive_us": 547346,
+            "max_us": 123809,
+            "min_us": 205,
+            "name": "decode.apply",
+            "self_us": 2608
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 17392,
+            "max_us": 17392,
+            "min_us": 17392,
+            "name": "image.init",
+            "self_us": 2609
+          },
+          {
+            "calls": 9,
+            "inclusive_us": 327521,
+            "max_us": 75047,
+            "min_us": 8633,
+            "name": "image.step",
+            "self_us": 235984
+          },
+          {
+            "calls": 10,
+            "inclusive_us": 132747,
+            "max_us": 88648,
+            "min_us": 450,
+            "name": "image.load",
+            "self_us": 5193
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 502165,
+            "max_us": 89457,
+            "min_us": 64,
+            "name": "page_images.sync",
+            "self_us": 11020
+          },
+          {
+            "calls": 6,
+            "inclusive_us": 13520,
+            "max_us": 2401,
+            "min_us": 1816,
+            "name": "app.scene",
+            "self_us": 13520
+          },
+          {
+            "calls": 3,
+            "inclusive_us": 221964,
+            "max_us": 116576,
+            "min_us": 34739,
+            "name": "render.execute",
+            "self_us": 221964
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 573799,
+            "max_us": 47027,
+            "min_us": 12866,
+            "name": "sd.read_file",
+            "self_us": 573799
+          },
+          {
+            "calls": 32,
+            "inclusive_us": 244714,
+            "max_us": 36884,
+            "min_us": 23,
+            "name": "sd.read_at",
+            "self_us": 244714
+          },
+          {
+            "calls": 11,
+            "inclusive_us": 720826,
+            "max_us": 85573,
+            "min_us": 47312,
+            "name": "sd.write_file",
+            "self_us": 720826
+          },
+          {
+            "calls": 18,
+            "inclusive_us": 241885,
+            "max_us": 89561,
+            "min_us": 45,
+            "name": "sd.metadata",
+            "self_us": 241885
+          }
+        ]
+      },
+      "readable": {
+        "elapsed_ms": 1933,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 201,
+        "sd_read_bytes": 24973,
+        "sd_read_ms": 390,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 285
+      },
+      "run": 2
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4450,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 242,
+        "sd_read_bytes": 49598,
+        "sd_read_ms": 823,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 715
+      },
+      "phases_ms": {
+        "images": 2518,
+        "open": 1096,
+        "present": 2338,
+        "target": 836
+      },
+      "profile": {
+        "overflow": {
+          "callsite": 0,
+          "depth": 0,
+          "mismatched_exits": 0
+        },
+        "stages": [
+          {
+            "calls": 1,
+            "inclusive_us": 602897,
+            "max_us": 602897,
+            "min_us": 602897,
+            "name": "app.open_book",
+            "self_us": 252
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 602645,
+            "max_us": 602645,
+            "min_us": 602645,
+            "name": "reader.open",
+            "self_us": 2301
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 395987,
+            "max_us": 395987,
+            "min_us": 395987,
+            "name": "content.resolve",
+            "self_us": 220
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 395767,
+            "max_us": 395767,
+            "min_us": 395767,
+            "name": "book.open_epub",
+            "self_us": 49867
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 13263,
+            "max_us": 13263,
+            "min_us": 13263,
+            "name": "progress.load",
+            "self_us": 773
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 31254,
+            "max_us": 31254,
+            "min_us": 31254,
+            "name": "pager.open",
+            "self_us": 894
+          },
+          {
+            "calls": 4,
+            "inclusive_us": 172330,
+            "max_us": 65650,
+            "min_us": 31216,
+            "name": "pager.seek",
+            "self_us": 9246
+          },
+          {
+            "calls": 209,
+            "inclusive_us": 1009493,
+            "max_us": 96783,
+            "min_us": 518,
+            "name": "build.poll",
+            "self_us": 576370
+          },
+          {
+            "calls": 15,
+            "inclusive_us": 548639,
+            "max_us": 123860,
+            "min_us": 222,
+            "name": "decode.apply",
+            "self_us": 2678
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 17156,
+            "max_us": 17156,
+            "min_us": 17156,
+            "name": "image.init",
+            "self_us": 2617
+          },
+          {
+            "calls": 9,
+            "inclusive_us": 322176,
+            "max_us": 69585,
+            "min_us": 8177,
+            "name": "image.step",
+            "self_us": 236110
+          },
+          {
+            "calls": 10,
+            "inclusive_us": 131018,
+            "max_us": 87842,
+            "min_us": 450,
+            "name": "image.load",
+            "self_us": 5181
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 502566,
+            "max_us": 88651,
+            "min_us": 68,
+            "name": "page_images.sync",
+            "self_us": 11215
+          },
+          {
+            "calls": 6,
+            "inclusive_us": 13722,
+            "max_us": 2694,
+            "min_us": 1818,
+            "name": "app.scene",
+            "self_us": 13722
+          },
+          {
+            "calls": 3,
+            "inclusive_us": 222465,
+            "max_us": 116678,
+            "min_us": 34729,
+            "name": "render.execute",
+            "self_us": 222465
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 573150,
+            "max_us": 46654,
+            "min_us": 12490,
+            "name": "sd.read_file",
+            "self_us": 573150
+          },
+          {
+            "calls": 32,
+            "inclusive_us": 244749,
+            "max_us": 37091,
+            "min_us": 24,
+            "name": "sd.read_at",
+            "self_us": 244749
+          },
+          {
+            "calls": 11,
+            "inclusive_us": 714753,
+            "max_us": 85491,
+            "min_us": 49578,
+            "name": "sd.write_file",
+            "self_us": 714753
+          },
+          {
+            "calls": 18,
+            "inclusive_us": 241158,
+            "max_us": 90065,
+            "min_us": 45,
+            "name": "sd.metadata",
+            "self_us": 241158
+          }
+        ]
+      },
+      "readable": {
+        "elapsed_ms": 1932,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 201,
+        "sd_read_bytes": 24973,
+        "sd_read_ms": 387,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 284
+      },
+      "run": 3
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4450,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 241,
+        "sd_read_bytes": 49598,
+        "sd_read_ms": 824,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 716
+      },
+      "phases_ms": {
+        "images": 2520,
+        "open": 1093,
+        "present": 2337,
+        "target": 837
+      },
+      "profile": {
+        "overflow": {
+          "callsite": 0,
+          "depth": 0,
+          "mismatched_exits": 0
+        },
+        "stages": [
+          {
+            "calls": 1,
+            "inclusive_us": 599808,
+            "max_us": 599808,
+            "min_us": 599808,
+            "name": "app.open_book",
+            "self_us": 238
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 599570,
+            "max_us": 599570,
+            "min_us": 599570,
+            "name": "reader.open",
+            "self_us": 1877
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 392582,
+            "max_us": 392582,
+            "min_us": 392582,
+            "name": "content.resolve",
+            "self_us": 220
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 392362,
+            "max_us": 392362,
+            "min_us": 392362,
+            "name": "book.open_epub",
+            "self_us": 50386
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 13196,
+            "max_us": 13196,
+            "min_us": 13196,
+            "name": "progress.load",
+            "self_us": 1214
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 31499,
+            "max_us": 31499,
+            "min_us": 31499,
+            "name": "pager.open",
+            "self_us": 892
+          },
+          {
+            "calls": 4,
+            "inclusive_us": 172388,
+            "max_us": 65040,
+            "min_us": 31444,
+            "name": "pager.seek",
+            "self_us": 9143
+          },
+          {
+            "calls": 209,
+            "inclusive_us": 1012590,
+            "max_us": 97429,
+            "min_us": 514,
+            "name": "build.poll",
+            "self_us": 578313
+          },
+          {
+            "calls": 15,
+            "inclusive_us": 548974,
+            "max_us": 124581,
+            "min_us": 221,
+            "name": "decode.apply",
+            "self_us": 2628
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 17341,
+            "max_us": 17341,
+            "min_us": 17341,
+            "name": "image.init",
+            "self_us": 2610
+          },
+          {
+            "calls": 9,
+            "inclusive_us": 322489,
+            "max_us": 69463,
+            "min_us": 8629,
+            "name": "image.step",
+            "self_us": 236197
+          },
+          {
+            "calls": 10,
+            "inclusive_us": 131220,
+            "max_us": 87882,
+            "min_us": 437,
+            "name": "image.load",
+            "self_us": 5159
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 503071,
+            "max_us": 88689,
+            "min_us": 69,
+            "name": "page_images.sync",
+            "self_us": 11052
+          },
+          {
+            "calls": 6,
+            "inclusive_us": 13867,
+            "max_us": 2379,
+            "min_us": 2216,
+            "name": "app.scene",
+            "self_us": 13867
+          },
+          {
+            "calls": 3,
+            "inclusive_us": 222500,
+            "max_us": 116719,
+            "min_us": 34672,
+            "name": "render.execute",
+            "self_us": 222500
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 574508,
+            "max_us": 46702,
+            "min_us": 11982,
+            "name": "sd.read_file",
+            "self_us": 574508
+          },
+          {
+            "calls": 32,
+            "inclusive_us": 244514,
+            "max_us": 37064,
+            "min_us": 24,
+            "name": "sd.read_at",
+            "self_us": 244514
+          },
+          {
+            "calls": 11,
+            "inclusive_us": 715522,
+            "max_us": 85323,
+            "min_us": 46261,
+            "name": "sd.write_file",
+            "self_us": 715522
+          },
+          {
+            "calls": 18,
+            "inclusive_us": 239995,
+            "max_us": 87997,
+            "min_us": 45,
+            "name": "sd.metadata",
+            "self_us": 239995
+          }
+        ]
+      },
+      "readable": {
+        "elapsed_ms": 1930,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 200,
+        "sd_read_bytes": 24973,
+        "sd_read_ms": 388,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 283
+      },
+      "run": 4
+    },
+    {
+      "base_refreshes": {
+        "fast": 3,
+        "full": 0,
+        "half": 0
+      },
+      "cache_ready_at_start": false,
+      "complete": {
+        "elapsed_ms": 4447,
+        "images": 1,
+        "missing_images": 0,
+        "sd_metadata_ms": 240,
+        "sd_read_bytes": 49598,
+        "sd_read_ms": 825,
+        "sd_write_bytes": 20526,
+        "sd_write_ms": 714
+      },
+      "phases_ms": {
+        "images": 2518,
+        "open": 1089,
+        "present": 2338,
+        "target": 840
+      },
+      "profile": {
+        "overflow": {
+          "callsite": 0,
+          "depth": 0,
+          "mismatched_exits": 0
+        },
+        "stages": [
+          {
+            "calls": 1,
+            "inclusive_us": 595712,
+            "max_us": 595712,
+            "min_us": 595712,
+            "name": "app.open_book",
+            "self_us": 246
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 595466,
+            "max_us": 595466,
+            "min_us": 595466,
+            "name": "reader.open",
+            "self_us": 1896
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 387455,
+            "max_us": 387455,
+            "min_us": 387455,
+            "name": "content.resolve",
+            "self_us": 220
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 387235,
+            "max_us": 387235,
+            "min_us": 387235,
+            "name": "book.open_epub",
+            "self_us": 50895
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 12677,
+            "max_us": 12677,
+            "min_us": 12677,
+            "name": "progress.load",
+            "self_us": 777
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 31913,
+            "max_us": 31913,
+            "min_us": 31913,
+            "name": "pager.open",
+            "self_us": 893
+          },
+          {
+            "calls": 4,
+            "inclusive_us": 173456,
+            "max_us": 65669,
+            "min_us": 31965,
+            "name": "pager.seek",
+            "self_us": 9230
+          },
+          {
+            "calls": 207,
+            "inclusive_us": 1016158,
+            "max_us": 97560,
+            "min_us": 513,
+            "name": "build.poll",
+            "self_us": 581874
+          },
+          {
+            "calls": 15,
+            "inclusive_us": 548524,
+            "max_us": 124458,
+            "min_us": 222,
+            "name": "decode.apply",
+            "self_us": 2644
+          },
+          {
+            "calls": 1,
+            "inclusive_us": 17509,
+            "max_us": 17509,
+            "min_us": 17509,
+            "name": "image.init",
+            "self_us": 3070
+          },
+          {
+            "calls": 9,
+            "inclusive_us": 322176,
+            "max_us": 69589,
+            "min_us": 8172,
+            "name": "image.step",
+            "self_us": 235734
+          },
+          {
+            "calls": 10,
+            "inclusive_us": 130958,
+            "max_us": 87754,
+            "min_us": 441,
+            "name": "image.load",
+            "self_us": 5167
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 502311,
+            "max_us": 88559,
+            "min_us": 69,
+            "name": "page_images.sync",
+            "self_us": 10773
+          },
+          {
+            "calls": 6,
+            "inclusive_us": 13681,
+            "max_us": 2686,
+            "min_us": 1811,
+            "name": "app.scene",
+            "self_us": 13681
+          },
+          {
+            "calls": 3,
+            "inclusive_us": 222812,
+            "max_us": 116704,
+            "min_us": 35050,
+            "name": "render.execute",
+            "self_us": 222812
+          },
+          {
+            "calls": 16,
+            "inclusive_us": 574957,
+            "max_us": 46682,
+            "min_us": 11900,
+            "name": "sd.read_file",
+            "self_us": 574957
+          },
+          {
+            "calls": 32,
+            "inclusive_us": 245781,
+            "max_us": 37272,
+            "min_us": 23,
+            "name": "sd.read_at",
+            "self_us": 245781
+          },
+          {
+            "calls": 11,
+            "inclusive_us": 713219,
+            "max_us": 85430,
+            "min_us": 46752,
+            "name": "sd.write_file",
+            "self_us": 713219
+          },
+          {
+            "calls": 18,
+            "inclusive_us": 238988,
+            "max_us": 87859,
+            "min_us": 46,
+            "name": "sd.metadata",
+            "self_us": 238988
+          }
+        ]
+      },
+      "readable": {
+        "elapsed_ms": 1929,
+        "images": 1,
+        "missing_images": 1,
+        "sd_metadata_ms": 199,
+        "sd_read_bytes": 24973,
+        "sd_read_ms": 389,
+        "sd_write_bytes": 4486,
+        "sd_write_ms": 282
+      },
+      "run": 5
+    }
+  ],
+  "schema": "ferris-reader.ttfr-profile.v1",
+  "source": {
+    "git_commit": "6262b00f188b7707ffb990e53c9fa90550c22ca2",
+    "tree_fingerprint": "bdbf3fec1ba79507",
+    "working_tree_dirty": true
+  },
+  "summary": {
+    "stages": [
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 752747,
+          "median": 602897,
+          "min": 595712
+        },
+        "max_us": {
+          "max": 752747,
+          "median": 602897,
+          "min": 595712
+        },
+        "min_us": {
+          "max": 752747,
+          "median": 602897,
+          "min": 595712
+        },
+        "name": "app.open_book",
+        "self_us": {
+          "max": 252,
+          "median": 238,
+          "min": 202
+        }
+      },
+      {
+        "calls": {
+          "max": 6,
+          "median": 6,
+          "min": 6
+        },
+        "inclusive_us": {
+          "max": 13867,
+          "median": 13681,
+          "min": 13395
+        },
+        "max_us": {
+          "max": 2694,
+          "median": 2401,
+          "min": 2379
+        },
+        "min_us": {
+          "max": 2216,
+          "median": 1816,
+          "min": 1811
+        },
+        "name": "app.scene",
+        "self_us": {
+          "max": 13867,
+          "median": 13681,
+          "min": 13395
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 543449,
+          "median": 395767,
+          "min": 387235
+        },
+        "max_us": {
+          "max": 543449,
+          "median": 395767,
+          "min": 387235
+        },
+        "min_us": {
+          "max": 543449,
+          "median": 395767,
+          "min": 387235
+        },
+        "name": "book.open_epub",
+        "self_us": {
+          "max": 50895,
+          "median": 50386,
+          "min": 49867
+        }
+      },
+      {
+        "calls": {
+          "max": 209,
+          "median": 207,
+          "min": 206
+        },
+        "inclusive_us": {
+          "max": 1016158,
+          "median": 1012590,
+          "min": 1009493
+        },
+        "max_us": {
+          "max": 97782,
+          "median": 97429,
+          "min": 96783
+        },
+        "min_us": {
+          "max": 518,
+          "median": 514,
+          "min": 513
+        },
+        "name": "build.poll",
+        "self_us": {
+          "max": 581874,
+          "median": 577715,
+          "min": 575796
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 543669,
+          "median": 395987,
+          "min": 387455
+        },
+        "max_us": {
+          "max": 543669,
+          "median": 395987,
+          "min": 387455
+        },
+        "min_us": {
+          "max": 543669,
+          "median": 395987,
+          "min": 387455
+        },
+        "name": "content.resolve",
+        "self_us": {
+          "max": 225,
+          "median": 220,
+          "min": 220
+        }
+      },
+      {
+        "calls": {
+          "max": 15,
+          "median": 15,
+          "min": 15
+        },
+        "inclusive_us": {
+          "max": 548974,
+          "median": 548524,
+          "min": 546614
+        },
+        "max_us": {
+          "max": 124581,
+          "median": 124362,
+          "min": 123809
+        },
+        "min_us": {
+          "max": 222,
+          "median": 221,
+          "min": 205
+        },
+        "name": "decode.apply",
+        "self_us": {
+          "max": 2678,
+          "median": 2628,
+          "min": 2608
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 17509,
+          "median": 17392,
+          "min": 17156
+        },
+        "max_us": {
+          "max": 17509,
+          "median": 17392,
+          "min": 17156
+        },
+        "min_us": {
+          "max": 17509,
+          "median": 17392,
+          "min": 17156
+        },
+        "name": "image.init",
+        "self_us": {
+          "max": 3070,
+          "median": 2610,
+          "min": 2609
+        }
+      },
+      {
+        "calls": {
+          "max": 10,
+          "median": 10,
+          "min": 10
+        },
+        "inclusive_us": {
+          "max": 132747,
+          "median": 131220,
+          "min": 130958
+        },
+        "max_us": {
+          "max": 88648,
+          "median": 87842,
+          "min": 87748
+        },
+        "min_us": {
+          "max": 451,
+          "median": 450,
+          "min": 437
+        },
+        "name": "image.load",
+        "self_us": {
+          "max": 5206,
+          "median": 5181,
+          "min": 5159
+        }
+      },
+      {
+        "calls": {
+          "max": 9,
+          "median": 9,
+          "min": 9
+        },
+        "inclusive_us": {
+          "max": 327521,
+          "median": 322489,
+          "min": 322176
+        },
+        "max_us": {
+          "max": 75047,
+          "median": 69589,
+          "min": 69463
+        },
+        "min_us": {
+          "max": 8633,
+          "median": 8629,
+          "min": 8172
+        },
+        "name": "image.step",
+        "self_us": {
+          "max": 236197,
+          "median": 235984,
+          "min": 235734
+        }
+      },
+      {
+        "calls": {
+          "max": 16,
+          "median": 16,
+          "min": 16
+        },
+        "inclusive_us": {
+          "max": 503071,
+          "median": 502311,
+          "min": 501246
+        },
+        "max_us": {
+          "max": 89457,
+          "median": 88651,
+          "min": 88548
+        },
+        "min_us": {
+          "max": 69,
+          "median": 68,
+          "min": 64
+        },
+        "name": "page_images.sync",
+        "self_us": {
+          "max": 11215,
+          "median": 11020,
+          "min": 10773
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 31913,
+          "median": 31489,
+          "min": 31098
+        },
+        "max_us": {
+          "max": 31913,
+          "median": 31489,
+          "min": 31098
+        },
+        "min_us": {
+          "max": 31913,
+          "median": 31489,
+          "min": 31098
+        },
+        "name": "pager.open",
+        "self_us": {
+          "max": 899,
+          "median": 893,
+          "min": 891
+        }
+      },
+      {
+        "calls": {
+          "max": 4,
+          "median": 4,
+          "min": 4
+        },
+        "inclusive_us": {
+          "max": 174176,
+          "median": 172388,
+          "min": 172258
+        },
+        "max_us": {
+          "max": 66173,
+          "median": 65669,
+          "min": 65040
+        },
+        "min_us": {
+          "max": 32122,
+          "median": 31579,
+          "min": 31216
+        },
+        "name": "pager.seek",
+        "self_us": {
+          "max": 9246,
+          "median": 9143,
+          "min": 8618
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 13659,
+          "median": 13196,
+          "min": 12677
+        },
+        "max_us": {
+          "max": 13659,
+          "median": 13196,
+          "min": 12677
+        },
+        "min_us": {
+          "max": 13659,
+          "median": 13196,
+          "min": 12677
+        },
+        "name": "progress.load",
+        "self_us": {
+          "max": 1214,
+          "median": 777,
+          "min": 773
+        }
+      },
+      {
+        "calls": {
+          "max": 1,
+          "median": 1,
+          "min": 1
+        },
+        "inclusive_us": {
+          "max": 752545,
+          "median": 602645,
+          "min": 595466
+        },
+        "max_us": {
+          "max": 752545,
+          "median": 602645,
+          "min": 595466
+        },
+        "min_us": {
+          "max": 752545,
+          "median": 602645,
+          "min": 595466
+        },
+        "name": "reader.open",
+        "self_us": {
+          "max": 2301,
+          "median": 1877,
+          "min": 1860
+        }
+      },
+      {
+        "calls": {
+          "max": 3,
+          "median": 3,
+          "min": 3
+        },
+        "inclusive_us": {
+          "max": 222812,
+          "median": 222465,
+          "min": 221165
+        },
+        "max_us": {
+          "max": 116719,
+          "median": 116678,
+          "min": 116127
+        },
+        "min_us": {
+          "max": 35050,
+          "median": 34729,
+          "min": 34389
+        },
+        "name": "render.execute",
+        "self_us": {
+          "max": 222812,
+          "median": 222465,
+          "min": 221165
+        }
+      },
+      {
+        "calls": {
+          "max": 18,
+          "median": 18,
+          "min": 18
+        },
+        "inclusive_us": {
+          "max": 378667,
+          "median": 241158,
+          "min": 238988
+        },
+        "max_us": {
+          "max": 198571,
+          "median": 89561,
+          "min": 87859
+        },
+        "min_us": {
+          "max": 48,
+          "median": 45,
+          "min": 45
+        },
+        "name": "sd.metadata",
+        "self_us": {
+          "max": 378667,
+          "median": 241158,
+          "min": 238988
+        }
+      },
+      {
+        "calls": {
+          "max": 32,
+          "median": 32,
+          "min": 32
+        },
+        "inclusive_us": {
+          "max": 262365,
+          "median": 244749,
+          "min": 244514
+        },
+        "max_us": {
+          "max": 37272,
+          "median": 37064,
+          "min": 36884
+        },
+        "min_us": {
+          "max": 24,
+          "median": 24,
+          "min": 23
+        },
+        "name": "sd.read_at",
+        "self_us": {
+          "max": 262365,
+          "median": 244749,
+          "min": 244514
+        }
+      },
+      {
+        "calls": {
+          "max": 16,
+          "median": 16,
+          "min": 16
+        },
+        "inclusive_us": {
+          "max": 574957,
+          "median": 573799,
+          "min": 572846
+        },
+        "max_us": {
+          "max": 47027,
+          "median": 46682,
+          "min": 46411
+        },
+        "min_us": {
+          "max": 12866,
+          "median": 12342,
+          "min": 11900
+        },
+        "name": "sd.read_file",
+        "self_us": {
+          "max": 574957,
+          "median": 573799,
+          "min": 572846
+        }
+      },
+      {
+        "calls": {
+          "max": 11,
+          "median": 11,
+          "min": 11
+        },
+        "inclusive_us": {
+          "max": 720826,
+          "median": 714753,
+          "min": 710829
+        },
+        "max_us": {
+          "max": 85573,
+          "median": 85430,
+          "min": 84819
+        },
+        "min_us": {
+          "max": 49578,
+          "median": 46752,
+          "min": 46261
+        },
+        "name": "sd.write_file",
+        "self_us": {
+          "max": 720826,
+          "median": 714753,
+          "min": 710829
+        }
+      }
+    ]
+  }
+}
