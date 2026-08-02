@@ -300,6 +300,7 @@ fn website_screenshots_match_x3_output_with_status_bar() {
         einstein.press(Button::Down);
     }
     assert_website_asset(&einstein, "einstein-energy-formula.png");
+    drop(einstein);
 
     let bytes = options_epub();
     let mut options = open_book("The Volatility Field Manual.epub", &bytes);
@@ -320,7 +321,8 @@ fn options_epub() -> Vec<u8> {
              <tr><td>Put delta</td><td>-0.16</td><td>OTM strike</td></tr>\
              <tr><td>Expiry</td><td>45 DTE</td><td>Time horizon</td></tr>\
              <tr><td>Review</td><td>21 DTE</td><td>Recheck risk</td></tr></table>\
-             <p><b>Risk note.</b> Losses can be substantial if the underlying falls; assignment remains possible. This example is illustrative, not a recommendation.</p>",
+             <p><b>Risk note.</b> Losses can be substantial if the underlying falls; assignment remains possible. This example is illustrative, not a recommendation.</p>\
+             <p><b>Position sizing.</b> Keep exposure small enough to carry assignment without forced selling.</p>",
         )],
         &[("delta.png", &delta)],
     )
