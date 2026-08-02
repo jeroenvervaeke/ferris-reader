@@ -33,6 +33,7 @@ mod panel;
 mod probe;
 mod profile;
 mod runner;
+mod sdcard;
 mod sdfs;
 mod sdstats;
 

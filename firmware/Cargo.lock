@@ -920,6 +920,7 @@ version = "0.1.0"
 dependencies = [
  "aligned",
  "block-device-adapters",
+ "block-device-driver",
  "critical-section",
  "embassy-embedded-hal",
  "embassy-executor",
@@ -939,10 +940,10 @@ dependencies = [
  "ferris-core",
  "ferris-hal",
  "ferris-input",
+ "ferris-sdspi",
  "heapless 0.9.3",
  "nb 1.1.0",
  "portable-atomic",
- "sdspi",
  "static_cell",
 ]
 
@@ -956,6 +957,10 @@ version = "0.1.0"
 dependencies = [
  "ferris-hal",
 ]
+
+[[package]]
+name = "ferris-sdspi"
+version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -1447,25 +1452,6 @@ name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
-name = "sdio-host"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b328e2cb950eeccd55b7f55c3a963691455dcd044cfb5354f0c5e68d2c2d6ee2"
-
-[[package]]
-name = "sdspi"
-version = "0.1.0"
-source = "git+https://github.com/MabezDev/embedded-fatfs?rev=518528cc111fcf65c48abbdeb80735a38eada112#518528cc111fcf65c48abbdeb80735a38eada112"
-dependencies = [
- "aligned",
- "block-device-driver",
- "embassy-futures",
- "embedded-hal 1.0.0",
- "embedded-hal-async",
- "sdio-host",
-]
 
 [[package]]
 name = "serde"

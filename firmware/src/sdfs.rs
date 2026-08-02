@@ -1,9 +1,8 @@
-//! Async SD storage: `ferris_hal::Storage` over embedded-fatfs + sdspi on
-//! the DMA-backed async SPI bus (#41).
+//! Async SD storage over embedded-fatfs and the Sans-I/O `ferris-sdspi` core.
 //!
-//! The stack: `sdspi` speaks the SD-over-SPI protocol through an
+//! The firmware shell executes the core's actions through an
 //! embassy-embedded-hal `SpiDeviceWithConfig` (the display shares the same
-//! bus behind an embassy mutex — see `board.rs`), `BatchStream` gives it a
+//! bus behind an embassy mutex — see `board.rs`). `BatchStream` gives it a
 //! 512-byte sector cache and batches contiguous full-sector spans into
 //! multi-block CMD18/CMD25 transfers (#60), `StreamSlice` windows the FAT
 //! partition out of the MBR, and `embedded-fatfs` (async rust-fatfs) is the
@@ -35,7 +34,6 @@ use block_device_adapters::StreamSlice;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDeviceWithConfig;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::Delay;
 use embedded_fatfs::{
     Error as FatError, File, FileContext, FileResume, FileSystem, FsOptions, LossyOemCpConverter,
     NullTimeProvider,
@@ -49,9 +47,9 @@ use esp_hal::Async;
 use esp_println::println;
 use ferris_blockstream::BatchStream;
 use ferris_hal::{DirEntry, Storage, StorageError};
-use sdspi::SdSpi;
 use static_cell::StaticCell;
 
+use crate::sdcard::SdCard;
 use crate::sdstats::{account, account_bytes, STATS};
 
 /// The shared SPI bus: display bursts lock it raw, the SD card goes through
@@ -64,7 +62,7 @@ type SdDev = SpiDeviceWithConfig<
     esp_hal::spi::master::SpiDmaBus<'static, Async>,
     Output<'static>,
 >;
-type Card = SdSpi<SdDev, Delay, A1>;
+type Card = SdCard<SdDev, A1>;
 type Disk = StreamSlice<BatchStream<Card, 512>>;
 type Fs = FileSystem<Disk, NullTimeProvider, LossyOemCpConverter>;
 type FsFile = File<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
@@ -74,8 +72,8 @@ type IoError = <Disk as embedded_io_async::ErrorType>::Error;
 /// SD cards must be acquired below 400kHz (SD physical spec); after init the
 /// card runs at the SPI-mode ceiling.
 const SD_INIT_KHZ: u32 = 400;
-/// Post-init SD clock. SD SPI mode allows 25MHz; the display applies its own
-/// 16MHz config per burst, so the two no longer share one rate.
+/// X3 default-speed ceiling. CMD6 high-speed mode is left disabled because
+/// on-device CRC checks show unstable MISO sampling after the switch.
 const SD_MHZ: u32 = 25;
 
 /// Longest path we keep a sticky read handle or stat memo for (same bound as
@@ -167,7 +165,8 @@ impl SdFs {
             }
             let mut ok = false;
             for _ in 0..3 {
-                match sdspi::sd_init(&mut *spi, &mut cs).await {
+                cs.set_high();
+                match embedded_hal_async::spi::SpiBus::write(&mut *spi, &[0xFF; 10]).await {
                     Ok(()) => {
                         ok = true;
                         break;
@@ -186,10 +185,25 @@ impl SdFs {
             .with_frequency(Rate::from_khz(SD_INIT_KHZ))
             .with_mode(Mode::_0);
         let device = SpiDeviceWithConfig::new(bus, cs, init_config);
-        let mut card: Card = SdSpi::new(device, Delay);
+        let mut card: Card = SdCard::new(device);
         let mut ok = false;
         for _ in 0..3 {
-            match card.init().await {
+            match card
+                // The protocol core supports CMD6 negotiation, but the X3's
+                // shared SPI wiring does not pass CRC at high-speed timing.
+                .init_after_preamble(false, |speed, spi| {
+                    let mhz = match speed {
+                        ferris_sdspi::Speed::Identification => return,
+                        ferris_sdspi::Speed::Default | ferris_sdspi::Speed::High => SD_MHZ,
+                    };
+                    spi.set_config(
+                        Config::default()
+                            .with_frequency(Rate::from_mhz(mhz))
+                            .with_mode(Mode::_0),
+                    );
+                })
+                .await
+            {
                 Ok(()) => {
                     ok = true;
                     break;
@@ -207,13 +221,6 @@ impl SdFs {
             Ok(bytes) => println!("[SD] card acquired: {} MiB", bytes / (1024 * 1024)),
             Err(e) => println!("[SD] size read failed: {e:?}"),
         }
-        // Init done: the card runs at full speed from here on.
-        card.spi().set_config(
-            Config::default()
-                .with_frequency(Rate::from_mhz(SD_MHZ))
-                .with_mode(Mode::_0),
-        );
-
         let mut stream = BatchStream::<_, 512>::new(card);
         let Some((start, end)) = partition_window(&mut stream).await else {
             return SdFs { ready: None };
@@ -824,8 +831,14 @@ async fn fill(file: &mut FsFile, buf: &mut [u8]) -> Result<usize, StorageError> 
 /// formatted partitionless (a FAT boot sector starts with a jump opcode).
 async fn partition_window(stream: &mut BatchStream<Card, 512>) -> Option<(u64, u64)> {
     let mut sector = [0u8; 512];
-    stream.rewind().await.ok()?;
-    stream.read_exact(&mut sector).await.ok()?;
+    if let Err(e) = stream.rewind().await {
+        println!("[SD] partition rewind failed: {e:?}");
+        return None;
+    }
+    if let Err(e) = stream.read_exact(&mut sector).await {
+        println!("[SD] partition read failed: {e:?}");
+        return None;
+    }
     if sector.get(510..512) != Some(&[0x55, 0xAA]) {
         println!("[SD] sector 0 has no boot signature");
         return None;
