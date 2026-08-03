@@ -920,6 +920,15 @@ With the normal Full panel refresh retained, production medians were 1,420/
 and
 [warm](../benchmarks/ttfr/results/2026-08-02T221021Z-xteink-x3-pg30155-images-cache-enabled-production.json).
 
+The display rollback was re-verified on hardware at commit `42e92d4`. Five-run
+medians were 1,815/3,878 ms direct cold, 1,713 ms direct warm, 1,421/5,773 ms
+production cold, and 4,130 ms production warm. All direct runs remained
+Fast-only; production used the original Full refresh and no Half refreshes.
+Records: [direct cold](../benchmarks/ttfr/results/2026-08-03T102158Z-xteink-x3-pg30155-images-cache-disabled.json),
+[direct warm](../benchmarks/ttfr/results/2026-08-03T103237Z-xteink-x3-pg30155-images-cache-enabled.json),
+[production cold](../benchmarks/ttfr/results/2026-08-03T102941Z-xteink-x3-pg30155-images-cache-disabled-production.json),
+and [production warm](../benchmarks/ttfr/results/2026-08-03T103257Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+
 ## Deterministic host benchmark
 
 Run:
