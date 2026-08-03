@@ -20,6 +20,7 @@ ferris-input = { path = "../crates/ferris-input" }
 ferris-core = { path = "../crates/ferris-core" }
 # Multi-block-batching BufStream replacement for the SD stack (#60).
 ferris-blockstream = { path = "../crates/ferris-blockstream" }
+ferris-sdspi = { path = "../crates/ferris-sdspi" }
 
 # esp-hal and esp-rtos are release-paired; keep these pinned together
 # (see esp-rs release notes when bumping). esp-rtos provides the Embassy
@@ -41,18 +42,18 @@ embassy-sync = "0.8"
 embassy-futures = "0.1"
 nb = "1.1"
 
-# SD card stack (#41 async rewrite): sdspi drives the card over async SPI
-# (DMA transfers awaited by the executor) and embedded-fatfs is the async
-# FAT volume on top. Unreleased on crates.io — pinned to the reviewed rev.
+# SD card stack (#41 async rewrite): ferris-sdspi is the local Sans-I/O
+# protocol core; this firmware executes its actions over async DMA SPI, with
+# embedded-fatfs as the async FAT volume on top.
 # The display and SD share one SPI bus (same SCLK/MOSI/MISO, distinct CS —
 # freeink-sdk BoardConfig.h): the bus lives in an embassy-sync mutex; the
 # SD side takes an embassy-embedded-hal SpiDevice over it, the panel locks
 # it raw per burst (its DC framing needs mid-transaction GPIO writes).
-sdspi = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
 # Same reviewed revision, vendored for the two context-resume APIs used by
 # `SdFs`; the rest stays byte-for-byte upstream.
 embedded-fatfs = { path = "vendor/embedded-fatfs", default-features = false, features = ["alloc", "lfn", "unicode"] }
 block-device-adapters = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
+block-device-driver = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "518528cc111fcf65c48abbdeb80735a38eada112" }
 # 0.6 = the exact version esp-hal 1.1.1 implements SetConfig against (a
 # second copy would carry incompatible trait definitions).
 embassy-embedded-hal = { version = "0.6", default-features = false }

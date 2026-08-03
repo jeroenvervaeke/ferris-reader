@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ferris-hal",
     "crates/ferris-input",
+    "crates/ferris-sdspi",
     "crates/ferris-blockstream",
     "crates/ferris-core",
     "crates/ferris-emulator",

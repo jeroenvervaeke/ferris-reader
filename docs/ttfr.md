@@ -843,6 +843,92 @@ complete image page reached the presented framebuffer; the exact-output host
 tests establish equality with the old paths. Neither is a direct observation
 of pigment on the glass.
 
+### Sans-I/O SD SPI, 40 MHz high-speed, and FAT open overhead
+
+The X3 SD stack now separates the zero-dependency `no_std` SPI protocol state
+machine into `ferris-sdspi`; the firmware shell executes its actions over async
+DMA SPI. CMD6 checks and selects high-speed mode, then the bus switches from
+25 MHz default speed to 40 MHz. On the ESP32-C3, SPI2 MISO input delay mode 1,
+step 0 adds one APB-clock sampling delay; without it, full-card CRC validation
+was unstable at 40 MHz. A 1,060,153-byte device download matched the repository
+fixture byte-for-byte, and a write/read/delete round trip also passed.
+
+The same change removes redundant seek-to-EOF/rewind operations when opening a
+FAT file: `DirEntry::len` supplies the size while its file starts at offset
+zero. Paired fixed-memory X3 profiles measured the following median changes:
+
+| Profile stage | Cold change | Warm change |
+| --- | ---: | ---: |
+| `sd.read_file` self | −51.286 ms (−8.2%) | −27.792 ms (−10.1%) |
+| `sd.read_at` self | −2.882 ms (−1.2%) | −22.357 ms (−11.6%) |
+| `sd.metadata` self | −27.865 ms (−10.4%) | −18.119 ms (−11.2%) |
+| `reader.open` inclusive | −36.534 ms (−5.7%) | −69.247 ms (−10.7%) |
+
+The profile records are the
+[cold baseline](../benchmarks/ttfr/profiles/2026-08-02T203142Z-xteink-x3-pg30155-images-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/profiles/2026-08-02T204215Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm baseline](../benchmarks/ttfr/profiles/2026-08-02T203603Z-xteink-x3-pg30155-images-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/profiles/2026-08-02T203834Z-xteink-x3-pg30155-images-cache-enabled.json).
+
+Five-run production-firmware medians at 40 MHz were 2,021/4,416 ms direct
+cold readable/complete, 1,900 ms direct warm, 1,609/6,341 ms production cold,
+and 4,305 ms production warm. Compared with the preceding 25 MHz records,
+production cold improved by 99 ms readable and 168 ms complete; warm improved
+by 10 ms. Direct cold readable varied +33 ms while complete improved 104 ms.
+The final records are the
+[direct cold](../benchmarks/ttfr/results/2026-08-02T204441Z-xteink-x3-pg30155-images-cache-disabled.json),
+[direct warm](../benchmarks/ttfr/results/2026-08-02T204946Z-xteink-x3-pg30155-images-cache-enabled.json),
+[production cold](../benchmarks/ttfr/results/2026-08-02T205309Z-xteink-x3-pg30155-images-cache-disabled-production.json),
+and
+[production warm](../benchmarks/ttfr/results/2026-08-02T205616Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+All direct samples used only Fast refreshes; production samples used the
+required normal Full refresh and no Half refreshes.
+
+The clock increase therefore does not approach a 2x reader speedup: warm
+production spends 3.563 s presenting the panel and about 0.72 s in all SD
+operations, while FAT path walking and small fragmented transfers dominate
+the storage share. It does make the SD transport faster, and removing needless
+FAT operations produces the larger repeatable storage-side gain.
+
+### FAT resume cache
+
+The next storage change retains up to eight read-only FAT entry tokens in
+fixed BSS. Reopening a known cache or state file starts at its first cluster
+without walking the path again; exact-path writes and deletes invalidate the
+token. The buffer adds no heap use and moving it out of the SD-init future
+preserves the X3 task stack.
+
+Against the preceding 40 MHz profiles, median `sd.read_file` self-time fell
+from 573.799 to 49.862 ms cold (-91.3%) and from 247.590 to 62.381 ms warm
+(-74.8%). `reader.open` inclusive time fell 25.6% cold and 35.3% warm. The
+records are the
+[cold baseline](../benchmarks/ttfr/profiles/2026-08-02T204215Z-xteink-x3-pg30155-images-cache-disabled.json),
+[cold candidate](../benchmarks/ttfr/profiles/2026-08-02T215004Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm baseline](../benchmarks/ttfr/profiles/2026-08-02T203834Z-xteink-x3-pg30155-images-cache-enabled.json),
+and
+[warm candidate](../benchmarks/ttfr/profiles/2026-08-02T214942Z-xteink-x3-pg30155-images-cache-enabled.json).
+
+Five-run direct medians improved from 2,021/4,416 to 1,824/3,904 ms cold
+readable/complete and from 1,900 to 1,723 ms warm. The final direct records are
+[cold](../benchmarks/ttfr/results/2026-08-02T222211Z-xteink-x3-pg30155-images-cache-disabled.json)
+and
+[warm](../benchmarks/ttfr/results/2026-08-02T222437Z-xteink-x3-pg30155-images-cache-enabled.json).
+With the normal Full panel refresh retained, production medians were 1,420/
+5,770 ms cold and 4,126 ms warm:
+[cold](../benchmarks/ttfr/results/2026-08-02T220342Z-xteink-x3-pg30155-images-cache-disabled-production.json)
+and
+[warm](../benchmarks/ttfr/results/2026-08-02T221021Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+
+The display rollback was re-verified on hardware at commit `42e92d4`. Five-run
+medians were 1,815/3,878 ms direct cold, 1,713 ms direct warm, 1,421/5,773 ms
+production cold, and 4,130 ms production warm. All direct runs remained
+Fast-only; production used the original Full refresh and no Half refreshes.
+Records: [direct cold](../benchmarks/ttfr/results/2026-08-03T102158Z-xteink-x3-pg30155-images-cache-disabled.json),
+[direct warm](../benchmarks/ttfr/results/2026-08-03T103237Z-xteink-x3-pg30155-images-cache-enabled.json),
+[production cold](../benchmarks/ttfr/results/2026-08-03T102941Z-xteink-x3-pg30155-images-cache-disabled-production.json),
+and [production warm](../benchmarks/ttfr/results/2026-08-03T103257Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+
 ## Deterministic host benchmark
 
 Run:

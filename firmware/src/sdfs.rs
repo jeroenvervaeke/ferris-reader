@@ -1,9 +1,8 @@
-//! Async SD storage: `ferris_hal::Storage` over embedded-fatfs + sdspi on
-//! the DMA-backed async SPI bus (#41).
+//! Async SD storage over embedded-fatfs and the Sans-I/O `ferris-sdspi` core.
 //!
-//! The stack: `sdspi` speaks the SD-over-SPI protocol through an
+//! The firmware shell executes the core's actions through an
 //! embassy-embedded-hal `SpiDeviceWithConfig` (the display shares the same
-//! bus behind an embassy mutex — see `board.rs`), `BatchStream` gives it a
+//! bus behind an embassy mutex — see `board.rs`). `BatchStream` gives it a
 //! 512-byte sector cache and batches contiguous full-sector spans into
 //! multi-block CMD18/CMD25 transfers (#60), `StreamSlice` windows the FAT
 //! partition out of the MBR, and `embedded-fatfs` (async rust-fatfs) is the
@@ -35,7 +34,6 @@ use block_device_adapters::StreamSlice;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDeviceWithConfig;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::Delay;
 use embedded_fatfs::{
     Error as FatError, File, FileContext, FileResume, FileSystem, FsOptions, LossyOemCpConverter,
     NullTimeProvider,
@@ -49,9 +47,9 @@ use esp_hal::Async;
 use esp_println::println;
 use ferris_blockstream::BatchStream;
 use ferris_hal::{DirEntry, Storage, StorageError};
-use sdspi::SdSpi;
 use static_cell::StaticCell;
 
+use crate::sdcard::SdCard;
 use crate::sdstats::{account, account_bytes, STATS};
 
 /// The shared SPI bus: display bursts lock it raw, the SD card goes through
@@ -64,7 +62,7 @@ type SdDev = SpiDeviceWithConfig<
     esp_hal::spi::master::SpiDmaBus<'static, Async>,
     Output<'static>,
 >;
-type Card = SdSpi<SdDev, Delay, A1>;
+type Card = SdCard<SdDev, A1>;
 type Disk = StreamSlice<BatchStream<Card, 512>>;
 type Fs = FileSystem<Disk, NullTimeProvider, LossyOemCpConverter>;
 type FsFile = File<'static, Disk, NullTimeProvider, LossyOemCpConverter>;
@@ -74,13 +72,22 @@ type IoError = <Disk as embedded_io_async::ErrorType>::Error;
 /// SD cards must be acquired below 400kHz (SD physical spec); after init the
 /// card runs at the SPI-mode ceiling.
 const SD_INIT_KHZ: u32 = 400;
-/// Post-init SD clock. SD SPI mode allows 25MHz; the display applies its own
-/// 16MHz config per burst, so the two no longer share one rate.
-const SD_MHZ: u32 = 25;
+/// X3 high-speed clock after CMD6 negotiation.
+const SD_MHZ: u32 = 40;
+/// ESP32-C3 SPI2 MISO delay: one APB-clock step moves sampling away from the
+/// GPIO-matrix-delayed transition at 40 MHz. Keep these explicit: board trace
+/// timing, not the SD protocol, determines the working point.
+const SD_MISO_DELAY_MODE: u8 = 1;
+const SD_MISO_DELAY_NUM: u8 = 0;
 
-/// Longest path we keep a sticky read handle or stat memo for (same bound as
+/// Longest path we keep a sticky read handle for (same bound as
 /// the old driver; a longer path just skips the optimisation).
 const MAX_STICKY_PATH: usize = 256;
+
+/// Read-only resume tokens cover state and cache paths without paying the RAM
+/// for arbitrary user paths. Longer paths still use the normal FAT lookup.
+const MAX_RESUME_PATH: usize = 64;
+const MAX_READ_RESUMES: usize = 8;
 
 /// Cache paths are short (`/ferris/cache/<key>/...`); longer generic storage
 /// paths use the old open-and-seek append without growing decode futures.
@@ -110,6 +117,16 @@ struct ReadHandle {
     pos: u64,
 }
 
+/// Allocation-free FAT entry metadata for reopening a read-only file at
+/// offset zero without walking every path component again.
+struct ReadResume {
+    path: heapless::String<MAX_RESUME_PATH>,
+    entry: FsEntry,
+    size: u64,
+}
+
+type ReadResumes = heapless::Vec<ReadResume, MAX_READ_RESUMES>;
+
 /// A closed file ready for the next append. Unlike [`ReadHandle`], this keeps
 /// no [`File`] open. Drop it before mutating any other path: its cached FAT
 /// directory entry can be invalidated by that mutation.
@@ -130,11 +147,8 @@ pub struct Ready {
     fs: &'static Fs,
     /// Sticky read handles, most recently used first.
     reads: heapless::Vec<ReadHandle, MAX_STICKY_READS>,
-    /// Path and length of the last one-shot `read_file` target — the image
-    /// reuse probe reads a `.fim` header then immediately `len`s the same
-    /// path; this memo spares the second directory walk (measured ~2s of a
-    /// cold image-heavy open on the old stack).
-    last_stat: Option<(heapless::String<MAX_STICKY_PATH>, u64)>,
+    /// Closed read-only entries, most recently used first.
+    resumes: &'static mut ReadResumes,
     /// The most recently written file, closed at all times between calls.
     append: Option<AppendContext>,
 }
@@ -142,6 +156,9 @@ pub struct Ready {
 /// The one [`Fs`] this firmware ever mounts, made `'static` so sticky
 /// [`File`] handles (which borrow the filesystem) can live in [`SdFs`].
 static FS: StaticCell<Fs> = StaticCell::new();
+/// Kept out of the SD-init future: its task stack has no room for eight FAT
+/// entry tokens, while fixed BSS costs no heap and cannot fragment.
+static READ_RESUMES: StaticCell<ReadResumes> = StaticCell::new();
 
 impl SdFs {
     /// Bring up the card and mount its first FAT partition (or the whole
@@ -167,7 +184,8 @@ impl SdFs {
             }
             let mut ok = false;
             for _ in 0..3 {
-                match sdspi::sd_init(&mut *spi, &mut cs).await {
+                cs.set_high();
+                match embedded_hal_async::spi::SpiBus::write(&mut *spi, &[0xFF; 10]).await {
                     Ok(()) => {
                         ok = true;
                         break;
@@ -186,10 +204,25 @@ impl SdFs {
             .with_frequency(Rate::from_khz(SD_INIT_KHZ))
             .with_mode(Mode::_0);
         let device = SpiDeviceWithConfig::new(bus, cs, init_config);
-        let mut card: Card = SdSpi::new(device, Delay);
+        let mut card: Card = SdCard::new(device);
         let mut ok = false;
         for _ in 0..3 {
-            match card.init().await {
+            match card
+                .init_after_preamble(true, |speed, spi| {
+                    let mhz = match speed {
+                        ferris_sdspi::Speed::Identification => return,
+                        ferris_sdspi::Speed::Default => 25,
+                        ferris_sdspi::Speed::High => SD_MHZ,
+                    };
+                    spi.set_config(
+                        Config::default()
+                            .with_frequency(Rate::from_mhz(mhz))
+                            .with_mode(Mode::_0),
+                    );
+                    configure_sd_miso_delay(speed == ferris_sdspi::Speed::High);
+                })
+                .await
+            {
                 Ok(()) => {
                     ok = true;
                     break;
@@ -207,13 +240,6 @@ impl SdFs {
             Ok(bytes) => println!("[SD] card acquired: {} MiB", bytes / (1024 * 1024)),
             Err(e) => println!("[SD] size read failed: {e:?}"),
         }
-        // Init done: the card runs at full speed from here on.
-        card.spi().set_config(
-            Config::default()
-                .with_frequency(Rate::from_mhz(SD_MHZ))
-                .with_mode(Mode::_0),
-        );
-
         let mut stream = BatchStream::<_, 512>::new(card);
         let Some((start, end)) = partition_window(&mut stream).await else {
             return SdFs { ready: None };
@@ -230,7 +256,7 @@ impl SdFs {
                 ready: Some(Ready {
                     fs: FS.init(fs),
                     reads: heapless::Vec::new(),
-                    last_stat: None,
+                    resumes: READ_RESUMES.init_with(heapless::Vec::new),
                     append: None,
                 }),
             },
@@ -242,7 +268,65 @@ impl SdFs {
     }
 }
 
+fn configure_sd_miso_delay(high_speed: bool) {
+    let (mode, number) = if high_speed {
+        (SD_MISO_DELAY_MODE, SD_MISO_DELAY_NUM)
+    } else {
+        (0, 0)
+    };
+    let registers = esp_hal::peripherals::SPI2::regs();
+    registers
+        .din_mode()
+        .modify(|_, w| unsafe { w.din1_mode().bits(mode).timing_hclk_active().clear_bit() });
+    registers
+        .din_num()
+        .modify(|_, w| unsafe { w.din1_num().bits(number) });
+}
+
 impl Ready {
+    fn resume_file(&mut self, path: &str) -> Option<(FsFile, u64)> {
+        let index = self
+            .resumes
+            .iter()
+            .position(|cached| cached.path.as_str() == path)?;
+        let cached = self.resumes.remove(index);
+        let file = cached.entry.to_file();
+        let size = cached.size;
+        let _ = self.resumes.insert(0, cached);
+        Some((file, size))
+    }
+
+    fn remember_resume(&mut self, path: &str, entry: FsEntry, size: u64) {
+        let Ok(path) = heapless::String::try_from(path) else {
+            return;
+        };
+        if let Some(index) = self.resumes.iter().position(|cached| cached.path == path) {
+            self.resumes.remove(index);
+        } else if self.resumes.is_full() {
+            self.resumes.pop();
+        }
+        let _ = self.resumes.insert(0, ReadResume { path, entry, size });
+    }
+
+    async fn open_file_with_size(&mut self, path: &str) -> Result<(FsFile, u64), StorageError> {
+        if let Some(cached) = self.resume_file(path) {
+            return Ok(cached);
+        }
+        let entry = self
+            .fs
+            .root_dir()
+            .open_meta(rel(path))
+            .await
+            .map_err(map_err)?;
+        if !entry.is_file() {
+            return Err(StorageError::Io);
+        }
+        let size = entry.len();
+        let (file, entry) = entry.into_file_with_resume();
+        self.remember_resume(path, entry, size);
+        Ok((file, size))
+    }
+
     /// Close the sticky read handle of `path` alone, if held — a write to
     /// the path invalidates that handle's cached cluster chain and length.
     fn close_read_of(&mut self, path: &str) {
@@ -252,14 +336,16 @@ impl Ready {
         }
     }
 
-    /// Forget the remembered length for `path` — any write makes it stale.
-    fn forget_stat(&mut self, path: &str) {
-        if self
-            .last_stat
-            .as_ref()
-            .is_some_and(|(known, _)| known.as_str() == path)
+    /// Forget read-only metadata for a path before mutating it.
+    fn forget_resume(&mut self, path: &str) {
+        // FAT does not relocate existing directory entries when a sibling is
+        // changed, so only an exact-path mutation invalidates this token.
+        if let Some(index) = self
+            .resumes
+            .iter()
+            .position(|cached| cached.path.as_str() == path)
         {
-            self.last_stat = None;
+            self.resumes.remove(index);
         }
     }
 
@@ -271,13 +357,8 @@ impl Ready {
     ) -> Result<usize, StorageError> {
         // A path too long for the sticky table reads one-shot.
         let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) else {
-            let mut file = self
-                .fs
-                .root_dir()
-                .open_file(rel(path))
-                .await
-                .map_err(map_err)?;
-            return read_span(&mut file, offset, buf).await;
+            let (mut file, size) = self.open_file_with_size(path).await?;
+            return read_span(&mut file, size, offset, buf).await;
         };
         // Reuse a warm handle, promoting it to most-recent; otherwise evict
         // the least-recent slot and open fresh.
@@ -292,22 +373,14 @@ impl Ready {
                 if self.reads.is_full() {
                     self.reads.pop();
                 }
-                let mut file = self
-                    .fs
-                    .root_dir()
-                    .open_file(rel(path))
-                    .await
-                    .map_err(map_err)?;
-                // One seek at open to learn (and cache) the size; the cursor
-                // is left at the end, so `pos` starts there.
-                let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+                let (file, size) = self.open_file_with_size(path).await?;
                 let _ = self.reads.insert(
                     0,
                     ReadHandle {
                         path: key,
                         file,
                         size,
-                        pos: size,
+                        pos: 0,
                     },
                 );
             }
@@ -327,33 +400,24 @@ impl Ready {
         // One-shot open, deliberately not inserted into the sticky table
         // (`stored_dims` probes a different `.fim` per image reference —
         // inserting each would churn the hot handles out). Remember the
-        // length for the `len` that follows a probe.
-        let mut file = self
-            .fs
-            .root_dir()
-            .open_file(rel(path))
-            .await
-            .map_err(map_err)?;
-        let length = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
-        file.rewind().await.map_err(map_err)?;
-        let filled = fill(&mut file, buf).await?;
-        if let Ok(key) = heapless::String::<MAX_STICKY_PATH>::try_from(path) {
-            self.last_stat = Some((key, length));
-        }
-        Ok(filled)
+        // entry for the `len` that follows a probe.
+        let (mut file, _) = self.open_file_with_size(path).await?;
+        fill(&mut file, buf).await
     }
 
     async fn len_inner(&mut self, path: &str) -> Result<u64, StorageError> {
         // Serve from an open handle's cached size first (no seek — that would
         // move the cursor and defeat the sequential-read fast path), then the
-        // probe memo, then a directory walk.
+        // resume cache, then a directory walk.
         if let Some(handle) = self.reads.iter().find(|h| h.path.as_str() == path) {
             return Ok(handle.size);
         }
-        if let Some((known, length)) = &self.last_stat {
-            if known.as_str() == path {
-                return Ok(*length);
-            }
+        if let Some(cached) = self
+            .resumes
+            .iter()
+            .find(|cached| cached.path.as_str() == path)
+        {
+            return Ok(cached.size);
         }
         let entry = self
             .fs
@@ -361,11 +425,16 @@ impl Ready {
             .open_meta(rel(path))
             .await
             .map_err(map_err)?;
-        Ok(entry.len())
+        let size = entry.len();
+        if entry.is_file() {
+            let (_, entry) = entry.into_file_with_resume();
+            self.remember_resume(path, entry, size);
+        }
+        Ok(size)
     }
 
     async fn write_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         self.append = None;
         if path.len() > MAX_APPEND_PATH {
@@ -403,7 +472,7 @@ impl Ready {
     }
 
     async fn append_file_inner(&mut self, path: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         let cached = self
             .append
@@ -469,7 +538,7 @@ impl Ready {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), StorageError> {
-        self.forget_stat(path);
+        self.forget_resume(path);
         self.close_read_of(path);
         let cached = self
             .append
@@ -571,8 +640,8 @@ impl Ready {
     }
 
     async fn remove_file_inner(&mut self, path: &str) -> Result<(), StorageError> {
-        // A delete invalidates any warm handle/length memo for the path.
-        self.forget_stat(path);
+        // A delete invalidates any warm handle/resume token for the path.
+        self.forget_resume(path);
         self.close_read_of(path);
         self.append = None;
         // `Dir::remove` would silently drop an empty directory; the trait
@@ -592,6 +661,13 @@ impl Ready {
     }
 
     async fn exists_inner(&mut self, path: &str) -> bool {
+        if self
+            .resumes
+            .iter()
+            .any(|cached| cached.path.as_str() == path)
+        {
+            return true;
+        }
         self.fs.root_dir().exists(rel(path)).await.unwrap_or(false)
     }
 }
@@ -775,8 +851,12 @@ fn rel(path: &str) -> &str {
 /// EOF must read 0 bytes, not error — the reader self-heals on it; and a
 /// garbled offset past 4GiB would otherwise be a seek error, not a clamp),
 /// then fill `buf`. The one-shot path (no sticky handle to remember position).
-async fn read_span(file: &mut FsFile, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
-    let size = file.seek(SeekFrom::End(0)).await.map_err(map_err)?;
+async fn read_span(
+    file: &mut FsFile,
+    size: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, StorageError> {
     let want = offset.min(size);
     file.seek(SeekFrom::Start(want)).await.map_err(map_err)?;
     fill(file, buf).await
@@ -824,8 +904,14 @@ async fn fill(file: &mut FsFile, buf: &mut [u8]) -> Result<usize, StorageError> 
 /// formatted partitionless (a FAT boot sector starts with a jump opcode).
 async fn partition_window(stream: &mut BatchStream<Card, 512>) -> Option<(u64, u64)> {
     let mut sector = [0u8; 512];
-    stream.rewind().await.ok()?;
-    stream.read_exact(&mut sector).await.ok()?;
+    if let Err(e) = stream.rewind().await {
+        println!("[SD] partition rewind failed: {e:?}");
+        return None;
+    }
+    if let Err(e) = stream.read_exact(&mut sector).await {
+        println!("[SD] partition read failed: {e:?}");
+        return None;
+    }
     if sector.get(510..512) != Some(&[0x55, 0xAA]) {
         println!("[SD] sector 0 has no boot signature");
         return None;

@@ -33,6 +33,7 @@ mod panel;
 mod probe;
 mod profile;
 mod runner;
+mod sdcard;
 mod sdfs;
 mod sdstats;
 
@@ -321,7 +322,7 @@ async fn main(spawner: Spawner) {
     // The bus is async with DMA (#41): SD transfers are awaited by the
     // executor instead of stuffing the FIFO with the CPU, and the panel's
     // plane pushes ride the same DMA. Per-device rates are applied at use
-    // (panel 16MHz per burst, SD 25MHz per transaction); the initial config
+    // (panel 16 MHz per burst, SD 25/40 MHz per transaction); the initial config
     // here is just a valid placeholder.
     let spi_config = esp_hal::spi::master::Config::default()
         .with_frequency(Rate::from_mhz(16))

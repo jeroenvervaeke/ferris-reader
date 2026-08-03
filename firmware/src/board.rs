@@ -6,8 +6,8 @@
 //!
 //! The bus is the async, DMA-backed `Spi<Async>` behind an embassy mutex
 //! (#41): the SD card takes an `embassy-embedded-hal` `SpiDeviceWithConfig`
-//! over it (25MHz, applied per transaction), the panel locks it raw per
-//! burst and applies its own 16MHz config (its DC framing needs
+//! over it (25 MHz default / 40 MHz high-speed, applied per transaction),
+//! the panel locks it raw per burst and applies its own 16 MHz config (its DC framing needs
 //! mid-transaction GPIO writes the `SpiDevice` model can't express).
 //!
 //! Order matters: the display initializes first and its CS ends

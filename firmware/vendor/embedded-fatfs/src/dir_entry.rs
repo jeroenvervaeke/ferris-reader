@@ -572,6 +572,20 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> FileResume<'a, IO, TP, OCC> {
         DirEntryEditor::new(self.data.clone(), self.entry_pos)
     }
 
+    /// Opens this unchanged entry from offset zero without resolving its path.
+    ///
+    /// The caller must discard the token before modifying or removing the
+    /// file; its cached first cluster, size, and directory metadata would then
+    /// be stale.
+    #[must_use]
+    pub fn to_file(&self) -> File<'a, IO, TP, OCC> {
+        File::new(
+            self.data.first_cluster(self.fs.fat_type()),
+            Some(self.editor()),
+            self.fs,
+        )
+    }
+
     /// Resumes this entry from a matching file context.
     pub fn try_to_file_with_context(&self, context: FileContext) -> Result<File<'a, IO, TP, OCC>, Error<IO::Error>> {
         if context.entry != Some(self.editor()) {
