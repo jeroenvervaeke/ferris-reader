@@ -9,7 +9,7 @@ File map:
 |---|---|
 | `main.rs` | bring-up + wiring: RTOS/heap, buses, pins, task spawns, app loop policy |
 | `runner.rs` | the event channel + receive/update/present/persist loop, plus the serial debug channel |
-| `panel.rs` | UC8253 driver (init, LUT/CDI selection, DTM planes, busy waits) |
+| `panel/` | X3 UC8253 and X4 SSD1677 drivers, plus their shared SPI transport |
 | `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
 | `input.rs` | ADC-ladder buttons: band tables + sampling (gesture logic lives in ferris-hal `InputTracker`) |
 | `probe.rs` | X3 I2C fingerprint (BQ27220/DS3231/QMI8658) + battery readout |
@@ -34,12 +34,13 @@ From the repository root, `just bin` builds
 [CrossPoint Flash Tools](https://crosspointreader.com/#flash-tools). The recipe
 fails if the image exceeds CrossPoint's `0x640000`-byte app slot.
 
-Cable flashing explicitly configures the X3's 16 MB flash, uses
+Cable flashing explicitly configures the device's 16 MB flash, uses
 [`partitions.csv`](partitions.csv), writes `app0`, and clears only `otadata`
 so the bootloader selects that slot. NVS and the other data partitions are
 preserved.
 
-This build is hardcoded for the **Xteink X3** (UC8253 792x528).
+The build probes the X3-only I2C peripherals at boot and selects either the
+**Xteink X3** (UC8253 792x528) or **Xteink X4** (SSD1677 800x480) panel driver.
 
 What it does on real hardware:
 
@@ -97,8 +98,11 @@ What it does on real hardware:
   and `ferris-debug` owns the host end. The reproducible five-run TTFR fixture,
   mid-book bookmark, cache modes, and baseline are in
   [`docs/ttfr.md`](../docs/ttfr.md).
-- **E-ink display** via the UC8253 driver ported from the freeink-sdk
-  production driver (`Uc8253X3Driver.cpp` + `EpdBus.cpp`): verbatim OEM init
+- **E-ink display** via drivers ported from the freeink-sdk production
+  drivers (`Uc8253X3Driver.cpp`, `Ssd1677Driver.cpp`, and `EpdBus.cpp`). The
+  X4 path uses the stock init and FULL/HALF/FAST sequences, active-high BUSY,
+  dual-RAM differential refresh, and custom grayscale/revert LUTs. The X3
+  path uses verbatim OEM init
   and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST
   banks with the X3's DTM1/DTM2 plane bookkeeping, two initial full syncs
   with the conditioning pass, two-phase BUSY waits. 4-level grayscale via
@@ -138,10 +142,12 @@ What it does on real hardware:
   image-heavy EPUB takes several seconds; it is one-time per book.
 
 Expected serial output on a healthy X3: `[HW] X3 probe: pass1=3(...)
-pass2=3(...)`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
+pass2=3(...); detected Xteink X3`, a sane `[BAT]` line, `[PANEL] UC8253 initialized (792x528)`,
 then `[SETTINGS] loaded: Settings { .. }`, then `[PANEL] wait complete:
 X3_DRF (...)` lines as the boot splash and home menu draw, and
-`[INPUT] Press(<Button>)` / `[INPUT] LongPress(<Button>)` per gesture.
+`[INPUT] Press(<Button>)` / `[INPUT] LongPress(<Button>)` per gesture. An X4
+reports low probe scores, `detected Xteink X4`, and
+`[PANEL] SSD1677 initialized (800x480)`; it has no battery/RTC/IMU readouts.
 Buttons navigate the menu; Up from the top wraps to About; the Settings
 screen edits are followed by a `[SETTINGS] saved 7 bytes` line and survive
 a power cycle.

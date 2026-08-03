@@ -14,6 +14,18 @@ pub enum DeviceModel {
 }
 
 impl DeviceModel {
+    /// Select an Xteink model from the two-pass X3 peripheral fingerprint.
+    /// Both passes must see at least two X3-only chips; an inconclusive probe
+    /// conservatively selects the X4, matching the freeink-sdk detector.
+    #[must_use]
+    pub const fn from_x3_probe_scores(pass1: u8, pass2: u8) -> Self {
+        if pass1 >= 2 && pass2 >= 2 {
+            Self::X3
+        } else {
+            Self::X4
+        }
+    }
+
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -123,6 +135,15 @@ mod tests {
         assert_eq!(PanelGeometry::new(8, 0), None);
         assert_eq!(PanelGeometry::new(9, 8), None);
         assert_eq!(PanelGeometry::new(0x8000_0000, 16), None);
+    }
+
+    #[test]
+    fn xteink_detection_requires_two_strong_x3_probe_passes() {
+        assert_eq!(DeviceModel::from_x3_probe_scores(2, 2), DeviceModel::X3);
+        assert_eq!(DeviceModel::from_x3_probe_scores(3, 3), DeviceModel::X3);
+        assert_eq!(DeviceModel::from_x3_probe_scores(1, 3), DeviceModel::X4);
+        assert_eq!(DeviceModel::from_x3_probe_scores(3, 1), DeviceModel::X4);
+        assert_eq!(DeviceModel::from_x3_probe_scores(0, 0), DeviceModel::X4);
     }
 }
 

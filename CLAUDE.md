@@ -30,7 +30,7 @@ The emulator drives the exact same `App` the firmware runs; UI-flow tests live
 in `crates/ferris-emulator/tests/`. Interactive front-end:
 `cargo run -p ferris-emulator -- --device x3 --sd <dir>`.
 
-**Real hardware (this build targets the Xteink X3):**
+**Real hardware (the build detects Xteink X3/X4 at boot):**
 
 ```bash
 cd firmware

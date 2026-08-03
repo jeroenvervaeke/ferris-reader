@@ -7,6 +7,7 @@
 //! - X3 peripherals: BQ27220 fuel gauge + DS3231 RTC + QMI8658 IMU
 //!   (`BoardConfig.h` XTEINK_X3; confirmed by the on-device I2C probe).
 //! - X3 full syncs cost ~770ms (measured on hardware).
+//! - X4 grayscale nudge refreshes cost 61ms (five identical hardware samples).
 //!
 //! Timing values marked *approximate* are placeholders to be calibrated
 //! against real hardware measurements; the emulator uses them for busy-time
@@ -52,7 +53,7 @@ impl DeviceProfile {
                 full_ms: 900,
                 half_ms: 500,
                 fast_ms: 250,
-                gray_ms: 300,
+                gray_ms: 61,
             },
         }
     }

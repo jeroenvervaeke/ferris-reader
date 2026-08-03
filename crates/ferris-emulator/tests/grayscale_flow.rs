@@ -135,7 +135,16 @@ fn repeated_gray_command_does_not_stack_cards() {
 
 #[test]
 fn gray_card_works_on_the_x4_profile_too() {
-    let emu = card(DeviceProfile::x4());
+    let profile = DeviceProfile::x4();
+    let mut emu = Emulator::new(profile);
+    emu.finish_boot();
+    let before = emu.display_busy_ms();
+    emu.open_gray_card();
     assert_eq!(emu.gray_refreshes(), 1);
+    assert_eq!(
+        emu.display_busy_ms() - before,
+        profile.timings.fast_ms + 61,
+        "X4 gray nudge is calibrated from five on-device BUSY samples"
+    );
     snapshot(&emu, "x4-gray-card");
 }

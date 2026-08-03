@@ -1,4 +1,4 @@
-//! ESP32-C3 firmware for ferris-reader, targeting the Xteink X3.
+//! ESP32-C3 firmware for ferris-reader, targeting the Xteink X3/X4.
 //!
 //! This is the Embassy side of the architecture: it owns time, tasks, and
 //! real peripherals, and drives the exact same `ferris_core::App` the
@@ -9,9 +9,9 @@
 //! DS3231 RTC readouts (polled together by the sensor task into the battery
 //! and clock indicators) and a one-shot QMI8658 accelerometer read (no
 //! runtime consumer yet — reserved for a future orientation feature), the
-//! UC8253 e-ink driver (ported from the freeink-sdk production driver), the
+//! X3 UC8253 and X4 SSD1677 e-ink drivers (ported from freeink-sdk), the
 //! SD card on the shared SPI bus (see `board.rs`), and the ADC-ladder button
-//! input task. Grayscale is the next display phase.
+//! input task, and 4-level grayscale.
 
 #![no_std]
 #![recursion_limit = "256"]
@@ -208,7 +208,7 @@ async fn main(spawner: Spawner) {
     profile::init();
 
     println!(
-        "\n[BOOT] {} v{} on Xteink X3 (target build)",
+        "\n[BOOT] {} v{} on Xteink ESP32-C3",
         ferris_core::FIRMWARE_NAME,
         ferris_core::FIRMWARE_VERSION
     );
@@ -230,8 +230,9 @@ async fn main(spawner: Spawner) {
     let pass1 = probe::run_probe_pass(&mut i2c);
     Timer::after(Duration::from_millis(2)).await;
     let pass2 = probe::run_probe_pass(&mut i2c);
+    let model = DeviceModel::from_x3_probe_scores(pass1.score(), pass2.score());
     println!(
-        "[HW] X3 probe: pass1={}(bq={} rtc={} imu={}) pass2={}(bq={} rtc={} imu={})",
+        "[HW] X3 probe: pass1={}(bq={} rtc={} imu={}) pass2={}(bq={} rtc={} imu={}); detected {}",
         pass1.score(),
         pass1.bq27220,
         pass1.ds3231,
@@ -239,11 +240,9 @@ async fn main(spawner: Spawner) {
         pass2.score(),
         pass2.bq27220,
         pass2.ds3231,
-        pass2.qmi8658
+        pass2.qmi8658,
+        model.name()
     );
-    if pass1.score() < 2 || pass2.score() < 2 {
-        println!("[HW] WARNING: probe does not look like an X3 (build is hardcoded for X3)");
-    }
 
     // One-shot IMU bring-up: init the QMI8658 and read the accelerometer once,
     // reporting the pose it decodes to. There is no runtime consumer yet — this
@@ -252,26 +251,27 @@ async fn main(spawner: Spawner) {
     // ownership. The X3's QMI8658 axes are the canonical device frame (+X top,
     // +Y left, +Z out of screen — calibrated on hardware), so the raw sample
     // feeds `Orientation::from_gravity` directly. A missing IMU just logs.
-    match imu::Qmi8658::init(&mut i2c) {
-        Some(imu) => match imu.read(&mut i2c) {
-            Some(a) => println!(
-                "[IMU] QMI8658 ready: accel x={} y={} z={} -> {:?}",
-                a.x,
-                a.y,
-                a.z,
-                Orientation::from_gravity(a.x, a.y, a.z)
-            ),
-            None => println!("[IMU] QMI8658 present but accel read failed"),
-        },
-        None => println!("[IMU] no accelerometer (not an X3?)"),
-    }
+    if model == DeviceModel::X3 {
+        match imu::Qmi8658::init(&mut i2c) {
+            Some(imu) => match imu.read(&mut i2c) {
+                Some(a) => println!(
+                    "[IMU] QMI8658 ready: accel x={} y={} z={} -> {:?}",
+                    a.x,
+                    a.y,
+                    a.z,
+                    Orientation::from_gravity(a.x, a.y, a.z)
+                ),
+                None => println!("[IMU] QMI8658 present but accel read failed"),
+            },
+            None => println!("[IMU] X3 accelerometer read failed"),
+        }
 
-    // The probe/IMU borrows ended above; hand the I2C bus to the sensor task,
-    // which owns it as the sole runtime I2C user and feeds the app loop
-    // `Event::Battery` from the BQ27220 and `Event::Clock` from the DS3231 RTC
-    // (first read immediate, then every 20s). This build is X3, which has both;
-    // a per-chip read failure just logs.
-    spawner.spawn(runner::sensor_task(i2c, &EVENTS, &CLOCK_SET).expect("sensor task pool"));
+        // The X3 sensor task owns the I2C bus and feeds battery/clock events.
+        spawner.spawn(runner::sensor_task(i2c, &EVENTS, &CLOCK_SET).expect("sensor task pool"));
+    } else {
+        // The X4 has no I2C peripherals; its capability profile hides their UI.
+        drop(i2c);
+    }
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------
     // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3
@@ -316,7 +316,7 @@ async fn main(spawner: Spawner) {
     let input_spawner = input_executor.start(esp_hal::interrupt::Priority::Priority2);
     input_spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
 
-    // ---- Shared SPI bus: UC8253 display + SD card --------------------------
+    // ---- Shared SPI bus: e-ink display + SD card ----------------------------
     // GPIO8 SCLK / GPIO10 MOSI / GPIO7 MISO; display CS/DC/RST/BUSY are
     // GPIO21/4/5/6 and SD CS is GPIO12 (freeink-sdk BoardConfig.h).
     // The bus is async with DMA (#41): SD transfers are awaited by the
@@ -346,16 +346,16 @@ async fn main(spawner: Spawner) {
     let display_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
-    // X3TwoPhase busy handling reads the pin raw: no pull (EpdBus::begin).
+    // Both controller BUSY modes read the pin raw; EpdBus applies the polarity.
     let busy = Input::new(
         peripherals.GPIO6,
         InputConfig::default().with_pull(Pull::None),
     );
     let sd_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
 
-    let board = match board::init(spi_bus, display_cs, dc, rst, busy, sd_cs).await {
+    let board = match board::init(model, spi_bus, display_cs, dc, rst, busy, sd_cs).await {
         Ok(board) => board,
-        Err(e) => panic!("UC8253 init failed: {e:?}"),
+        Err(e) => panic!("panel init failed: {e:?}"),
     };
 
     spawner.spawn(boot_ticker().expect("boot ticker task pool"));
@@ -375,9 +375,8 @@ async fn main(spawner: Spawner) {
     let factory = sdfs::FwEnv(env_mutex);
 
     // ---- Settings + application -------------------------------------------
-    // Settings live on the SD card (absent/corrupt -> defaults). Hardcoded
-    // X3; the buffer takes its geometry from the panel, so the pair cannot
-    // disagree.
+    // Settings live on the SD card (absent/corrupt -> defaults). The buffer
+    // takes its geometry from the selected panel.
     static APP: static_cell::StaticCell<runner::AppMutex> = static_cell::StaticCell::new();
     let app_mutex: &'static runner::AppMutex = {
         let mut env = env_mutex.lock().await;
@@ -389,7 +388,7 @@ async fn main(spawner: Spawner) {
         APP.init_with(|| {
             embassy_sync::mutex::Mutex::new(App::new(
                 Ctx {
-                    model: DeviceModel::X3,
+                    model,
                     storage,
                     pool,
                     env: &factory,
