@@ -31,9 +31,7 @@ impl TtfrPath {
     fn panel_policy(self) -> &'static str {
         match self {
             Self::Direct => "Fast-only base refreshes; Half/Full invalidates the run",
-            Self::Production => {
-                "normal UI refreshes; at least one ghost-clearing Half/Full is required"
-            }
+            Self::Production => "normal UI refreshes; at least one Full refresh is required",
         }
     }
 }
@@ -335,9 +333,7 @@ pub(super) fn run_ttfr(
         if !refreshes_match_path(measurement, result.phases) {
             fail(match measurement {
                 TtfrPath::Direct => "direct TTFR used a Half or Full base refresh",
-                TtfrPath::Production => {
-                    "production TTFR omitted the normal ghost-clearing base refresh"
-                }
+                TtfrPath::Production => "production TTFR omitted the normal Full base refresh",
             });
         }
         if fixture.is_some() && mode == "enabled" && !result.phases.cache_ready_at_start {
@@ -347,9 +343,11 @@ pub(super) fn run_ttfr(
             fail("TTFR-complete reported missing image pixels");
         }
         if fixture.as_ref().is_some_and(|fixture| fixture.standard)
-            && !standard_fixture_images_valid(result)
+            && (result.readable.images == 0
+                || result.complete.images != result.readable.images
+                || (mode == "disabled" && result.readable.missing_images == 0))
         {
-            fail("standard fixture did not report consistent visible-image completion");
+            fail("standard fixture did not exercise the expected image-completion boundary");
         }
     }
 
@@ -423,14 +421,8 @@ pub(super) fn run_ttfr(
 fn refreshes_match_path(path: TtfrPath, phases: TtfrPhases) -> bool {
     match path {
         TtfrPath::Direct => phases.refresh_half == 0 && phases.refresh_full == 0,
-        TtfrPath::Production => phases.refresh_half > 0 || phases.refresh_full > 0,
+        TtfrPath::Production => phases.refresh_full > 0,
     }
-}
-
-fn standard_fixture_images_valid(result: TtfrResult) -> bool {
-    result.readable.images > 0
-        && result.readable.missing_images <= result.readable.images
-        && result.complete.images == result.readable.images
 }
 
 pub(super) fn run_tocbench(serial: &mut File, runs: usize, raw: bool, book: &str, position: &str) {
@@ -1821,14 +1813,13 @@ mod tests {
     }
 
     #[test]
-    fn production_records_require_and_report_a_ghost_clearing_refresh() {
+    fn production_records_require_and_report_the_normal_full_refresh() {
         let mut result = sample_result();
         result.phases.refresh_full = 1;
         assert!(refreshes_match_path(TtfrPath::Production, result.phases));
         result.phases.refresh_full = 0;
         assert!(!refreshes_match_path(TtfrPath::Production, result.phases));
         result.phases.refresh_half = 1;
-        assert!(refreshes_match_path(TtfrPath::Production, result.phases));
         assert!(!refreshes_match_path(TtfrPath::Direct, result.phases));
 
         result.phases.refresh_half = 0;
@@ -1903,24 +1894,6 @@ mod tests {
                 cache_ready_at_start: true,
             },
         }
-    }
-
-    #[test]
-    fn standard_fixture_accepts_an_image_ready_at_readable() {
-        let ready = sample_result();
-        assert!(standard_fixture_images_valid(ready));
-
-        let mut pending = ready;
-        pending.readable.missing_images = 1;
-        assert!(standard_fixture_images_valid(pending));
-
-        let mut absent = ready;
-        absent.readable.images = 0;
-        assert!(!standard_fixture_images_valid(absent));
-
-        let mut inconsistent = ready;
-        inconsistent.complete.images = 2;
-        assert!(!standard_fixture_images_valid(inconsistent));
     }
 
     #[test]
