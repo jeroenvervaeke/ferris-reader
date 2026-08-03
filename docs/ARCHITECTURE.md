@@ -246,7 +246,7 @@ scope, not a checklist to replicate one-to-one.
    implemented. Remaining EPUB work is summarized in the
    [README](../README.md#epub-support) and tracked in GitHub issues with the
    [`epub` label](https://github.com/jeroenvervaeke/ferris-reader/issues?q=is%3Aissue%20state%3Aopen%20label%3Aepub).
-6. ✅ **E-ink driver** — UC8253 driver landed (OEM init, LUT
+6. ✅ **E-ink drivers** — UC8253 and SSD1677 drivers landed (OEM init, LUT
    banks, DTM plane discipline, busy-timeout errors), including 4-level
    grayscale: screens declare `Ink` tones (white/light/dark/black), the
    render lowers gray ink to *black* in the BW base frame plus two 1bpp
@@ -258,10 +258,11 @@ scope, not a checklist to replicate one-to-one.
    scrub — the nudge waveform leaves charge a Fast diff can't clear. The
    `gray` serial command opens a four-band test card as the built-in
    calibration consumer; EPUB images and opt-in AA reading text now ride the
-   same pipeline. The OEM
-   windowed preconditioning path is deliberately unported (CrossPoint
-   production doesn't fire it). Trigger for extracting a
-   shared `EpdBus` from `panel.rs`: the X4/SSD1677 driver.
+   same pipeline. The OEM windowed preconditioning path is deliberately
+   unported (CrossPoint production doesn't fire it). The shared `EpdBus`
+   applies each controller's SPI rate, row order, and BUSY polarity; the X4
+   path keeps the SSD1677's BW/RED RAM planes synchronized for fast
+   differential updates.
 7. ✅ **Device services** — battery (✅ BQ27220 readout polled by a firmware task
    into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right
    indicator — chrome like the button sheet, `ferris-hal::BatteryReading`; the

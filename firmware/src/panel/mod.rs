@@ -1,6 +1,6 @@
-//! UC8253 e-ink driver for the Xteink X3 (792x528).
+//! E-ink panel drivers: UC8253 for Xteink X3 and SSD1677 for Xteink X4.
 //!
-//! Ported from the freeink-sdk production driver:
+//! The X3 driver is ported from the freeink-sdk production driver:
 //! `libs/display/FreeInkDisplay/src/driver/Uc8253X3Driver.cpp` (init
 //! sequence, LUT/CDI selection, DTM1/DTM2 plane bookkeeping) and
 //! `src/bus/EpdBus.cpp` (4-wire protocol, reset timing, two-phase busy
@@ -24,9 +24,11 @@
 //!   build would reset and re-run the init sequence instead.
 //! - `ferris-core`'s framebuffer uses bit=1 for black ink; the UC8253 DTM
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
-//!   plane byte is inverted on transmit.
+//!   plane byte is inverted on transmit. The SSD1677 has the same BW
+//!   polarity; its controller-specific state machine lives in `ssd1677`.
 
 mod bus;
+mod ssd1677;
 
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{Input, Output};
@@ -38,7 +40,10 @@ use ferris_hal::{
 use crate::luts::{self, LutBank};
 
 pub use bus::PanelError;
-use bus::{EpdBus, PanelResult, GEOMETRY};
+use bus::{EpdBus, PanelResult};
+pub use ssd1677::{SleepingSsd1677X4Panel, Ssd1677X4Panel};
+
+const GEOMETRY: PanelGeometry = ferris_hal::DeviceModel::X3.geometry();
 
 // UC8253 command set (Uc8253X3Driver.cpp).
 const CMD_PANEL_SETTING: u8 = 0x00;
@@ -154,7 +159,15 @@ impl<'d> Uc8253X3Panel<'d> {
         rst: Output<'d>,
         busy: Input<'d>,
     ) -> Result<Uc8253X3Panel<'d>, PanelError> {
-        let panel = Self::bring_up(EpdBus::new(bus, cs, dc, rst, busy)).await?;
+        let panel = Self::bring_up(EpdBus::new(
+            bus,
+            cs,
+            dc,
+            rst,
+            busy,
+            ferris_hal::DeviceModel::X3,
+        ))
+        .await?;
         println!(
             "[PANEL] UC8253 initialized ({}x{})",
             GEOMETRY.width(),
