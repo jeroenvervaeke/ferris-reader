@@ -195,11 +195,10 @@ impl ButtonLabels {
     };
 }
 
-/// Labels for the on-screen side-button tabs — the `-`/`+` affordances the app
-/// draws flush against the left and right screen edges, level with the physical
-/// side (Up/Down) buttons. A screen opts in by returning non-`None` sides from
-/// [`Activity::side_buttons`]; each side is independently optional, and the text
-/// is whatever the screen wants. All-`None` (the default) draws nothing.
+/// Labels for the on-screen physical Up/Down button tabs. The legacy field
+/// names describe the X3 placement (left/right); the X4 renderer places the
+/// same actions at the upper/lower halves of its right-side rocker. A screen
+/// opts in by returning non-`None` labels from [`Activity::side_buttons`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SideButtons {
     pub left: Option<&'static str>,

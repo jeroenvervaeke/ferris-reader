@@ -103,19 +103,23 @@ impl JumpDialog {
     }
 
     pub(super) fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        self.elements(ctx.dimensions)
+        self.elements(ctx.model, ctx.dimensions)
             .map(Widget::Absolute)
             .unwrap_or(Widget::Skip)
     }
 
-    fn elements(&self, dims: Dimensions) -> Option<Vec<Element<'_>>> {
+    fn elements(
+        &self,
+        model: ferris_hal::DeviceModel,
+        dims: Dimensions,
+    ) -> Option<Vec<Element<'_>>> {
         const TARGET_W: u32 = 180;
         const TARGET_H: u32 = 84;
 
         let width = dims.width as i32;
         let top = METRICS.content_top as i32;
         let center_x = width / 2;
-        let center_y = widgets::side_button_center_y();
+        let center_y = widgets::side_button_center_y(model);
         let mut out = Vec::new();
         out.try_reserve_exact(8).ok()?;
 
