@@ -97,17 +97,14 @@ fn main() {
     }
     let (pulse_tx, pulse_rx) = mpsc::channel::<Pulse>();
 
-    // Seed a plausible battery so the indicator shows in the demo, on models
-    // that have a fuel gauge (X3). Static — there is no live control here; the
-    // device reads the real BQ27220. ponytail: add a level control if the demo
-    // ever needs to show the indicator at other charge levels.
-    if device.model.caps().fuel_gauge {
-        let _ = emulator.set_battery(BatteryReading {
-            percent: 76,
-            millivolts: 3900,
-            milliamps: -120,
-        });
-    }
+    // Seed a plausible battery so both device demos match their hardware.
+    // Tests can inject exact readings; real devices use their gauge/ADC source.
+    // ponytail: add a level control if interactive battery states are needed.
+    let _ = emulator.set_battery(BatteryReading {
+        percent: 76,
+        millivolts: 3900,
+        milliamps: -120,
+    });
 
     // The shell owns time: complete the boot splash after a real delay.
     // `--gray` then lands straight on the grayscale test card (the twin of

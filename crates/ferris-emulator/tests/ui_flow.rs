@@ -190,13 +190,12 @@ fn every_home_menu_entry_navigates() {
 }
 
 #[test]
-fn battery_is_rejected_on_x4() {
+fn battery_indicator_appears_on_x4() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     emu.finish_boot();
-    assert_eq!(
-        emu.set_battery(reading(80)),
-        Err(EmulatorError::NoFuelGauge)
-    );
+    emu.set_battery(reading(80)).expect("X4 has an ADC rail");
+    emu.press(Button::Confirm);
+    assert!(has_battery_indicator(&emu));
 }
 
 #[test]

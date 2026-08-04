@@ -39,7 +39,7 @@ mod sdstats;
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker, Timer};
-use esp_hal::analog::adc::{Adc, AdcCalBasic, AdcConfig, Attenuation};
+use esp_hal::analog::adc::{Adc, AdcCalBasic, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::I2c;
 use esp_hal::spi::master::Spi;
@@ -217,10 +217,15 @@ async fn main(spawner: Spawner) {
     // GPIO20 SDA / GPIO0 SCL; probe semantics live in probe.rs.
     let i2c_config =
         esp_hal::i2c::master::Config::default().with_frequency(Rate::from_khz(hw::X3_I2C_FREQ_KHZ));
-    let mut i2c = I2c::new(peripherals.I2C0, i2c_config)
+    // SAFETY: these temporary handles are used only by the boot probe and are
+    // dropped before the original singleton handles are configured below.
+    let probe_i2c = unsafe { peripherals.I2C0.clone_unchecked() };
+    let probe_sda = unsafe { peripherals.GPIO20.clone_unchecked() };
+    let probe_scl = unsafe { peripherals.GPIO0.clone_unchecked() };
+    let mut i2c = I2c::new(probe_i2c, i2c_config)
         .expect("i2c config")
-        .with_sda(peripherals.GPIO20)
-        .with_scl(peripherals.GPIO0);
+        .with_sda(probe_sda)
+        .with_scl(probe_scl);
 
     // Two probe passes, like the C++ fingerprint (defends against a flaky
     // first transaction on a just-powered bus). The probe cross-checks the
@@ -265,13 +270,23 @@ async fn main(spawner: Spawner) {
             },
             None => println!("[IMU] X3 accelerometer read failed"),
         }
-
-        // The X3 sensor task owns the I2C bus and feeds battery/clock events.
-        spawner.spawn(runner::sensor_task(i2c, &EVENTS, &CLOCK_SET).expect("sensor task pool"));
-    } else {
-        // The X4 has no I2C peripherals; its capability profile hides their UI.
-        drop(i2c);
     }
+    drop(i2c);
+
+    let x4_battery_pin = if model == DeviceModel::X3 {
+        // Rebuild with owned peripherals so the X3 sensor task can keep its
+        // existing I2C bus for the lifetime of the firmware.
+        let i2c = I2c::new(peripherals.I2C0, i2c_config)
+            .expect("i2c config")
+            .with_sda(peripherals.GPIO20)
+            .with_scl(peripherals.GPIO0);
+        spawner.spawn(runner::sensor_task(i2c, &EVENTS, &CLOCK_SET).expect("sensor task pool"));
+        None
+    } else {
+        // The X4 board profile routes its 2:1 battery divider to GPIO0. The
+        // failed X3 probe releases that shared pin before ADC setup.
+        Some(peripherals.GPIO0)
+    };
 
     // ---- Buttons: ADC ladder + power GPIO --------------------------------
     // freeink-sdk InputManager: ladder on GPIO1/GPIO2 @11dB, power on GPIO3
@@ -287,6 +302,8 @@ async fn main(spawner: Spawner) {
         adc_config.enable_pin_with_cal::<_, AdcCalBasic<_>>(peripherals.GPIO1, Attenuation::_11dB);
     let group2 =
         adc_config.enable_pin_with_cal::<_, AdcCalBasic<_>>(peripherals.GPIO2, Attenuation::_11dB);
+    let battery = x4_battery_pin
+        .map(|pin| adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(pin, Attenuation::_11dB));
     let adc = Adc::new(peripherals.ADC1, adc_config);
     let power_btn = Input::new(
         peripherals.GPIO3,
@@ -296,6 +313,7 @@ async fn main(spawner: Spawner) {
         adc,
         group1,
         group2,
+        battery,
         power: power_btn,
     };
     // The sampler runs on its own *interrupt* executor, not the thread-mode
