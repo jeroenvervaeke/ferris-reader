@@ -124,8 +124,12 @@ What it does on real hardware:
   `/ferris/settings.bin` on the SD card. Loaded at boot (missing or corrupt →
   defaults), written by the app loop only when a setting actually changes.
   The Settings screen is reachable from the home menu.
-- **X3 I2C probe + battery** (SDA=20/SCL=0 @400kHz): BQ27220 / DS3231 /
-  QMI8658 signatures logged at boot, battery %/mV/mA readout.
+- **Battery**: X3 reads the BQ27220 on SDA=20/SCL=0 @400kHz; X4 samples
+  GPIO0 through the 2:1 divider documented by freeink-sdk's `XTEINK_X4` board
+  profile, averages eight calibrated ADC readings, and smooths successive
+  20-second samples before reporting %/mV.
+- **X3 I2C probe**: BQ27220 / DS3231 / QMI8658 signatures logged at boot,
+  battery %/mV/mA readout.
 - **SD card + TXT/EPUB reader** via embedded-sdmmc over the shared SPI bus. The
   file browser lists books; opening a `.txt` streams it page-by-page through
   `Storage::read_at` (seek + read, never the whole file in RAM) and saves the
@@ -147,7 +151,8 @@ then `[SETTINGS] loaded: Settings { .. }`, then `[PANEL] wait complete:
 X3_DRF (...)` lines as the boot splash and home menu draw, and
 `[INPUT] Press(<Button>)` / `[INPUT] LongPress(<Button>)` per gesture. An X4
 reports low probe scores, `detected Xteink X4`, and
-`[PANEL] SSD1677 initialized (800x480)`; it has no battery/RTC/IMU readouts.
+`[PANEL] SSD1677 initialized (800x480)` and `[BAT] X4 ADC: <pct>% <mv>mV`;
+it has no RTC/IMU readouts.
 Buttons navigate the menu; Up from the top wraps to About; the Settings
 screen edits are followed by a `[SETTINGS] saved 7 bytes` line and survive
 a power cycle.

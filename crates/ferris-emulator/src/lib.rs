@@ -40,13 +40,9 @@ pub use storage::{
     CountingStorage, DirStorage, LatencyModel, MemoryStorage, StorageMetrics, StorageProbe,
 };
 
-/// Errors the emulator can report. The emulator is strict about device
-/// capabilities: feeding a fuel-gauge reading to an X4 is a test bug, not a
-/// no-op.
+/// Errors the emulator can report.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EmulatorError {
-    /// The device profile has no fuel gauge (X4) so battery input cannot exist.
-    NoFuelGauge,
     /// The device profile has no RTC (X4) so a clock reading cannot exist.
     NoRtc,
 }
@@ -54,12 +50,6 @@ pub enum EmulatorError {
 impl fmt::Display for EmulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EmulatorError::NoFuelGauge => {
-                write!(
-                    f,
-                    "device profile has no fuel gauge; battery input impossible"
-                )
-            }
             EmulatorError::NoRtc => {
                 write!(f, "device profile has no RTC; clock input impossible")
             }
@@ -273,14 +263,11 @@ impl Emulator {
         self.app.rotation()
     }
 
-    /// Feed a fuel-gauge reading — only valid on models with a fuel gauge (X3),
-    /// mirroring how the firmware BQ27220 task pushes `Event::Battery`. Stores
-    /// the reading without repainting (the indicator refreshes on the next real
-    /// screen update), so it does not push a frame.
+    /// Feed a battery reading, mirroring how the firmware's X3 gauge or X4 ADC
+    /// task pushes `Event::Battery`. Stores the reading without repainting (the
+    /// indicator refreshes on the next real screen update), so it does not push
+    /// a frame.
     pub fn set_battery(&mut self, reading: BatteryReading) -> Result<(), EmulatorError> {
-        if !self.profile.model.caps().fuel_gauge {
-            return Err(EmulatorError::NoFuelGauge);
-        }
         self.dispatch(Event::Battery(reading));
         Ok(())
     }

@@ -29,5 +29,5 @@ pub use display::{
 };
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
-pub use power::BatteryReading;
+pub use power::{x4_battery_percent, BatteryReading};
 pub use storage::{AsyncStorage, DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};
