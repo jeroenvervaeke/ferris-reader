@@ -1157,10 +1157,11 @@ impl App {
         } else {
             self.append_button_sheet(&mut sink, dimensions);
             // Side-button tabs are app chrome like the sheet: the activity
-            // declares labels, the app places them at the fixed edge position.
+            // declares labels, the app places them at the model's physical
+            // button positions.
             let sides = self.top().side_buttons();
             if sides != crate::activity::SideButtons::NONE {
-                crate::ui::widgets::side_buttons(&mut sink, sides, dimensions);
+                crate::ui::widgets::side_buttons(&mut sink, self.model, sides, dimensions);
             }
         }
         // Clock (top-left) and battery (top-right) indicators are app chrome in

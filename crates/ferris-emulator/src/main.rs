@@ -372,15 +372,47 @@ mod tests {
     #[test]
     fn x3_front_end_uses_the_device_svg_controls() {
         let html = index_html(&Emulator::new(DeviceProfile::x3()));
+        let shell = html
+            .split_once("<svg id=\"x3-svg\"")
+            .unwrap()
+            .1
+            .split_once("</svg>")
+            .unwrap()
+            .0;
 
         assert!(html.contains("<body class=\"x3\">"));
         assert!(html.contains("aria-label=\"Xteink X3 emulator\""));
         for button in ["power", "up", "down", "back", "confirm", "left", "right"] {
-            assert!(html.contains(&format!("<g data-b=\"{button}\"")));
+            assert!(shell.contains(&format!("<g data-b=\"{button}\"")));
         }
         assert!(html.contains("s.refreshes !== requestedRefreshes"));
         assert!(html.contains("width:min(710px,95vw)"));
+        assert!(html.contains("rotate(180 355 511)"));
         assert!(!html.contains("Date.now()"));
+        assert!(!html.contains("__DEVICE"));
+    }
+
+    #[test]
+    fn x4_front_end_uses_the_device_svg_controls() {
+        let html = index_html(&Emulator::new(DeviceProfile::x4()));
+        let shell = html
+            .split_once("<svg id=\"x4-svg\"")
+            .unwrap()
+            .1
+            .split_once("</svg>")
+            .unwrap()
+            .0;
+
+        assert!(html.contains("<body class=\"x4\">"));
+        assert!(html.contains("aria-label=\"Xteink X4 emulator\""));
+        for button in ["power", "up", "down", "back", "confirm", "left", "right"] {
+            assert!(shell.contains(&format!("<g data-b=\"{button}\"")));
+        }
+        assert!(html.contains(".x4 .x4-device { display:block; }"));
+        assert!(shell.contains("x=\"610\" y=\"390\" width=\"12\" height=\"132\""));
+        assert!(shell.contains("x=\"130\" y=\"987\" width=\"170\" height=\"11\""));
+        assert!(html.contains("rotate(180 325 511)"));
+        assert!(!html.contains("generic-buttons"));
         assert!(!html.contains("__DEVICE"));
     }
 

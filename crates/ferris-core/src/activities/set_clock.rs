@@ -133,7 +133,7 @@ impl Activity for SetClockActivity {
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
-        self.strip(ctx.dimensions)
+        self.strip(ctx.model, ctx.dimensions)
             .map(Widget::Absolute)
             .unwrap_or(Widget::Skip)
     }
@@ -172,7 +172,11 @@ impl SetClockActivity {
     /// screen-centered `HH : MM` (active field filled), and `-`/`+` step buttons
     /// at the left/right edges. AM/PM live in the button sheet, not here. There
     /// is no horizontal-layout widget, so it is composed directly like the chrome.
-    fn strip(&self, dims: Dimensions) -> Option<alloc::vec::Vec<Element<'static>>> {
+    fn strip(
+        &self,
+        model: ferris_hal::DeviceModel,
+        dims: Dimensions,
+    ) -> Option<alloc::vec::Vec<Element<'static>>> {
         const DIGIT_W: i32 = 108;
         const DIGIT_H: i32 = 84;
         const COLON_W: i32 = 28;
@@ -204,7 +208,7 @@ impl SetClockActivity {
 
         // Center the time on the app-drawn side buttons (declared via
         // `side_buttons`), so the digits sit between the `-`/`+` tabs.
-        let cy = widgets::side_button_center_y();
+        let cy = widgets::side_button_center_y(model);
 
         // HH : MM centered horizontally; the active field is filled.
         let group_w = DIGIT_W + GAP + COLON_W + GAP + DIGIT_W;

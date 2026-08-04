@@ -6,28 +6,33 @@
          display:flex; flex-direction:column; align-items:center; gap:12px; padding:20px; }
   h3 { margin:0; }
   .device { filter:drop-shadow(0 10px 18px #0008); }
-  .x3-device { display:none; width:min(710px,95vw); }
+  .x3-device, .x4-device { display:none; }
+  .x3-device { width:min(710px,95vw); }
   .x3 .x3-device { display:block; }
   .x3.landscape .x3-device { width:min(1035px,95vw); }
-  .x3-device svg { display:block; width:100%; height:auto; }
-  .x3-device .screen { image-rendering:pixelated; }
+  .x4-device { width:min(650px,95vw); }
+  .x4 .x4-device { display:block; }
+  .x4.landscape .x4-device { width:min(1035px,95vw); }
+  .device svg { display:block; width:100%; height:auto; }
+  .device .screen { image-rendering:pixelated; }
+  .device [data-b] { cursor:pointer; outline:none; }
+  .device [data-b]:hover .key,
+  .device [data-b]:focus .key { fill:#555a60; stroke:#c9cdd2; }
+  .device [data-b]:active .key { fill:#8b9096; }
   .x3-device .case { fill:#17181a; stroke:#777b80; stroke-width:3; }
   .x3-device .bezel { fill:#090a0b; stroke:#3b3d40; stroke-width:3; }
   .x3-device .key { fill:#202124; stroke:#73767b; stroke-width:2; }
-  .x3-device [data-b] { cursor:pointer; outline:none; }
-  .x3-device [data-b]:hover .key,
-  .x3-device [data-b]:focus .key { fill:#555a60; stroke:#c9cdd2; }
-  .x3-device [data-b]:active .key { fill:#8b9096; }
-  .hit { fill:transparent; }
-  .x4-device { display:none; background:#111; padding:26px 20px; border-radius:18px; }
-  .x4 .x4-device { display:block; }
-  .x4-device img { image-rendering:pixelated; background:#fff; display:block;
-                   border-radius:2px; max-width:95vw; height:auto; }
+  .x4-device .case { fill:#bfc0c2; stroke:#85878a; stroke-width:3; }
+  .x4-device .bezel { fill:#aeb0b2; stroke:#929497; stroke-width:3; }
+  .x4-device .key { fill:#aeb0b2; stroke:#696b6e; stroke-width:2; }
+  .x4-device [data-b]:hover .press,
+  .x4-device [data-b]:focus .press { fill:#555a60; opacity:.7; }
+  .x4-device [data-b]:active .press { fill:#8b9096; opacity:.7; }
+  .hit, .press { fill:transparent; }
   .row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
   button { background:#444; color:#eee; border:1px solid #666; border-radius:8px;
            padding:8px 14px; cursor:pointer; font-size:14px; }
   button:active { background:#777; }
-  .x3 .generic-buttons { display:none; }
   #status { font-size:12px; color:#aaa; }
   #hint { font-size:12px; color:#888; }
 </style></head>
@@ -87,15 +92,56 @@
     </svg>
   </div>
 
-  <div class="device x4-device"><img class="screen" src="/frame.png" alt="screen"></div>
-  <div class="row generic-buttons">
-    <button data-b="back" title="Backspace / Esc">Back</button>
-    <button data-b="confirm" title="Enter">Confirm</button>
-    <button data-b="left" title="ArrowLeft">&larr;</button>
-    <button data-b="right" title="ArrowRight">&rarr;</button>
-    <button data-b="up" title="ArrowUp">Side &uarr;</button>
-    <button data-b="down" title="ArrowDown">Side &darr;</button>
-    <button data-b="power" title="P">Power</button>
+  <div class="device x4-device">
+    <svg id="x4-svg" viewBox="0 0 650 1035" role="img" aria-label="Xteink X4 emulator">
+      <g id="x4-body">
+      <rect class="case" x="35" y="25" width="580" height="972" rx="30"/>
+      <rect class="bezel" x="65" y="65" width="510" height="830" rx="12"/>
+      <image id="x4-screen" class="screen" x="80" y="80" width="480" height="800"
+             href="/frame.png" preserveAspectRatio="none"/>
+
+      <g data-b="power" role="button" tabindex="0" aria-label="Power button">
+        <title>Power (P)</title>
+        <rect class="hit" x="575" y="150" width="75" height="150"/>
+        <rect class="key" x="610" y="180" width="12" height="92" rx="5"/>
+      </g>
+
+      <rect class="key" x="610" y="390" width="12" height="132" rx="5"/>
+      <g data-b="up" role="button" tabindex="0" aria-label="Previous page side button">
+        <title>Previous page (Arrow Up)</title>
+        <rect class="hit" x="575" y="370" width="75" height="86"/>
+        <rect class="press" x="610" y="390" width="12" height="66" rx="5"/>
+      </g>
+      <g data-b="down" role="button" tabindex="0" aria-label="Next page side button">
+        <title>Next page (Arrow Down)</title>
+        <rect class="hit" x="575" y="456" width="75" height="86"/>
+        <rect class="press" x="610" y="456" width="12" height="66" rx="5"/>
+      </g>
+
+      <rect class="key" x="130" y="987" width="170" height="11" rx="5"/>
+      <rect class="key" x="350" y="987" width="170" height="11" rx="5"/>
+      <g data-b="back" role="button" tabindex="0" aria-label="Back button">
+        <title>Back (Backspace / Esc)</title>
+        <rect class="hit" x="115" y="930" width="100" height="90"/>
+        <rect class="press" x="130" y="987" width="85" height="11" rx="5"/>
+      </g>
+      <g data-b="confirm" role="button" tabindex="0" aria-label="Confirm button">
+        <title>OK / Confirm (Enter)</title>
+        <rect class="hit" x="215" y="930" width="100" height="90"/>
+        <rect class="press" x="215" y="987" width="85" height="11" rx="5"/>
+      </g>
+      <g data-b="left" role="button" tabindex="0" aria-label="Previous page bottom button">
+        <title>Previous page (Arrow Left)</title>
+        <rect class="hit" x="335" y="930" width="100" height="90"/>
+        <rect class="press" x="350" y="987" width="85" height="11" rx="5"/>
+      </g>
+      <g data-b="right" role="button" tabindex="0" aria-label="Next page bottom button">
+        <title>Next page (Arrow Right)</title>
+        <rect class="hit" x="435" y="930" width="100" height="90"/>
+        <rect class="press" x="435" y="987" width="85" height="11" rx="5"/>
+      </g>
+      </g>
+    </svg>
   </div>
   <div class="row" title="Rotate the screen (stand-in for turning the device)">
     <button data-b="rot_portrait">Portrait</button>
@@ -107,14 +153,16 @@
   <div id="hint">shift+click / shift+key = long press</div>
 <script>
   const setPose = rotation => {
-    const svg = document.getElementById('x3-svg');
-    const body = document.getElementById('x3-body');
-    const screen = document.getElementById('x3-screen');
-    if (!svg) return;
+    const x3 = document.body.classList.contains('x3');
+    const svg = document.getElementById(x3 ? 'x3-svg' : 'x4-svg');
+    const body = document.getElementById(x3 ? 'x3-body' : 'x4-body');
+    const screen = document.getElementById(x3 ? 'x3-screen' : 'x4-screen');
     const landscape = rotation.startsWith('Landscape');
     document.body.classList.toggle('landscape', landscape);
-    svg.setAttribute('viewBox', landscape ? '0 0 1035 710' : '0 0 710 1035');
-    const poses = {
+    svg.setAttribute('viewBox', landscape
+      ? `0 0 1035 ${x3 ? 710 : 650}`
+      : `0 0 ${x3 ? 710 : 650} 1035`);
+    const poses = x3 ? {
       Portrait: ['', 97, 80, 528, 792, ''],
       PortraitInverted: ['rotate(180 355 511)', 0, 0, 528, 792,
                          'translate(625 872) rotate(180)'],
@@ -122,6 +170,14 @@
                      'translate(625 80) rotate(90)'],
       LandscapeCw: ['translate(1035 0) rotate(90)', 0, 0, 792, 528,
                     'translate(97 872) rotate(-90)']
+    } : {
+      Portrait: ['', 80, 80, 480, 800, ''],
+      PortraitInverted: ['rotate(180 325 511)', 0, 0, 480, 800,
+                         'translate(560 880) rotate(180)'],
+      LandscapeCcw: ['translate(0 650) rotate(-90)', 0, 0, 800, 480,
+                     'translate(560 80) rotate(90)'],
+      LandscapeCw: ['translate(1035 0) rotate(90)', 0, 0, 800, 480,
+                    'translate(80 880) rotate(-90)']
     };
     const [deviceTransform, x, y, width, height, screenTransform] = poses[rotation];
     body.setAttribute('transform', deviceTransform);
@@ -161,7 +217,7 @@
                                   {method:'POST'}).then(refresh);
   document.querySelectorAll('[data-b]').forEach(el =>
     el.addEventListener('click', e => send(el.dataset.b, e.shiftKey)));
-  document.querySelectorAll('.x3-device [data-b]').forEach(el =>
+  document.querySelectorAll('.device [data-b]').forEach(el =>
     el.addEventListener('keydown', e => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
