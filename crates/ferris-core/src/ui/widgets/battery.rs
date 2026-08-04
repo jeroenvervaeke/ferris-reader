@@ -31,7 +31,7 @@ pub fn battery_indicator<'a>(
 
     let top = match model {
         DeviceModel::X3 => 7,
-        DeviceModel::X4 => 11,
+        DeviceModel::X4 => 15,
     };
 
     let pct = reading.percent.min(100);
@@ -284,6 +284,6 @@ mod tests {
         };
 
         assert_eq!(top(DeviceModel::X3), Some(7));
-        assert_eq!(top(DeviceModel::X4), Some(11));
+        assert_eq!(top(DeviceModel::X4), Some(15));
     }
 }
