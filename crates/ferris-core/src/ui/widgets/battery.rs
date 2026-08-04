@@ -2,7 +2,7 @@
 //! corner, with a knocked-out bolt while charging.
 
 use crate::render::Ink;
-use ferris_hal::BatteryReading;
+use ferris_hal::{BatteryReading, DeviceModel};
 
 use crate::render::{Dimensions, Element};
 use crate::typography::{Align, Font, Slant, Weight};
@@ -17,6 +17,7 @@ use crate::typography::{Align, Font, Slant, Weight};
 /// already carry chrome (the boot splash has none).
 pub fn battery_indicator<'a>(
     elements: &mut crate::layout::ElementSink<'a>,
+    model: DeviceModel,
     reading: BatteryReading,
     label: &'a str,
     dims: Dimensions,
@@ -25,9 +26,13 @@ pub fn battery_indicator<'a>(
     const BODY_H: u32 = 13;
     const NUB_W: u32 = 3;
     const NUB_H: u32 = 5;
-    const TOP: i32 = 7;
     const INSET: i32 = 8;
     const PAD: u32 = 2;
+
+    let top = match model {
+        DeviceModel::X3 => 7,
+        DeviceModel::X4 => 11,
+    };
 
     let pct = reading.percent.min(100);
     // Right edge of the whole glyph (nub included), then work leftward.
@@ -48,18 +53,18 @@ pub fn battery_indicator<'a>(
     black(
         elements,
         nub_x,
-        TOP + (BODY_H - NUB_H) as i32 / 2,
+        top + (BODY_H - NUB_H) as i32 / 2,
         NUB_W,
         NUB_H,
     );
     // Body outline as four 1px edges (no stroked-rect primitive exists).
-    black(elements, body_x, TOP, BODY_W, 1);
-    black(elements, body_x, TOP + BODY_H as i32 - 1, BODY_W, 1);
-    black(elements, body_x, TOP, 1, BODY_H);
-    black(elements, body_x + BODY_W as i32 - 1, TOP, 1, BODY_H);
+    black(elements, body_x, top, BODY_W, 1);
+    black(elements, body_x, top + BODY_H as i32 - 1, BODY_W, 1);
+    black(elements, body_x, top, 1, BODY_H);
+    black(elements, body_x + BODY_W as i32 - 1, top, 1, BODY_H);
     // Interior box, inset from the outline by PAD on every side.
     let inner_x = body_x + PAD as i32;
-    let inner_y = TOP + PAD as i32;
+    let inner_y = top + PAD as i32;
     let inner_max = BODY_W - 2 * PAD;
     let inner_h = BODY_H - 2 * PAD;
     if reading.charging() {
@@ -90,7 +95,7 @@ pub fn battery_indicator<'a>(
         slant: Slant::Regular,
         align: Align::Right,
         x: body_x - 6,
-        y: TOP + BODY_H as i32 / 2 + LABEL_BASELINE_NUDGE,
+        y: top + BODY_H as i32 / 2 + LABEL_BASELINE_NUDGE,
         color: Ink::Black,
     });
 }
@@ -185,15 +190,15 @@ mod tests {
 
         // inner width = BODY_W(26) - 2*PAD(2) = 22.
         let mut full = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut full, read(100), "100%", dims);
+        battery_indicator(&mut full, DeviceModel::X3, read(100), "100%", dims);
         assert_eq!(charge_fill_width(&full), Some(22), "100% fills the outline");
 
         let mut half = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut half, read(50), "50%", dims);
+        battery_indicator(&mut half, DeviceModel::X3, read(50), "50%", dims);
         assert_eq!(charge_fill_width(&half), Some(11), "50% fills half");
 
         let mut empty = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut empty, read(0), "0%", dims);
+        battery_indicator(&mut empty, DeviceModel::X3, read(0), "0%", dims);
         assert_eq!(charge_fill_width(&empty), None, "0% draws no fill");
 
         // A discharging reading never knocks out white pixels.
@@ -213,7 +218,7 @@ mod tests {
         };
         assert!(charging.charging(), "positive current past the deadband");
         let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
-        battery_indicator(&mut out, charging, "55%", dims);
+        battery_indicator(&mut out, DeviceModel::X3, charging, "55%", dims);
         // Body fills solid black regardless of the 55% level...
         assert_eq!(
             charge_fill_width(&out),
@@ -239,6 +244,7 @@ mod tests {
         // is what gets clamped.
         battery_indicator(
             &mut out,
+            DeviceModel::X3,
             BatteryReading {
                 percent: 200,
                 millivolts: 4200,
@@ -253,5 +259,31 @@ mod tests {
             "percent is clamped to 100 for both the label and the fill"
         );
         assert_eq!(charge_fill_width(&out), Some(22), "clamped fill is full");
+    }
+
+    #[test]
+    fn battery_indicator_keeps_x3_top_and_lowers_x4() {
+        let dims = Dimensions {
+            width: W,
+            height: 800,
+        };
+        let reading = BatteryReading {
+            percent: 50,
+            millivolts: 3900,
+            milliamps: -100,
+        };
+        let top = |model| {
+            let mut out = crate::layout::ElementSink::with_reserve(96).expect("test sink");
+            battery_indicator(&mut out, model, reading, "50%", dims);
+            out.iter()
+                .filter_map(|element| match element {
+                    Element::Fill { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .min()
+        };
+
+        assert_eq!(top(DeviceModel::X3), Some(7));
+        assert_eq!(top(DeviceModel::X4), Some(11));
     }
 }

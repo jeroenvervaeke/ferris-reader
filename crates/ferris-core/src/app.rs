@@ -1176,6 +1176,7 @@ impl App {
             if let Some(reading) = self.battery {
                 crate::ui::widgets::battery_indicator(
                     &mut sink,
+                    self.model,
                     reading,
                     &self.battery_label,
                     dimensions,
