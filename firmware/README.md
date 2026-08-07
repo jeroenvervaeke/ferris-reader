@@ -155,7 +155,7 @@ reports low probe scores, `detected Xteink X4`, and
 `[PANEL] SSD1677 initialized (800x480)` and `[BAT] X4 ADC: <pct>% <mv>mV`;
 it has no RTC/IMU readouts.
 Buttons navigate the menu; Up from the top wraps to About; the Settings
-screen edits are followed by a `[SETTINGS] saved 7 bytes` line and survive
+screen edits are followed by a `[SETTINGS] saved 16 bytes` line and survive
 a power cycle.
 
 Bring-up note (verified on two X3 units): the ADC ladder is only readable
@@ -164,11 +164,12 @@ init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
 tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
 rail — they look electrically dead.
 
-Sleep/wake: whenever battery-powered foreground work is idle, the ESP32-C3
-enters 15ms RTC-timed light-sleep slices between ADC-ladder samples; the ladder
-has no edge interrupt, so the timer preserves every front/side button. The
-panel's high-voltage drive powers off on the next 10-second idle heartbeat.
-USB traffic keeps both awake so debug and flashing stay reliable.
+Sleep/wake: after the configurable Settings → Light sleep idle delay (Immediate
+by default), a battery-powered ESP32-C3 enters 15ms RTC-timed light-sleep slices
+between ADC-ladder samples; the ladder has no edge interrupt, so the timer
+preserves every front/side button. The panel's high-voltage drive powers off on
+the next 10-second idle heartbeat. USB traffic unconditionally keeps both awake
+so debug and flashing stay reliable.
 
 A short Power press paints the full-width "⏾ sleeping" badge, persists the
 reader bookmark, retains the current route and rotation in RTC memory, then

@@ -28,11 +28,17 @@ pub const fn resume_counter_without_skipping_alarm(
     mask: u64,
 ) -> u64 {
     let until_alarm = alarm.wrapping_sub(after) & mask;
-    if until_alarm != 0 && until_alarm <= missing {
+    if until_alarm <= missing {
         alarm.wrapping_sub(1) & mask
     } else {
         after.wrapping_add(missing) & mask
     }
+}
+
+/// Split a timer value into the high and low register words used to reload it.
+#[must_use]
+pub const fn counter_words(value: u64) -> (u32, u32) {
+    ((value >> 32) as u32, value as u32)
 }
 
 impl BatteryReading {
@@ -91,7 +97,7 @@ pub fn x4_battery_percent(millivolts: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume_counter_without_skipping_alarm, x4_battery_percent};
+    use super::{counter_words, resume_counter_without_skipping_alarm, x4_battery_percent};
 
     #[test]
     fn sleeping_counter_never_skips_a_pending_alarm() {
@@ -105,8 +111,20 @@ mod tests {
             105
         );
         assert_eq!(
+            resume_counter_without_skipping_alarm(100, 20, 100, MASK),
+            99
+        );
+        assert_eq!(
             resume_counter_without_skipping_alarm(MASK - 3, 5, 1, MASK),
             0
+        );
+    }
+
+    #[test]
+    fn timer_reload_preserves_the_high_word() {
+        assert_eq!(
+            counter_words(0x000a_bcde_1234_5678),
+            (0x000a_bcde, 0x1234_5678)
         );
     }
 

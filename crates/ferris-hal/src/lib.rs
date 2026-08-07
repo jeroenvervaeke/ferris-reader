@@ -29,5 +29,7 @@ pub use display::{
 };
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
-pub use power::{resume_counter_without_skipping_alarm, x4_battery_percent, BatteryReading};
+pub use power::{
+    counter_words, resume_counter_without_skipping_alarm, x4_battery_percent, BatteryReading,
+};
 pub use storage::{AsyncStorage, DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};

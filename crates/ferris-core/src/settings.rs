@@ -213,6 +213,47 @@ impl InactivityTimeout {
     }
 }
 
+/// How long after physical input the firmware waits before transparent MCU
+/// light sleep. USB attachment overrides this policy and keeps the MCU awake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum LightSleepDelay {
+    #[default]
+    Immediate = 0,
+    Seconds1 = 1,
+    Seconds5 = 2,
+    Seconds30 = 3,
+}
+
+impl LightSleepDelay {
+    pub const ALL: [LightSleepDelay; 4] = [
+        LightSleepDelay::Immediate,
+        LightSleepDelay::Seconds1,
+        LightSleepDelay::Seconds5,
+        LightSleepDelay::Seconds30,
+    ];
+
+    #[must_use]
+    pub const fn milliseconds(self) -> u64 {
+        match self {
+            LightSleepDelay::Immediate => 0,
+            LightSleepDelay::Seconds1 => 1_000,
+            LightSleepDelay::Seconds5 => 5_000,
+            LightSleepDelay::Seconds30 => 30_000,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            LightSleepDelay::Immediate => "Immediate",
+            LightSleepDelay::Seconds1 => "1 sec",
+            LightSleepDelay::Seconds5 => "5 sec",
+            LightSleepDelay::Seconds30 => "30 sec",
+        }
+    }
+}
+
 /// Cycle to the next value in `all`, wrapping. Shared by the settings UI so
 /// every enum cycles the same way and can't skip variants.
 pub(crate) fn cycle<T: Copy + PartialEq>(all: &[T], current: T, direction: Direction) -> T {
@@ -251,6 +292,8 @@ pub struct Settings {
     pub text_antialias: bool,
     /// Automatic sleep after this much time without physical user input.
     pub inactivity_timeout: InactivityTimeout,
+    /// Delay before transparent MCU light sleep after physical user input.
+    pub light_sleep_delay: LightSleepDelay,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -264,8 +307,8 @@ const VERSION: u8 = 2;
 const HEADER_LEN: usize = 4;
 /// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
 /// font-size index + image-tones index + text-antialias flag + inactivity
-/// timeout index.
-const PAYLOAD_LEN: usize = 10;
+/// timeout index + light-sleep delay index.
+const PAYLOAD_LEN: usize = 11;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -329,6 +372,7 @@ impl Settings {
             self.image_tones as u8,
             self.text_antialias as u8,
             self.inactivity_timeout as u8,
+            self.light_sleep_delay as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -433,6 +477,13 @@ impl Settings {
                 settings.inactivity_timeout = timeout;
             }
         }
+        // light_sleep_delay is transparent to old firmware and defaults to
+        // immediate on old blobs, preserving the battery-first policy.
+        if let Some(&raw) = payload.get(10) {
+            if let Some(&delay) = LightSleepDelay::ALL.get(raw as usize) {
+                settings.light_sleep_delay = delay;
+            }
+        }
         Some(settings)
     }
 
@@ -489,19 +540,22 @@ mod tests {
                         for &image_tones in &ImageTones::ALL {
                             for text_antialias in [false, true] {
                                 for &inactivity_timeout in &InactivityTimeout::ALL {
-                                    let settings = Settings {
-                                        front_buttons: map,
-                                        refresh_frequency: freq,
-                                        disable_cache,
-                                        font_size,
-                                        image_tones,
-                                        text_antialias,
-                                        inactivity_timeout,
-                                    };
-                                    assert_eq!(
-                                        Settings::decode(&settings.encode()),
-                                        Some(settings)
-                                    );
+                                    for &light_sleep_delay in &LightSleepDelay::ALL {
+                                        let settings = Settings {
+                                            front_buttons: map,
+                                            refresh_frequency: freq,
+                                            disable_cache,
+                                            font_size,
+                                            image_tones,
+                                            text_antialias,
+                                            inactivity_timeout,
+                                            light_sleep_delay,
+                                        };
+                                        assert_eq!(
+                                            Settings::decode(&settings.encode()),
+                                            Some(settings)
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -589,12 +643,13 @@ mod tests {
             InactivityTimeout::Off,
             "missing timeout defaults off"
         );
+        assert_eq!(settings.light_sleep_delay, LightSleepDelay::Immediate);
     }
 
     #[test]
     fn future_longer_payload_still_decodes_known_fields() {
         let roles = FrontButtonMap::default().roles();
-        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 11];
+        let mut blob: Vec<u8> = std::vec![b'F', b'R', VERSION, 12];
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
         blob.push(1); // disable_cache = on
@@ -602,6 +657,7 @@ mod tests {
         blob.push(ImageTones::BwAll as u8);
         blob.push(1); // text antialias = on
         blob.push(InactivityTimeout::Minutes15 as u8);
+        blob.push(LightSleepDelay::Seconds5 as u8);
         blob.push(9); // a trailing field this firmware doesn't know
         blob.push(crc8(&blob));
         let settings = Settings::decode(&blob).expect("valid longer blob");
@@ -611,6 +667,7 @@ mod tests {
         assert_eq!(settings.image_tones, ImageTones::BwAll);
         assert!(settings.text_antialias);
         assert_eq!(settings.inactivity_timeout, InactivityTimeout::Minutes15);
+        assert_eq!(settings.light_sleep_delay, LightSleepDelay::Seconds5);
     }
 
     #[test]
@@ -659,6 +716,7 @@ mod tests {
             image_tones: ImageTones::BwSmall,
             text_antialias: true,
             inactivity_timeout: InactivityTimeout::Minutes30,
+            light_sleep_delay: LightSleepDelay::Seconds30,
         }
     }
 

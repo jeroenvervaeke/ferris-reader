@@ -10,9 +10,9 @@ use esp_hal::gpio::RtcPinWithResistors;
 use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::sleep::{RtcioWakeupSource, TimerWakeupSource, WakeupLevel};
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
-use esp_hal::timer::systimer::{SystemTimer, Unit};
+use esp_hal::timer::systimer::{SystemTimer, Unit, UnitConfig};
 use ferris_core::Rotation;
-use ferris_hal::resume_counter_without_skipping_alarm;
+use ferris_hal::{counter_words, resume_counter_without_skipping_alarm};
 use portable_atomic::AtomicU32;
 
 const LIGHT_SLEEP_SLICE: Duration = Duration::from_millis(15);
@@ -121,8 +121,8 @@ pub fn light_sleep_count() -> u32 {
 }
 
 /// RTOS idle hook. A short RTC timer keeps the ADC-ladder sampling cadence;
-/// SystemTimer is advanced by the interval it stopped during light sleep so
-/// Embassy deadlines remain monotonic and fire immediately when due.
+/// SystemTimer is stopped explicitly around light sleep, then advanced by the
+/// RTC interval so Embassy deadlines remain monotonic and fire when due.
 pub extern "C" fn idle_hook() -> ! {
     loop {
         // USB Serial/JTAG loses its PHY in light sleep. An attached host is
@@ -139,8 +139,16 @@ pub extern "C" fn idle_hook() -> ! {
             let mut rtc = RTC.borrow_ref_mut(cs);
             let rtc = rtc.as_mut().expect("RTC initialized before scheduler");
             let timer = TimerWakeupSource::new(LIGHT_SLEEP_SLICE);
+
             let rtc_before = rtc.time_since_power_up();
             let systimer_before = SystemTimer::unit_value(Unit::Unit0);
+            let alarm = systimer_alarm0_target();
+            // ESP32-C3 cannot reliably stall SYSTIMER when light sleep powers
+            // down XTAL. Snapshot it before stopping it: a stopped unit cannot
+            // complete the value-latch handshake used by `unit_value`.
+            unsafe {
+                SystemTimer::configure_unit(Unit::Unit0, UnitConfig::Disabled);
+            }
             rtc.sleep_light(&[&timer]);
             let rtc_ticks = rtc
                 .time_since_power_up()
@@ -148,25 +156,34 @@ pub extern "C" fn idle_hook() -> ! {
                 .as_micros()
                 .saturating_mul(SystemTimer::ticks_per_second())
                 / 1_000_000;
-            let systimer_after = SystemTimer::unit_value(Unit::Unit0);
-            let systimer_ticks = systimer_after.wrapping_sub(systimer_before) & SYSTIMER_MASK;
-            let missing = rtc_ticks.saturating_sub(systimer_ticks);
-            let alarm = systimer_alarm0_target();
             // The target comparator only fires when the counter reaches the
             // target. Do not jump past the pending RTOS/Embassy alarm: stop one
             // tick before it and let hardware deliver the interrupt normally.
             let resumed = resume_counter_without_skipping_alarm(
-                systimer_after,
-                missing,
+                systimer_before,
+                rtc_ticks,
                 alarm,
                 SYSTIMER_MASK,
             );
             unsafe {
-                SystemTimer::set_unit_value(Unit::Unit0, resumed);
+                set_systimer_unit0_value(resumed);
+                SystemTimer::configure_unit(Unit::Unit0, UnitConfig::Enabled);
             }
             LIGHT_SLEEP_COUNT.fetch_add(1, Ordering::Relaxed);
         });
     }
+}
+
+/// Reload Unit0 without esp-hal 1.1.1's high-word shift bug. That release
+/// writes `(value << 32) as u32`, resetting the high word to zero and making
+/// Embassy's alarms unreachable after the first 32-bit boundary (~4m28s).
+unsafe fn set_systimer_unit0_value(value: u64) {
+    let systimer = esp_hal::peripherals::SYSTIMER::regs();
+    let load = systimer.unitload(0);
+    let (high, low) = counter_words(value);
+    load.hi().write(|w| w.load_hi().set(high));
+    load.lo().write(|w| w.load_lo().set(low));
+    systimer.unit_load(0).write(|w| w.load().set_bit());
 }
 
 fn systimer_alarm0_target() -> u64 {

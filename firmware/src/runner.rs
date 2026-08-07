@@ -17,7 +17,7 @@
 
 use core::fmt::Write;
 
-use embassy_futures::select::{select, select5, Either, Either5};
+use embassy_futures::select::{select, select6, Either, Either6};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -473,6 +473,7 @@ enum LoopAction {
     Benchmark,
     Render,
     InactivityTimeout,
+    LightSleepReady,
 }
 
 #[derive(Clone, Copy)]
@@ -521,9 +522,10 @@ async fn wait_for_decode(done: &'static DecodeDone, request: u32) {
 /// but the *repaint* is debounced ([`RENDER_DEBOUNCE`]) so a burst of physical
 /// presses coalesces into a single panel flash on the final state instead of
 /// walking the multi-second e-ink refresh through every intermediate frame.
-/// Sleep/wake transitions and scripted serial commands bypass the debounce and
-/// present immediately (a mode change must show at once; tooling expects a
-/// `shot` right after a `press` to capture the new frame).
+/// Sleep/wake transitions, light-sleep resume presses, and scripted serial
+/// commands bypass the debounce and present immediately (a wake must feel
+/// responsive; tooling expects a `shot` right after a `press` to capture the
+/// new frame).
 ///
 /// Runs until the panel reports a transport error — the shell decides what
 /// recovery means (currently: log + panic with backtrace during bring-up).
@@ -605,12 +607,14 @@ pub async fn run_app<'d, P: EinkPanel>(
         let deadline = presenter
             .pending_since()
             .map(|since| since + RENDER_DEBOUNCE);
-        let (has_background, sleeping, current_inactivity_setting) = {
+        let (has_background, sleeping, current_inactivity_setting, light_sleep_delay) = {
             let app = app_mutex.lock().await;
+            let settings = app.settings();
             (
                 app.has_background_work(),
                 app.is_sleeping(),
-                app.settings().inactivity_timeout,
+                settings.inactivity_timeout,
+                settings.light_sleep_delay,
             )
         };
         if current_inactivity_setting != inactivity_setting {
@@ -624,6 +628,9 @@ pub async fn run_app<'d, P: EinkPanel>(
                 .milliseconds()
                 .map(|ms| last_input + Duration::from_millis(ms))
         };
+        let light_sleep_deadline =
+            last_input + Duration::from_millis(light_sleep_delay.milliseconds());
+        let light_sleep_ready = Instant::now() >= light_sleep_deadline;
         let background_request = if has_background {
             // Keep the decode task chewing while the loop parks on input.
             decode_request = decode_request.wrapping_add(1);
@@ -632,12 +639,13 @@ pub async fn run_app<'d, P: EinkPanel>(
         } else {
             None
         };
-        // Five racing wake sources, highest priority first:
+        // Six racing wake sources, highest priority first:
         //  1. an input event (button or sensor sample) off the channel,
         //  2. a typed serial debug command,
         //  3. the render-debounce deadline — present the coalesced frame,
         //  4. the configured user-inactivity deadline,
-        //  5. a bounded background decode slice, only while work is pending.
+        //  5. a bounded background decode slice, only while work is pending,
+        //  6. the configured idle delay before light sleep is allowed.
         // Timed/conditional branches collapse to a never-ready future when
         // inactive, so the select simply ignores them. `yield_now` (not a ready
         // future) keeps decoding strictly below input: it only wins after the
@@ -664,29 +672,40 @@ pub async fn run_app<'d, P: EinkPanel>(
                 None => core::future::pending::<()>().await,
             }
         };
+        let light_sleep_due = async {
+            if light_sleep_ready {
+                core::future::pending::<()>().await
+            } else {
+                Timer::at(light_sleep_deadline).await
+            }
+        };
+        let light_sleeps_before = crate::power::light_sleep_count();
         let action = if tocbench.as_ref().is_some_and(TocBenchRun::needs_step) {
             LoopAction::Benchmark
         } else {
             crate::power::set_light_sleep_allowed(
-                !has_background && ttfr.is_none() && tocbench.is_none(),
+                light_sleep_ready && !has_background && ttfr.is_none() && tocbench.is_none(),
             );
-            let selected = select5(
+            let selected = select6(
                 events.receive(),
                 debug_wire::next_command(&mut rx, &mut line),
                 render_due,
                 inactivity_due,
                 background,
+                light_sleep_due,
             )
             .await;
             crate::power::set_light_sleep_allowed(false);
             match selected {
-                Either5::First(event) => LoopAction::Event(event),
-                Either5::Second(command) => LoopAction::Command(command),
-                Either5::Third(()) => LoopAction::Render,
-                Either5::Fourth(()) => LoopAction::InactivityTimeout,
-                Either5::Fifth(()) => LoopAction::Background,
+                Either6::First(event) => LoopAction::Event(event),
+                Either6::Second(command) => LoopAction::Command(command),
+                Either6::Third(()) => LoopAction::Render,
+                Either6::Fourth(()) => LoopAction::InactivityTimeout,
+                Either6::Fifth(()) => LoopAction::Background,
+                Either6::Sixth(()) => LoopAction::LightSleepReady,
             }
         };
+        let resumed_from_light_sleep = crate::power::light_sleep_count() != light_sleeps_before;
         // A battery-powered idle device gets a panel power-off on the existing
         // 10-second dwell heartbeat. Keeping it on while USB is attached avoids
         // adding a charge-pump restart to interactive and TTFR latency.
@@ -713,6 +732,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         let (storage, pool) = &mut *env;
         let was_sleeping = app.is_sleeping();
         let wake = match &action {
+            LoopAction::Event(Event::PhysicalInput(_)) if resumed_from_light_sleep => Wake::Resume,
             LoopAction::Event(_) => Wake::Event,
             LoopAction::Command(Ok(DebugCommand::Ttfr)) => Wake::Event,
             LoopAction::Command(_) => Wake::Command,
@@ -720,6 +740,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Benchmark => Wake::Command,
             LoopAction::Render => Wake::Deadline,
             LoopAction::InactivityTimeout => Wake::Event,
+            LoopAction::LightSleepReady => Wake::Event,
         };
         // A failed settings write stays pending. Retry on the coarse heartbeat
         // even when it produces no repaint; background decode slices must not
@@ -736,6 +757,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             LoopAction::Benchmark => "tocbench",
             LoopAction::Render => "render",
             LoopAction::InactivityTimeout => "inactivity",
+            LoopAction::LightSleepReady => "light-sleep-ready",
         };
         let was_background = matches!(&action, LoopAction::Background);
         // Fold in work the decode task completed between main-loop actions
@@ -937,6 +959,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                 last_input = Instant::now();
                 app.handle_event(Event::InactivityTimeout, storage, pool, &factory);
             }
+            LoopAction::LightSleepReady => {}
         }
         let perf_ms = perf_t0.elapsed().as_millis();
         let action_sd = crate::sdstats::take_stats();

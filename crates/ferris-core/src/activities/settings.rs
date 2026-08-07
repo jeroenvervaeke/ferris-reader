@@ -18,7 +18,9 @@ use crate::activity::{
 };
 use crate::layout::Widget;
 use crate::render::RenderCtx;
-use crate::settings::{cycle, ImageTones, InactivityTimeout, RefreshFrequency, Settings};
+use crate::settings::{
+    cycle, ImageTones, InactivityTimeout, LightSleepDelay, RefreshFrequency, Settings,
+};
 use crate::typography::{Align, Font, ReadSize};
 use crate::ui::{widgets, METRICS};
 use crate::Direction;
@@ -42,6 +44,7 @@ enum Item {
     ImageTones,
     RefreshFrequency,
     InactivityTimeout,
+    LightSleepDelay,
     Developer,
     DisableCache,
     SetClock,
@@ -56,6 +59,7 @@ impl Item {
             Item::ImageTones => "Images",
             Item::RefreshFrequency => "Clean screen",
             Item::InactivityTimeout => "Auto sleep",
+            Item::LightSleepDelay => "Light sleep",
             Item::Developer => "Developer",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
@@ -72,7 +76,11 @@ impl Item {
     fn is_enum(self) -> bool {
         matches!(
             self,
-            Item::FontSize | Item::ImageTones | Item::RefreshFrequency | Item::InactivityTimeout
+            Item::FontSize
+                | Item::ImageTones
+                | Item::RefreshFrequency
+                | Item::InactivityTimeout
+                | Item::LightSleepDelay
         )
     }
 
@@ -144,7 +152,7 @@ impl SettingsActivity {
 
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 8> {
+    fn items(&self) -> heapless::Vec<Item, 9> {
         let mut items = heapless::Vec::new();
         if self.page == Page::Developer {
             let _ = items.push(Item::DisableCache);
@@ -156,6 +164,7 @@ impl SettingsActivity {
         let _ = items.push(Item::ImageTones);
         let _ = items.push(Item::RefreshFrequency);
         let _ = items.push(Item::InactivityTimeout);
+        let _ = items.push(Item::LightSleepDelay);
         let _ = items.push(Item::Developer);
         if self.model.caps().rtc {
             let _ = items.push(Item::SetClock);
@@ -208,6 +217,9 @@ impl SettingsActivity {
             }
             Item::InactivityTimeout => {
                 let _ = value.push_str(self.settings.inactivity_timeout.label());
+            }
+            Item::LightSleepDelay => {
+                let _ = value.push_str(self.settings.light_sleep_delay.label());
             }
             Item::Developer => {}
             Item::DisableCache => {
@@ -273,6 +285,14 @@ impl SettingsActivity {
                 );
                 Outcome::UpdateSettings(self.settings)
             }
+            Item::LightSleepDelay => {
+                self.settings.light_sleep_delay = cycle(
+                    &LightSleepDelay::ALL,
+                    self.settings.light_sleep_delay,
+                    direction,
+                );
+                Outcome::UpdateSettings(self.settings)
+            }
             _ => Outcome::Stay(RenderRequest::None),
         }
     }
@@ -295,7 +315,8 @@ impl SettingsActivity {
             Item::FontSize
             | Item::ImageTones
             | Item::RefreshFrequency
-            | Item::InactivityTimeout => self.adjust(Direction::Forward),
+            | Item::InactivityTimeout
+            | Item::LightSleepDelay => self.adjust(Direction::Forward),
         }
     }
 }
@@ -394,7 +415,8 @@ impl Activity for SettingsActivity {
                 Item::FontSize
                 | Item::ImageTones
                 | Item::RefreshFrequency
-                | Item::InactivityTimeout => Some("Change"),
+                | Item::InactivityTimeout
+                | Item::LightSleepDelay => Some("Change"),
             },
             left: Some("Up"),
             right: Some("Down"),
