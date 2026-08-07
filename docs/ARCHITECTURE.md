@@ -277,8 +277,11 @@ scope, not a checklist to replicate one-to-one.
    onto a consuming panel typestate — `EinkPanel::deep_sleep(self) ->
    Sleeping`, `SleepingPanel::wake(self)` — ordered around the render (wake
    before, sleep after), so pushing a frame to a deep-slept controller is
-   unrepresentable; the UC8253 wake is a hardware reset + re-init, i.e. the
-   cold-boot bring-up. MCU deep sleep is a later step). Tilt page-turn
+   unrepresentable. On X3, foreground idle also enters RTC-timed MCU light
+   sleep between ADC-ladder polls; a Power press persists the reader place,
+   retains route/rotation in RTC memory, and deep-sleeps the MCU until GPIO3
+   wakes it. Resume skips the boot splash and reconstructs the retained route,
+   reopening a reader from its persisted bookmark). Tilt page-turn
    gestures were prototyped (a `firmware/src/imu.rs` QMI8658 driver feeding a
    host-tested tilt classifier) and **removed** as gimmicky — orientation
    alone can't tell a deliberate tilt from setting the device down flat, so a

@@ -12,6 +12,7 @@ File map:
 | `panel/` | X3 UC8253 and X4 SSD1677 drivers, plus their shared SPI transport |
 | `luts.rs` | OEM waveform tables — reference data, do not hand-review the bytes |
 | `input.rs` | ADC-ladder buttons: band tables + sampling (gesture logic lives in ferris-hal `InputTracker`) |
+| `power.rs` | battery-idle light sleep, panel quiescence, and Power-button MCU deep sleep/resume |
 | `probe.rs` | X3 I2C fingerprint (BQ27220/DS3231/QMI8658) + battery readout |
 | `hw.rs` | pin/register constants (pins are documentation; I2C constants are consumed) |
 
@@ -163,22 +164,26 @@ init-code 0, every reading sits ~+1660 counts above the freeink-sdk band
 tables, and the two highest taps (Back/Confirm) clip into the 4095 idle
 rail — they look electrically dead.
 
-Sleep/wake: a short Power press (physical or `press power` over the serial
-debug channel) paints a full-width "⏾ sleeping" badge in place of the
-button sheet (the body — a reader's page — stays), then deep-sleeps the
-panel: the screen holds that frame at zero power, `[POWER] deep-sleeping
-the panel` logs, and every input except the next Power press is swallowed;
-waking re-inits the controller and repaints with a Full flash. The serial
-debug channel stays live while sleeping (`scene`/`shot` dump the held
-frame).
+Sleep/wake: whenever battery-powered foreground work is idle, the ESP32-C3
+enters 15ms RTC-timed light-sleep slices between ADC-ladder samples; the ladder
+has no edge interrupt, so the timer preserves every front/side button. The
+panel's high-voltage drive powers off on the next 10-second idle heartbeat.
+USB traffic keeps both awake so debug and flashing stay reliable.
 
-Not ported yet: IMU tilt input, MCU deep sleep.
+A short Power press paints the full-width "⏾ sleeping" badge, persists the
+reader bookmark, retains the current route and rotation in RTC memory, then
+deep-sleeps both panel and MCU. GPIO3 is the sole deep-sleep wake source.
+Power wake skips the boot splash, suppresses the held wake press until release,
+and restores the retained screen (reopening a reader at its saved bookmark).
+The serial device disconnects during deep sleep and re-enumerates after wake.
+
+Not ported yet: IMU tilt input.
 
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
 (clean screen, no ghosting), I2C probe 3/3, battery readout, all seven
-buttons, sleep/wake (sleep badge painted then panel deep sleep on Power
-press, input swallowed while asleep, wake re-init + Full flash back to the
-same screen with the button sheet restored), and 4-level grayscale (the
+buttons, battery-idle light sleep with side-button wake, and Power deep sleep
+(sleep badge painted, panel + MCU asleep, GPIO3 wake restores the same reader
+frame without replaying the wake press), and 4-level grayscale (the
 `gray` test card's base + gray-refresh sequence runs clean — gray refresh
 ~230ms — and the first refresh after it is the residue-clearing Half
 scrub, leaving the next screen artifact-free).

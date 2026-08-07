@@ -365,12 +365,8 @@ impl<'d> Uc8253X3Panel<'d> {
         if self.ram_state.needs_gray_scrub() {
             self.scrub_white().await?;
         }
-        let mode = if !self.is_screen_on && power == PowerAfter::StayOn {
-            RefreshMode::Half // wake transition gets a stronger waveform
-        } else {
-            mode
-        };
-
+        // CMD_POWER_OFF stops only the high-voltage drive; controller RAM is
+        // retained, so a requested Fast differential remains valid on re-power.
         let fast_mode = mode == RefreshMode::Fast;
         let half_mode = mode == RefreshMode::Half;
         let do_full_sync = (!fast_mode && !half_mode)
@@ -549,6 +545,15 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.ram_state = RamState::BwSynced;
+        Ok(())
+    }
+
+    async fn quiesce(&mut self) -> PanelResult {
+        if self.is_screen_on {
+            self.bus.cmd(CMD_POWER_OFF).await?;
+            self.bus.wait_busy("X3_POF").await?;
+            self.is_screen_on = false;
+        }
         Ok(())
     }
 

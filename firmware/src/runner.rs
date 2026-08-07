@@ -538,10 +538,7 @@ async fn wait_for_decode(done: &'static DecodeDone, request: u32) {
 ///
 /// Owns the panel (by value, not `&mut`): sleep/wake is a consuming
 /// typestate, so the loop parks whichever type it holds in a [`PanelSlot`]
-/// and mirrors [`App::is_sleeping`] onto it after every action. While
-/// asleep the loop still serves the event channel and the serial debug
-/// channel (the core swallows everything but the Power wake press, and
-/// `has_background_work` is false, so the executor parks between events).
+/// and mirrors [`App::is_sleeping`] onto it before the MCU enters deep sleep.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_app<'d, P: EinkPanel>(
     app_mutex: &'static AppMutex,
@@ -670,15 +667,19 @@ pub async fn run_app<'d, P: EinkPanel>(
         let action = if tocbench.as_ref().is_some_and(TocBenchRun::needs_step) {
             LoopAction::Benchmark
         } else {
-            match select5(
+            crate::power::set_light_sleep_allowed(
+                !has_background && ttfr.is_none() && tocbench.is_none(),
+            );
+            let selected = select5(
                 events.receive(),
                 debug_wire::next_command(&mut rx, &mut line),
                 render_due,
                 inactivity_due,
                 background,
             )
-            .await
-            {
+            .await;
+            crate::power::set_light_sleep_allowed(false);
+            match selected {
                 Either5::First(event) => LoopAction::Event(event),
                 Either5::Second(command) => LoopAction::Command(command),
                 Either5::Third(()) => LoopAction::Render,
@@ -686,6 +687,14 @@ pub async fn run_app<'d, P: EinkPanel>(
                 Either5::Fifth(()) => LoopAction::Background,
             }
         };
+        // A battery-powered idle device gets a panel power-off on the existing
+        // 10-second dwell heartbeat. Keeping it on while USB is attached avoids
+        // adding a charge-pump restart to interactive and TTFR latency.
+        let quiesce_panel = matches!(&action, LoopAction::Event(Event::Tick))
+            && !has_background
+            && ttfr.is_none()
+            && tocbench.is_none()
+            && !crate::power::usb_attached();
         if matches!(&action, LoopAction::Background) {
             // Give the low-priority slice the APP lock before this task takes
             // it to apply the outcome. Other actions may preempt the slice;
@@ -1113,7 +1122,15 @@ pub async fn run_app<'d, P: EinkPanel>(
             }
         }
 
-        if presented && !slot.is_asleep() && sleeping {
+        // The idle heartbeat powers down the X3's high-voltage charge pump
+        // while retaining controller RAM for the next differential refresh.
+        if quiesce_panel && !slot.is_asleep() {
+            if let Some(panel) = slot.awake_mut() {
+                panel.quiesce().await?;
+            }
+        }
+
+        if !slot.is_asleep() && sleeping {
             tx.begin();
             let _ = writeln!(tx, "[POWER] deep-sleeping the panel");
             tx.flush();
@@ -1260,6 +1277,15 @@ pub async fn run_app<'d, P: EinkPanel>(
                 &mut upload,
             );
             tx.flush();
+        }
+        if sleeping {
+            let resume = crate::power::ResumeState::capture(app.current_activity(), app.rotation());
+            drop(env);
+            drop(app);
+            tx.begin();
+            let _ = writeln!(tx, "[POWER] MCU deep sleep resume={resume:?}");
+            tx.flush();
+            crate::power::enter_deep_sleep(resume);
         }
     }
 }
@@ -1417,9 +1443,10 @@ fn handle_command(
         DebugCommand::Status => {
             let _ = writeln!(
                 tx,
-                "[DBG] status {} heap_free={}",
+                "[DBG] status {} heap_free={} light_sleeps={}",
                 app.debug_status(),
-                esp_alloc::HEAP.free()
+                esp_alloc::HEAP.free(),
+                crate::power::light_sleep_count()
             );
         }
         DebugCommand::Ttfr | DebugCommand::Benchmark { .. } | DebugCommand::TocBenchmark { .. } => {

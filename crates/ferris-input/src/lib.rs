@@ -45,6 +45,10 @@ impl ButtonSet {
         self.0 |= 1 << button as u8;
     }
 
+    pub fn remove(&mut self, button: Button) {
+        self.0 &= !(1 << button as u8);
+    }
+
     #[must_use]
     pub fn contains(self, button: Button) -> bool {
         self.0 & (1 << button as u8) != 0
@@ -63,6 +67,21 @@ impl ButtonSet {
     pub fn iter(self) -> impl Iterator<Item = Button> {
         Button::ALL.into_iter().filter(move |&b| self.contains(b))
     }
+}
+
+/// Hide the button that woke a fresh boot until it has been released once.
+/// Otherwise that release becomes a new short press and immediately sleeps
+/// the device again.
+pub fn suppress_held_until_released(
+    mut raw: ButtonSet,
+    button: Button,
+    suppress: &mut bool,
+) -> ButtonSet {
+    if *suppress {
+        *suppress = raw.contains(button);
+        raw.remove(button);
+    }
+    raw
 }
 
 /// Per-button debounce + press/long-press state machine.
@@ -245,5 +264,31 @@ mod tests {
                 InputEvent::LongPress(Button::Up)
             ]
         );
+    }
+
+    #[test]
+    fn wake_button_release_is_not_replayed_as_a_new_press() {
+        let power = held(&[Button::Power]);
+        let mut suppress = true;
+        let samples = [
+            (power, 0),
+            (power, 10),
+            (IDLE, 100),
+            (IDLE, 110),
+            (power, 200),
+            (power, 210),
+            (IDLE, 300),
+            (IDLE, 310),
+        ];
+        let mut tracker = InputTracker::new();
+        let mut events = Vec::new();
+        for (raw, at) in samples {
+            tracker.update(
+                suppress_held_until_released(raw, Button::Power, &mut suppress),
+                at,
+                |event| events.push(event),
+            );
+        }
+        assert_eq!(events, [InputEvent::Press(Button::Power)]);
     }
 }
