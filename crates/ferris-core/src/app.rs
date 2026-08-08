@@ -393,6 +393,57 @@ impl App {
         }
     }
 
+    /// Replace the boot splash with the screen retained across MCU deep sleep.
+    /// Reader construction uses the normal open path, so its persisted bookmark
+    /// is restored exactly like a fresh Library open.
+    pub fn restore_after_deep_sleep(
+        &mut self,
+        target: ActivityKind,
+        rotation: Rotation,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
+    ) -> bool {
+        if !self.is_booting() {
+            return false;
+        }
+        let target = match target {
+            ActivityKind::Boot => ActivityKind::Home,
+            target => target,
+        };
+        let reader = matches!(&target, ActivityKind::Reader { .. });
+        self.root = ActivityState::create(
+            ActivityKind::Home,
+            self.model,
+            &self.settings,
+            self.clock,
+            storage,
+            pool,
+            env,
+        );
+        if !matches!(&target, ActivityKind::Home)
+            && self
+                .overlay
+                .push(ActivityState::create(
+                    target,
+                    self.model,
+                    &self.settings,
+                    self.clock,
+                    storage,
+                    pool,
+                    env,
+                ))
+                .is_err()
+        {
+            return false;
+        }
+        self.rotation = rotation;
+        self.reader_open_pending = reader;
+        self.presented_reader_page = None;
+        self.refresh.request(Some(RefreshMode::Full));
+        true
+    }
+
     /// The device model this app was built for.
     #[must_use]
     pub fn model(&self) -> DeviceModel {
@@ -1770,6 +1821,42 @@ mod tests {
         let mut pool = crate::book::InflatePool::new();
         app.open_gray_card(storage, &mut pool, &env);
         app
+    }
+
+    #[test]
+    fn deep_sleep_restore_skips_boot_and_reopens_the_reader() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.txt", b"one page");
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let mut app = app(&mut storage);
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+
+        assert!(app.restore_after_deep_sleep(
+            ActivityKind::Reader {
+                path: String::from("/book.txt"),
+            },
+            Rotation::LandscapeCw,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+
+        assert_eq!(app.current_activity(), "reader");
+        assert_eq!(app.rotation(), Rotation::LandscapeCw);
+        assert_eq!(app.stack_depth(), 2);
+        assert_eq!(
+            app.reader_open_identity().map(|(path, _, _)| path),
+            Some("/book.txt")
+        );
+        assert!(app.needs_render(), "resume must repaint controller RAM");
+
+        handle(
+            &mut app,
+            Event::PhysicalInput(InputEvent::Press(Button::Back)),
+            &mut storage,
+        );
+        assert_eq!(app.current_activity(), "home");
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod imu;
 mod input;
 mod luts;
 mod panel;
+mod power;
 mod probe;
 mod profile;
 mod runner;
@@ -45,8 +46,10 @@ use esp_hal::i2c::master::I2c;
 use esp_hal::spi::master::Spi;
 use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
+use esp_hal::timer::systimer::SystemTimer;
 use esp_println::println;
-use ferris_core::activity::{Ctx, Event};
+use ferris_core::activity::{ActivityKind, Ctx, Event};
+use ferris_core::recents::RecentBooks;
 use ferris_core::{App, FrameBuffer, Rotation, Settings};
 use ferris_hal::{DeviceModel, EinkPanel, Orientation};
 
@@ -182,6 +185,7 @@ async fn dwell_ticker() {
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     let peripherals = esp_hal::init(esp_hal::Config::default());
+    let (resume, deep_wakeup) = power::init(peripherals.LPWR);
 
     // The framebuffer (52,272B on X3) plus activity allocations live here, and
     // — during an EPUB decode — the pooled ~44 KB inflate window, the pager's
@@ -201,10 +205,14 @@ async fn main(spawner: Spawner) {
 
     // esp-rtos needs a timer and the FROM_CPU0 software interrupt
     // (see esp-rtos crate docs); it also provides the embassy time driver.
-    let timg0 = esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
+    let systimer = SystemTimer::new(peripherals.SYSTIMER);
     let software_interrupt =
         esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+    esp_rtos::start_with_idle_hook(
+        systimer.alarm0,
+        software_interrupt.software_interrupt0,
+        power::idle_hook,
+    );
     profile::init();
 
     println!(
@@ -212,6 +220,9 @@ async fn main(spawner: Spawner) {
         ferris_core::FIRMWARE_NAME,
         ferris_core::FIRMWARE_VERSION
     );
+    if deep_wakeup {
+        println!("[POWER] deep-sleep wake resume={resume:?}");
+    }
 
     // ---- X3 I2C bus: fingerprint probe + battery ------------------------
     // GPIO20 SDA / GPIO0 SCL; probe semantics live in probe.rs.
@@ -332,7 +343,7 @@ async fn main(spawner: Spawner) {
         software_interrupt.software_interrupt1,
     ));
     let input_spawner = input_executor.start(esp_hal::interrupt::Priority::Priority2);
-    input_spawner.spawn(input::input_task(ladder, &EVENTS).expect("input task pool"));
+    input_spawner.spawn(input::input_task(ladder, &EVENTS, deep_wakeup).expect("input task pool"));
 
     // ---- Shared SPI bus: e-ink display + SD card ----------------------------
     // GPIO8 SCLK / GPIO10 MOSI / GPIO7 MISO; display CS/DC/RST/BUSY are
@@ -376,7 +387,9 @@ async fn main(spawner: Spawner) {
         Err(e) => panic!("panel init failed: {e:?}"),
     };
 
-    spawner.spawn(boot_ticker().expect("boot ticker task pool"));
+    if resume.is_none() {
+        spawner.spawn(boot_ticker().expect("boot ticker task pool"));
+    }
     spawner.spawn(dwell_ticker().expect("dwell ticker task pool"));
 
     // ---- Decode environment (#41 phase 3) ---------------------------------
@@ -403,7 +416,7 @@ async fn main(spawner: Spawner) {
         println!("[SETTINGS] loaded: {settings:?}");
         // Construct in place: `App` is large enough that moving a temporary
         // through the main task frame can exhaust/corrupt the embedded stack.
-        APP.init_with(|| {
+        let app_mutex = APP.init_with(|| {
             embassy_sync::mutex::Mutex::new(App::new(
                 Ctx {
                     model,
@@ -413,7 +426,29 @@ async fn main(spawner: Spawner) {
                 },
                 settings,
             ))
-        })
+        });
+        if let Some(resume) = resume {
+            let target = match resume.activity {
+                power::ResumeActivity::Home => ActivityKind::Home,
+                power::ResumeActivity::Library => ActivityKind::Library,
+                power::ResumeActivity::RecentBooks => ActivityKind::RecentBooks,
+                power::ResumeActivity::Settings => ActivityKind::Settings,
+                power::ResumeActivity::DeveloperSettings => ActivityKind::DeveloperSettings,
+                power::ResumeActivity::About => ActivityKind::About,
+                power::ResumeActivity::Reader => RecentBooks::load(storage)
+                    .ok()
+                    .and_then(|recent| recent.paths().first().cloned())
+                    .map_or(ActivityKind::Home, |path| ActivityKind::Reader { path }),
+            };
+            let mut app = app_mutex.lock().await;
+            let restored =
+                app.restore_after_deep_sleep(target, resume.rotation, storage, pool, &factory);
+            println!(
+                "[POWER] state restore {}",
+                if restored { "ok" } else { "failed" }
+            );
+        }
+        app_mutex
     };
     static KICK: runner::DecodeKick = runner::DecodeKick::new();
     static DECODE_DONE: runner::DecodeDone = runner::DecodeDone::new();

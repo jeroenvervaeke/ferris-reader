@@ -12,7 +12,7 @@ exclude = ["vendor/embedded-fatfs"]
 
 [features]
 default = []
-bench-profile = ["ferris-core/bench-profile", "dep:critical-section"]
+bench-profile = ["ferris-core/bench-profile"]
 
 [dependencies]
 ferris-hal = { path = "../crates/ferris-hal" }
@@ -67,7 +67,7 @@ heapless = "0.9"
 # The shared SPI bus RefCell must be 'static (Spi<'static> is invariant in
 # its lifetime, so &RefCell<Spi<'static>> can only be &'static).
 static_cell = "2"
-critical-section = { version = "1.2", optional = true }
+critical-section = "1.2"
 
 [profile.release]
 opt-level = "s"

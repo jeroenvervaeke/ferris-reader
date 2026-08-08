@@ -21,6 +21,8 @@
 //!   its transient progress screen with readable content;
 //! - a **sleep/wake** transition presents immediately — a mode change must
 //!   show at once;
+//! - an input that **resumed light sleep** presents immediately — the wake
+//!   press must not pay the normal presentation debounce;
 //! - a **command** that changed state presents immediately — scripted serial
 //!   injections are deliberate and tooling expects a `shot` right after a
 //!   `press` to capture the new frame;
@@ -37,6 +39,8 @@ pub enum Wake {
     Event,
     /// A scripted debug command was handled.
     Command,
+    /// A physical input resumed the MCU from transparent light sleep.
+    Resume,
     /// A background work slice ran.
     Background,
     /// The render-debounce deadline fired.
@@ -111,7 +115,7 @@ impl<T: Copy> Presenter<T> {
         let present = wake == Wake::Deadline
             || (observed.navigated && !observed.defer_navigation_presentation)
             || observed.sleep_changed
-            || (wake == Wake::Command && observed.needs_render);
+            || (matches!(wake, Wake::Command | Wake::Resume) && observed.needs_render);
         if present {
             // Presenting paints every pending change; any armed deadline is
             // consumed with it.
@@ -244,6 +248,13 @@ mod tests {
         // frame, so scripted injections never wait out the debounce.
         let mut p = Presenter::new();
         assert_eq!(p.decide(Wake::Command, changed(), 0u64), Decision::Present);
+    }
+
+    #[test]
+    fn light_sleep_resume_presents_immediately() {
+        let mut p = Presenter::new();
+        assert_eq!(p.decide(Wake::Resume, changed(), 0u64), Decision::Present);
+        assert_eq!(p.pending_since(), None);
     }
 
     #[test]

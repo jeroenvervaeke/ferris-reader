@@ -25,7 +25,7 @@ use esp_hal::Blocking;
 use esp_println::println;
 use ferris_core::activity::Event;
 use ferris_hal::{x4_battery_percent, BatteryReading, Button};
-use ferris_input::{ButtonSet, InputTracker};
+use ferris_input::{suppress_held_until_released, ButtonSet, InputTracker};
 
 /// One resistor-divider band: readings in `(floor, upper]` decode to
 /// `button`, where `floor` is the next band's `upper` (or `i32::MIN` for
@@ -144,7 +144,11 @@ fn read_adc<P: AdcChannel, CS: AdcCalScheme<ADC1<'static>>>(
 }
 
 #[embassy_executor::task]
-pub async fn input_task(mut pins: LadderPins, events: &'static EventChannel) -> ! {
+pub async fn input_task(
+    mut pins: LadderPins,
+    events: &'static EventChannel,
+    mut suppress_power: bool,
+) -> ! {
     // Debounce + press/long-press classification (host-tested in
     // ferris-hal); this loop just feeds it samples and real time.
     let mut tracker = InputTracker::new();
@@ -153,7 +157,7 @@ pub async fn input_task(mut pins: LadderPins, events: &'static EventChannel) -> 
 
     loop {
         let now = Instant::now();
-        let raw = pins.state();
+        let raw = suppress_held_until_released(pins.state(), Button::Power, &mut suppress_power);
         tracker.update(raw, now.as_millis(), |event| {
             println!("[INPUT] {event:?}");
             // try_send: if the app is mid-refresh and the queue is

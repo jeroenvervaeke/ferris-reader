@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use ferris_core::render::Element;
 use ferris_core::settings::{
-    FrontButtonMap, ImageTones, InactivityTimeout, RefreshFrequency, FRONT_POSITIONS,
+    FrontButtonMap, ImageTones, InactivityTimeout, LightSleepDelay, RefreshFrequency,
+    FRONT_POSITIONS,
 };
 use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_core::typography::{text_width, Align, ReadSize};
@@ -43,7 +44,7 @@ fn open_wizard(emu: &mut Emulator) {
 /// From Settings, open the final Developer row.
 fn open_developer(emu: &mut Emulator) {
     open_settings(emu);
-    for _ in 0..6 {
+    for _ in 0..7 {
         emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
@@ -196,6 +197,28 @@ fn inactivity_timeout_cycles_and_persists() {
     assert_eq!(
         boot_on(store).settings().inactivity_timeout,
         InactivityTimeout::Minutes30
+    );
+}
+
+#[test]
+fn light_sleep_delay_cycles_and_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    for _ in 0..6 {
+        emu.press(Button::Right);
+    }
+    assert_eq!(emu.settings().light_sleep_delay, LightSleepDelay::Immediate);
+    emu.press(Button::Down);
+    assert_eq!(emu.settings().light_sleep_delay, LightSleepDelay::Seconds1);
+    emu.press(Button::Up);
+    assert_eq!(emu.settings().light_sleep_delay, LightSleepDelay::Immediate);
+    emu.press(Button::Up);
+    assert_eq!(emu.settings().light_sleep_delay, LightSleepDelay::Seconds30);
+    drop(emu);
+    assert_eq!(
+        boot_on(store).settings().light_sleep_delay,
+        LightSleepDelay::Seconds30
     );
 }
 
@@ -368,6 +391,9 @@ fn settings_sheet_labels_only_the_selected_rows_actions() {
     emu.press(Button::Right); // Auto sleep
     assert!(scene_has_sheet_text(&emu, "Change"));
 
+    emu.press(Button::Right); // Light sleep
+    assert!(scene_has_sheet_text(&emu, "Change"));
+
     emu.press(Button::Right); // Developer
     assert!(scene_has_sheet_text(&emu, "Open"));
     assert!(!scene_has_sheet_text(&emu, "Change"));
@@ -440,6 +466,17 @@ fn display_control_labels_fit_both_profiles_and_orientations() {
             inactivity_timeout.label(),
         ));
     }
+    for light_sleep_delay in LightSleepDelay::ALL {
+        cases.push((
+            Settings {
+                light_sleep_delay,
+                ..Settings::default()
+            },
+            6,
+            "Light sleep",
+            light_sleep_delay.label(),
+        ));
+    }
     for text_antialias in [false, true] {
         cases.push((
             Settings {
@@ -485,7 +522,7 @@ fn main_settings_moves_cache_control_into_developer_screen() {
     assert!(scene_has_text(&emu, "Developer"));
     assert!(!scene_has_text(&emu, "Disable cache"));
 
-    for _ in 0..6 {
+    for _ in 0..7 {
         emu.press(Button::Right);
     }
     emu.press(Button::Confirm);

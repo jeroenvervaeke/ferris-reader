@@ -310,7 +310,7 @@ pub(super) fn run_ttfr(
                 "[TTFR] run={} readable={}ms complete={}ms",
                 run_index + 1,
                 result.readable.elapsed_ms,
-                result.complete.elapsed_ms
+                result.complete.elapsed_ms,
             );
         }
         results.push(result);

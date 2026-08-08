@@ -18,6 +18,29 @@ pub struct BatteryReading {
     pub milliamps: i16,
 }
 
+/// Advance a wrapping counter for elapsed sleep without jumping past its next
+/// equality-triggered alarm. Hardware fires normally on the following tick.
+#[must_use]
+pub const fn resume_counter_without_skipping_alarm(
+    after: u64,
+    missing: u64,
+    alarm: u64,
+    mask: u64,
+) -> u64 {
+    let until_alarm = alarm.wrapping_sub(after) & mask;
+    if until_alarm <= missing {
+        alarm.wrapping_sub(1) & mask
+    } else {
+        after.wrapping_add(missing) & mask
+    }
+}
+
+/// Split a timer value into the high and low register words used to reload it.
+#[must_use]
+pub const fn counter_words(value: u64) -> (u32, u32) {
+    ((value >> 32) as u32, value as u32)
+}
+
 impl BatteryReading {
     /// Current above which the pack counts as charging. A small positive
     /// deadband, not zero: a topped-off pack on the charger reads a few mA
@@ -74,7 +97,36 @@ pub fn x4_battery_percent(millivolts: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::x4_battery_percent;
+    use super::{counter_words, resume_counter_without_skipping_alarm, x4_battery_percent};
+
+    #[test]
+    fn sleeping_counter_never_skips_a_pending_alarm() {
+        const MASK: u64 = (1 << 52) - 1;
+        assert_eq!(
+            resume_counter_without_skipping_alarm(100, 20, 110, MASK),
+            109
+        );
+        assert_eq!(
+            resume_counter_without_skipping_alarm(100, 5, 110, MASK),
+            105
+        );
+        assert_eq!(
+            resume_counter_without_skipping_alarm(100, 20, 100, MASK),
+            99
+        );
+        assert_eq!(
+            resume_counter_without_skipping_alarm(MASK - 3, 5, 1, MASK),
+            0
+        );
+    }
+
+    #[test]
+    fn timer_reload_preserves_the_high_word() {
+        assert_eq!(
+            counter_words(0x000a_bcde_1234_5678),
+            (0x000a_bcde, 0x1234_5678)
+        );
+    }
 
     #[test]
     fn x4_adc_curve_clamps_and_interpolates() {
