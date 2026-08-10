@@ -12,7 +12,7 @@ use esp_hal::rtc_cntl::sleep::{RtcioWakeupSource, TimerWakeupSource, WakeupLevel
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::timer::systimer::{SystemTimer, Unit, UnitConfig};
 use ferris_core::Rotation;
-use ferris_hal::{counter_words, resume_counter_without_skipping_alarm};
+use ferris_hal::{counter_words, resume_counter_without_skipping_alarm, uart_tx_idle};
 use portable_atomic::AtomicU32;
 
 const LIGHT_SLEEP_SLICE: Duration = Duration::from_millis(15);
@@ -140,6 +140,7 @@ pub extern "C" fn idle_hook() -> ! {
             let rtc = rtc.as_mut().expect("RTC initialized before scheduler");
             let timer = TimerWakeupSource::new(LIGHT_SLEEP_SLICE);
 
+            wait_for_uart0_idle();
             let rtc_before = rtc.time_since_power_up();
             let systimer_before = SystemTimer::unit_value(Unit::Unit0);
             let alarm = systimer_alarm0_target();
@@ -171,6 +172,19 @@ pub extern "C" fn idle_hook() -> ! {
             }
             LIGHT_SLEEP_COUNT.fetch_add(1, Ordering::Relaxed);
         });
+    }
+}
+
+/// Drain ROM logging before sleep. esp-hal 1.1.1 omits the UART suspend step;
+/// sleeping with queued bytes can leave a full FIFO and idle transmitter, so
+/// the next battery-mode log blocks forever in `uart_tx_one_char`.
+fn wait_for_uart0_idle() {
+    let uart = esp_hal::peripherals::UART0::regs();
+    while !uart_tx_idle(
+        uart.status().read().txfifo_cnt().bits(),
+        uart.fsm_status().read().st_utx_out().bits(),
+    ) {
+        core::hint::spin_loop();
     }
 }
 

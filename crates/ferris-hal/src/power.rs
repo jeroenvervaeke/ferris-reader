@@ -41,6 +41,12 @@ pub const fn counter_words(value: u64) -> (u32, u32) {
     ((value >> 32) as u32, value as u32)
 }
 
+/// Whether UART transmission is fully drained and safe to carry through sleep.
+#[must_use]
+pub const fn uart_tx_idle(fifo_count: u16, state: u8) -> bool {
+    fifo_count == 0 && state == 0
+}
+
 impl BatteryReading {
     /// Current above which the pack counts as charging. A small positive
     /// deadband, not zero: a topped-off pack on the charger reads a few mA
@@ -97,7 +103,9 @@ pub fn x4_battery_percent(millivolts: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{counter_words, resume_counter_without_skipping_alarm, x4_battery_percent};
+    use super::{
+        counter_words, resume_counter_without_skipping_alarm, uart_tx_idle, x4_battery_percent,
+    };
 
     #[test]
     fn sleeping_counter_never_skips_a_pending_alarm() {
@@ -126,6 +134,13 @@ mod tests {
             counter_words(0x000a_bcde_1234_5678),
             (0x000a_bcde, 0x1234_5678)
         );
+    }
+
+    #[test]
+    fn uart_must_drain_before_light_sleep() {
+        assert!(!uart_tx_idle(128, 0), "captured hung FIFO is not idle");
+        assert!(!uart_tx_idle(0, 1), "active transmitter is not idle");
+        assert!(uart_tx_idle(0, 0));
     }
 
     #[test]
