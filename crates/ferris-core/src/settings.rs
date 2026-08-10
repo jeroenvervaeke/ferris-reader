@@ -294,6 +294,10 @@ pub struct Settings {
     pub inactivity_timeout: InactivityTimeout,
     /// Delay before transparent MCU light sleep after physical user input.
     pub light_sleep_delay: LightSleepDelay,
+    /// Decode EPUB caches opportunistically outside the reader. Off by
+    /// default: enabling it deliberately keeps the device awake until the
+    /// library sweep has finished.
+    pub predecode_books: bool,
 }
 
 /// Encoded settings bytes, sized by the `ferris-hal` blob contract.
@@ -307,8 +311,8 @@ const VERSION: u8 = 2;
 const HEADER_LEN: usize = 4;
 /// Current payload: 4 role bytes + refresh frequency + disable-cache flag +
 /// font-size index + image-tones index + text-antialias flag + inactivity
-/// timeout index + light-sleep delay index.
-const PAYLOAD_LEN: usize = 11;
+/// timeout index + light-sleep delay index + pre-decode flag.
+const PAYLOAD_LEN: usize = 12;
 
 /// CRC-8 (poly 0x31, init 0xFF) — the usual Maxim/Dallas variant, enough to
 /// reject torn flash writes and stale garbage.
@@ -373,6 +377,7 @@ impl Settings {
             self.text_antialias as u8,
             self.inactivity_timeout as u8,
             self.light_sleep_delay as u8,
+            self.predecode_books as u8,
         ];
         // Infallible by construction: header + payload + crc byte fits
         // SETTINGS_MAX_BYTES (compile-time checked).
@@ -484,6 +489,12 @@ impl Settings {
                 settings.light_sleep_delay = delay;
             }
         }
+        // predecode_books is opt-in: older blobs stay off so a firmware
+        // upgrade never unexpectedly keeps the device awake rebuilding its
+        // entire library.
+        if let Some(&raw) = payload.get(11) {
+            settings.predecode_books = raw != 0;
+        }
         Some(settings)
     }
 
@@ -550,6 +561,7 @@ mod tests {
                                             text_antialias,
                                             inactivity_timeout,
                                             light_sleep_delay,
+                                            predecode_books: false,
                                         };
                                         assert_eq!(
                                             Settings::decode(&settings.encode()),
@@ -717,6 +729,7 @@ mod tests {
             text_antialias: true,
             inactivity_timeout: InactivityTimeout::Minutes30,
             light_sleep_delay: LightSleepDelay::Seconds30,
+            predecode_books: true,
         }
     }
 

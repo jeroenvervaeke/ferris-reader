@@ -26,6 +26,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use ferris_core::activity::{Ctx, Event};
+use ferris_core::decoder::DecodeService;
 use ferris_core::render::{Dimensions, Element};
 use ferris_core::{App, FrameBuffer, ReaderPageState, Rotation, Settings};
 use ferris_hal::{
@@ -124,6 +125,7 @@ fn expect_ready<F: Future>(fut: F) -> F::Output {
 pub struct Emulator {
     profile: DeviceProfile,
     app: App,
+    decoder: DecodeService,
     fb: FrameBuffer,
     /// Awake or asleep panel — the shared [`PanelSlot`] typestate parking the
     /// firmware loop also uses, so tests exercise the exact wiring the device
@@ -164,9 +166,11 @@ impl Emulator {
                 settings,
             )
         });
+        let decoder = DecodeService::new(profile.model, &factory);
         let mut emu = Self {
             profile,
             app,
+            decoder,
             // The buffer takes its geometry from the panel, so the pair
             // cannot disagree about dimensions.
             fb: FrameBuffer::new(panel.geometry(), Rotation::Portrait),
@@ -339,12 +343,26 @@ impl Emulator {
     /// One bounded background slice without presenting — the paced
     /// counterpart of [`Self::step_background`].
     pub(crate) fn background_slice(&mut self) {
-        // Machines first (storage-free — outside any env borrow, so their
-        // env locking can't collide), then the storage-applying phases.
-        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-        let _ = self.app.poll_machines(&mut cx);
+        self.decode_slice();
         let env = self.env.clone();
         env.with_sync(|s, pool| self.app.run_background(s, pool));
+    }
+
+    fn decode_slice(&mut self) {
+        while let Some(command) = self.app.take_decode_command() {
+            self.decoder.command(command);
+        }
+        if self.decoder.has_work() {
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            if self.decoder.poll(&mut cx).is_ready() {
+                let env = self.env.clone();
+                env.with_sync(|s, pool| self.decoder.run(s, pool));
+                if let Some(event) = self.decoder.take_event() {
+                    let env = self.env.clone();
+                    env.with_sync(|s, _| self.app.handle_decode_event(event, s));
+                }
+            }
+        }
     }
 
     /// [`App::take_navigated`], for the paced harness's observations.
@@ -382,6 +400,13 @@ impl Emulator {
     /// around a single present. `pub(crate)` so [`PacedEmulator`] runs the
     /// same tail when its presenter decides to present.
     pub(crate) fn settle(&mut self) {
+        // The real worker starts as soon as the UI publishes a command. Give
+        // the deterministic shell that same command/result handoff before its
+        // synchronous present; active builders still advance only through the
+        // normal background pump.
+        if self.app.has_decode_commands() {
+            self.decode_slice();
+        }
         // Persist committed settings changes, exactly like the firmware shell
         // does at the end of a loop iteration.
         if let Some(settings) = self.app.pending_settings() {

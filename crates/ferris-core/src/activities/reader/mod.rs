@@ -33,9 +33,10 @@ use crate::activity::{
     Activity, ActivityKind, Background, ButtonLabels, Ctx, Event, Outcome, RenderRequest,
     SideButtons,
 };
-use crate::book::pagemap::{self, MapBuilder, MapKey, PageMap};
-use crate::book::{
-    Builder, CachePolicy, InflatePool, OpenOptions, Prepared, RestoreTarget, StepState, TargetMode,
+use crate::book::pagemap::{MapKey, PageMap};
+use crate::book::{CachePolicy, InflatePool, OpenOptions, RestoreTarget, TargetMode};
+use crate::decoder::{
+    DecodeBook, DecodeCommand, DecodeFailure, DecodeId, DecodeMap, DecodeProgress, DecodeUpdate,
 };
 use crate::doc::markdown::MarkdownDocument;
 use crate::doc::paginate::Pager;
@@ -49,7 +50,7 @@ use crate::settings::{cycle, ImageTones, Settings};
 use crate::typography::{Font, ReadSize};
 use crate::Direction;
 
-use content::{display_name, resolve_content, Content, ResolvedContent};
+use content::{display_name, is_epub, resolve_content, Content};
 use decode::DecodeRetry;
 use jump::JumpDialog;
 use toc::{ContentsSheet, ContentsState, SheetAction};
@@ -145,6 +146,7 @@ impl SaveState {
 /// pager; an unsupported or failed book always owns exactly one notice.
 #[allow(clippy::large_enum_variant)] // ReaderActivity is already boxed; another box only adds churn.
 enum ReaderBody {
+    Loading,
     Pager(Pager),
     Notice {
         message: &'static str,
@@ -156,15 +158,46 @@ impl ReaderBody {
     fn pager(&self) -> Option<&Pager> {
         match self {
             Self::Pager(pager) => Some(pager),
-            Self::Notice { .. } => None,
+            Self::Loading | Self::Notice { .. } => None,
         }
     }
 
     fn pager_mut(&mut self) -> Option<&mut Pager> {
         match self {
             Self::Pager(pager) => Some(pager),
-            Self::Notice { .. } => None,
+            Self::Loading | Self::Notice { .. } => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DecodeState {
+    progress: DecodeProgress,
+}
+
+impl DecodeState {
+    fn progress(&self) -> (usize, usize) {
+        (self.progress.done, self.progress.total)
+    }
+
+    fn section_progress(&self) -> (u64, u64) {
+        (self.progress.section_done, self.progress.section_total)
+    }
+
+    fn image_debug(&self) -> (u32, u32) {
+        (self.progress.image_id, self.progress.image_steps)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.progress.total > 0 && self.progress.done >= self.progress.total
+    }
+
+    fn is_decoded(&self, _section: usize) -> bool {
+        self.progress.target_decoded
+    }
+
+    fn target_fragment_complete(&self) -> bool {
+        self.progress.fragment_complete
     }
 }
 
@@ -293,6 +326,8 @@ impl ReadingSettingsSheet {
 /// A book open at some page. Boxed by `activities` (it carries the pager's page
 /// buffers) rather than widening every other, small `ActivityState` variant.
 pub struct ReaderActivity {
+    /// Decoder-service generation for this reader.
+    decode_id: DecodeId,
     /// Absolute book path — the title and the saved reading place key off it
     /// (for an EPUB this is the `.epub` itself, not its block cache).
     path: String,
@@ -316,19 +351,21 @@ pub struct ReaderActivity {
     /// Either the layout engine over readable text or the notice that replaces
     /// it. The two modes cannot overlap or both be absent.
     body: ReaderBody,
-    /// The resumable EPUB decoder while a background build is in progress;
-    /// `None` for a `.txt`, a notice, or once the book is fully decoded. Dropped
-    /// when the reader is popped, which stops decoding.
-    build: Option<Builder>,
+    /// Latest service-owned decoder snapshot; never the builder itself.
+    build: Option<DecodeState>,
     /// Decode percentages frozen for one split presentation. The decode
     /// machine may advance while the panel is BUSY, but every grayscale pass
     /// must rebuild the exact same scene as the already-pushed BW base.
     present_progress: Option<(u8, u8)>,
+    /// Whether the in-flight presentation snapshot contains a reader page.
+    presenting_page: bool,
+    /// Neighbour prefetch starts only after a reader page has reached glass.
+    page_presented: bool,
     /// The page-map build, run in the background after decode finishes when no
     /// valid map is cached yet. It records every page start and persists them, so
     /// the next open resumes a deeply-read book at once (see [`crate::book::pagemap`]).
     /// `None` for a `.txt`, a notice, while decoding, or once a map exists.
-    map_build: Option<MapBuilder>,
+    map_build: Option<()>,
     /// The EPUB cache location and reading parameters the page-map keys off, kept
     /// so a build can be started and persisted. `None` for a `.txt` or a notice
     /// (no cache directory to hold a map).
@@ -400,12 +437,6 @@ pub struct ReaderActivity {
     settings: Settings,
     /// Autosave dirtiness, urgency, and failed-write backoff.
     save: SaveState,
-    /// The session-lifetime DEFLATE window pool, loaned into every build and
-    /// map slice (see `book::coro`): owning it here — outside the build — is
-    /// what keeps the ~43 KB window alive across build deaths, so a retry
-    /// never has to re-carve it from a first-fit-shattered heap (the exact
-    /// OutOfMemory that exhausted five straight retry attempts on device).
-    env: alloc::boxed::Box<dyn crate::book::EnvFactory>,
     /// The wrap width images and rebuilt decoders use — the decode retry's
     /// own copy, NOT borrowed from [`map_ctx`](Self::map_ctx): that field is
     /// absent under the disable-cache debug mode, and the retry borrowing it
@@ -431,16 +462,8 @@ pub struct ReaderActivity {
     /// one transient SD error killed the whole build with no retry, no log,
     /// and no banner. See [`resume_decode`](Self::resume_decode).
     decode_retry: Option<DecodeRetry>,
-    /// A decode-machine outcome waiting for storage: recorded by
-    /// `poll_machines` (which runs storage-free), applied by the next
-    /// `run_background` (which has storage).
-    pending_step: Option<(
-        Result<crate::book::Step, crate::book::EpubError>,
-        usize,
-        usize,
-    )>,
-    /// The page-map build finished; persist it on the next storage slice.
-    map_done: bool,
+    /// One command waiting for the App to hand to the decoder service.
+    pending_decode: Option<DecodeCommand>,
     /// The page whose dropped images have all been backfilled (or attempted) —
     /// `None` (or stale, after a page change) means the background loop should
     /// check the visible page for images the fragmented decode dropped and
@@ -470,20 +493,19 @@ impl ReaderActivity {
     /// [`run_background`]: Activity::run_background
     #[allow(clippy::too_many_arguments)] // the open-time facts arrive together
     pub fn open(
+        decode_id: DecodeId,
         path: String,
         model: DeviceModel,
         settings: &Settings,
         resume_override: Option<Position>,
         storage: &mut dyn Storage,
-        pool: &mut InflatePool,
-        env: &dyn crate::book::EnvFactory,
     ) -> Self {
         crate::profile_scope!("reader.open");
         let settings = *settings;
         let disable_cache = settings.disable_cache;
         let font_size = settings.font_size;
-        let mut title = display_name(&path).to_string();
-        let mut author_at = 0;
+        let title = display_name(&path).to_string();
+        let author_at = 0;
         let mut progress_basis = ProgressBasis::Unknown;
         // The book reads in the Luxi serif face at the chosen size; headings
         // scale with it (see `Font::reading_heading`). UI chrome is unaffected.
@@ -508,7 +530,7 @@ impl ReaderActivity {
         } else {
             TargetMode::Canonical
         };
-        let mut saved_pos = resume_override.or_else(|| {
+        let saved_pos = resume_override.or_else(|| {
             progress
                 .as_ref()
                 .and_then(|progress| progress.position_for(&path))
@@ -521,33 +543,27 @@ impl ReaderActivity {
         });
         // Images are stored at most content-width wide, so the common case
         // blits 1:1 with no per-render resampling.
-        let resolved = resolve_content(
-            &path,
-            OpenOptions {
-                cache: if disable_cache {
-                    CachePolicy::Rebuild
-                } else {
-                    CachePolicy::Reuse
-                },
-                image_width: content_width,
-                target,
-                index_images: true,
-                restore_window: crate::book::RestoreWindow::default(),
+        let epub = is_epub(&path);
+        let options = OpenOptions {
+            cache: if disable_cache {
+                CachePolicy::Rebuild
+            } else {
+                CachePolicy::Reuse
             },
-            storage,
-            pool,
-            env,
-        );
-        let mut build = None;
-        let mut map_ctx = None;
+            image_width: content_width,
+            target,
+            index_images: true,
+            restore_window: crate::book::RestoreWindow::default(),
+        };
+        let resolved = resolve_content(&path);
+        let build = epub.then_some(DecodeState::default());
+        let map_ctx: Option<MapCtx> = None;
         let mut have_map = false;
-        let mut image_dir = None;
-        let mut marker_path = None;
+        let image_dir = None;
+        let marker_path = None;
         let body = match resolved {
-            ResolvedContent::Notice { message, retryable } => {
-                ReaderBody::Notice { message, retryable }
-            }
-            ResolvedContent::Readable(content) => {
+            None => ReaderBody::Loading,
+            Some(content) => {
                 let doc: Box<dyn Document + Send> = match content {
                     Content::Text(p) => {
                         if let Ok(len) = storage.len(&p) {
@@ -560,69 +576,6 @@ impl ReaderActivity {
                             progress_basis = ProgressBasis::Bytes(len);
                         }
                         Box::new(MarkdownDocument::new(p))
-                    }
-                    Content::Epub(prepared) => {
-                        let Prepared {
-                            cache_dir,
-                            marker,
-                            fragment,
-                            build: remaining,
-                            meta,
-                        } = *prepared;
-                        build = remaining;
-                        image_dir = Some(cache_dir.clone());
-                        marker_path = Some(marker.clone());
-                        if let Some(book_title) = meta.title {
-                            title = book_title;
-                        }
-                        if let Some(author) = meta.author {
-                            let packed_len = title
-                                .len()
-                                .checked_add(1)
-                                .and_then(|start| u16::try_from(start).ok());
-                            if let Some(start) = packed_len
-                                .filter(|_| title.try_reserve_exact(author.len() + 1).is_ok())
-                            {
-                                title.push('\0');
-                                title.push_str(&author);
-                                author_at = start;
-                            }
-                        }
-                        // A legacy saved place (a flat byte offset from a session
-                        // before positions became section-encoded) is translated
-                        // exactly against the decoded prefix. An offset the prefix
-                        // doesn't cover yet stays *untranslated*: the rebuild
-                        // reproduces the same section lengths, so it is re-tried as
-                        // sections complete (see `retranslate_pending`) — never
-                        // silently dropped.
-                        if let Some(pos) = saved_pos {
-                            if structured::split_section_position(pos.block).is_none() {
-                                if let Some(block) = structured::translate_flat(
-                                    &cache_dir, &marker, pos.block, storage,
-                                ) {
-                                    saved_pos = Some(Position {
-                                        block,
-                                        within: pos.within,
-                                    });
-                                }
-                            }
-                        }
-                        // The page-map is a card-cache artifact: with the cache
-                        // disabled (the decoder-iteration debug toggle) the book is
-                        // re-decoded every open and the map is never loaded, so
-                        // building it would be pure wasted background work — skip it.
-                        if !disable_cache {
-                            map_ctx = Some(MapCtx {
-                                cache_dir: cache_dir.clone(),
-                                marker: marker.clone(),
-                                content_width,
-                                page_height,
-                                font_size,
-                            });
-                        }
-                        Box::new(SectionedDocument::with_fragment(
-                            cache_dir, marker, fragment, storage,
-                        ))
                     }
                 };
                 let mut pager = Pager::open(doc, content_width, page_height, body_font, storage);
@@ -716,9 +669,10 @@ impl ReaderActivity {
         let pending_resume = saved_pos.filter(|&saved| {
             saved != Position::default()
                 && build.is_some()
-                && body.pager().is_some_and(|pager| pager.position() != saved)
+                && body.pager().is_none_or(|pager| pager.position() != saved)
         });
         let mut activity = Self {
+            decode_id,
             path,
             model,
             progress,
@@ -730,6 +684,8 @@ impl ReaderActivity {
             body,
             build,
             present_progress: None,
+            presenting_page: false,
+            page_presented: false,
             map_build: None,
             map_ctx,
             have_map,
@@ -745,18 +701,23 @@ impl ReaderActivity {
             target_mode,
             settings,
             save: SaveState::Clean,
-            env: env.clone_box(),
             content_width,
             last_decode_error: None,
             restore_bucket_shown: None,
             fail_stamp: (0, 0),
             decode_retry: None,
-            pending_step: None,
-            map_done: false,
+            pending_decode: None,
             backfilled_at: None,
             backfill_failed: Vec::new(),
             backfill_diag: (ImageId::NONE, crate::book::Backfill::Ok),
         };
+        if epub {
+            activity.pending_decode = Some(DecodeCommand::Open {
+                id: decode_id,
+                path: activity.path.clone(),
+                options,
+            });
+        }
         // If the book is already fully decoded and lacks a valid map, start the
         // background build now (nothing else will trigger it — the decode phase
         // that normally does is already finished).
@@ -764,6 +725,216 @@ impl ReaderActivity {
         let _ = activity.sync_page_images(storage);
         activity.refresh_reading_progress();
         activity
+    }
+
+    pub(crate) fn decode_id(&self) -> DecodeId {
+        self.decode_id
+    }
+
+    pub(crate) fn take_decode_command(&mut self) -> Option<DecodeCommand> {
+        self.pending_decode.take()
+    }
+
+    pub(crate) fn cancel_decode(&mut self) -> Option<DecodeCommand> {
+        (self.build.is_some() || self.map_build.is_some())
+            .then_some(DecodeCommand::Cancel { id: self.decode_id })
+    }
+
+    pub(crate) fn apply_decode_update(
+        &mut self,
+        update: DecodeUpdate,
+        storage: &mut dyn Storage,
+    ) -> bool {
+        match update {
+            DecodeUpdate::Opened { id, book, progress } if id == self.decode_id => {
+                self.install_decode_book(book, progress, storage)
+            }
+            DecodeUpdate::Stepped {
+                id,
+                step,
+                before,
+                progress,
+            } if id == self.decode_id => {
+                self.build = Some(DecodeState { progress });
+                self.apply_decode_step(Ok(step), before, progress.done, storage)
+                    .repaint
+            }
+            DecodeUpdate::Failed {
+                id,
+                failure,
+                stalled_at,
+                alloc_site,
+                alloc_size,
+            } if id == self.decode_id => {
+                self.fail_stamp = (alloc_site, alloc_size);
+                self.apply_decode_step(Err(failure), stalled_at, stalled_at, storage)
+                    .repaint
+            }
+            DecodeUpdate::OpenFailed { id, failure } if id == self.decode_id => {
+                if let Some(stalled_at) = self.decode_retry.as_ref().map(|retry| retry.stalled_at())
+                {
+                    return self
+                        .apply_decode_step(Err(failure), stalled_at, stalled_at, storage)
+                        .repaint;
+                }
+                let (message, retryable) = match failure {
+                    DecodeFailure::NoStorage => ("No SD card", true),
+                    DecodeFailure::Storage => ("Storage error", true),
+                    DecodeFailure::OutOfMemory => ("Book too large to open", false),
+                    DecodeFailure::InvalidMimetype => ("Invalid EPUB file", false),
+                    DecodeFailure::Malformed | DecodeFailure::Zip => {
+                        ("Can't open this EPUB", false)
+                    }
+                };
+                self.build = None;
+                self.body = ReaderBody::Notice { message, retryable };
+                true
+            }
+            DecodeUpdate::Cancelled { id, map } if id == self.decode_id => {
+                if map {
+                    self.map_build = None;
+                } else {
+                    self.build = None;
+                }
+                false
+            }
+            DecodeUpdate::MapReady { id, available } if id == self.decode_id => {
+                self.map_build = None;
+                self.have_map = false;
+                let starts = self
+                    .map_ctx
+                    .as_ref()
+                    .filter(|_| available)
+                    .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
+                if let Some(map) = starts {
+                    self.have_map = true;
+                    self.install_page_progress(map.starts())
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn install_decode_book(
+        &mut self,
+        book: DecodeBook,
+        progress: Option<DecodeProgress>,
+        storage: &mut dyn Storage,
+    ) -> bool {
+        let DecodeBook {
+            cache_dir,
+            marker,
+            fragment,
+            meta,
+            complete,
+        } = book;
+        if let Some(book_title) = meta.title {
+            self.title = book_title;
+            self.author_at = 0;
+        }
+        if let Some(author) = meta.author {
+            let packed_len = self
+                .title
+                .len()
+                .checked_add(1)
+                .and_then(|start| u16::try_from(start).ok());
+            if let Some(start) =
+                packed_len.filter(|_| self.title.try_reserve_exact(author.len() + 1).is_ok())
+            {
+                self.title.push('\0');
+                self.title.push_str(&author);
+                self.author_at = start;
+            }
+        }
+
+        let mut saved = self.pending_resume;
+        if let Some(pos) = saved {
+            if structured::split_section_position(pos.block).is_none() {
+                if let Some(block) =
+                    structured::translate_flat(&cache_dir, &marker, pos.block, storage)
+                {
+                    saved = Some(Position {
+                        block,
+                        within: pos.within,
+                    });
+                }
+            }
+        }
+        self.pending_resume = saved;
+        self.image_dir = Some(cache_dir.clone());
+        self.marker = Some(marker.clone());
+        let dimensions = geometry(self.model, Font::Reading(self.settings.font_size));
+        if !self.settings.disable_cache {
+            self.map_ctx = Some(MapCtx {
+                cache_dir: cache_dir.clone(),
+                marker: marker.clone(),
+                content_width: dimensions.width,
+                page_height: dimensions.height,
+                font_size: self.settings.font_size,
+            });
+        }
+        let fragment = fragment.map(|fragment| crate::book::TargetFragment {
+            section: fragment.section,
+            start: fragment.start,
+            path: fragment.path,
+        });
+        let doc = Box::new(SectionedDocument::with_fragment(
+            cache_dir, marker, fragment, storage,
+        ));
+        let mut pager = Pager::open(
+            doc,
+            dimensions.width,
+            dimensions.height,
+            Font::Reading(self.settings.font_size),
+            storage,
+        );
+        let map = self
+            .map_ctx
+            .as_ref()
+            .filter(|_| complete)
+            .and_then(|ctx| PageMap::load(&ctx.cache_dir, ctx.key(), storage));
+        self.have_map = map.is_some();
+        if let Some(saved) = saved {
+            if let Some(map) = &map {
+                pager.resume_from_starts(storage, saved, map.starts());
+            } else {
+                pager.seek(storage, saved);
+                if pager.item_count() == 0 {
+                    let section_start = structured::split_section_position(saved.block)
+                        .map(|position| Position {
+                            block: structured::section_position(position.section, 0),
+                            within: 0,
+                        })
+                        .unwrap_or_default();
+                    pager.seek(storage, section_start);
+                    if pager.item_count() == 0 && section_start != Position::default() {
+                        pager.seek(storage, Position::default());
+                    }
+                }
+            }
+        }
+        if let Some(map) = &map {
+            if let Some(pages) = PageProgress::from_starts(map.starts(), pager.position()) {
+                if let Some(pages) = crate::book::try_boxed(pages) {
+                    self.progress_basis = ProgressBasis::Pages(pages);
+                }
+            }
+        }
+        self.build = progress.map(|progress| DecodeState { progress });
+        self.pending_resume = saved.filter(|saved| {
+            *saved != Position::default()
+                && self.build.is_some()
+                && (pager.item_count() == 0 || pager.position() != *saved)
+        });
+        self.body = ReaderBody::Pager(pager);
+        if complete {
+            self.ensure_map_build(storage);
+        }
+        let _ = self.sync_page_images(storage);
+        self.refresh_reading_progress();
+        true
     }
 
     fn pager(&self) -> Option<&Pager> {
@@ -991,6 +1162,7 @@ impl ReaderActivity {
     }
 
     pub(crate) fn begin_present(&mut self) {
+        self.presenting_page = self.pager().is_some();
         self.present_progress = self.build.as_ref().map(|build| {
             let (done, total) = build.progress();
             let overall = (done.saturating_mul(100))
@@ -1008,6 +1180,11 @@ impl ReaderActivity {
 
     pub(crate) fn end_present(&mut self) {
         self.present_progress = None;
+        self.presenting_page = false;
+    }
+
+    pub(crate) fn commit_present(&mut self) {
+        self.page_presented |= self.presenting_page;
     }
 
     pub(crate) fn machine_progress_token(&self) -> u64 {
@@ -1019,8 +1196,7 @@ impl ReaderActivity {
         done ^ total.rotate_left(11)
             ^ consumed.rotate_left(23)
             ^ size.rotate_left(37)
-            ^ u64::from(self.pending_step.is_some()).rotate_left(53)
-            ^ u64::from(self.map_done).rotate_left(59)
+            ^ u64::from(self.map_build.is_some()).rotate_left(53)
     }
 
     fn present_percent(&self, section: bool) -> usize {
@@ -1126,7 +1302,7 @@ impl ReaderActivity {
             return false;
         }
         let Some(pager) = self.pager() else {
-            return true; // a notice is already the final open screen
+            return matches!(self.body, ReaderBody::Notice { .. });
         };
         if pager.errored() || (pager.item_count() == 0 && self.build.is_none()) {
             return true;
@@ -1134,29 +1310,52 @@ impl ReaderActivity {
         if pager.item_count() == 0 || (self.build.is_some() && pager.at_end()) {
             return false;
         }
+        self.visible_page_images_ready() || (self.build.is_none() && !self.wants_image_backfill())
+    }
+
+    pub(crate) fn open_handoff_ready(&self) -> bool {
+        !self.page_presented
+            && match &self.body {
+                ReaderBody::Pager(pager) => {
+                    self.target_mode == TargetMode::FastFragment && pager.item_count() > 0
+                }
+                ReaderBody::Notice { .. } => true,
+                ReaderBody::Loading => false,
+            }
+    }
+
+    fn visible_page_images_ready(&self) -> bool {
         self.page_image_ids
             .iter()
             .all(|&id| self.has_page_image(id))
-            || (self.build.is_none() && !self.wants_image_backfill())
     }
 
     /// Whether all persistent artifacts needed by a warm-cache TTFR open were
     /// present at construction. Neighbour prefetch deliberately does not count:
     /// it runs after the visible restored page is already complete and therefore
     /// cannot affect either TTFR milestone.
-    pub(crate) fn benchmark_cache_ready(&self) -> bool {
-        self.build.is_none()
-            && self.map_build.is_none()
-            && self.have_map
-            && self.pending_resume.is_none()
-            && self.decode_retry.is_none()
-            && !self.wants_image_backfill()
+    pub(crate) fn benchmark_cache_ready(&self) -> Option<bool> {
+        if matches!(self.body, ReaderBody::Loading) {
+            return None;
+        }
+        Some(
+            self.build.is_none()
+                && self.map_build.is_none()
+                && self.have_map
+                && self.pending_resume.is_none()
+                && self.decode_retry.is_none()
+                && !self.wants_image_backfill(),
+        )
     }
 
     /// The book, resolved page start, and bookmark policy used by this open.
     pub(crate) fn open_identity(&self) -> Option<(&str, Position, TargetMode)> {
-        self.pager()
-            .map(|pager| (self.path.as_str(), pager.position(), self.target_mode))
+        Some((
+            self.path.as_str(),
+            self.pager()
+                .map_or_else(|| self.pending_resume.unwrap_or_default(), Pager::position),
+            self.target_mode,
+        ))
     }
 
     pub(crate) fn contents_state(&self) -> crate::app::ReaderContentsState {
@@ -1209,9 +1408,7 @@ impl ReaderActivity {
     /// there is a cache directory (EPUB), decoding has finished, and no valid map
     /// is cached yet. A no-op otherwise, so it is safe to call on open and again
     /// when decoding completes.
-    fn ensure_map_build(&mut self, storage: &mut dyn Storage) {
-        // (constructed through the erased env so the machine can reach
-        // storage on its own once the shell polls it)
+    fn ensure_map_build(&mut self, _storage: &mut dyn Storage) {
         if self.have_map
             || self.build.is_some()
             || self.map_build.is_some()
@@ -1230,14 +1427,16 @@ impl ReaderActivity {
         let Some(ctx) = &self.map_ctx else {
             return; // a .txt or a notice: no cache directory to hold a map
         };
-        self.map_build = self.env.map_builder(
-            ctx.cache_dir.clone(),
-            ctx.marker.clone(),
-            ctx.content_width,
-            ctx.page_height,
-            ctx.body_font(),
-            storage,
-        );
+        if self.pending_decode.is_none() {
+            self.pending_decode = Some(DecodeCommand::BuildMap(DecodeMap {
+                id: self.decode_id,
+                cache_dir: ctx.cache_dir.clone(),
+                marker: ctx.marker.clone(),
+                key: ctx.key(),
+                body_font: ctx.body_font(),
+            }));
+            self.map_build = Some(());
+        }
     }
 
     /// Persist the current place unconditionally (the caller has decided a
@@ -1253,7 +1452,7 @@ impl ReaderActivity {
                 );
                 progress.save(storage).is_ok()
             }
-            (ReaderBody::Notice { .. }, _) => true,
+            (ReaderBody::Loading | ReaderBody::Notice { .. }, _) => true,
             (ReaderBody::Pager(_), None) => false,
         };
         if saved {
@@ -1294,20 +1493,19 @@ impl ReaderActivity {
         Outcome::Pop
     }
 
-    /// Detach a closing reader until its decode machine has returned every
-    /// borrowed pool buffer and a failed exit save has succeeded. Page-map
-    /// work owns no pool resources and can stop immediately.
+    /// Detach a closing reader only while a failed exit save is pending. The
+    /// decoder service owns and cancels its machines independently.
     pub(crate) fn begin_close(&mut self) -> bool {
         let save_pending = self.close_save_pending();
         self.page_images = Vec::new();
         self.page_alts = Vec::new();
         self.map_build = None;
-        self.map_done = false;
-        self.build.is_some() || save_pending
+        self.build = None;
+        save_pending
     }
 
     pub(crate) fn close_has_background_work(&self) -> bool {
-        self.build.is_some() || !self.close_save_pending() || !self.save.waiting_for_retry()
+        !self.close_save_pending() || !self.save.waiting_for_retry()
     }
 
     pub(crate) fn rearm_close_save(&mut self) {
@@ -1316,29 +1514,16 @@ impl ReaderActivity {
         }
     }
 
-    /// Retry a failed exit save after decode cancellation. Returns whether the
-    /// detached reader can now be dropped.
+    /// Retry a failed exit save. Returns whether the detached reader can drop.
     pub(crate) fn run_close(&mut self, storage: &mut dyn Storage) -> bool {
-        if self.build.is_some() {
-            return false;
-        }
         if self.close_save_pending() && !self.save.waiting_for_retry() {
             self.persist_place(storage);
         }
         !self.close_save_pending()
     }
 
-    pub(crate) fn poll_close(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
-        let Some(build) = &mut self.build else {
-            return core::task::Poll::Ready(());
-        };
-        match build.poll_cancel(cx) {
-            core::task::Poll::Ready(()) => {
-                self.build = None;
-                core::task::Poll::Ready(())
-            }
-            core::task::Poll::Pending => core::task::Poll::Pending,
-        }
+    pub(crate) fn poll_close(&mut self, _cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+        core::task::Poll::Ready(())
     }
 
     fn has_contents(&self) -> bool {
@@ -1489,8 +1674,9 @@ impl ReaderActivity {
         }
 
         if self.settings.font_size != original.font_size {
-            let _ = self.map_build.take();
-            self.map_done = false;
+            if self.map_build.take().is_some() {
+                self.pending_decode = Some(DecodeCommand::Cancel { id: self.decode_id });
+            }
             let font = Font::Reading(original.font_size);
             let geometry = geometry(self.model, font);
             let position = self.pager().map(Pager::position);
@@ -1553,8 +1739,9 @@ impl ReaderActivity {
             // Bound the fallible page snapshot exactly as Apply did: visible
             // images stay drawable, while off-page residents leave room for
             // the transactional reflow.
-            let _ = self.map_build.take();
-            self.map_done = false;
+            if self.map_build.take().is_some() {
+                self.pending_decode = Some(DecodeCommand::Cancel { id: self.decode_id });
+            }
             self.park_page_images(storage);
             let new_font = Font::Reading(target.font_size);
             let new_geometry = geometry(self.model, new_font);
@@ -1627,8 +1814,9 @@ impl ReaderActivity {
             self.persist_place(storage);
         }
         if font_changed {
-            let _ = self.map_build.take();
-            self.map_done = false;
+            if self.map_build.take().is_some() {
+                self.pending_decode = Some(DecodeCommand::Cancel { id: self.decode_id });
+            }
             let new_geometry = geometry(self.model, Font::Reading(draft.font_size));
             if matches!(&self.progress_basis, ProgressBasis::Pages(_)) {
                 self.progress_basis = ProgressBasis::Unknown;
@@ -1869,12 +2057,17 @@ impl ReaderActivity {
                         // A page map is only a future-open accelerator. Drop it
                         // so the foreground TOC gets the heap, then rebuild it
                         // after the sheet closes.
-                        if self.map_build.take().is_some() {
-                            self.map_done = false;
+                        if self.map_build.is_some() {
+                            self.pending_decode =
+                                Some(DecodeCommand::Cancel { id: self.decode_id });
                             self.contents = ContentsState::LoadingMap;
                             return Outcome::Stay(RenderRequest::None);
                         }
                         if self.build.is_some() {
+                            if self.visible_page_images_ready() {
+                                self.pending_decode =
+                                    Some(DecodeCommand::Cancel { id: self.decode_id });
+                            }
                             self.contents = ContentsState::LoadingDecode;
                             return Outcome::Stay(RenderRequest::None);
                         }
@@ -2024,6 +2217,13 @@ impl Activity for ReaderActivity {
             self.close_contents();
             return Outcome::Stay(RenderRequest::Fast);
         }
+        if matches!(self.body, ReaderBody::Loading) {
+            return if back_pressed {
+                Outcome::Pop
+            } else {
+                Outcome::Stay(RenderRequest::None)
+            };
+        }
         if let ReaderBody::Notice { retryable, .. } = &self.body {
             return if back_pressed {
                 Outcome::Pop
@@ -2171,6 +2371,13 @@ impl Activity for ReaderActivity {
                 left: Some("Up"),
                 right: Some("Down"),
             }
+        } else if matches!(self.body, ReaderBody::Loading) {
+            ButtonLabels {
+                back: Some("Back"),
+                confirm: None,
+                left: None,
+                right: None,
+            }
         } else if let ReaderBody::Notice { retryable, .. } = &self.body {
             ButtonLabels {
                 back: Some("Back"),
@@ -2229,75 +2436,8 @@ impl Activity for ReaderActivity {
     }
 
     fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
-        use core::task::Poll;
-        // An unapplied outcome parks the machines until `run_background`
-        // (which owns storage) consumes it — outcomes are never coalesced.
-        if self.pending_step.is_some() || self.map_done {
-            return Poll::Ready(Background {
-                repaint: false,
-                more: true,
-            });
-        }
-        let stopping_decoder = matches!(
-            &self.contents,
-            ContentsState::LoadingDecode | ContentsState::ResumingDecode
-        );
-        let finish_visible_image = matches!(&self.contents, ContentsState::LoadingDecode)
-            && self
-                .page_image_ids
-                .iter()
-                .any(|&id| !self.has_page_image(id));
-        if stopping_decoder && !finish_visible_image {
-            if let Some(builder) = &mut self.build {
-                return match builder.poll_cancel(cx) {
-                    Poll::Ready(()) => {
-                        self.build = None;
-                        Poll::Ready(Background {
-                            repaint: false,
-                            more: true,
-                        })
-                    }
-                    Poll::Pending => Poll::Pending,
-                };
-            }
-            return Poll::Ready(Background {
-                repaint: false,
-                more: true,
-            });
-        }
-        if let Some(builder) = &mut self.build {
-            let (done_before, _) = builder.progress();
-            return match builder.poll_step(cx) {
-                Poll::Ready(result) => {
-                    let (done_after, _) = builder.progress();
-                    self.pending_step = Some((result, done_before, done_after));
-                    Poll::Ready(Background {
-                        repaint: false,
-                        more: true,
-                    })
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-        if self.contents.is_transition() {
-            return Poll::Ready(Background {
-                repaint: false,
-                more: true,
-            });
-        }
-        if let Some(map) = &mut self.map_build {
-            return match map.poll_step(cx) {
-                Poll::Ready(state) => {
-                    self.map_done = state == StepState::Done;
-                    Poll::Ready(Background {
-                        repaint: false,
-                        more: true,
-                    })
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-        Poll::Ready(Background::default())
+        let _ = cx;
+        core::task::Poll::Ready(Background::default())
     }
 
     fn run_background(
@@ -2327,14 +2467,6 @@ impl Activity for ReaderActivity {
                 repaint,
                 more: self.has_background_work(),
             };
-        }
-
-        // Phase 1 — apply the decode machine's latest outcome (the machine
-        // itself is advanced storage-free by [`poll_machines`]; this slice
-        // owns the storage-touching reactions: landing the first page,
-        // scheduling retries, progress repaints).
-        if let Some((result, done_before, done_after)) = self.pending_step.take() {
-            return self.apply_decode_step(result, done_before, done_after, storage);
         }
 
         // Contents owns the decoder's pooled buffers while visible. Stop the
@@ -2426,34 +2558,11 @@ impl Activity for ReaderActivity {
             };
         }
 
-        // Phase 4 — build and persist the page-map, then retain its bounded
-        // progress index for this session.
+        // Phase 4 — the service-owned page-map machine is still running.
         if self.map_build.is_some() {
-            let done = core::mem::take(&mut self.map_done);
-            if !done {
-                return Background {
-                    repaint: false,
-                    more: true,
-                };
-            }
-            let mut repaint = false;
-            if let Some(builder) = self.map_build.take() {
-                if builder.is_complete() {
-                    // Best-effort: a storage failure just leaves no map, so the
-                    // next open falls back to the (correct, slower) plain resume.
-                    if let Some(ctx) = &self.map_ctx {
-                        self.have_map =
-                            pagemap::save(&ctx.cache_dir, ctx.key(), builder.starts(), storage)
-                                .is_ok();
-                    }
-                    repaint = self.install_page_progress(builder.starts());
-                }
-            }
             return Background {
-                // Gray image pages wait until the next interaction: repainting
-                // them here would repeat an otherwise-settled gray pass.
-                repaint,
-                more: false,
+                repaint: false,
+                more: true,
             };
         }
 
@@ -2515,17 +2624,14 @@ mod tests {
     use crate::Settings;
 
     fn open_text(storage: &mut SyncEnv<MemStorage>) -> ReaderActivity {
-        let env = storage.clone();
-        let mut pool = InflatePool::new();
         let settings = Settings::default();
         ReaderActivity::open(
+            1,
             String::from("/book.txt"),
             DeviceModel::X4,
             &settings,
             None,
             storage,
-            &mut pool,
-            &env,
         )
     }
 

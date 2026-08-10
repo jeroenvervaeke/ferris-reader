@@ -20,6 +20,7 @@ use ferris_hal::{
 
 use crate::activities::{ActivityState, ReaderActivity};
 use crate::activity::{ActivityKind, Ctx, Event, Outcome, RenderRequest};
+use crate::decoder::{DecodeCommand, DecodeEvent, DecodeId};
 use crate::doc::Position;
 use crate::framebuffer::{FrameBuffer, Rotation};
 use crate::layout::{ElementSink, Rect};
@@ -275,16 +276,16 @@ pub struct App {
     /// no-op.
     root: ActivityState,
     overlay: heapless::Vec<ActivityState, OVERLAY_DEPTH>,
-    /// A reader already removed from the visible stack whose decode coroutine
-    /// is returning its checked-out buffers or whose failed exit save is
-    /// waiting for a retry.
+    /// A reader already removed from the visible stack whose failed exit save
+    /// or local page work is waiting for a retry.
     closing_reader: Option<alloc::boxed::Box<ReaderActivity>>,
-    /// An immediate reopen pressed before `closing_reader` finished. The env
-    /// clone lets the storage-owning background phase construct it afterward.
-    pending_reader: Option<(
-        alloc::string::String,
-        alloc::boxed::Box<dyn crate::book::EnvFactory>,
-    )>,
+    /// Commands waiting for the shell-owned decoder service. Boxed because
+    /// firmware statics otherwise reduce the main stack reservation.
+    decode_commands: alloc::boxed::Box<heapless::Deque<DecodeCommand, 8>>,
+    decode_busy: bool,
+    decode_token: u64,
+    next_decode_id: DecodeId,
+    decode_hint: Option<u64>,
     /// Coalesces refresh requests and escalates Fast streaks to a ghost-clearing
     /// Full flash. Independent of the stack — see [`RefreshPolicy`].
     refresh: RefreshPolicy,
@@ -304,9 +305,8 @@ pub struct App {
     /// Set when an event pushed, popped, or replaced an activity — a route
     /// change, as opposed to an in-screen update. Collected by
     /// [`take_navigated`](Self::take_navigated); shells normally present route
-    /// changes immediately instead of debouncing them. A cold Reader open is
-    /// the exception: one debounce interval lets its transient progress scene
-    /// be replaced before it reaches the panel.
+    /// changes immediately instead of debouncing them. A Reader open waits
+    /// until its decoder hands back something worth presenting.
     navigated: bool,
     /// True while the device sleeps (Power short-press toggles it). The panel
     /// holds its last frame at zero power, so sleeping draws nothing: input
@@ -330,8 +330,8 @@ pub struct App {
     band_scratch: Vec<u8>,
     /// Reader state from the exact scene whose panel present completed.
     presented_reader_page: Option<ReaderPageState>,
-    /// A normal book open still showing a temporary decode/restore screen.
-    /// Cleared when the first settled page receives its clean Full refresh.
+    /// A normal book open still waiting for its first presentable decoder
+    /// handoff. Cleared when the settled page receives its clean Full refresh.
     reader_open_pending: bool,
     /// The reader's explicit Refresh button requested the panel's strongest
     /// cleaning sequence for the next Full presentation.
@@ -359,12 +359,13 @@ impl App {
         let mut refresh = RefreshPolicy::default();
         // The boot splash needs an initial full paint.
         refresh.request(Some(RefreshMode::Full));
-        Self {
+        let mut app = Self {
             model,
             settings,
             settings_dirty: false,
             root: ActivityState::create(
                 ActivityKind::Boot,
+                0,
                 model,
                 &settings,
                 None,
@@ -374,7 +375,11 @@ impl App {
             ),
             overlay: heapless::Vec::new(),
             closing_reader: None,
-            pending_reader: None,
+            decode_commands: alloc::boxed::Box::new(heapless::Deque::new()),
+            decode_busy: false,
+            decode_token: 0,
+            next_decode_id: 1,
+            decode_hint: None,
             refresh,
             battery: None,
             battery_label: heapless::String::new(),
@@ -390,7 +395,11 @@ impl App {
             clean_refresh_pending: false,
             benchmark_rotation_original: None,
             benchmark_refresh_original: None,
+        };
+        if settings.predecode_books && !settings.disable_cache {
+            app.queue_decode(DecodeCommand::ConfigurePredecode { enabled: true });
         }
+        app
     }
 
     /// Replace the boot splash with the screen retained across MCU deep sleep.
@@ -414,6 +423,7 @@ impl App {
         let reader = matches!(&target, ActivityKind::Reader { .. });
         self.root = ActivityState::create(
             ActivityKind::Home,
+            0,
             self.model,
             &self.settings,
             self.clock,
@@ -421,21 +431,12 @@ impl App {
             pool,
             env,
         );
-        if !matches!(&target, ActivityKind::Home)
-            && self
-                .overlay
-                .push(ActivityState::create(
-                    target,
-                    self.model,
-                    &self.settings,
-                    self.clock,
-                    storage,
-                    pool,
-                    env,
-                ))
-                .is_err()
-        {
-            return false;
+        if !matches!(&target, ActivityKind::Home) {
+            let state = self.create_activity(target, storage, pool, env);
+            if self.overlay.push(state).is_err() {
+                return false;
+            }
+            self.collect_top_decode_command();
         }
         self.rotation = rotation;
         self.reader_open_pending = reader;
@@ -559,15 +560,8 @@ impl App {
         if self.sleeping || matches!(self.top(), ActivityState::GrayCard(_)) {
             return;
         }
-        let pushed = self.overlay.push(ActivityState::create(
-            ActivityKind::GrayCard,
-            self.model,
-            &self.settings,
-            self.clock,
-            storage,
-            pool,
-            env,
-        ));
+        let state = self.create_activity(ActivityKind::GrayCard, storage, pool, env);
+        let pushed = self.overlay.push(state);
         debug_assert!(pushed.is_ok(), "activity stack overflow: gray card dropped");
         if pushed.is_ok() {
             self.navigated = true;
@@ -583,8 +577,8 @@ impl App {
         position: Position,
         disable_cache: bool,
         storage: &mut dyn Storage,
-        pool: &mut crate::book::InflatePool,
-        env: &dyn crate::book::EnvFactory,
+        _pool: &mut crate::book::InflatePool,
+        _env: &dyn crate::book::EnvFactory,
     ) -> bool {
         crate::profile_scope!("app.open_book");
         if self.sleeping || self.closing_reader.is_some() {
@@ -599,26 +593,30 @@ impl App {
         self.rotation = Rotation::default();
         self.benchmark_refresh_original = Some(core::mem::take(&mut self.refresh));
         self.presented_reader_page = None;
+        let decode_id = self.next_decode_id();
         let pushed = self
             .overlay
             .push(ActivityState::Reader(alloc::boxed::Box::new(
                 ReaderActivity::open(
+                    decode_id,
                     String::from(path),
                     self.model,
                     &settings,
                     Some(position),
                     storage,
-                    pool,
-                    env,
                 ),
             )));
         debug_assert!(pushed.is_ok(), "benchmark reader push failed");
         if pushed.is_ok() {
+            self.collect_top_decode_command();
+            self.reader_open_pending = !disable_cache;
             self.navigated = true;
             // Benchmark opens are always a Fast differential. Quiet means the
             // periodic ghost-clearing counter cannot promote this request to
             // Full; the device harness also records and rejects Half/Full.
-            self.refresh.request_quiet();
+            if disable_cache {
+                self.refresh.request_quiet();
+            }
             true
         } else {
             if let Some(rotation) = self.benchmark_rotation_original.take() {
@@ -634,6 +632,7 @@ impl App {
     /// Leave a direct benchmark without invoking reader exit/persistence.
     pub fn close_benchmark(&mut self) {
         let _ = self.pop_overlay();
+        self.reader_open_pending = false;
         self.presented_reader_page = None;
         if let Some(rotation) = self.benchmark_rotation_original.take() {
             self.rotation = rotation;
@@ -657,7 +656,7 @@ impl App {
     /// affect warm-cache TTFR. Post-open neighbour prefetch is intentionally
     /// excluded because the restored visible page is already complete.
     #[must_use]
-    pub fn benchmark_cache_ready(&self) -> bool {
+    pub fn benchmark_cache_ready(&self) -> Option<bool> {
         self.top().benchmark_cache_ready()
     }
 
@@ -670,10 +669,11 @@ impl App {
         }
     }
 
-    /// Whether a retired reader still owns resources needed by the next open.
+    /// Whether a retired reader or its service-owned decoder still needs to
+    /// finish cleanup before a benchmark can open another reader.
     #[must_use]
     pub fn reader_cleanup_pending(&self) -> bool {
-        self.closing_reader.is_some() || self.pending_reader.is_some()
+        self.closing_reader.is_some() || self.decode_busy
     }
 
     /// Current Contents/menu state for the serial device benchmark.
@@ -711,6 +711,130 @@ impl App {
         self.overlay.last().unwrap_or(&self.root)
     }
 
+    fn next_decode_id(&mut self) -> DecodeId {
+        let id = self.next_decode_id;
+        self.next_decode_id = self.next_decode_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn create_activity(
+        &mut self,
+        kind: ActivityKind,
+        storage: &mut dyn Storage,
+        pool: &mut crate::book::InflatePool,
+        env: &dyn crate::book::EnvFactory,
+    ) -> ActivityState {
+        let decode_id = if matches!(&kind, ActivityKind::Reader { .. }) {
+            self.next_decode_id()
+        } else {
+            0
+        };
+        ActivityState::create(
+            kind,
+            decode_id,
+            self.model,
+            &self.settings,
+            self.clock,
+            storage,
+            pool,
+            env,
+        )
+    }
+
+    fn queue_decode(&mut self, command: DecodeCommand) {
+        self.decode_busy = true;
+        let queued = self.decode_commands.push_back(command);
+        debug_assert!(queued.is_ok(), "decoder command queue overflow");
+    }
+
+    fn collect_top_decode_command(&mut self) {
+        let command = match self.top_mut() {
+            ActivityState::Reader(reader) => reader.take_decode_command(),
+            _ => None,
+        };
+        if let Some(command) = command {
+            self.queue_decode(command);
+        }
+    }
+
+    /// Take one command for the shell-owned decoder service.
+    pub fn take_decode_command(&mut self) -> Option<DecodeCommand> {
+        self.decode_commands.pop_front()
+    }
+
+    #[must_use]
+    pub fn has_decode_commands(&self) -> bool {
+        !self.decode_commands.is_empty()
+    }
+
+    /// Put back a command when a shell's bounded transport is temporarily
+    /// full. It returns to the front so cancel/open ordering is preserved.
+    pub fn return_decode_command(&mut self, command: DecodeCommand) {
+        let queued = self.decode_commands.push_front(command);
+        debug_assert!(queued.is_ok(), "decoder command queue overflow");
+    }
+
+    /// Apply one result from the shell-owned decoder service and route reader
+    /// payloads by session id. Late results for a closed reader are ignored.
+    pub fn handle_decode_event(&mut self, event: DecodeEvent, storage: &mut dyn Storage) {
+        // A completion can race a newer command still waiting in the bounded
+        // App queue. Keep the worker live until that command is acknowledged.
+        self.decode_busy = event.busy || self.has_decode_commands();
+        self.decode_token = event.token;
+        let Some(id) = event.update.id() else {
+            return;
+        };
+        let visible =
+            matches!(self.top(), ActivityState::Reader(reader) if reader.decode_id() == id);
+        let index = self.overlay.iter().rposition(
+            |state| matches!(state, ActivityState::Reader(reader) if reader.decode_id() == id),
+        );
+        let update = event.update;
+        let (repaint, command) = if let Some(index) = index {
+            match self.overlay.get_mut(index) {
+                Some(ActivityState::Reader(reader)) => {
+                    let repaint = reader.apply_decode_update(update, storage);
+                    (repaint, reader.take_decode_command())
+                }
+                _ => (false, None),
+            }
+        } else {
+            match &mut self.root {
+                ActivityState::Reader(reader) if reader.decode_id() == id => {
+                    let repaint = reader.apply_decode_update(update, storage);
+                    (repaint, reader.take_decode_command())
+                }
+                _ => (false, None),
+            }
+        };
+        if let Some(command) = command {
+            self.queue_decode(command);
+        }
+        if repaint && visible && !self.sleeping {
+            let direct_open =
+                self.reader_open_pending && self.benchmark_rotation_original.is_some();
+            let open_handoff = self.reader_open_pending
+                && self.benchmark_rotation_original.is_none()
+                && matches!(self.top(), ActivityState::Reader(reader) if reader.open_handoff_ready());
+            let open_ready = self.reader_open_pending
+                && self.benchmark_rotation_original.is_none()
+                && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
+            if open_handoff || open_ready {
+                self.navigated = true;
+            }
+            if direct_open {
+                self.reader_open_pending = false;
+                self.navigated = true;
+                self.refresh.request_quiet();
+            } else if open_ready {
+                self.reader_open_pending = false;
+                self.refresh.request(Some(RefreshMode::Full));
+            } else {
+                self.refresh.request_quiet();
+            }
+        }
+    }
+
     /// True while the boot splash is still the root activity. Sleep is
     /// refused during boot: the splash is dismissed by a one-shot shell tick,
     /// and sleeping would swallow it — stranding the splash after wake. A
@@ -720,17 +844,51 @@ impl App {
         matches!(self.root, ActivityState::Boot(_))
     }
 
+    fn has_decode_work(&self) -> bool {
+        self.decode_busy
+            || self.top().benchmark_decode_active()
+            || self
+                .closing_reader
+                .as_ref()
+                .is_some_and(|reader| reader.decode_active())
+    }
+
     fn top_mut(&mut self) -> &mut ActivityState {
         self.overlay.last_mut().unwrap_or(&mut self.root)
     }
 
-    /// Remove the top overlay, retaining a mid-decode reader just long enough
-    /// for its coroutine to return borrowed buffers to the session pool.
+    fn sync_decode_hint(&mut self) {
+        if !self.settings.predecode_books || self.settings.disable_cache {
+            self.decode_hint = None;
+            return;
+        }
+        let Some(hint) = self.top().book_hint() else {
+            self.decode_hint = None;
+            return;
+        };
+        let key = hint.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        if self.decode_hint == Some(key) {
+            return;
+        }
+        let mut path = String::new();
+        if path.try_reserve_exact(hint.len()).is_err() {
+            return;
+        }
+        path.push_str(hint);
+        self.decode_hint = Some(key);
+        self.queue_decode(DecodeCommand::Prioritize { path });
+    }
+
+    /// Remove the top overlay, retaining a reader only while its local close
+    /// work is unfinished. Decoder cancellation crosses the worker channel.
     fn pop_overlay(&mut self) -> bool {
         let Some(state) = self.overlay.pop() else {
             return false;
         };
         if let ActivityState::Reader(mut reader) = state {
+            let cancel = reader.cancel_decode();
             if reader.begin_close() {
                 // A new reader is not allowed to open until this slot clears,
                 // so two retiring decoders cannot coexist.
@@ -739,6 +897,9 @@ impl App {
                     return false;
                 }
                 self.closing_reader = Some(reader);
+            }
+            if let Some(cancel) = cancel {
+                self.queue_decode(cancel);
             }
         }
         true
@@ -839,6 +1000,11 @@ impl App {
             }
             return;
         }
+        // Automatic sleep waits for decode work to drain. A physical Power
+        // press remains explicit user intent and still sleeps immediately.
+        if event == Event::InactivityTimeout && self.has_decode_work() {
+            return;
+        }
         if matches!(
             event,
             Event::PhysicalInput(InputEvent::Press(Button::Power)) | Event::InactivityTimeout
@@ -912,37 +1078,22 @@ impl App {
                 }
             },
             Outcome::Push(kind) => {
-                // A cold book open first paints its temporary progress screen
-                // quickly. A ready warm page gets the Full white-baseline pass
-                // immediately so the previous Library frame cannot ghost through.
+                // A cold book waits for its decoder handoff. The first readable
+                // page then gets a Full white-baseline pass immediately so the
+                // previous Library frame cannot ghost through.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
-                if opening_book {
-                    if let Some(reader) = &mut self.closing_reader {
-                        reader.rearm_close_save();
-                        if let ActivityKind::Reader { path } = kind {
-                            self.pending_reader = Some((path, env.clone_box()));
-                        }
-                        return;
-                    }
-                }
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
                 // instead of unbounded growth. The emulator's debug builds
                 // turn it into a test failure so a runaway loop is caught.
-                let pushed = self.overlay.push(ActivityState::create(
-                    kind,
-                    self.model,
-                    &self.settings,
-                    self.clock,
-                    storage,
-                    pool,
-                    env,
-                ));
+                let state = self.create_activity(kind, storage, pool, env);
+                let pushed = self.overlay.push(state);
                 debug_assert!(
                     pushed.is_ok(),
                     "activity stack overflow: navigation dropped"
                 );
                 if pushed.is_ok() {
+                    self.collect_top_decode_command();
                     self.navigated = true;
                     if opening_book {
                         self.reader_open_pending = true;
@@ -950,8 +1101,6 @@ impl App {
                         if open_ready {
                             self.reader_open_pending = false;
                             self.refresh.request(Some(RefreshMode::Full));
-                        } else {
-                            self.refresh.request_quiet();
                         }
                     } else {
                         self.refresh.request(Some(RefreshMode::Fast));
@@ -973,15 +1122,16 @@ impl App {
             }
             Outcome::Replace(kind) => {
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
-                *self.top_mut() = ActivityState::create(
-                    kind,
-                    self.model,
-                    &self.settings,
-                    self.clock,
-                    storage,
-                    pool,
-                    env,
-                );
+                let cancel = match self.top_mut() {
+                    ActivityState::Reader(reader) => reader.cancel_decode(),
+                    _ => None,
+                };
+                if let Some(cancel) = cancel {
+                    self.queue_decode(cancel);
+                }
+                let state = self.create_activity(kind, storage, pool, env);
+                *self.top_mut() = state;
+                self.collect_top_decode_command();
                 self.navigated = true;
                 if opening_book {
                     self.reader_open_pending = true;
@@ -989,8 +1139,6 @@ impl App {
                     {
                         self.reader_open_pending = false;
                         self.refresh.request(Some(RefreshMode::Full));
-                    } else {
-                        self.refresh.request_quiet();
                     }
                 } else {
                     self.refresh.request(Some(RefreshMode::Fast));
@@ -998,7 +1146,14 @@ impl App {
             }
             Outcome::UpdateSettings(settings) => {
                 let reader_reflowed = matches!(self.top(), ActivityState::Reader(_));
+                let predecode_was = self.settings.predecode_books && !self.settings.disable_cache;
                 self.settings = settings;
+                let predecode_now = settings.predecode_books && !settings.disable_cache;
+                if predecode_was != predecode_now {
+                    self.queue_decode(DecodeCommand::ConfigurePredecode {
+                        enabled: predecode_now,
+                    });
+                }
                 self.top_mut().on_settings_changed(settings);
                 self.settings_dirty = true;
                 if reader_reflowed {
@@ -1010,7 +1165,14 @@ impl App {
                 }
             }
             Outcome::UpdateSettingsAndPop(settings) => {
+                let predecode_was = self.settings.predecode_books && !self.settings.disable_cache;
                 self.settings = settings;
+                let predecode_now = settings.predecode_books && !settings.disable_cache;
+                if predecode_was != predecode_now {
+                    self.queue_decode(DecodeCommand::ConfigurePredecode {
+                        enabled: predecode_now,
+                    });
+                }
                 self.settings_dirty = true;
                 if self.overlay.pop().is_some() {
                     // The revealed parent may display the settings (the
@@ -1034,6 +1196,8 @@ impl App {
                 }
             }
         }
+        self.collect_top_decode_command();
+        self.sync_decode_hint();
     }
 
     /// True if an event since the last render requested a screen update.
@@ -1042,12 +1206,16 @@ impl App {
         self.refresh.needs_render()
     }
 
-    /// Whether an observed navigation is a normal cold Reader open whose
-    /// temporary progress scene may wait for the presentation deadline. Warm
-    /// opens are already ready and direct benchmark opens stay immediate.
+    /// Whether an observed Reader navigation is still waiting for its decoder
+    /// handoff. Ready pages and direct benchmark opens stay immediate.
     #[must_use]
     pub fn defer_navigation_presentation(&self) -> bool {
-        self.reader_open_pending && self.benchmark_rotation_original.is_none()
+        self.reader_open_pending
+            && self.benchmark_rotation_original.is_none()
+            && match self.top() {
+                ActivityState::Reader(reader) => !reader.open_handoff_ready(),
+                _ => true,
+            }
     }
 
     /// Whether an event since the last call pushed, popped, or replaced an
@@ -1072,40 +1240,37 @@ impl App {
             return false;
         }
         if let Some(reader) = &self.closing_reader {
-            return reader.close_has_background_work();
+            return reader.close_has_background_work() || self.decode_busy;
         }
-        self.pending_reader.is_some() || self.top().has_background_work()
+        self.decode_busy || self.top().has_background_work()
     }
 
     /// Compact progress fingerprint for proving a decode machine advanced
     /// while a hardware presentation future owned no App lock.
     #[must_use]
     pub fn background_progress_token(&self) -> u64 {
-        match self.top() {
+        let visible = match self.top() {
             ActivityState::Reader(reader) => reader.machine_progress_token(),
             _ => 0,
-        }
+        };
+        visible.rotate_left(1) ^ self.decode_token
     }
 
-    /// Advance the top activity's background work by one bounded slice (the shell
-    /// calls this during idle time). A repaint request is a Fast differential —
-    /// background work never forces a Full flash; the refresh-frequency policy
-    /// still escalates a Fast streak on its own schedule.
-    /// Advance the top activity's decode machines by one poll — storage-free
-    /// (machines carry their env). The firmware's decode task calls this with
-    /// a real waker under a short App lock; the host harness with a noop
-    /// waker. `Ready(true)` means `run_background` has outcomes to apply.
+    /// Poll storage-free local activity work. EPUB and page-map machines live
+    /// in [`DecodeService`](crate::decoder::DecodeService), outside `App`.
     pub fn poll_machines(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<bool> {
         if self.sleeping {
             return core::task::Poll::Ready(false);
         }
         if let Some(reader) = &mut self.closing_reader {
-            return reader.poll_close(cx).map(|()| true);
+            if reader.close_has_background_work() {
+                return reader.poll_close(cx).map(|()| true);
+            }
         }
-        match self.top_mut().poll_machines(cx) {
-            core::task::Poll::Ready(background) => core::task::Poll::Ready(background.more),
-            core::task::Poll::Pending => core::task::Poll::Pending,
+        if self.top().has_background_work() {
+            return self.top_mut().poll_machines(cx).map(|_| true);
         }
+        core::task::Poll::Ready(false)
     }
 
     pub fn run_background(
@@ -1120,43 +1285,21 @@ impl App {
                 return;
             }
         }
-        if let Some((path, env)) = self.pending_reader.take() {
-            let pushed = self.overlay.push(ActivityState::create(
-                ActivityKind::Reader { path },
-                self.model,
-                &self.settings,
-                self.clock,
-                storage,
-                pool,
-                env.as_ref(),
-            ));
-            debug_assert!(
-                pushed.is_ok(),
-                "activity stack overflow: queued reader dropped"
-            );
-            if pushed.is_ok() {
-                self.navigated = true;
-                self.reader_open_pending = true;
-                if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready()) {
+        if self.top().has_background_work() {
+            let background = self.top_mut().run_background(storage, pool);
+            self.collect_top_decode_command();
+            if background.repaint {
+                let open_ready = self.reader_open_pending
+                    && self.benchmark_rotation_original.is_none()
+                    && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
+                if open_ready {
                     self.reader_open_pending = false;
                     self.refresh.request(Some(RefreshMode::Full));
                 } else {
+                    // Decode-progress repaints stay quiet: dozens of slices must not
+                    // drive the periodic ghost-clearing counter.
                     self.refresh.request_quiet();
                 }
-            }
-        }
-        let background = self.top_mut().run_background(storage, pool);
-        if background.repaint {
-            let open_ready = self.reader_open_pending
-                && self.benchmark_rotation_original.is_none()
-                && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
-            if open_ready {
-                self.reader_open_pending = false;
-                self.refresh.request(Some(RefreshMode::Full));
-            } else {
-                // Decode-progress repaints stay quiet: dozens of slices must not
-                // drive the periodic ghost-clearing counter.
-                self.refresh.request_quiet();
             }
         }
     }
@@ -1271,6 +1414,12 @@ impl App {
     fn end_present_snapshot(&mut self) {
         if let ActivityState::Reader(reader) = self.top_mut() {
             reader.end_present();
+        }
+    }
+
+    fn commit_present_snapshot(&mut self) {
+        if let ActivityState::Reader(reader) = self.top_mut() {
+            reader.commit_present();
         }
     }
 
@@ -1469,6 +1618,7 @@ impl App {
         if state.gray {
             self.refresh.note_gray_presented();
         }
+        self.commit_present_snapshot();
         self.end_present_snapshot();
         state.mode
     }
@@ -1801,6 +1951,27 @@ mod tests {
         app.handle_event(event, storage, &mut pool, &env);
     }
 
+    fn decode_slice(
+        app: &mut App,
+        decoder: &mut crate::decoder::DecodeService,
+        storage: &mut crate::book::SyncEnv<MemStorage>,
+        pool: &mut crate::book::InflatePool,
+    ) {
+        while let Some(command) = app.take_decode_command() {
+            decoder.command(command);
+        }
+        if decoder.has_work() {
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            if decoder.poll(&mut cx).is_ready() {
+                decoder.run(storage, pool);
+                if let Some(event) = decoder.take_event() {
+                    app.handle_decode_event(event, storage);
+                }
+            }
+        }
+        app.run_background(storage, pool);
+    }
+
     fn app(storage: &mut crate::book::SyncEnv<MemStorage>) -> App {
         let env = storage.clone();
         let mut pool = crate::book::InflatePool::new();
@@ -1857,6 +2028,57 @@ mod tests {
             &mut storage,
         );
         assert_eq!(app.current_activity(), "home");
+    }
+
+    #[test]
+    fn predecode_work_blocks_automatic_but_not_explicit_sleep() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let mut app = App::new(
+            Ctx {
+                model: DeviceModel::X3,
+                storage: &mut storage,
+                pool: &mut pool,
+                env: &env,
+            },
+            Settings {
+                predecode_books: true,
+                ..Settings::default()
+            },
+        );
+        let mut decoder = crate::decoder::DecodeService::new(DeviceModel::X3, &env);
+        handle(&mut app, Event::Tick, &mut storage);
+        assert_eq!(app.current_activity(), "home");
+        assert!(app.has_background_work(), "the library sweep is queued");
+
+        handle(&mut app, Event::InactivityTimeout, &mut storage);
+        assert!(!app.is_sleeping(), "automatic sleep must wait for decoding");
+
+        handle(
+            &mut app,
+            Event::PhysicalInput(InputEvent::Press(Button::Power)),
+            &mut storage,
+        );
+        assert!(app.is_sleeping(), "Power remains an explicit override");
+        handle(
+            &mut app,
+            Event::PhysicalInput(InputEvent::Press(Button::Power)),
+            &mut storage,
+        );
+
+        for _ in 0..32 {
+            if !app.has_background_work() {
+                break;
+            }
+            decode_slice(&mut app, &mut decoder, &mut storage, &mut pool);
+        }
+        assert!(
+            !app.has_background_work(),
+            "empty library sweep must finish"
+        );
+        handle(&mut app, Event::InactivityTimeout, &mut storage);
+        assert!(app.is_sleeping(), "automatic sleep resumes once idle");
     }
 
     #[test]
@@ -1955,6 +2177,11 @@ mod tests {
             &mut pool,
             &env,
         ));
+        assert_eq!(
+            app.benchmark_cache_ready(),
+            None,
+            "cache readiness is unknown until the decoder service opens the book"
+        );
         assert!(!app.defer_navigation_presentation());
         assert_eq!(app.settings(), settings);
         assert_eq!(app.rotation, Rotation::Portrait);
@@ -1965,6 +2192,44 @@ mod tests {
         assert_eq!(app.current_activity(), activity);
         assert_eq!(app.refresh.take(15), Some(RefreshMode::Full));
         assert!(!app.settings_dirty);
+    }
+
+    #[test]
+    fn warm_direct_benchmark_waits_for_the_decoder_handoff() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let env = storage.clone();
+        let mut pool = crate::book::InflatePool::new();
+        let mut app = app(&mut storage);
+
+        assert!(app.open_book_for_benchmark(
+            "/missing.epub",
+            Position::default(),
+            false,
+            &mut storage,
+            &mut pool,
+            &env,
+        ));
+        let DecodeCommand::Open { id, .. } = app.take_decode_command().expect("open command")
+        else {
+            panic!("reader did not queue open")
+        };
+        assert_eq!(app.refresh.take(15), None, "do not present Loading");
+        assert!(app.take_navigated());
+
+        app.handle_decode_event(
+            DecodeEvent {
+                update: crate::decoder::DecodeUpdate::OpenFailed {
+                    id,
+                    failure: crate::decoder::DecodeFailure::Storage,
+                },
+                busy: false,
+                token: 1,
+            },
+            &mut storage,
+        );
+
+        assert!(app.take_navigated(), "the decoder handoff presents at once");
+        assert_eq!(app.refresh.take(15), Some(RefreshMode::Fast));
     }
 
     #[test]
@@ -1994,17 +2259,15 @@ mod tests {
         let mut app = app(&mut storage);
         handle(&mut app, Event::Tick, &mut storage);
 
-        let env = storage.clone();
         let mut pool = crate::book::InflatePool::new();
         let settings = app.settings();
         let reader = ReaderActivity::open(
+            1,
             String::from("/book.txt"),
             app.model,
             &settings,
             None,
             &mut storage,
-            &mut pool,
-            &env,
         );
         assert!(app
             .overlay
@@ -2050,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_reader_cancel_still_schedules_close_finalizer() {
+    fn closing_reader_queues_cancel_without_a_ui_finalizer() {
         let body = "<p>one two three four five six seven eight nine ten</p>".repeat(1_000);
         let epub = crate::book::build_test_epub(&[("chapter", &body)]);
         let mut memory = MemStorage::default();
@@ -2076,17 +2339,29 @@ mod tests {
                 crate::book::TargetMode::FastFragment,
             ))
         );
+        let opened = app.take_decode_command().expect("open command");
         app.close_benchmark();
-        assert!(app.reader_cleanup_pending());
-        let mut cx = TaskContext::from_waker(Waker::noop());
-        assert_eq!(app.poll_machines(&mut cx), Poll::Ready(true));
-        assert!(
-            app.has_background_work(),
-            "completed cancellation still needs one finalizer slice"
-        );
-
-        app.run_background(&mut storage, &mut pool);
+        let cancelled = app.take_decode_command().expect("cancel command");
+        let DecodeCommand::Open { id: opened_id, .. } = opened else {
+            panic!("reader did not queue open")
+        };
+        assert!(matches!(
+            cancelled,
+            DecodeCommand::Cancel { id } if id == opened_id
+        ));
         assert!(app.closing_reader.is_none());
+        assert!(app.reader_cleanup_pending());
+        app.handle_decode_event(
+            DecodeEvent {
+                update: crate::decoder::DecodeUpdate::Cancelled {
+                    id: opened_id,
+                    map: false,
+                },
+                busy: false,
+                token: 1,
+            },
+            &mut storage,
+        );
         assert!(!app.reader_cleanup_pending());
         assert!(app.open_book_for_benchmark(
             "/closing.epub",
@@ -2096,6 +2371,44 @@ mod tests {
             &mut pool,
             &env,
         ));
+    }
+
+    #[test]
+    fn an_older_completion_cannot_idle_a_newer_queued_command() {
+        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
+        let mut app = app(&mut storage);
+        app.queue_decode(DecodeCommand::Cancel { id: 1 });
+        let _sent = app.take_decode_command().expect("first command sent");
+        app.queue_decode(DecodeCommand::Prioritize {
+            path: String::from("/next.epub"),
+        });
+
+        app.handle_decode_event(
+            DecodeEvent {
+                update: crate::decoder::DecodeUpdate::Cancelled { id: 1, map: false },
+                busy: false,
+                token: 1,
+            },
+            &mut storage,
+        );
+        assert!(
+            app.has_background_work(),
+            "queued priority keeps worker live"
+        );
+
+        let _sent = app.take_decode_command().expect("newer command sent");
+        app.handle_decode_event(
+            DecodeEvent {
+                update: crate::decoder::DecodeUpdate::Maintenance,
+                busy: false,
+                token: 2,
+            },
+            &mut storage,
+        );
+        assert!(
+            !app.has_background_work(),
+            "newer acknowledgement idles worker"
+        );
     }
 
     #[test]
@@ -2200,6 +2513,7 @@ mod tests {
         let env = storage.clone();
         let mut pool = crate::book::InflatePool::new();
         let mut app = app(&mut storage);
+        let mut decoder = crate::decoder::DecodeService::new(DeviceModel::X3, &env);
         assert!(app.open_book_for_benchmark(
             "/busy.epub",
             Position::default(),
@@ -2234,16 +2548,33 @@ mod tests {
                 app.background_progress_token()
             };
             let after = {
-                let mut app = app.try_lock().expect("decode can take App during BUSY");
-                let mut decode_cx = TaskContext::from_waker(Waker::noop());
                 for _ in 0..128 {
-                    let _ = app.poll_machines(&mut decode_cx);
-                    let token = app.background_progress_token();
+                    {
+                        let mut app = app.try_lock().expect("decoder command handoff is short");
+                        while let Some(command) = app.take_decode_command() {
+                            decoder.command(command);
+                        }
+                    }
+                    let mut decode_cx = TaskContext::from_waker(Waker::noop());
+                    if decoder.poll(&mut decode_cx).is_ready() {
+                        decoder.run(&mut storage, &mut pool);
+                        if let Some(event) = decoder.take_event() {
+                            app.try_lock()
+                                .expect("decoder result handoff is short")
+                                .handle_decode_event(event, &mut storage);
+                        }
+                    }
+                    let token = app
+                        .try_lock()
+                        .expect("decoder never owns App")
+                        .background_progress_token();
                     if token != before {
                         break;
                     }
                 }
-                app.background_progress_token()
+                app.try_lock()
+                    .expect("decoder never owns App")
+                    .background_progress_token()
             };
             assert_ne!(after, before, "decode machine made no progress during BUSY");
         };

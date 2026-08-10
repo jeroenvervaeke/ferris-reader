@@ -190,6 +190,13 @@ impl Activity for RecentBooksActivity {
             right: has_entries.then_some("Down"),
         }
     }
+
+    fn book_hint(&self) -> Option<&str> {
+        self.recents
+            .paths()
+            .get(self.selected)
+            .map(|path| path.as_str())
+    }
 }
 
 /// The display details for each entry, aligned with `recents.paths()`.

@@ -393,6 +393,7 @@ impl RestoreTarget {
 }
 
 /// Policies that steer one EPUB open.
+#[derive(Clone, Copy)]
 pub struct OpenOptions {
     /// Whether to reuse or rebuild the decoded cache.
     pub cache: CachePolicy,

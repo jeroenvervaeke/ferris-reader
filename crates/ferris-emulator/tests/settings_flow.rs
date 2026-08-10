@@ -44,7 +44,7 @@ fn open_wizard(emu: &mut Emulator) {
 /// From Settings, open the final Developer row.
 fn open_developer(emu: &mut Emulator) {
     open_settings(emu);
-    for _ in 0..7 {
+    for _ in 0..8 {
         emu.press(Button::Right);
     }
     emu.press(Button::Confirm);
@@ -223,6 +223,23 @@ fn light_sleep_delay_cycles_and_persists() {
 }
 
 #[test]
+fn predecode_books_toggles_and_persists() {
+    let store = MemoryStorage::new();
+    let mut emu = boot_on(store.clone());
+    open_settings(&mut emu);
+    for _ in 0..7 {
+        emu.press(Button::Right);
+    }
+    assert!(!emu.settings().predecode_books);
+    assert!(scene_has_text(&emu, "Pre-decode books"));
+    assert!(scene_has_text(&emu, "Off"));
+    emu.press(Button::Confirm);
+    assert!(emu.settings().predecode_books);
+    drop(emu);
+    assert!(boot_on(store).settings().predecode_books);
+}
+
+#[test]
 fn confirm_adjusts_font_size_and_it_persists() {
     let store = MemoryStorage::new();
     let mut emu = boot_on(store.clone());
@@ -394,6 +411,9 @@ fn settings_sheet_labels_only_the_selected_rows_actions() {
     emu.press(Button::Right); // Light sleep
     assert!(scene_has_sheet_text(&emu, "Change"));
 
+    emu.press(Button::Right); // Pre-decode books
+    assert!(scene_has_sheet_text(&emu, "Toggle"));
+
     emu.press(Button::Right); // Developer
     assert!(scene_has_sheet_text(&emu, "Open"));
     assert!(!scene_has_sheet_text(&emu, "Change"));
@@ -477,6 +497,17 @@ fn display_control_labels_fit_both_profiles_and_orientations() {
             light_sleep_delay.label(),
         ));
     }
+    for predecode_books in [false, true] {
+        cases.push((
+            Settings {
+                predecode_books,
+                ..Settings::default()
+            },
+            7,
+            "Pre-decode books",
+            if predecode_books { "On" } else { "Off" },
+        ));
+    }
     for text_antialias in [false, true] {
         cases.push((
             Settings {
@@ -522,7 +553,7 @@ fn main_settings_moves_cache_control_into_developer_screen() {
     assert!(scene_has_text(&emu, "Developer"));
     assert!(!scene_has_text(&emu, "Disable cache"));
 
-    for _ in 0..7 {
+    for _ in 0..8 {
         emu.press(Button::Right);
     }
     emu.press(Button::Confirm);

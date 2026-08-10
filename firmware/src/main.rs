@@ -393,8 +393,9 @@ async fn main(spawner: Spawner) {
     spawner.spawn(dwell_ticker().expect("dwell ticker task pool"));
 
     // ---- Decode environment (#41 phase 3) ---------------------------------
-    // The SD stack and the session inflate pool live behind one mutex the
-    // decode machines and the main loop share. The pool's session-lifetime
+    // The SD stack and the session inflate pool live behind one mutex shared
+    // by the decoder service and the UI's short storage operations. The pool's
+    // session-lifetime
     // blocks are carved now, while the heap is whole (#53).
     let mut pool = ferris_core::book::InflatePool::new();
     ferris_core::book::warm_pool(&mut pool);
@@ -450,9 +451,23 @@ async fn main(spawner: Spawner) {
         }
         app_mutex
     };
+    let decode_commands: &'static runner::DecodeCommandChannel =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(runner::DecodeCommandChannel::new()));
+    let decode_events: &'static runner::DecodeEventChannel =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(runner::DecodeEventChannel::new()));
     static KICK: runner::DecodeKick = runner::DecodeKick::new();
     static DECODE_DONE: runner::DecodeDone = runner::DecodeDone::new();
-    spawner.spawn(runner::decode_task(app_mutex, &KICK, &DECODE_DONE).expect("decode task pool"));
+    spawner.spawn(
+        runner::decode_task(
+            model,
+            env_mutex,
+            decode_commands,
+            decode_events,
+            &KICK,
+            &DECODE_DONE,
+        )
+        .expect("decode task pool"),
+    );
     let mut fb = FrameBuffer::new(board.panel.geometry(), Rotation::Portrait);
 
     // Serial debug channel: read commands from the same USB-Serial-JTAG the
@@ -471,6 +486,8 @@ async fn main(spawner: Spawner) {
     match runner::run_app(
         app_mutex,
         env_mutex,
+        decode_commands,
+        decode_events,
         &KICK,
         &DECODE_DONE,
         &EVENTS,

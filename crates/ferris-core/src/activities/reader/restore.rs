@@ -93,9 +93,8 @@ impl ReaderActivity {
                 .is_none_or(|build| build.is_finished() || build.target_fragment_complete());
         if pager.item_count() > 0 && complete {
             self.pending_resume = None; // reached the saved place
-            if let Some(build) = &self.build {
-                build.target_page_complete();
-            }
+            self.pending_decode =
+                Some(crate::decoder::DecodeCommand::TargetPageReady { id: self.decode_id });
             return true;
         }
         // The saved offset may no longer sit on a record boundary — the cache
