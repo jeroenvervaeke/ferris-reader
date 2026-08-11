@@ -47,6 +47,18 @@ pub const fn uart_tx_idle(fifo_count: u16, state: u8) -> bool {
     fifo_count == 0 && state == 0
 }
 
+/// Whether the MCU may enter transparent light sleep while the panel keeps
+/// displaying its current frame. Panel power changes belong only to explicit
+/// app sleep; this policy deliberately controls the MCU alone.
+#[must_use]
+pub const fn mcu_light_sleep_allowed(
+    delay_elapsed: bool,
+    has_background_work: bool,
+    benchmark_running: bool,
+) -> bool {
+    delay_elapsed && !has_background_work && !benchmark_running
+}
+
 impl BatteryReading {
     /// Current above which the pack counts as charging. A small positive
     /// deadband, not zero: a topped-off pack on the charger reads a few mA
@@ -104,7 +116,8 @@ pub fn x4_battery_percent(millivolts: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        counter_words, resume_counter_without_skipping_alarm, uart_tx_idle, x4_battery_percent,
+        counter_words, mcu_light_sleep_allowed, resume_counter_without_skipping_alarm,
+        uart_tx_idle, x4_battery_percent,
     };
 
     #[test]
@@ -141,6 +154,14 @@ mod tests {
         assert!(!uart_tx_idle(128, 0), "captured hung FIFO is not idle");
         assert!(!uart_tx_idle(0, 1), "active transmitter is not idle");
         assert!(uart_tx_idle(0, 0));
+    }
+
+    #[test]
+    fn idle_power_saving_keeps_mcu_light_sleep() {
+        assert!(mcu_light_sleep_allowed(true, false, false));
+        assert!(!mcu_light_sleep_allowed(false, false, false));
+        assert!(!mcu_light_sleep_allowed(true, true, false));
+        assert!(!mcu_light_sleep_allowed(true, false, true));
     }
 
     #[test]
