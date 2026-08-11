@@ -331,7 +331,7 @@ pub struct App {
     /// Reader state from the exact scene whose panel present completed.
     presented_reader_page: Option<ReaderPageState>,
     /// A normal book open still waiting for its first presentable decoder
-    /// handoff. Cleared when the settled page receives its clean Full refresh.
+    /// handoff. Cleared when the settled page is queued for presentation.
     reader_open_pending: bool,
     /// The reader's explicit Refresh button requested the panel's strongest
     /// cleaning sequence for the next Full presentation.
@@ -827,8 +827,7 @@ impl App {
                 self.navigated = true;
                 self.refresh.request_quiet();
             } else if open_ready {
-                self.reader_open_pending = false;
-                self.refresh.request(Some(RefreshMode::Full));
+                self.finish_reader_open();
             } else {
                 self.refresh.request_quiet();
             }
@@ -851,6 +850,15 @@ impl App {
                 .closing_reader
                 .as_ref()
                 .is_some_and(|reader| reader.decode_active())
+    }
+
+    fn finish_reader_open(&mut self) {
+        let mode = match self.top() {
+            ActivityState::Reader(reader) if reader.cache_complete_at_open() => RefreshMode::Fast,
+            _ => RefreshMode::Full,
+        };
+        self.reader_open_pending = false;
+        self.refresh.request(Some(mode));
     }
 
     fn top_mut(&mut self) -> &mut ActivityState {
@@ -1066,8 +1074,7 @@ impl App {
                     let open_ready = self.reader_open_pending
                         && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
                     if open_ready {
-                        self.reader_open_pending = false;
-                        self.refresh.request(Some(RefreshMode::Full));
+                        self.finish_reader_open();
                     } else {
                         self.refresh.request(Some(RefreshMode::Fast));
                     }
@@ -1078,9 +1085,9 @@ impl App {
                 }
             },
             Outcome::Push(kind) => {
-                // A cold book waits for its decoder handoff. The first readable
-                // page then gets a Full white-baseline pass immediately so the
-                // previous Library frame cannot ghost through.
+                // A cold book queues a debounced Preparing frame. Its first
+                // readable page gets a clean Full pass while a ready book uses
+                // the normal counting Fast navigation path.
                 let opening_book = matches!(kind, ActivityKind::Reader { .. });
                 // A push beyond MAX_STACK_DEPTH is dropped on hardware — a
                 // bounded, visible failure (nothing happens on screen)
@@ -1099,8 +1106,9 @@ impl App {
                         self.reader_open_pending = true;
                         let open_ready = matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
                         if open_ready {
-                            self.reader_open_pending = false;
-                            self.refresh.request(Some(RefreshMode::Full));
+                            self.finish_reader_open();
+                        } else {
+                            self.refresh.request_quiet();
                         }
                     } else {
                         self.refresh.request(Some(RefreshMode::Fast));
@@ -1137,8 +1145,9 @@ impl App {
                     self.reader_open_pending = true;
                     if matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready())
                     {
-                        self.reader_open_pending = false;
-                        self.refresh.request(Some(RefreshMode::Full));
+                        self.finish_reader_open();
+                    } else {
+                        self.refresh.request_quiet();
                     }
                 } else {
                     self.refresh.request(Some(RefreshMode::Fast));
@@ -1293,8 +1302,7 @@ impl App {
                     && self.benchmark_rotation_original.is_none()
                     && matches!(self.top(), ActivityState::Reader(reader) if reader.open_page_ready());
                 if open_ready {
-                    self.reader_open_pending = false;
-                    self.refresh.request(Some(RefreshMode::Full));
+                    self.finish_reader_open();
                 } else {
                     // Decode-progress repaints stay quiet: dozens of slices must not
                     // drive the periodic ghost-clearing counter.
@@ -2143,6 +2151,49 @@ mod tests {
         app.benchmark_rotation_original = None;
         app.reader_open_pending = false;
         assert!(!app.defer_navigation_presentation());
+    }
+
+    #[test]
+    fn normal_epub_open_queues_the_preparing_frame() {
+        let mut memory = MemStorage::default();
+        memory.seed("/book.epub", b"book");
+        memory.seed(crate::state_paths::RECENT_PATH, b"/book.epub\n");
+        let mut storage = crate::book::SyncEnv::new(memory);
+        let mut app = app(&mut storage);
+
+        handle(&mut app, Event::Tick, &mut storage); // Home.
+        let _ = app.refresh.take(15);
+        let _ = app.take_navigated();
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Down).into(),
+            &mut storage,
+        );
+        let _ = app.refresh.take(15);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Confirm).into(),
+            &mut storage,
+        );
+        let _ = app.refresh.take(15);
+        handle(
+            &mut app,
+            InputEvent::Press(Button::Confirm).into(),
+            &mut storage,
+        );
+
+        assert_eq!(app.current_activity(), "reader");
+        assert!(app.defer_navigation_presentation());
+        assert_eq!(app.refresh.take(15), Some(RefreshMode::Fast));
+        assert!(app
+            .scene(Dimensions {
+                width: 528,
+                height: 792
+            })
+            .iter()
+            .any(
+                |element| matches!(element, Element::Text { text, .. } if text == "Preparing book")
+            ));
     }
 
     #[test]

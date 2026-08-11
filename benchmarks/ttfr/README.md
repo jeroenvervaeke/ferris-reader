@@ -26,7 +26,9 @@ scripts/benchmark-ttfr.sh --path production --cache enabled
 ```
 
 Production mode uses the selected Library book, saved position, live display
-settings, live Disable cache setting, and normal UI Full refresh. Before
+settings, live Disable cache setting, and normal UI refresh policy. A cold open
+uses Full for its first readable page; a ready warm open uses counting Fast and
+remains subject to periodic Full escalation. Before
 running, leave the standard fixture selected in Library with position
 `9223372127049092105.0` stamped by the running `CACHE_FORMAT`. A legacy
 unstamped bookmark is not sufficient: enter the book and leave it with Back to
@@ -35,7 +37,8 @@ returning to Library.
 
 Here `--book`, `--position`, and `--cache` are expectations, not production UI
 overrides. The host checks the opened path/position and current-format target
-mode, cache mode, stable reported settings, and required Full refresh, then
+mode, cache mode, stable reported settings, and required base refresh
+(including Full on cold runs), then
 uses logical Back and waits for reader cleanup between samples. Non-default
 font size or rotation makes the record's layout-dependent `page` and
 `page_count` fields `null`; its encoded position remains authoritative.

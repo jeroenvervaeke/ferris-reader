@@ -381,6 +381,9 @@ pub struct ReaderActivity {
     body: ReaderBody,
     /// Latest service-owned decoder snapshot; never the builder itself.
     build: Option<DecodeState>,
+    /// Whether the decoder found a complete cache when this open began. Kept
+    /// separate from `build`: a short cold decode can finish before first paint.
+    cache_complete_at_open: bool,
     /// Last decode percentage presented in the reader menu. Stored inline so
     /// repeated grayscale passes borrow identical text without allocating.
     decode_status: heapless::String<13>,
@@ -715,6 +718,7 @@ impl ReaderActivity {
             menu_details: None,
             body,
             build,
+            cache_complete_at_open: !epub,
             decode_status: decoding_status(0),
             decode_percent_shown: 0,
             present_progress: None,
@@ -864,6 +868,7 @@ impl ReaderActivity {
             meta,
             complete,
         } = book;
+        self.cache_complete_at_open = complete;
         if let Some(book_title) = meta.title {
             self.title = book_title;
             self.author_at = 0;
@@ -1330,10 +1335,9 @@ impl ReaderActivity {
         self.pending_resume.is_some()
     }
 
-    /// Whether the page reached during a normal book open is ready for its
-    /// ghost-clearing presentation. Progress/restore screens stay fast; the
-    /// first page without a decode banner or recoverable image placeholder
-    /// gets one clean Full refresh.
+    /// Whether the page reached during a normal book open is ready to present.
+    /// Progress/restore screens stay fast; this waits for the first page without
+    /// a decode banner or recoverable image placeholder.
     pub(crate) fn open_page_ready(&self) -> bool {
         if self.pending_resume.is_some() {
             return false;
@@ -1348,6 +1352,10 @@ impl ReaderActivity {
             return false;
         }
         self.visible_page_images_ready() || (self.build.is_none() && !self.wants_image_backfill())
+    }
+
+    pub(crate) fn cache_complete_at_open(&self) -> bool {
+        self.cache_complete_at_open
     }
 
     pub(crate) fn open_handoff_ready(&self) -> bool {
