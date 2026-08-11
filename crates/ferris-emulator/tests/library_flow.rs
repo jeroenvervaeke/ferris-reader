@@ -12,8 +12,12 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_core::typography::text_width;
+use ferris_core::Settings;
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
+
+mod common;
+use common::epub_bytes_titled;
 
 fn snapshot(emu: &Emulator, name: &str) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -38,6 +42,13 @@ fn scene_has_text(emu: &Emulator, expected: &str) -> bool {
     emu.scene()
         .iter()
         .any(|element| matches!(element, Element::Text { text, .. } if text == expected))
+}
+
+fn decode_status(emu: &Emulator) -> Option<String> {
+    emu.scene().iter().find_map(|element| match element {
+        Element::Text { text, .. } if text.starts_with("Decoding ") => Some(text.to_string()),
+        _ => None,
+    })
 }
 
 fn scene_has_sheet_text(emu: &Emulator, expected: &str) -> bool {
@@ -403,6 +414,79 @@ fn recent_books_truncates_a_long_title() {
         "truncated label must not paint into the right margin"
     );
     snapshot(&emu, "x4-recent-books-long-title");
+}
+
+#[test]
+fn recent_books_repaints_as_predecode_advances() {
+    let store = MemoryStorage::new();
+    let body = "Background preparation should visibly advance on this list. ".repeat(500);
+    store.seed(
+        "/background.epub",
+        &epub_bytes_titled(
+            "Prepared in the Background",
+            "Ferris Worker",
+            &[("one", &body), ("two", &body), ("three", &body)],
+        ),
+    );
+    store.seed(RECENT_PATH, b"/background.epub\n");
+    store.seed(
+        SETTINGS_PATH,
+        &Settings {
+            predecode_books: true,
+            ..Settings::default()
+        }
+        .encode(),
+    );
+
+    let mut emu = Emulator::with_storage(DeviceProfile::x4(), Box::new(store));
+    emu.finish_boot();
+    emu.press(Button::Down);
+    emu.press(Button::Confirm);
+    assert_eq!(emu.activity(), "recent-books");
+
+    assert_eq!(decode_status(&emu).as_deref(), Some("Decoding 0%"));
+
+    // The first heartbeat may also pick up metadata written by the decoder
+    // during the navigation present. Establish the settled visible state.
+    emu.tick();
+    let first = decode_status(&emu).expect("a queued recent EPUB reports decode progress");
+
+    let frames = emu.frames().len();
+    emu.tick();
+    assert_eq!(
+        emu.frames().len(),
+        frames,
+        "an unchanged percentage does not refresh the e-ink panel"
+    );
+
+    let mut advanced = None;
+    for _ in 0..1_000 {
+        for _ in 0..8 {
+            let _ = emu.step_background();
+        }
+        let frames = emu.frames().len();
+        emu.tick();
+        if let Some(status) = decode_status(&emu).filter(|status| status != &first) {
+            assert_eq!(emu.frames().len(), frames + 1);
+            advanced = Some(status);
+            break;
+        }
+    }
+    assert!(advanced.is_some(), "the visible percentage advances");
+
+    emu.run_background_to_idle();
+    let frames = emu.frames().len();
+    emu.tick();
+    assert_eq!(emu.frames().len(), frames + 1);
+    assert!(
+        decode_status(&emu).is_none(),
+        "completed work is no longer busy"
+    );
+    assert!(scene_has_text(&emu, "Decoded 100%"));
+    assert!(emu.scene().iter().any(
+        |element| matches!(element, Element::Text { text, .. } if text.starts_with("Prepared in"))
+    ));
+    assert!(scene_has_text(&emu, "Ferris Worker"));
 }
 
 #[test]

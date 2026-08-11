@@ -604,6 +604,24 @@ pub fn book_meta(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
     read_meta_file(&cache_file(&cache_key(path, len), "met"), storage)
 }
 
+/// Persisted section-level decode progress for a normally reusable EPUB cache.
+pub(crate) fn book_decode_percent(path: &str, storage: &mut dyn Storage) -> Option<u8> {
+    let len = storage.len(path).ok()?;
+    let marker = cache_file(&cache_key(path, len), "don");
+    let (state, images_valid) = read_marker_any(&marker, storage)?;
+    if !images_valid {
+        return None;
+    }
+    if state.total == 0 {
+        return Some(100);
+    }
+    let decoded = state
+        .complete
+        .saturating_add(state.extra.map_or(0, |run| run.len))
+        .min(state.total);
+    Some((decoded.saturating_mul(100) / state.total).min(100) as u8)
+}
+
 /// How many record bytes to accumulate before flushing to a section file.
 /// The first flush opens the FAT path; later appends resume a closed write
 /// context without another path or cluster walk. The 12 KB cap is now set by

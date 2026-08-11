@@ -3,9 +3,10 @@
 //! The persisted list is pruned (files that vanished drop out) and re-saved
 //! on entry; long-press Confirm removes the selected entry. Confirm re-records the selection as most
 //! recent and opens it in the reader. Two-line rows show the book's title,
-//! author, and saved progress from its cache metadata sidecar
-//! ([`crate::book::book_meta`]), falling back to the file name without
-//! extension; the selected entry's full path runs along the footer.
+//! author, and saved reading progress, falling back to the file name without
+//! extension. While background decoding is enabled, its persisted decode
+//! progress temporarily occupies the same meter. The selected entry's full
+//! path runs along the footer.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -14,7 +15,8 @@ use core::fmt::Write as _;
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::book::{book_meta, BookMeta};
+use crate::book::{book_decode_percent, book_meta, BookMeta};
+use crate::decoder::is_epub;
 use crate::layout::Widget;
 use crate::progress::Progress;
 use crate::recents::RecentBooks;
@@ -25,8 +27,10 @@ use crate::Direction;
 
 struct RecentDetails {
     meta: Option<BookMeta>,
+    reading_percent: Option<u8>,
+    decode_percent: Option<u8>,
     percent: Option<u8>,
-    progress: heapless::String<4>,
+    progress: heapless::String<13>,
 }
 
 pub struct RecentBooksActivity {
@@ -35,12 +39,14 @@ pub struct RecentBooksActivity {
     /// refreshed after list mutations because `scene` has no storage access.
     details: Vec<RecentDetails>,
     selected: usize,
+    predecode: bool,
+    watch_decode: bool,
 }
 
 impl RecentBooksActivity {
     /// Load the persisted list, prune-and-save (pruning on entry so stale
     /// rows never render).
-    pub fn new(storage: &mut dyn Storage) -> Self {
+    pub fn new(storage: &mut dyn Storage, predecode: bool) -> Self {
         let recents = match RecentBooks::load(storage) {
             Ok(recents) => {
                 // Pruning may have shrunk the list; persisting here keeps the
@@ -50,11 +56,14 @@ impl RecentBooksActivity {
             }
             Err(_) => RecentBooks::default(),
         };
-        let details = load_details(&recents, storage);
+        let details = load_details(&recents, storage, predecode);
+        let watch_decode = predecode && has_pending_decode(&recents, &details);
         Self {
             recents,
             details,
             selected: 0,
+            predecode,
+            watch_decode,
         }
     }
 
@@ -74,7 +83,8 @@ impl RecentBooksActivity {
     /// Refresh the display metadata after a reader child saves its latest
     /// place and this existing activity is revealed again.
     pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
-        self.details = load_details(&self.recents, storage);
+        self.details = load_details(&self.recents, storage, self.predecode);
+        self.watch_decode = self.predecode && has_pending_decode(&self.recents, &self.details);
     }
 
     /// Confirm: bump the selection to most-recent and open it in the reader.
@@ -86,7 +96,8 @@ impl RecentBooksActivity {
         self.recents.record(&path);
         let _ = self.recents.save(storage);
         // The record() reordered the list under the rows.
-        self.details = load_details(&self.recents, storage);
+        self.details = load_details(&self.recents, storage, self.predecode);
+        self.watch_decode = self.predecode && has_pending_decode(&self.recents, &self.details);
         self.selected = 0;
         Outcome::Push(ActivityKind::Reader { path })
     }
@@ -98,7 +109,8 @@ impl RecentBooksActivity {
         }
         self.recents.remove(self.selected);
         let _ = self.recents.save(storage);
-        self.details = load_details(&self.recents, storage);
+        self.details = load_details(&self.recents, storage, self.predecode);
+        self.watch_decode = self.predecode && has_pending_decode(&self.recents, &self.details);
         if self.selected >= self.recents.paths().len() {
             self.selected = self.recents.paths().len().saturating_sub(1);
         }
@@ -125,6 +137,13 @@ impl Activity for RecentBooksActivity {
             Event::Action(InputEvent::Press(Button::Confirm)) => self.activate(storage),
             Event::Action(InputEvent::LongPress(Button::Confirm)) => self.remove_selected(storage),
             Event::Action(InputEvent::Press(Button::Back)) => Outcome::Pop,
+            Event::Tick if self.watch_decode => {
+                if self.refresh_decode_progress(storage) {
+                    Outcome::Stay(RenderRequest::Fast)
+                } else {
+                    Outcome::Stay(RenderRequest::None)
+                }
+            }
             _ => Outcome::Stay(RenderRequest::None),
         }
     }
@@ -199,8 +218,38 @@ impl Activity for RecentBooksActivity {
     }
 }
 
+impl RecentBooksActivity {
+    fn refresh_decode_progress(&mut self, storage: &mut dyn Storage) -> bool {
+        let mut changed = false;
+        for (path, details) in self.recents.paths().iter().zip(&mut self.details) {
+            if !is_epub(path) {
+                continue;
+            }
+            let persisted_percent = book_decode_percent(path, storage);
+            if details.meta.is_none() && persisted_percent.is_some() {
+                if let Some(meta) = book_meta(path, storage) {
+                    details.meta = Some(meta);
+                    changed = true;
+                }
+            }
+            let decode_percent = Some(persisted_percent.unwrap_or(0));
+            if details.decode_percent != decode_percent {
+                details.decode_percent = decode_percent;
+                update_display_progress(details);
+                changed = true;
+            }
+        }
+        self.watch_decode = has_pending_decode(&self.recents, &self.details);
+        changed
+    }
+}
+
 /// The display details for each entry, aligned with `recents.paths()`.
-fn load_details(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<RecentDetails> {
+fn load_details(
+    recents: &RecentBooks,
+    storage: &mut dyn Storage,
+    predecode: bool,
+) -> Vec<RecentDetails> {
     let progress = Progress::load(storage).ok();
     recents
         .paths()
@@ -210,21 +259,51 @@ fn load_details(recents: &RecentBooks, storage: &mut dyn Storage) -> Vec<RecentD
             let percent = progress
                 .as_ref()
                 .and_then(|progress| progress.percent_for(path));
-            recent_details(meta, percent)
+            let decode_percent = (predecode && is_epub(path))
+                .then(|| book_decode_percent(path, storage).unwrap_or(0));
+            recent_details(meta, percent, decode_percent)
         })
         .collect()
 }
 
-fn recent_details(meta: Option<BookMeta>, percent: Option<u8>) -> RecentDetails {
-    let mut progress = heapless::String::new();
-    if let Some(percent) = percent {
-        let _ = write!(progress, "{percent}%");
-    }
-    RecentDetails {
+fn recent_details(
+    meta: Option<BookMeta>,
+    reading_percent: Option<u8>,
+    decode_percent: Option<u8>,
+) -> RecentDetails {
+    let mut details = RecentDetails {
         meta,
-        percent,
-        progress,
+        reading_percent,
+        decode_percent,
+        percent: None,
+        progress: heapless::String::new(),
+    };
+    update_display_progress(&mut details);
+    details
+}
+
+fn update_display_progress(details: &mut RecentDetails) {
+    details.progress.clear();
+    if let Some(percent) = details.decode_percent.filter(|percent| *percent < 100) {
+        details.percent = Some(percent);
+        let _ = write!(details.progress, "Decoding {percent}%");
+    } else if details.decode_percent == Some(100) && details.reading_percent.is_none() {
+        details.percent = Some(100);
+        let _ = details.progress.push_str("Decoded 100%");
+    } else {
+        details.percent = details.reading_percent;
+        if let Some(percent) = details.reading_percent {
+            let _ = write!(details.progress, "{percent}%");
+        }
     }
+}
+
+fn has_pending_decode(recents: &RecentBooks, details: &[RecentDetails]) -> bool {
+    recents
+        .paths()
+        .iter()
+        .zip(details)
+        .any(|(path, details)| is_epub(path) && details.decode_percent != Some(100))
 }
 
 /// Fallback row label for a book without a metadata sidecar: file name
@@ -253,7 +332,7 @@ mod tests {
         let saved = storage.files.get(RECENT_PATH).cloned();
         storage.fail_next_read = Some(StorageError::Io);
 
-        let activity = RecentBooksActivity::new(&mut storage);
+        let activity = RecentBooksActivity::new(&mut storage, false);
 
         assert!(activity.recents.paths().is_empty());
         assert_eq!(storage.files.get(RECENT_PATH).cloned(), saved);
@@ -265,7 +344,7 @@ mod tests {
             title: Some(String::from("The Book")),
             author: Some(String::from("A. Reader")),
         };
-        let details = recent_details(Some(meta), Some(42));
+        let details = recent_details(Some(meta), Some(42), Some(100));
         assert_eq!(
             details.meta.and_then(|meta| meta.author),
             Some(String::from("A. Reader"))

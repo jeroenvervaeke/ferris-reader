@@ -78,9 +78,10 @@ impl ActivityState {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
             ActivityKind::Home => ActivityState::Home(HomeActivity::new(storage)),
             ActivityKind::Library => ActivityState::Library(LibraryActivity::new(storage)),
-            ActivityKind::RecentBooks => {
-                ActivityState::RecentBooks(RecentBooksActivity::new(storage))
-            }
+            ActivityKind::RecentBooks => ActivityState::RecentBooks(RecentBooksActivity::new(
+                storage,
+                settings.predecode_books && !settings.disable_cache,
+            )),
             ActivityKind::Settings => {
                 ActivityState::Settings(SettingsActivity::new(*settings, model, clock))
             }
