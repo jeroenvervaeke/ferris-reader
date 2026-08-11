@@ -120,6 +120,16 @@ impl ReaderActivity {
         // e-ink panel (and rapid repaints can't hold up input). New content is
         // picked up on the next page turn instead.
         let mut repaint = false;
+        // The open menu is the exception to silent background progress: its
+        // two status rows repaint only when their whole percentage advances.
+        if self.contents.is_overlay_visible()
+            && self
+                .build
+                .as_ref()
+                .is_some_and(|build| build.percent() != self.decode_percent_shown)
+        {
+            repaint = true;
+        }
         // A pending legacy flat place becomes translatable as the prefix
         // grows — re-try on each completed section, before the resume
         // attempt below can use the result.

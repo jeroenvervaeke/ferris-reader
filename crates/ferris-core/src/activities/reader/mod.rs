@@ -180,6 +180,26 @@ impl DecodeState {
         (self.progress.done, self.progress.total)
     }
 
+    fn percent(&self) -> u8 {
+        let (done, total) = self.progress();
+        let (section_done, section_total) = self.section_progress();
+        // Builder uses 1/1 between sections; that section is already in `done`.
+        let section = if (section_done, section_total) == (1, 1) {
+            0
+        } else {
+            section_done
+                .saturating_mul(100)
+                .checked_div(section_total)
+                .unwrap_or(0)
+                .min(100) as usize
+        };
+        done.saturating_mul(100)
+            .saturating_add(section)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100) as u8
+    }
+
     fn section_progress(&self) -> (u64, u64) {
         (self.progress.section_done, self.progress.section_total)
     }
@@ -241,6 +261,14 @@ impl ReadingProgress {
             .and_then(|text| core::str::from_utf8(text).ok())
             .unwrap_or("")
     }
+}
+
+fn decoding_status(percent: u8) -> heapless::String<13> {
+    use core::fmt::Write as _;
+
+    let mut status = heapless::String::new();
+    let _ = write!(status, "Decoding {percent}%");
+    status
 }
 
 struct CoverImage {
@@ -353,6 +381,10 @@ pub struct ReaderActivity {
     body: ReaderBody,
     /// Latest service-owned decoder snapshot; never the builder itself.
     build: Option<DecodeState>,
+    /// Last decode percentage presented in the reader menu. Stored inline so
+    /// repeated grayscale passes borrow identical text without allocating.
+    decode_status: heapless::String<13>,
+    decode_percent_shown: u8,
     /// Decode percentages frozen for one split presentation. The decode
     /// machine may advance while the panel is BUSY, but every grayscale pass
     /// must rebuild the exact same scene as the already-pushed BW base.
@@ -683,6 +715,8 @@ impl ReaderActivity {
             menu_details: None,
             body,
             build,
+            decode_status: decoding_status(0),
+            decode_percent_shown: 0,
             present_progress: None,
             presenting_page: false,
             page_presented: false,
@@ -974,14 +1008,18 @@ impl ReaderActivity {
             || matches!(&self.contents, ContentsState::MenuDecode { .. })
     }
 
-    fn jump_menu_status(&self) -> &'static str {
+    fn jump_menu_status(&self) -> &str {
         if self.have_map {
             ""
         } else if self.jump_preparing() {
-            "Preparing"
+            self.decode_status()
         } else {
             "Unavailable"
         }
+    }
+
+    fn decode_status(&self) -> &str {
+        self.decode_status.as_str()
     }
 
     fn open_jump(&mut self, storage: &mut dyn Storage) {
@@ -1164,11 +1202,7 @@ impl ReaderActivity {
     pub(crate) fn begin_present(&mut self) {
         self.presenting_page = self.pager().is_some();
         self.present_progress = self.build.as_ref().map(|build| {
-            let (done, total) = build.progress();
-            let overall = (done.saturating_mul(100))
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100) as u8;
+            let overall = build.percent();
             let (consumed, size) = build.section_progress();
             let section = (consumed.saturating_mul(100))
                 .checked_div(size)
@@ -1176,6 +1210,13 @@ impl ReaderActivity {
                 .min(100) as u8;
             (overall, section)
         });
+        if let Some((overall, _)) = self.present_progress {
+            self.decode_percent_shown = overall;
+            self.decode_status = decoding_status(overall);
+        } else if self.map_build.is_some() {
+            self.decode_percent_shown = 100;
+            self.decode_status = decoding_status(100);
+        }
     }
 
     pub(crate) fn end_present(&mut self) {
@@ -1212,11 +1253,7 @@ impl ReaderActivity {
                         .unwrap_or(0)
                         .min(100) as usize
                 } else {
-                    let (done, total) = build.progress();
-                    done.saturating_mul(100)
-                        .checked_div(total)
-                        .unwrap_or(0)
-                        .min(100)
+                    usize::from(build.percent())
                 }
             },
             |(overall, section_pct)| usize::from(if section { section_pct } else { overall }),
