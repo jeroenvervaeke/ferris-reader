@@ -19,7 +19,7 @@
 //! - a **navigation** (route change) presents immediately, except a cold
 //!   Reader open may wait one debounce interval so background work can replace
 //!   its transient progress screen with readable content;
-//! - a **sleep/wake** transition presents immediately — a mode change must
+//! - a **standby/power** transition presents immediately — a mode change must
 //!   show at once;
 //! - an input that **resumed light sleep** presents immediately — the wake
 //!   press must not pay the normal presentation debounce;
@@ -59,9 +59,9 @@ pub struct Observed {
     /// [`App::needs_render`](crate::App::needs_render) — an un-presented
     /// change exists.
     pub needs_render: bool,
-    /// [`App::is_sleeping`](crate::App::is_sleeping) changed across handling
-    /// the wake.
-    pub sleep_changed: bool,
+    /// The app entered/left button-lock standby or changed deep-sleep state
+    /// across handling the wake.
+    pub device_mode_changed: bool,
 }
 
 /// The policy's verdict for one loop iteration.
@@ -114,7 +114,7 @@ impl<T: Copy> Presenter<T> {
     pub fn decide(&mut self, wake: Wake, observed: Observed, now: T) -> Decision {
         let present = wake == Wake::Deadline
             || (observed.navigated && !observed.defer_navigation_presentation)
-            || observed.sleep_changed
+            || observed.device_mode_changed
             || (matches!(wake, Wake::Command | Wake::Resume) && observed.needs_render);
         if present {
             // Presenting paints every pending change; any armed deadline is
@@ -280,12 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn sleep_transition_presents_immediately() {
+    fn device_mode_transition_presents_immediately() {
         let mut p = Presenter::new();
         let observed = Observed {
             defer_navigation_presentation: true,
             needs_render: true,
-            sleep_changed: true,
+            device_mode_changed: true,
             ..Observed::default()
         };
         assert_eq!(p.decide(Wake::Event, observed, 0u64), Decision::Present);

@@ -1,8 +1,9 @@
 //! Presentation-cadence flows: the emulator driven through the firmware's
 //! presentation policy with virtual time ([`PacedEmulator`]), so
 //! render-timing behaviour — debounce coalescing, route changes presenting
-//! immediately, background decode never starving repaints, sleep bypassing
-//! the debounce — reproduces on host instead of only on hardware.
+//! immediately, background decode never starving repaints, standby/power
+//! transitions bypassing the debounce — reproduces on host instead of only
+//! on hardware.
 //!
 //! Assertions are on presented frames (panel pushes and their pixels), not
 //! app state: the whole point of pacing is that the two diverge inside the
@@ -326,29 +327,39 @@ fn background_decode_presents_progress_instead_of_starving_repaints() {
 }
 
 #[test]
-fn sleep_and_wake_bypass_the_debounce() {
+fn standby_and_power_transitions_bypass_the_debounce() {
     let mut paced = PacedEmulator::new(Emulator::new(DeviceProfile::x4()));
     paced.finish_boot();
 
     let frames = paced.frames().len();
     paced.press(Button::Power);
-    assert!(paced.is_sleeping());
+    assert!(paced.is_standby());
+    assert!(!paced.is_sleeping());
     assert_eq!(
         paced.frames().len(),
         frames + 1,
-        "the sleep badge must present immediately, not after the debounce"
+        "button-lock banner must present immediately, not after the debounce"
     );
+    assert_eq!(paced.panel_sleeps(), 0, "locking leaves the panel awake");
+
+    paced.press(Button::Power);
+    assert!(!paced.is_standby());
+    assert_eq!(paced.frames().len(), frames + 2);
+
+    paced.long_press(Button::Power);
+    assert!(paced.is_sleeping());
     assert_eq!(
-        paced.panel_sleeps(),
-        1,
-        "the panel deep-slept after the badge"
+        paced.frames().len(),
+        frames + 3,
+        "power-off standby must present immediately"
     );
+    assert_eq!(paced.panel_sleeps(), 1);
 
     paced.press(Button::Power);
     assert!(!paced.is_sleeping());
     assert_eq!(
         paced.frames().len(),
-        frames + 2,
+        frames + 4,
         "the wake repaint must present immediately on the woken panel"
     );
 }
@@ -383,6 +394,7 @@ fn inactivity_sleep_saves_reader_place_and_power_wakes_the_same_screen() {
     );
 
     paced.advance_ms(AUTO_SLEEP_MS);
+    assert!(paced.is_standby());
     assert!(paced.is_sleeping());
     assert!(
         store.file(PROGRESS_PATH).is_some(),
@@ -390,7 +402,7 @@ fn inactivity_sleep_saves_reader_place_and_power_wakes_the_same_screen() {
     );
 
     paced.press(Button::Power);
-    assert!(!paced.is_sleeping());
+    assert!(!paced.is_standby());
     assert_eq!(paced.activity(), "reader");
 }
 

@@ -267,18 +267,23 @@ scope, not a checklist to replicate one-to-one.
    into `App` via `Event::Battery`/`App::set_battery` and drawn as a top-right
    indicator — chrome like the button sheet, `ferris-hal::BatteryReading`; the
    indicator repaints lazily with the next screen update, never flashing the
-   panel on a poll), sleep/wake (✅ a Power short-press toggles `App`'s sleep
-   flag — device policy intercepted like battery, exempt on the boot splash.
-   Sleep entry paints once: the button sheet is replaced by a full-width
-   "⏾ sleeping" badge over the untouched body (the tabs would lie — buttons
-   do nothing asleep — and a reader keeps their page); the e-ink then holds
-   that frame at zero power while input/ticks are swallowed and background
-   decode pauses. The wake press queues a Full flash. Shells mirror the flag
-   onto a consuming panel typestate — `EinkPanel::deep_sleep(self) ->
+   panel on a poll), standby/power (✅ a Power short-press toggles an app-owned
+   physical-button lock, exempt on the boot splash. Locking persists the reader
+   place and replaces the button sheet with a square-edged black key banner
+   labeled "locked" over the retained page through a clean full
+   refresh (white scrub, then target drive); a second short press restores the
+   sheet through the same clean refresh while application work and transparent
+   light sleep continue.
+   A long Power press or Auto sleep timeout enters real power-off: input/ticks
+   are swallowed, background decode pauses, and a separate black screen—with
+   the normal Ferris mark in a white outline, "Ferris reader", and a rotation-
+   aware "turn on" arrow aimed at the physical Power key—stays on glass at zero
+   power. The wake press queues a Full flash. Shells mirror
+   power-off onto a consuming panel typestate — `EinkPanel::deep_sleep(self) ->
    Sleeping`, `SleepingPanel::wake(self)` — ordered around the render (wake
    before, sleep after), so pushing a frame to a deep-slept controller is
    unrepresentable. On X3, foreground idle also enters RTC-timed MCU light
-   sleep between ADC-ladder polls; a Power press persists the reader place,
+   sleep between ADC-ladder polls; a long Power press persists the reader place,
    retains route/rotation in RTC memory, and deep-sleeps the MCU until GPIO3
    wakes it. Resume skips the boot splash and reconstructs the retained route,
    reopening a reader from its persisted bookmark). Tilt page-turn

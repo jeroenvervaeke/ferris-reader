@@ -22,7 +22,7 @@ use ferris_hal::RefreshMode;
 ///   turn) or a stronger-than-Fast flash. It swaps enough of the screen to
 ///   accrue real ghosting, so it advances the streak.
 /// - **Quiet** — an in-place update: a cursor/highlight move, a settings value
-///   cycle, the sleep badge, the clock indicator's minute tick. It presents but
+///   cycle, or the clock indicator's minute tick. It presents but
 ///   leaves the streak untouched; forcing a full-screen flash after N cursor
 ///   moves would be worse than the trace of ghosting they leave, which the next
 ///   real navigation clears anyway.
@@ -60,7 +60,7 @@ impl RefreshPolicy {
     }
 
     /// A *quiet* refresh request: an in-place update (cursor move, settings value
-    /// cycle, sleep badge, clock minute tick) that must show but should not
+    /// cycle, clock minute tick) that must show but should not
     /// advance the ghost streak. Ensures at least a Fast is pending without
     /// downgrading a stronger one, and never sets the counting flag — so a
     /// counting request coalesced into the same window still wins.
