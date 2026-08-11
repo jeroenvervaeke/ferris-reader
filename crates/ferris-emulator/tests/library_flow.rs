@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use ferris_core::render::Element;
 use ferris_core::state_paths::{RECENT_PATH, SETTINGS_PATH};
 use ferris_core::typography::text_width;
-use ferris_core::Settings;
+use ferris_core::{doc::structured, doc::Position, progress::Progress, Settings};
 use ferris_emulator::{DeviceProfile, DirStorage, Emulator, MemoryStorage};
 use ferris_hal::{Button, RefreshMode};
 
@@ -429,6 +429,15 @@ fn recent_books_repaints_as_predecode_advances() {
         ),
     );
     store.seed(RECENT_PATH, b"/background.epub\n");
+    let mut progress = Progress::default();
+    progress.set(
+        "/background.epub",
+        Position {
+            block: structured::section_position(1, 0),
+            within: 0,
+        },
+    );
+    progress.save(&mut store.clone()).expect("save bookmark");
     store.seed(
         SETTINGS_PATH,
         &Settings {
@@ -490,6 +499,16 @@ fn recent_books_repaints_as_predecode_advances() {
         |element| matches!(element, Element::Text { text, .. } if text.starts_with("Prepared in"))
     ));
     assert!(scene_has_text(&emu, "Ferris Worker"));
+    assert!(
+        emu.scene().iter().any(|element| matches!(
+            element,
+            Element::ProgressBar {
+                percent: 1..=99,
+                ..
+            }
+        )),
+        "a percent-less bookmark gains reading progress from its completed cache"
+    );
 }
 
 #[test]

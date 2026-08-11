@@ -15,8 +15,9 @@ use core::fmt::Write as _;
 use ferris_hal::{Button, InputEvent, Storage};
 
 use crate::activity::{Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest};
-use crate::book::{book_decode_percent, book_meta, BookMeta};
+use crate::book::{book_decode_percent, book_meta, book_reading_percent, BookMeta};
 use crate::decoder::is_epub;
+use crate::doc::Position;
 use crate::layout::Widget;
 use crate::progress::Progress;
 use crate::recents::RecentBooks;
@@ -27,6 +28,7 @@ use crate::Direction;
 
 struct RecentDetails {
     meta: Option<BookMeta>,
+    reading_position: Option<Position>,
     reading_percent: Option<u8>,
     decode_percent: Option<u8>,
     percent: Option<u8>,
@@ -235,6 +237,11 @@ impl RecentBooksActivity {
             let decode_percent = Some(persisted_percent.unwrap_or(0));
             if details.decode_percent != decode_percent {
                 details.decode_percent = decode_percent;
+                if decode_percent == Some(100) && details.reading_percent.is_none() {
+                    details.reading_percent = details
+                        .reading_position
+                        .and_then(|position| book_reading_percent(path, position, storage));
+                }
                 update_display_progress(details);
                 changed = true;
             }
@@ -256,23 +263,31 @@ fn load_details(
         .iter()
         .map(|path| {
             let meta = book_meta(path, storage);
+            let position = progress
+                .as_ref()
+                .and_then(|progress| progress.position_for(path));
             let percent = progress
                 .as_ref()
-                .and_then(|progress| progress.percent_for(path));
+                .and_then(|progress| progress.percent_for(path))
+                .or_else(|| {
+                    position.and_then(|position| book_reading_percent(path, position, storage))
+                });
             let decode_percent = (predecode && is_epub(path))
                 .then(|| book_decode_percent(path, storage).unwrap_or(0));
-            recent_details(meta, percent, decode_percent)
+            recent_details(meta, position, percent, decode_percent)
         })
         .collect()
 }
 
 fn recent_details(
     meta: Option<BookMeta>,
+    reading_position: Option<Position>,
     reading_percent: Option<u8>,
     decode_percent: Option<u8>,
 ) -> RecentDetails {
     let mut details = RecentDetails {
         meta,
+        reading_position,
         reading_percent,
         decode_percent,
         percent: None,
@@ -341,7 +356,7 @@ mod tests {
             title: Some(String::from("The Book")),
             author: Some(String::from("A. Reader")),
         };
-        let details = recent_details(Some(meta), Some(42), Some(100));
+        let details = recent_details(Some(meta), None, Some(42), Some(100));
         assert_eq!(
             details.meta.and_then(|meta| meta.author),
             Some(String::from("A. Reader"))
