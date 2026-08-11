@@ -37,7 +37,8 @@ use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer, ReaderContentsState};
 use ferris_hal::{
-    Button, Clock, DeviceModel, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage,
+    mcu_light_sleep_allowed, Button, Clock, DeviceModel, EinkPanel, InputEvent, PanelSlot,
+    RefreshMode, Storage,
 };
 
 use crate::debug_wire::{self, CommandLine, DebugTx, Upload};
@@ -753,9 +754,11 @@ pub async fn run_app<'d, P: EinkPanel>(
         let action = if tocbench.as_ref().is_some_and(TocBenchRun::needs_step) {
             LoopAction::Benchmark
         } else {
-            crate::power::set_light_sleep_allowed(
-                light_sleep_ready && !has_background && ttfr.is_none() && tocbench.is_none(),
-            );
+            crate::power::set_light_sleep_allowed(mcu_light_sleep_allowed(
+                light_sleep_ready,
+                has_background,
+                ttfr.is_some() || tocbench.is_some(),
+            ));
             let selected = select6(
                 events.receive(),
                 debug_wire::next_command(&mut rx, &mut line),
@@ -782,14 +785,6 @@ pub async fn run_app<'d, P: EinkPanel>(
             }
         };
         let resumed_from_light_sleep = crate::power::light_sleep_count() != light_sleeps_before;
-        // A battery-powered idle device gets a panel power-off on the existing
-        // 10-second dwell heartbeat. Keeping it on while USB is attached avoids
-        // adding a charge-pump restart to interactive and TTFR latency.
-        let quiesce_panel = matches!(&action, LoopAction::Event(Event::Tick))
-            && !has_background
-            && ttfr.is_none()
-            && tocbench.is_none()
-            && !crate::power::usb_attached();
         if matches!(&action, LoopAction::Background) {
             let request = background_request.expect("background action has a decode request");
             kick.signal(request);
@@ -1218,14 +1213,6 @@ pub async fn run_app<'d, P: EinkPanel>(
                 // Rendering can stream banded image pixels from SD. Fold those
                 // reads in at the same exact boundary as before this split.
                 render_sd = Some(crate::sdstats::take_stats());
-            }
-        }
-
-        // The idle heartbeat powers down the X3's high-voltage charge pump
-        // while retaining controller RAM for the next differential refresh.
-        if quiesce_panel && !slot.is_asleep() {
-            if let Some(panel) = slot.awake_mut() {
-                panel.quiesce().await?;
             }
         }
 

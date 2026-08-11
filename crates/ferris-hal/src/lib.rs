@@ -30,7 +30,7 @@ pub use display::{
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
 pub use power::{
-    counter_words, resume_counter_without_skipping_alarm, uart_tx_idle, x4_battery_percent,
-    BatteryReading,
+    counter_words, mcu_light_sleep_allowed, resume_counter_without_skipping_alarm, uart_tx_idle,
+    x4_battery_percent, BatteryReading,
 };
 pub use storage::{AsyncStorage, DirEntry, Storage, StorageError, SETTINGS_MAX_BYTES};

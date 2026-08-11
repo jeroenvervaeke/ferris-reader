@@ -77,13 +77,6 @@ const CMD_PARTIAL_OUT: u8 = 0x92;
 const CDI_DIFFERENTIAL: [u8; 2] = [0x29, 0x07];
 const CDI_SCRUB: [u8; 2] = [0xA9, 0x07];
 
-/// What to do with the panel's charge pump after a refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PowerAfter {
-    StayOn,
-    PowerOff,
-}
-
 /// What the controller's two display RAM planes currently contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RamState {
@@ -205,7 +198,7 @@ impl<'d> Uc8253X3Panel<'d> {
         self.load_bank(bank).await
     }
 
-    async fn trigger_refresh(&mut self, power: PowerAfter) -> PanelResult {
+    async fn trigger_refresh(&mut self) -> PanelResult {
         if !self.is_screen_on {
             self.bus.cmd(CMD_POWER_ON).await?;
             self.bus.wait_busy("X3_PON").await?;
@@ -213,11 +206,6 @@ impl<'d> Uc8253X3Panel<'d> {
         }
         self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
         self.bus.wait_busy("X3_DRF").await?;
-        if power == PowerAfter::PowerOff {
-            self.bus.cmd(CMD_POWER_OFF).await?;
-            self.bus.wait_busy("X3_POF").await?;
-            self.is_screen_on = false;
-        }
         Ok(())
     }
 
@@ -297,15 +285,15 @@ impl<'d> Uc8253X3Panel<'d> {
         self.bus.cmd_data(CMD_PARTIAL_WINDOW, &win).await?;
         self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         self.bus.cmd(CMD_PARTIAL_OUT).await?;
-        self.trigger_refresh(PowerAfter::StayOn).await
+        self.trigger_refresh().await
     }
 
     /// First differential after a full garbles on X3; spend a no-op fast
     /// settle of the just-displayed frame so the next diff is clean.
-    async fn post_full_settle_refresh(&mut self, frame: &[u8], power: PowerAfter) -> PanelResult {
+    async fn post_full_settle_refresh(&mut self, frame: &[u8]) -> PanelResult {
         self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST).await?;
         self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
-        self.trigger_refresh(power).await?;
+        self.trigger_refresh().await?;
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await
     }
@@ -315,13 +303,8 @@ impl<'d> Uc8253X3Panel<'d> {
     /// phase). The spine: escalate mode -> pick bank + send plane ->
     /// power/refresh -> (boot conditioning) -> sync DTM1 -> (post-full
     /// settle).
-    pub async fn display(
-        &mut self,
-        frame: PackedFrame<'_>,
-        mode: RefreshMode,
-        power: PowerAfter,
-    ) -> PanelResult {
-        self.display_inner(frame, mode, power, &mut None).await
+    pub async fn display(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
+        self.display_inner(frame, mode, &mut None).await
     }
 
     /// [`display`](Self::display) with one unit of work constrained to its
@@ -330,11 +313,10 @@ impl<'d> Uc8253X3Panel<'d> {
         &mut self,
         frame: PackedFrame<'_>,
         mode: RefreshMode,
-        power: PowerAfter,
         overlap: BusyHook<'_>,
     ) -> PanelResult {
         let mut overlap = Some(overlap);
-        let result = self.display_inner(frame, mode, power, &mut overlap).await;
+        let result = self.display_inner(frame, mode, &mut overlap).await;
         // A transport failure can happen before the first BUSY interval. Start
         // the overlap exactly once even then; its caller owns the completion
         // barrier.
@@ -348,7 +330,6 @@ impl<'d> Uc8253X3Panel<'d> {
         &mut self,
         frame: PackedFrame<'_>,
         mode: RefreshMode,
-        power: PowerAfter,
         overlap: &mut Option<BusyHook<'_>>,
     ) -> PanelResult {
         // Real (non-debug) check: a frame built for another device panics
@@ -365,8 +346,6 @@ impl<'d> Uc8253X3Panel<'d> {
         if self.ram_state.needs_gray_scrub() {
             self.scrub_white().await?;
         }
-        // CMD_POWER_OFF stops only the high-voltage drive; controller RAM is
-        // retained, so a requested Fast differential remains valid on re-power.
         let fast_mode = mode == RefreshMode::Fast;
         let half_mode = mode == RefreshMode::Half;
         let do_full_sync = (!fast_mode && !half_mode)
@@ -400,11 +379,6 @@ impl<'d> Uc8253X3Panel<'d> {
         self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
         Self::start_overlap(overlap);
         self.bus.wait_busy("X3_DRF").await?;
-        if power == PowerAfter::PowerOff {
-            self.bus.cmd(CMD_POWER_OFF).await?;
-            self.bus.wait_busy("X3_POF").await?;
-            self.is_screen_on = false;
-        }
 
         if !fast_mode {
             Timer::after(Duration::from_millis(200)).await;
@@ -422,7 +396,7 @@ impl<'d> Uc8253X3Panel<'d> {
         self.ram_state = RamState::BwSynced;
 
         if do_full_sync {
-            self.post_full_settle_refresh(frame, power).await?;
+            self.post_full_settle_refresh(frame).await?;
         }
 
         if do_full_sync && self.initial_full_syncs_remaining > 0 {
@@ -439,7 +413,7 @@ impl<'d> Uc8253X3Panel<'d> {
         self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
-        self.trigger_refresh(PowerAfter::StayOn).await?;
+        self.trigger_refresh().await?;
         self.ram_state = RamState::BwSynced;
         Ok(())
     }
@@ -454,7 +428,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
     }
 
     async fn push_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
-        self.display(frame, mode, PowerAfter::StayOn).await
+        self.display(frame, mode).await
     }
 
     async fn push_frame_overlapping(
@@ -463,8 +437,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         mode: RefreshMode,
         overlap: BusyHook<'_>,
     ) -> PanelResult {
-        self.display_overlapping(frame, mode, PowerAfter::StayOn, overlap)
-            .await
+        self.display_overlapping(frame, mode, overlap).await
     }
 
     async fn clean_frame(&mut self, frame: PackedFrame<'_>) -> PanelResult {
@@ -473,8 +446,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             "frame rendered for a different panel geometry"
         );
         self.scrub_white().await?;
-        self.display(frame, RefreshMode::Half, PowerAfter::StayOn)
-            .await
+        self.display(frame, RefreshMode::Half).await
     }
 
     async fn clean_frame_overlapping(
@@ -490,7 +462,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             overlap();
             return Err(error);
         }
-        self.display_overlapping(frame, RefreshMode::Half, PowerAfter::StayOn, overlap)
+        self.display_overlapping(frame, RefreshMode::Half, overlap)
             .await
     }
 
@@ -526,7 +498,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             return Ok(());
         }
         self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC).await?;
-        self.trigger_refresh(PowerAfter::StayOn).await?;
+        self.trigger_refresh().await?;
         self.ram_state = RamState::GrayActive;
         Ok(())
     }
@@ -545,15 +517,6 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.ram_state = RamState::BwSynced;
-        Ok(())
-    }
-
-    async fn quiesce(&mut self) -> PanelResult {
-        if self.is_screen_on {
-            self.bus.cmd(CMD_POWER_OFF).await?;
-            self.bus.wait_busy("X3_POF").await?;
-            self.is_screen_on = false;
-        }
         Ok(())
     }
 

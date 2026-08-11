@@ -178,12 +178,6 @@ pub trait EinkPanel: Sized {
     /// scrub the panel white before the next BW frame (a visible flash).
     async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> Result<(), Self::Error>;
 
-    /// Power down the high-voltage drive after a completed presentation while
-    /// retaining controller RAM for the next differential refresh.
-    async fn quiesce(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
     /// Put the controller into its lowest-power state, consuming the awake
     /// panel. An error means the transport failed mid-sequence and the panel
     /// state is unknown — shells treat that like any other panel error

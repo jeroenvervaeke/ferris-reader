@@ -121,13 +121,6 @@ impl<'d> EinkPanel for DevicePanel<'d> {
         }
     }
 
-    async fn quiesce(&mut self) -> Result<(), Self::Error> {
-        match self {
-            Self::X3(panel) => panel.quiesce().await,
-            Self::X4(panel) => panel.quiesce().await,
-        }
-    }
-
     async fn deep_sleep(self) -> Result<Self::Sleeping, Self::Error> {
         match self {
             Self::X3(panel) => panel.deep_sleep().await.map(SleepingDevicePanel::X3),
