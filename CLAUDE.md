@@ -127,7 +127,9 @@ scripts/benchmark-ttfr.sh --path production --cache enabled
 ```
 
 Production mode uses the existing `ttfr` command: real Confirm behavior,
-normal UI Full refresh, live settings, and live cache mode. The host requires
+normal UI refresh policy, live settings, and live cache mode. Cold opens use a
+Full refresh for their first readable page; ready warm opens use a counting
+Fast refresh and remain subject to periodic Full escalation. The host requires
 the opened path/position and fast-fragment bookmark policy to match the fixture,
 the reported cache mode to match `--cache`, settings to stay stable, and every
 run to return to Library through logical Back before the next sample.

@@ -31,7 +31,9 @@ impl TtfrPath {
     fn panel_policy(self) -> &'static str {
         match self {
             Self::Direct => "Fast-only base refreshes; Half/Full invalidates the run",
-            Self::Production => "normal UI refreshes; at least one Full refresh is required",
+            Self::Production => {
+                "normal UI refreshes; cold opens use Full, ready warm opens use counting Fast"
+            }
         }
     }
 }
@@ -333,7 +335,9 @@ pub(super) fn run_ttfr(
         if !refreshes_match_path(measurement, result.phases) {
             fail(match measurement {
                 TtfrPath::Direct => "direct TTFR used a Half or Full base refresh",
-                TtfrPath::Production => "production TTFR omitted the normal Full base refresh",
+                TtfrPath::Production => {
+                    "production TTFR omitted its base refresh or the cold-open Full refresh"
+                }
             });
         }
         if fixture.is_some() && mode == "enabled" && !result.phases.cache_ready_at_start {
@@ -421,7 +425,11 @@ pub(super) fn run_ttfr(
 fn refreshes_match_path(path: TtfrPath, phases: TtfrPhases) -> bool {
     match path {
         TtfrPath::Direct => phases.refresh_half == 0 && phases.refresh_full == 0,
-        TtfrPath::Production => phases.refresh_full > 0,
+        TtfrPath::Production => {
+            let presented =
+                phases.refresh_fast > 0 || phases.refresh_half > 0 || phases.refresh_full > 0;
+            presented && (phases.cache_ready_at_start || phases.refresh_full > 0)
+        }
     }
 }
 
@@ -1813,8 +1821,14 @@ mod tests {
     }
 
     #[test]
-    fn production_records_require_and_report_the_normal_full_refresh() {
+    fn production_records_allow_fast_warm_opens_and_require_cold_full_refresh() {
         let mut result = sample_result();
+        result.phases.cache_ready_at_start = true;
+        result.phases.refresh_fast = 1;
+        assert!(refreshes_match_path(TtfrPath::Production, result.phases));
+
+        result.phases.cache_ready_at_start = false;
+        assert!(!refreshes_match_path(TtfrPath::Production, result.phases));
         result.phases.refresh_full = 1;
         assert!(refreshes_match_path(TtfrPath::Production, result.phases));
         result.phases.refresh_full = 0;

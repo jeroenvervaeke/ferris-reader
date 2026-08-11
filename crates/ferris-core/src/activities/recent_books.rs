@@ -85,8 +85,26 @@ impl RecentBooksActivity {
     /// Refresh the display metadata after a reader child saves its latest
     /// place and this existing activity is revealed again.
     pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
-        self.details = load_details(&self.recents, storage, self.predecode);
-        self.watch_decode = self.predecode && has_pending_decode(&self.recents, &self.details);
+        let Ok(progress) = Progress::load(storage) else {
+            return;
+        };
+        let Some((path, details)) = self
+            .recents
+            .paths()
+            .get(self.selected)
+            .zip(self.details.get_mut(self.selected))
+        else {
+            return;
+        };
+        details.reading_position = progress.position_for(path);
+        if let Some(percent) = progress.percent_for(path) {
+            details.reading_percent = Some(percent);
+        } else if details.reading_position.is_none() {
+            details.reading_percent = None;
+        }
+        // ponytail: keep a derived legacy percentage until a page map saves a
+        // replacement; rescanning its whole cache here blocked Back for seconds.
+        update_display_progress(details);
     }
 
     /// Confirm: bump the selection to most-recent and open it in the reader.
@@ -97,9 +115,12 @@ impl RecentBooksActivity {
         let path = path.clone();
         self.recents.record(&path);
         let _ = self.recents.save(storage);
-        // The record() reordered the list under the rows.
-        self.details = load_details(&self.recents, storage, self.predecode);
-        self.watch_decode = self.predecode && has_pending_decode(&self.recents, &self.details);
+        // Keep the already-loaded row aligned with record()'s move-to-front;
+        // re-reading every cache here made Confirm block for seconds on FAT.
+        if self.selected < self.details.len() {
+            let details = self.details.remove(self.selected);
+            self.details.insert(0, details);
+        }
         self.selected = 0;
         Outcome::Push(ActivityKind::Reader { path })
     }
@@ -334,7 +355,7 @@ mod tests {
 
     use super::*;
     use crate::state_paths::RECENT_PATH;
-    use crate::test_support::MemStorage;
+    use crate::test_support::{CountingStorage, MemStorage};
 
     #[test]
     fn unavailable_load_does_not_replace_saved_recents() {
@@ -363,5 +384,51 @@ mod tests {
         );
         assert_eq!(details.progress.as_str(), "42%");
         assert_eq!(details.percent, Some(42));
+    }
+
+    #[test]
+    fn activating_a_recent_book_does_not_reload_every_row() {
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/a.epub", b"a");
+        storage.inner.seed("/b.epub", b"b");
+        storage.inner.seed(RECENT_PATH, b"/a.epub\n/b.epub\n");
+        let mut activity = RecentBooksActivity::new(&mut storage, true);
+        activity.details[0].reading_percent = Some(10);
+        activity.details[1].reading_percent = Some(20);
+        activity.selected = 1;
+        let _ = storage.take();
+
+        assert!(matches!(
+            activity.activate(&mut storage),
+            Outcome::Push(ActivityKind::Reader { path }) if path == "/b.epub"
+        ));
+        assert_eq!(activity.recents.paths(), ["/b.epub", "/a.epub"]);
+        assert_eq!(activity.details[0].reading_percent, Some(20));
+        assert_eq!(
+            storage.take().ops,
+            2,
+            "Confirm only creates the state directory and writes recents"
+        );
+    }
+
+    #[test]
+    fn reveal_reads_progress_without_rescanning_book_caches() {
+        let mut storage = CountingStorage::default();
+        storage.inner.seed("/book.epub", b"book");
+        storage.inner.seed(RECENT_PATH, b"/book.epub\n");
+        let mut activity = RecentBooksActivity::new(&mut storage, true);
+        let mut progress = Progress::default();
+        progress.set_with_percent("/book.epub", Position::default(), Some(73));
+        progress.save(&mut storage).expect("save progress");
+        let _ = storage.take();
+
+        activity.reload(&mut storage);
+
+        assert_eq!(activity.details[0].reading_percent, Some(73));
+        assert_eq!(
+            storage.take().ops,
+            1,
+            "reveal reads only the progress database"
+        );
     }
 }

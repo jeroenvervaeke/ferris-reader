@@ -1154,7 +1154,7 @@ fn reader_lays_out_in_the_configured_font_size() {
 }
 
 #[test]
-fn book_open_keeps_progress_fast_then_full_refreshes_the_reading_page() {
+fn book_open_uses_full_when_cold_and_fast_when_warm() {
     use ferris_hal::RefreshMode;
 
     let store = MemoryStorage::new();
@@ -1184,8 +1184,8 @@ fn book_open_keeps_progress_fast_then_full_refreshes_the_reading_page() {
     emu.press(Button::Confirm); // warm EPUB -> reader
     assert_eq!(
         emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "a ready warm page clears the previous screen immediately"
+        Some(RefreshMode::Fast),
+        "a ready warm page avoids the slow Full refresh"
     );
 }
 

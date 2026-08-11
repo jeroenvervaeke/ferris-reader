@@ -103,7 +103,9 @@ they do not select or reposition the production UI. For every run the host
 checks the opened path and resolved position against them, requires the
 current-format `fast-fragment` target mode, checks the reported cache mode,
 requires display settings to be present and stable across the series, and
-requires at least one normal Full base refresh. It then dispatches logical
+requires a normal base refresh. Cold runs must include a Full refresh; a
+cache-ready warm run may use the normal counting Fast refresh (including its
+periodic Full escalation). It then dispatches logical
 Back (independent of physical-button remapping), waits for cleanup, and starts
 the next run from Library.
 
@@ -928,6 +930,33 @@ Records: [direct cold](../benchmarks/ttfr/results/2026-08-03T102158Z-xteink-x3-p
 [direct warm](../benchmarks/ttfr/results/2026-08-03T103237Z-xteink-x3-pg30155-images-cache-enabled.json),
 [production cold](../benchmarks/ttfr/results/2026-08-03T102941Z-xteink-x3-pg30155-images-cache-disabled-production.json),
 and [production warm](../benchmarks/ttfr/results/2026-08-03T103257Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+
+### Recent Books transition latency
+
+Opening *The Unlucky Investor's Guide to Options Trading* from Recent Books
+previously spent 2,872 ms rescanning every recent book's cache before opening;
+Back spent another 2,857 ms doing the same work. Reordering the already-loaded
+row and refreshing only the selected book's saved progress reduced those
+command times on the X3 to 53 ms and 55 ms respectively. A cold EPUB now also
+queues a debounced Preparing frame instead of leaving the prior screen frozen.
+
+A ready cache no longer forces the X3's slow Full waveform for its first page.
+It uses a counting Fast refresh, so the normal every-N-pages policy still
+performs periodic ghost clearing; an open that began cold remembers that fact
+and retains its first-page Full refresh. Five-run controls and candidates were:
+
+| Path | Control | Candidate |
+| --- | ---: | ---: |
+| Direct cold readable / complete | [1,412 / 3,556 ms](../benchmarks/ttfr/results/2026-08-11T143748Z-xteink-x3-pg30155-images-cache-disabled.json) | [1,460 / 3,655 ms](../benchmarks/ttfr/results/2026-08-11T152249Z-xteink-x3-pg30155-images-cache-disabled.json) |
+| Direct warm | [1,738 ms](../benchmarks/ttfr/results/2026-08-11T144455Z-xteink-x3-pg30155-images-cache-enabled.json) | [1,734 ms](../benchmarks/ttfr/results/2026-08-11T152217Z-xteink-x3-pg30155-images-cache-enabled.json) |
+| Production cold readable / complete | [1,976 / 5,872 ms](../benchmarks/ttfr/results/2026-08-11T145056Z-xteink-x3-pg30155-images-cache-disabled-production.json) | [1,981 / 5,868 ms](../benchmarks/ttfr/results/2026-08-11T152535Z-xteink-x3-pg30155-images-cache-disabled-production.json) |
+| Production warm | [4,181 ms](../benchmarks/ttfr/results/2026-08-11T145611Z-xteink-x3-pg30155-images-cache-enabled-production.json) | [1,206 ms](../benchmarks/ttfr/results/2026-08-11T151631Z-xteink-x3-pg30155-images-cache-enabled-production.json) |
+
+The production warm control used Large/grayscale and the candidate used the
+reported Medium/B&W-small user settings. Their storage work remained within
+6 ms while cumulative panel time fell from 3,557 ms to 584 ms, matching the
+waveform-policy change. Four candidate samples were 1,159–1,219 ms Fast opens;
+the fifth was the expected periodic Full cleanup at 3,456 ms.
 
 ## Deterministic host benchmark
 
