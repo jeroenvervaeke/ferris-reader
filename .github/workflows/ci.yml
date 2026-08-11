@@ -27,7 +27,7 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
-        run: cargo test --all-targets
+        run: cargo test --all-targets -- --test-threads=1
 
   # Firmware workspace (firmware/): riscv32imc, no_std/no_main. The riscv
   # target is pinned in firmware/rust-toolchain.toml (rustup auto-installs it).
