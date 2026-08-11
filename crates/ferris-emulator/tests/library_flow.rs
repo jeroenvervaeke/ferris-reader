@@ -482,7 +482,10 @@ fn recent_books_repaints_as_predecode_advances() {
         decode_status(&emu).is_none(),
         "completed work is no longer busy"
     );
-    assert!(scene_has_text(&emu, "Decoded 100%"));
+    assert!(
+        !scene_has_text(&emu, "Decoded 100%"),
+        "completed decoding does not masquerade as reading progress"
+    );
     assert!(emu.scene().iter().any(
         |element| matches!(element, Element::Text { text, .. } if text.starts_with("Prepared in"))
     ));

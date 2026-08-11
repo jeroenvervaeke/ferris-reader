@@ -287,9 +287,6 @@ fn update_display_progress(details: &mut RecentDetails) {
     if let Some(percent) = details.decode_percent.filter(|percent| *percent < 100) {
         details.percent = Some(percent);
         let _ = write!(details.progress, "Decoding {percent}%");
-    } else if details.decode_percent == Some(100) && details.reading_percent.is_none() {
-        details.percent = Some(100);
-        let _ = details.progress.push_str("Decoded 100%");
     } else {
         details.percent = details.reading_percent;
         if let Some(percent) = details.reading_percent {
