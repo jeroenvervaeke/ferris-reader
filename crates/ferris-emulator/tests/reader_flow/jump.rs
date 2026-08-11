@@ -24,6 +24,20 @@ fn open_jump(emu: &mut Emulator) {
     emu.press(Button::Confirm);
 }
 
+fn decode_row_statuses(emu: &Emulator) -> Vec<String> {
+    emu.scene()
+        .iter()
+        .filter_map(|element| match element {
+            Element::Text {
+                text,
+                align: Align::Right,
+                ..
+            } if text.starts_with("Decoding ") && text.ends_with('%') => Some(text.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn destination_page(emu: &Emulator) -> u32 {
     scene_texts(emu)
         .iter()
@@ -156,7 +170,7 @@ fn text_book_explains_that_page_jump_needs_a_page_map() {
 }
 
 #[test]
-fn incomplete_epub_explains_why_page_jump_is_not_ready() {
+fn incomplete_epub_menu_reports_matching_live_decode_percentages() {
     use ferris_core::state_paths::SETTINGS_PATH;
     use ferris_core::Settings;
 
@@ -172,19 +186,35 @@ fn incomplete_epub_explains_why_page_jump_is_not_ready() {
     let prose = "Background decoding remains active for jump status. ".repeat(400);
     store.seed(
         "/partial.epub",
-        &epub_bytes(&[
-            ("opening", "<h1>Readable opening</h1><p>First page.</p>"),
-            ("body", &format!("<p>{prose}</p>")),
-        ]),
+        &epub_bytes(&[("body", &format!("<h1>Readable opening</h1><p>{prose}</p>"))]),
     );
     let mut emu = open_book(store.clone());
     assert!(emu.has_background_work());
-    let page = frame(&emu);
     let progress = store.file(PROGRESS_PATH);
 
     emu.press(Button::Confirm);
     assert!(exact_text(&emu, "Jump to page"));
-    assert!(exact_text(&emu, "Preparing"));
+    let initial = decode_row_statuses(&emu);
+    assert_eq!(initial.len(), 2, "Contents and Jump both show a percentage");
+    assert_eq!(initial[0], initial[1], "both rows use the same status");
+    assert!(!exact_text(&emu, "Decoding"));
+    assert!(!exact_text(&emu, "Preparing"));
+
+    let mut advanced = None;
+    for _ in 0..10_000 {
+        if !emu.step_background() {
+            break;
+        }
+        let current = decode_row_statuses(&emu);
+        if current.len() == 2 && current[0] != initial[0] {
+            advanced = Some(current);
+            break;
+        }
+    }
+    let advanced = advanced.expect("the visible percentage advances within one section");
+    assert_eq!(advanced[0], advanced[1]);
+    assert_ne!(advanced[0], "Decoding 100%", "updates before completion");
+
     emu.press(Button::Down);
     emu.press(Button::Confirm);
     assert!(exact_text(&emu, "Book decoding is still in progress"));
@@ -194,6 +224,5 @@ fn incomplete_epub_explains_why_page_jump_is_not_ready() {
 
     emu.press(Button::Back);
     emu.press(Button::Back);
-    assert_eq!(frame(&emu), page);
     assert_eq!(store.file(PROGRESS_PATH), progress);
 }

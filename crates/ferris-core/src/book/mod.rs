@@ -55,7 +55,8 @@ use core::task::{Context, Poll, Waker};
 
 use ferris_hal::{AsyncStorage, Storage, StorageError};
 
-use crate::doc::structured::SectionOffset;
+use crate::doc::structured::{self, SectionOffset};
+use crate::doc::Position;
 
 /// Allocate and initialize the final `Box` in one fallible operation.
 #[inline(always)]
@@ -602,6 +603,76 @@ pub fn open_epub<E: DecodeEnv>(
 pub fn book_meta(path: &str, storage: &mut dyn Storage) -> Option<BookMeta> {
     let len = storage.len(path).ok()?;
     read_meta_file(&cache_file(&cache_key(path, len), "met"), storage)
+}
+
+/// Persisted section-level decode progress for a normally reusable EPUB cache.
+pub(crate) fn book_decode_percent(path: &str, storage: &mut dyn Storage) -> Option<u8> {
+    let len = storage.len(path).ok()?;
+    let marker = cache_file(&cache_key(path, len), "don");
+    let (state, images_valid) = read_marker_any(&marker, storage)?;
+    if !images_valid {
+        return None;
+    }
+    if state.total == 0 {
+        return Some(100);
+    }
+    let decoded = state
+        .complete
+        .saturating_add(state.extra.map_or(0, |run| run.len))
+        .min(state.total);
+    Some((decoded.saturating_mul(100) / state.total).min(100) as u8)
+}
+
+/// Reading progress for a saved place in a fully-decoded EPUB cache.
+///
+/// Older bookmarks did not persist a percentage. Sum the decoded section
+/// sizes in one directory scan so list screens can still show their real
+/// byte position without opening or paginating the book.
+pub(crate) fn book_reading_percent(
+    path: &str,
+    position: Position,
+    storage: &mut dyn Storage,
+) -> Option<u8> {
+    let place = structured::split_section_position(position.block)?;
+    let len = storage.len(path).ok()?;
+    let key = cache_key(path, len);
+    let dir = cache_dir(&key);
+    let marker = cache_file(&key, "don");
+    let (state, images_valid) = read_marker_any(&marker, storage)?;
+    if !images_valid
+        || state.total == 0
+        || state.complete != state.total
+        || place.section >= state.total
+    {
+        return None;
+    }
+
+    let local = place.local.saturating_add(u64::from(position.within));
+    let mut total = 0u64;
+    let mut consumed = 0u64;
+    storage
+        .read_dir(&dir, &mut |entry| {
+            if entry.is_dir {
+                return;
+            }
+            let Some((stem, extension)) = entry.name.rsplit_once('.') else {
+                return;
+            };
+            if !extension.eq_ignore_ascii_case("fbk") {
+                return;
+            }
+            let Some(section) = stem.parse::<usize>().ok().filter(|&i| i < state.total) else {
+                return;
+            };
+            total = total.saturating_add(entry.size);
+            if section < place.section {
+                consumed = consumed.saturating_add(entry.size);
+            } else if section == place.section {
+                consumed = consumed.saturating_add(local.min(entry.size));
+            }
+        })
+        .ok()?;
+    (total != 0).then(|| (consumed.saturating_mul(100) / total).min(100) as u8)
 }
 
 /// How many record bytes to accumulate before flushing to a section file.

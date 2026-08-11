@@ -365,7 +365,7 @@ fn with_overlay<'a>(
                 children.push(widgets::list_row(
                     Cow::Borrowed("Contents"),
                     if reader.build.is_some() {
-                        "Decoding"
+                        reader.decode_status()
                     } else {
                         ""
                     },
@@ -432,7 +432,7 @@ fn with_overlay<'a>(
             children.push(widgets::list_row(
                 Cow::Borrowed("Contents"),
                 if reader.build.is_some() {
-                    "Decoding"
+                    reader.decode_status()
                 } else {
                     ""
                 },

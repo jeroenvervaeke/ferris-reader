@@ -998,7 +998,7 @@ impl DecodeService {
     }
 }
 
-fn is_epub(path: &str) -> bool {
+pub(crate) fn is_epub(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("epub"))
 }

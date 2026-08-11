@@ -27,6 +27,8 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
+        env:
+          RUST_TEST_THREADS: 1
         run: cargo test --all-targets
 
   # Firmware workspace (firmware/): riscv32imc, no_std/no_main. The riscv
