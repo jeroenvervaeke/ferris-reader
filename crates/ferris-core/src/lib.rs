@@ -124,6 +124,7 @@ pub mod profile {
 pub mod activity;
 pub mod app;
 pub mod debug;
+pub mod decoder;
 pub mod framebuffer;
 pub mod layout;
 pub mod present;

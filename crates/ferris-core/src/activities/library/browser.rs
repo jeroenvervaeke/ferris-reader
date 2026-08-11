@@ -98,6 +98,14 @@ impl FileBrowser {
         self.entries().get(self.selected)
     }
 
+    /// Current directory plus the selected book's base name. Directories are
+    /// not decode candidates.
+    pub(super) fn selected_book(&self) -> Option<(&str, &str)> {
+        self.selected_entry()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| (self.path.as_str(), entry.name.as_str()))
+    }
+
     /// Retry the current directory after a storage failure.
     pub(super) fn reload(&mut self, storage: &mut dyn Storage) {
         self.load(storage);

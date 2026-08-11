@@ -15,13 +15,14 @@
 //! host-tested `ferris_core::debug` half; [`crate::debug_wire`] owns the wire
 //! I/O while this module owns app actions and presentation.
 
+use alloc::boxed::Box;
 use core::fmt::Write;
 
 use embassy_futures::select::{select, select6, Either, Either6};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::Channel;
+use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::i2c::master::I2c;
@@ -31,10 +32,13 @@ use esp_println::println;
 use ferris_core::activity::Event;
 use ferris_core::app::PreparedPresent;
 use ferris_core::debug::{self, DebugCommand};
+use ferris_core::decoder::{DecodeCommand, DecodeEvent, DecodeService};
 use ferris_core::present::{Decision, Observed, Presenter, Wake, RENDER_DEBOUNCE_MS};
 use ferris_core::render::Dimensions;
 use ferris_core::{App, FrameBuffer, ReaderContentsState};
-use ferris_hal::{Button, Clock, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage};
+use ferris_hal::{
+    Button, Clock, DeviceModel, EinkPanel, InputEvent, PanelSlot, RefreshMode, Storage,
+};
 
 use crate::debug_wire::{self, CommandLine, DebugTx, Upload};
 use crate::sdfs::{EnvMutex, FwEnv};
@@ -239,7 +243,7 @@ struct TtfrRun {
     refresh_fast: u32,
     refresh_half: u32,
     refresh_full: u32,
-    cache_ready_at_start: bool,
+    cache_ready_at_start: Option<bool>,
     direct: bool,
     sd: TtfrSd,
 }
@@ -255,7 +259,7 @@ impl TtfrRun {
             refresh_fast: 0,
             refresh_half: 0,
             refresh_full: 0,
-            cache_ready_at_start: false,
+            cache_ready_at_start: None,
             direct,
             sd: TtfrSd::default(),
         }
@@ -283,6 +287,9 @@ impl TtfrRun {
 
     /// Report newly crossed milestones. Returns true after TTFR-complete.
     fn sample(&mut self, app: &App, elapsed_ms: u64, tx: &mut DebugTx<'_>) -> bool {
+        if self.cache_ready_at_start.is_none() {
+            self.cache_ready_at_start = app.benchmark_cache_ready();
+        }
         let Some(page) = app.reader_page_state() else {
             return false;
         };
@@ -308,7 +315,7 @@ impl TtfrRun {
                 self.refresh_fast,
                 self.refresh_half,
                 self.refresh_full,
-                self.cache_ready_at_start,
+                self.cache_ready_at_start.unwrap_or(false),
             );
             if !self.direct {
                 if let Some((path, position, target_mode)) = app.reader_open_identity() {
@@ -355,10 +362,12 @@ impl TtfrRun {
 /// and [`run_app`] (consumer).
 pub type EventChannel = Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE_DEPTH>;
 
-/// The application state, shared between the main loop and the decode task
-/// (#41 phase 3). Lock order is **APP before ENV**: decode machines are owned
-/// by the app and lock the env while polled.
+/// The application state, owned by the UI loop except for short presentation
+/// commits. The decoder task communicates only through the channels below.
 pub type AppMutex = embassy_sync::mutex::Mutex<NoopRawMutex, App>;
+
+pub type DecodeCommandChannel = Channel<CriticalSectionRawMutex, DecodeCommand, 1>;
+pub type DecodeEventChannel = Channel<CriticalSectionRawMutex, DecodeEvent, 1>;
 
 /// Wakes the decode task when new background work may exist (a book opened,
 /// an event handled). Coalescing — only "look again" matters.
@@ -368,30 +377,39 @@ pub type DecodeKick = Signal<CriticalSectionRawMutex, u32>;
 /// wait for its own decode slice rather than accepting a stale completion.
 pub type DecodeDone = Signal<CriticalSectionRawMutex, u32>;
 
-/// The decode task: advances the reader's build/page-map machines with a
-/// real waker, so a machine suspended inside an SD transfer parks *here*
-/// while the executor serves the UI. Holds the app lock across one machine
-/// poll — a poll spans at most one op-scope, so the main loop's wait for
-/// the app is bounded by roughly one SD op, not one decode slice (#41's
-/// goal). Outcomes are applied (with storage) by the main loop's background
-/// arm before it signals the next slice.
+/// The sole owner of EPUB builders, page-map builders, and predecode policy.
+/// One kick advances one bounded slice; commands and value-only results cross
+/// channels, so the task never locks or borrows [`App`].
 #[embassy_executor::task]
 pub async fn decode_task(
-    app: &'static AppMutex,
+    model: DeviceModel,
+    env: &'static EnvMutex,
+    commands: &'static DecodeCommandChannel,
+    events: &'static DecodeEventChannel,
     kick: &'static DecodeKick,
     done: &'static DecodeDone,
 ) {
+    let factory = FwEnv(env);
+    // Embassy stores task locals in static RAM, which comes directly out of
+    // the main stack reservation. Keep the stateful service on the heap.
+    let mut decoder = Box::new(DecodeService::new(model, &factory));
     loop {
         let request = kick.wait().await;
-        if let Ok(mut app) = app.try_lock() {
-            // One kick advances one bounded slice. A ready outcome must return
-            // to the main loop, which alone owns the storage needed to apply it.
-            let _ = core::future::poll_fn(|cx| app.poll_machines(cx)).await;
+        while let Ok(command) = commands.try_receive() {
+            decoder.command(command);
         }
-        // Never queue behind the main loop's APP guard: that guard may be
-        // preparing panel transport, where an SD-backed slice is unsafe. A
-        // skipped request is acknowledged so a BUSY-window waiter cannot
-        // mistake it for work still in flight.
+        if decoder.has_work() {
+            core::future::poll_fn(|cx| decoder.poll(cx)).await;
+            let mut env = env.lock().await;
+            let (storage, pool) = &mut *env;
+            decoder.run(storage, pool);
+            drop(env);
+            if let Some(event) = decoder.take_event() {
+                if events.try_send(event).is_err() {
+                    panic!("decoder event left undrained");
+                }
+            }
+        }
         done.signal(request);
     }
 }
@@ -469,6 +487,7 @@ const RENDER_DEBOUNCE: Duration = Duration::from_millis(RENDER_DEBOUNCE_MS);
 enum LoopAction {
     Event(Event),
     Command(Result<DebugCommand, &'static str>),
+    Decoder,
     Background,
     Benchmark,
     Render,
@@ -515,6 +534,47 @@ async fn wait_for_decode(done: &'static DecodeDone, request: u32) {
     }
 }
 
+fn flush_decode_commands(app: &mut App, commands: &'static DecodeCommandChannel) {
+    while let Some(command) = app.take_decode_command() {
+        if let Err(TrySendError::Full(command)) = commands.try_send(command) {
+            app.return_decode_command(command);
+            break;
+        }
+    }
+}
+
+fn apply_decode_events(
+    app: &mut App,
+    storage: &mut dyn Storage,
+    events: &'static DecodeEventChannel,
+) -> bool {
+    let mut applied = false;
+    while let Ok(event) = events.try_receive() {
+        applied = true;
+        app.handle_decode_event(event, storage);
+    }
+    applied
+}
+
+async fn synchronize_decoder(
+    app_mutex: &'static AppMutex,
+    env_mutex: &'static EnvMutex,
+    commands: &'static DecodeCommandChannel,
+    events: &'static DecodeEventChannel,
+) -> bool {
+    let first = events.try_receive().ok();
+    let applied = first.is_some();
+    let mut app = app_mutex.lock().await;
+    if let Some(event) = first {
+        let mut env = env_mutex.lock().await;
+        let (storage, _pool) = &mut *env;
+        app.handle_decode_event(event, storage);
+        apply_decode_events(&mut app, storage, events);
+    }
+    flush_decode_commands(&mut app, commands);
+    applied
+}
+
 /// Main application loop: receive events (buttons *or* serial commands),
 /// update state, repaint, persist.
 ///
@@ -545,6 +605,8 @@ async fn wait_for_decode(done: &'static DecodeDone, request: u32) {
 pub async fn run_app<'d, P: EinkPanel>(
     app_mutex: &'static AppMutex,
     env_mutex: &'static EnvMutex,
+    decode_commands: &'static DecodeCommandChannel,
+    decode_events: &'static DecodeEventChannel,
     kick: &'static DecodeKick,
     done: &'static DecodeDone,
     events: &'static EventChannel,
@@ -585,6 +647,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                 done,
                 request: None,
             },
+            decode_events,
         )
         .await?;
     }
@@ -602,6 +665,8 @@ pub async fn run_app<'d, P: EinkPanel>(
     let mut last_input = Instant::now();
     let mut inactivity_setting = app_mutex.lock().await.settings().inactivity_timeout;
     loop {
+        let decoder_updated =
+            synchronize_decoder(app_mutex, env_mutex, decode_commands, decode_events).await;
         // Snapshot the two state-dependent wake sources as plain `Copy` locals
         // so the select futures below borrow neither `app` nor `presenter`.
         let deadline = presenter
@@ -632,9 +697,9 @@ pub async fn run_app<'d, P: EinkPanel>(
             last_input + Duration::from_millis(light_sleep_delay.milliseconds());
         let light_sleep_ready = Instant::now() >= light_sleep_deadline;
         let background_request = if has_background {
-            // Keep the decode task chewing while the loop parks on input.
+            // Reserve a slice, but start it only if the background branch wins.
+            // Starting here races panel transport when another branch wins.
             decode_request = decode_request.wrapping_add(1);
-            kick.signal(decode_request);
             Some(decode_request)
         } else {
             None
@@ -642,7 +707,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         // Six racing wake sources, highest priority first:
         //  1. an input event (button or sensor sample) off the channel,
         //  2. a typed serial debug command,
-        //  3. the render-debounce deadline — present the coalesced frame,
+        //  3. a decoder handoff or render deadline — present the new frame,
         //  4. the configured user-inactivity deadline,
         //  5. a bounded background decode slice, only while work is pending,
         //  6. the configured idle delay before light sleep is allowed.
@@ -653,10 +718,15 @@ pub async fn run_app<'d, P: EinkPanel>(
         // During a multi-second panel refresh below we are not in this select,
         // so events buffer in the channel and commands in the JTAG FIFO and are
         // drained next time around — fine at both cadences.
-        let render_due = async {
-            match deadline {
-                Some(at) => Timer::at(at).await,
-                None => core::future::pending::<()>().await,
+        let repaint_due = async {
+            if decoder_updated {
+                false
+            } else {
+                match deadline {
+                    Some(at) => Timer::at(at).await,
+                    None => core::future::pending::<()>().await,
+                }
+                true
             }
         };
         let background = async {
@@ -689,7 +759,7 @@ pub async fn run_app<'d, P: EinkPanel>(
             let selected = select6(
                 events.receive(),
                 debug_wire::next_command(&mut rx, &mut line),
-                render_due,
+                repaint_due,
                 inactivity_due,
                 background,
                 light_sleep_due,
@@ -699,7 +769,13 @@ pub async fn run_app<'d, P: EinkPanel>(
             match selected {
                 Either6::First(event) => LoopAction::Event(event),
                 Either6::Second(command) => LoopAction::Command(command),
-                Either6::Third(()) => LoopAction::Render,
+                Either6::Third(deadline) => {
+                    if deadline {
+                        LoopAction::Render
+                    } else {
+                        LoopAction::Decoder
+                    }
+                }
                 Either6::Fourth(()) => LoopAction::InactivityTimeout,
                 Either6::Fifth(()) => LoopAction::Background,
                 Either6::Sixth(()) => LoopAction::LightSleepReady,
@@ -715,27 +791,23 @@ pub async fn run_app<'d, P: EinkPanel>(
             && tocbench.is_none()
             && !crate::power::usb_attached();
         if matches!(&action, LoopAction::Background) {
-            // Give the low-priority slice the APP lock before this task takes
-            // it to apply the outcome. Other actions may preempt the slice;
-            // `decode_task` then acknowledges and skips it instead.
-            wait_for_decode(
-                done,
-                background_request.expect("background action has a decode request"),
-            )
-            .await;
+            let request = background_request.expect("background action has a decode request");
+            kick.signal(request);
+            wait_for_decode(done, request).await;
         }
         let mut app = app_mutex.lock().await;
-        // Match the decode task's APP -> ENV order. Taking these in the
-        // opposite order deadlocks when a machine is awaiting an SD op while
-        // an input or debug command enters the main loop.
+        // Apply value-only decoder results while storage is available; the
+        // decoder task never locks App.
         let mut env = env_mutex.lock().await;
         let (storage, pool) = &mut *env;
+        apply_decode_events(&mut app, storage, decode_events);
         let was_sleeping = app.is_sleeping();
         let wake = match &action {
             LoopAction::Event(Event::PhysicalInput(_)) if resumed_from_light_sleep => Wake::Resume,
             LoopAction::Event(_) => Wake::Event,
             LoopAction::Command(Ok(DebugCommand::Ttfr)) => Wake::Event,
             LoopAction::Command(_) => Wake::Command,
+            LoopAction::Decoder => Wake::Background,
             LoopAction::Background => Wake::Background,
             LoopAction::Benchmark => Wake::Command,
             LoopAction::Render => Wake::Deadline,
@@ -753,6 +825,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         let perf_label: &str = match &action {
             LoopAction::Event(_) => "event",
             LoopAction::Command(_) => "command",
+            LoopAction::Decoder => "decoder",
             LoopAction::Background => "bg",
             LoopAction::Benchmark => "tocbench",
             LoopAction::Render => "render",
@@ -804,6 +877,8 @@ pub async fn run_app<'d, P: EinkPanel>(
                     tx.begin();
                     if ttfr.is_some() || tocbench.is_some() {
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
+                    } else if app.reader_cleanup_pending() {
+                        let _ = writeln!(tx, "[TTFR] error: reader cleanup pending");
                     } else {
                         // Keep the fields flat: retaining Position's nested
                         // formatter measurably regresses X3 TTFR.
@@ -954,6 +1029,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                 }
             }
             LoopAction::Background => app.run_background(storage, pool),
+            LoopAction::Decoder => {}
             LoopAction::Render => {}
             LoopAction::InactivityTimeout => {
                 last_input = Instant::now();
@@ -1077,6 +1153,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         }
         let presented = decision == Decision::Present;
         let sleeping = app.is_sleeping();
+        flush_decode_commands(&mut app, decode_commands);
         let progress_before = app.background_progress_token();
         let render_t0 = Instant::now();
         let prepared = if presented {
@@ -1086,10 +1163,8 @@ pub async fn run_app<'d, P: EinkPanel>(
         };
         let render_elapsed = render_t0.elapsed();
         let present_decode_request = if prepared.is_some() && app.has_background_work() {
-            // Owning APP proves no decode slice is running. Remove a kick that
-            // has not started yet, then reserve a fresh ID whose future is
-            // polled only at the panel driver's bus-free BUSY boundary.
-            kick.reset();
+            // Reserve a fresh ID whose future is polled only at the panel
+            // driver's bus-free BUSY boundary.
             decode_request = decode_request.wrapping_add(1);
             Some(decode_request)
         } else {
@@ -1097,7 +1172,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         };
 
         // Panel typestate transitions and frame pushes must never retain either
-        // shared guard. Gray render phases reacquire APP -> ENV briefly inside
+        // shared guard. Gray render phases briefly reacquire App and ENV inside
         // `run_present_job`, then release both before their next panel await.
         drop(env);
         drop(app);
@@ -1133,6 +1208,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                         done,
                         request: present_decode_request,
                     },
+                    decode_events,
                 )
                 .await?;
                 // Capture the metric boundary immediately after panel BUSY
@@ -1272,6 +1348,21 @@ pub async fn run_app<'d, P: EinkPanel>(
                 }
             }
         }
+        // A decoder result can land during panel BUSY, after the presenter
+        // consumed the frame that was current at the start. Arm its follow-up
+        // repaint now; without a separate background job there may be no other
+        // wake before the light-sleep timer.
+        if rendered.is_some() && app.needs_render() && presenter.pending_since().is_none() {
+            let decision = presenter.decide(
+                Wake::Background,
+                Observed {
+                    needs_render: true,
+                    ..Observed::default()
+                },
+                Instant::now(),
+            );
+            debug_assert_eq!(decision, Decision::Dirty);
+        }
         // First attempt after the repaint; if it fails, the next dwell tick
         // retries without requiring another edit or repaint.
         if presented || retry_settings {
@@ -1316,6 +1407,7 @@ pub async fn run_app<'d, P: EinkPanel>(
 /// Drive one prepared single-buffer presentation without holding App or ENV
 /// across a panel future. Short render phases reacquire APP then ENV; typed
 /// gray jobs expose only the next legal base/LSB/MSB/refresh/rebase step.
+#[allow(clippy::too_many_arguments)]
 async fn run_present_job<P: EinkPanel>(
     app_mutex: &'static AppMutex,
     env_mutex: &'static EnvMutex,
@@ -1324,6 +1416,7 @@ async fn run_present_job<P: EinkPanel>(
     job: PreparedPresent,
     progress_before: u64,
     decode: DecodeWindow,
+    decode_events: &'static DecodeEventChannel,
 ) -> Result<Option<PresentResult>, P::Error> {
     let mode = job.mode();
     match job {
@@ -1333,6 +1426,9 @@ async fn run_present_job<P: EinkPanel>(
             decode.finish().await;
             let commit = commit?;
             let mut app = app_mutex.lock().await;
+            let mut env = env_mutex.lock().await;
+            let (storage, _pool) = &mut *env;
+            apply_decode_events(&mut app, storage, decode_events);
             let decode_progressed = app.background_progress_token() != progress_before;
             let mode = app.commit_present(commit);
             Ok(Some(PresentResult {
@@ -1347,9 +1443,10 @@ async fn run_present_job<P: EinkPanel>(
             let job = job?;
             let (job, decode_progressed) = {
                 let mut app = app_mutex.lock().await;
-                let decode_progressed = app.background_progress_token() != progress_before;
                 let mut env = env_mutex.lock().await;
                 let (storage, _pool) = &mut *env;
+                apply_decode_events(&mut app, storage, decode_events);
+                let decode_progressed = app.background_progress_token() != progress_before;
                 let Ok(job) = app.render_gray_lsb(job, fb, storage) else {
                     app.cancel_present(mode);
                     return Ok(None);

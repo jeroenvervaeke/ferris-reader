@@ -242,6 +242,13 @@ pub trait Activity {
         SideButtons::NONE
     }
 
+    /// EPUB selected by a browsing screen, if any. The app forwards this as a
+    /// priority hint to the library pre-decoder; activities never own decode
+    /// jobs themselves.
+    fn book_hint(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether this activity has resumable background work pending — the shell
     /// polls this to decide whether to spend idle time on [`run_background`].
     ///
@@ -253,8 +260,8 @@ pub trait Activity {
     /// Advance background work by one bounded slice (kept short so the UI stays
     /// responsive between slices). The shell calls this during idle time — it is
     /// *not* an event, so it never flows through the activity state machine or
-    /// carries time into the core. Only the reader implements it (streaming an
-    /// EPUB's block cache while the user reads).
+    /// carries time into the core. The reader uses it for local pagination,
+    /// prefetch, and persistence; EPUB decoding runs in the decoder service.
     fn run_background(
         &mut self,
         _storage: &mut dyn Storage,
@@ -263,13 +270,8 @@ pub trait Activity {
         Background::default()
     }
 
-    /// Advance the activity's decode machines by one poll — **no storage or
-    /// pool**: machines carry their env, so the shell calls this outside any
-    /// storage borrow (the host: a noop waker outside the env's `RefCell`;
-    /// the firmware: the decode task, under a short App lock, with a real
-    /// waker). Outcomes needing storage (landing the first page, persisting
-    /// the map) are stashed and applied by the next
-    /// [`run_background`](Activity::run_background) call.
+    /// Poll storage-free local activity work. Decoder machines are owned by
+    /// the shell's decoder service and do not pass through this hook.
     fn poll_machines(&mut self, _cx: &mut core::task::Context<'_>) -> core::task::Poll<Background> {
         core::task::Poll::Ready(Background::default())
     }

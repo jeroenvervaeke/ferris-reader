@@ -386,7 +386,8 @@ impl ReaderActivity {
     /// change. (While decoding, the tight image budget belongs to the visible
     /// page and the heap to the inflate windows — no prefetch.)
     pub(super) fn wants_prefetch(&self) -> bool {
-        self.build.is_none()
+        self.page_presented
+            && self.build.is_none()
             // While a decode is stalled on storage errors, don't multiply the
             // sick card's load with peek layouts (their read errors would also
             // mark the pager errored, bricking the visible page).

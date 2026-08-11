@@ -39,14 +39,40 @@ const LONG_PRESS_HINT_RESERVED: i32 = 24;
 
 pub struct LibraryActivity {
     browser: FileBrowser,
+    decode_hint: String,
 }
 
 impl LibraryActivity {
     /// Open the browser at the storage root.
     pub fn new(storage: &mut dyn Storage) -> Self {
-        Self {
+        let mut activity = Self {
             browser: FileBrowser::open(storage),
+            decode_hint: String::new(),
+        };
+        activity.refresh_decode_hint();
+        activity
+    }
+
+    fn refresh_decode_hint(&mut self) {
+        self.decode_hint.clear();
+        let Some((dir, name)) = self.browser.selected_book() else {
+            return;
+        };
+        let Some(needed) = dir
+            .len()
+            .checked_add(name.len())
+            .and_then(|len| len.checked_add(1))
+        else {
+            return;
+        };
+        if self.decode_hint.try_reserve(needed).is_err() {
+            return;
         }
+        if dir != "/" {
+            self.decode_hint.push_str(dir);
+        }
+        self.decode_hint.push('/');
+        self.decode_hint.push_str(name);
     }
 
     /// Confirm: descend into a directory, or open the chosen book.
@@ -109,7 +135,7 @@ impl Activity for LibraryActivity {
 
     fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         let Ctx { model, storage, .. } = ctx;
-        match event {
+        let outcome = match event {
             Event::Action(InputEvent::Press(Button::Down | Button::Right)) => {
                 stay_if(self.browser.move_selection(Direction::Forward))
             }
@@ -142,7 +168,9 @@ impl Activity for LibraryActivity {
                 stay_if(self.browser.jump_to_root(storage))
             }
             _ => Outcome::Stay(RenderRequest::None),
-        }
+        };
+        self.refresh_decode_hint();
+        outcome
     }
 
     fn scene(&self, ctx: RenderCtx) -> Widget<'_> {
@@ -236,6 +264,10 @@ impl Activity for LibraryActivity {
             left: has_entries.then_some("Up"),
             right: has_entries.then_some("Down"),
         }
+    }
+
+    fn book_hint(&self) -> Option<&str> {
+        (!self.decode_hint.is_empty()).then_some(self.decode_hint.as_str())
     }
 }
 

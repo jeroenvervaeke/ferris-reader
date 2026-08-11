@@ -951,13 +951,12 @@ fn map_err(e: FatError<IoError>) -> StorageError {
 }
 
 /// The decode env's shared state: the mounted SD stack plus the session
-/// inflate pool, behind one executor-level mutex (#41 phase 3). Decode
-/// machines are owned by APP and lock ENV while polled, so callers that need
-/// both take APP first.
+/// inflate pool, behind one executor-level mutex (#41 phase 3). The decoder
+/// task owns its machines and locks only this environment.
 pub type EnvMutex =
     embassy_sync::mutex::Mutex<NoopRawMutex, (SyncSdFs, ferris_core::book::InflatePool)>;
 
-/// `Copy` handle the decode machines capture: locks the env per op-scope.
+/// `Copy` handle decoder machines capture: locks the env per operation.
 #[derive(Clone, Copy)]
 pub struct FwEnv(pub &'static EnvMutex);
 

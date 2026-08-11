@@ -66,12 +66,13 @@ impl ActivityState {
     #[allow(clippy::too_many_arguments)] // construction wiring, one site
     pub fn create(
         kind: ActivityKind,
+        decode_id: crate::decoder::DecodeId,
         model: DeviceModel,
         settings: &Settings,
         clock: Option<Clock>,
         storage: &mut dyn Storage,
-        pool: &mut crate::book::InflatePool,
-        env: &dyn crate::book::EnvFactory,
+        _pool: &mut crate::book::InflatePool,
+        _env: &dyn crate::book::EnvFactory,
     ) -> Self {
         match kind {
             ActivityKind::Boot => ActivityState::Boot(BootActivity),
@@ -93,7 +94,7 @@ impl ActivityState {
             ActivityKind::GrayCard => ActivityState::GrayCard(GrayCardActivity),
             ActivityKind::SetClock => ActivityState::SetClock(SetClockActivity::new(clock)),
             ActivityKind::Reader { path } => ActivityState::Reader(Box::new(ReaderActivity::open(
-                path, model, settings, None, storage, pool, env,
+                decode_id, path, model, settings, None, storage,
             ))),
         }
     }
@@ -148,12 +149,19 @@ impl ActivityState {
         self.as_dyn().side_buttons()
     }
 
+    pub fn book_hint(&self) -> Option<&str> {
+        self.as_dyn().book_hint()
+    }
+
     pub fn has_background_work(&self) -> bool {
         self.as_dyn().has_background_work()
     }
 
-    pub(crate) fn benchmark_cache_ready(&self) -> bool {
-        matches!(self, ActivityState::Reader(reader) if reader.benchmark_cache_ready())
+    pub(crate) fn benchmark_cache_ready(&self) -> Option<bool> {
+        match self {
+            ActivityState::Reader(reader) => reader.benchmark_cache_ready(),
+            _ => None,
+        }
     }
 
     pub(crate) fn reader_contents_state(&self) -> Option<crate::app::ReaderContentsState> {

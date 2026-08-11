@@ -171,7 +171,6 @@ fn a_short_cold_epub_skips_the_progress_frame() {
     };
     let mut paced = open_book_paced(store);
     let frames = paced.frames().len();
-    let library = paced.frames().last().expect("Library frame").bits.clone();
 
     assert!(paced.has_background_work());
     while paced.has_background_work() {
@@ -182,27 +181,22 @@ fn a_short_cold_epub_skips_the_progress_frame() {
             "short fixture did not become ready inside the grace period"
         );
     }
-    assert_eq!(
-        paced.frames().len(),
-        frames,
-        "the transient progress scene must not reach the panel"
-    );
-    assert_eq!(
-        paced.frames().last().expect("held Library frame").bits,
-        library
-    );
-
-    paced.advance_ms(RENDER_DEBOUNCE_MS - paced.now_ms());
     assert_eq!(paced.frames().len(), frames + 1);
     assert_eq!(
         paced.frames().last().expect("reader frame").bits,
         ready_frame,
-        "the recorded panel frame must match an independent ready-page render"
+        "the transient progress scene must not reach the panel"
     );
     assert_eq!(
         paced.last_refresh(),
         Some(RefreshMode::Full),
         "the first settled page keeps its ghost-clearing refresh"
+    );
+    paced.advance_ms(RENDER_DEBOUNCE_MS - paced.now_ms());
+    assert_eq!(
+        paced.frames().len(),
+        frames + 1,
+        "the obsolete cold-open deadline must not repaint"
     );
 }
 
@@ -264,11 +258,17 @@ fn background_decode_presents_progress_instead_of_starving_repaints() {
         plain.finish_boot();
         plain.press(Button::Confirm);
         plain.press(Button::Confirm);
+        let texts: Vec<_> = plain
+            .scene()
+            .iter()
+            .filter_map(|element| match element {
+                Element::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
         assert!(
-            plain.scene().iter().any(
-                |element| matches!(element, Element::Text { text, .. } if text.contains("Restoring"))
-            ),
-            "reference render must contain restore progress"
+            texts.iter().any(|text| text.contains("Restoring")),
+            "reference render must contain restore progress: {texts:?}"
         );
         plain
             .frames()
@@ -282,6 +282,7 @@ fn background_decode_presents_progress_instead_of_starving_repaints() {
         paced.has_background_work(),
         "an uncached open must leave the decode running in the background"
     );
+    paced.step_background(); // the firmware worker runs before the deadline
 
     let frames_at_open = paced.frames().len();
     paced.advance_ms(RENDER_DEBOUNCE_MS - 1);
@@ -394,7 +395,7 @@ fn inactivity_sleep_saves_reader_place_and_power_wakes_the_same_screen() {
 }
 
 #[test]
-fn background_decode_does_not_postpone_inactivity_sleep() {
+fn background_decode_blocks_inactivity_sleep_until_it_finishes() {
     let store = MemoryStorage::new();
     let body = format!("<p>{}</p>", "Long decoding body. ".repeat(4_000));
     store.seed(
@@ -412,11 +413,21 @@ fn background_decode_does_not_postpone_inactivity_sleep() {
 
     paced.advance_ms(AUTO_SLEEP_MS);
     assert!(
-        paced.is_sleeping(),
-        "background work and its repaint must not reset user inactivity"
+        !paced.is_sleeping(),
+        "automatic sleep must not interrupt queued decoding"
     );
     assert!(
-        !paced.has_background_work(),
-        "the normal sleep path pauses decode"
+        paced.has_background_work(),
+        "ignored inactivity must leave decoding active"
+    );
+    let mut slices = 0;
+    while paced.step_background() {
+        slices += 1;
+        assert!(slices < 10_000, "fixture decode did not finish");
+    }
+    paced.advance_ms(AUTO_SLEEP_MS);
+    assert!(
+        paced.is_sleeping(),
+        "automatic sleep resumes once decoding is idle"
     );
 }

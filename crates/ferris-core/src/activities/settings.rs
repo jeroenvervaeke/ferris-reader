@@ -45,6 +45,7 @@ enum Item {
     RefreshFrequency,
     InactivityTimeout,
     LightSleepDelay,
+    PredecodeBooks,
     Developer,
     DisableCache,
     SetClock,
@@ -60,6 +61,7 @@ impl Item {
             Item::RefreshFrequency => "Clean screen",
             Item::InactivityTimeout => "Auto sleep",
             Item::LightSleepDelay => "Light sleep",
+            Item::PredecodeBooks => "Pre-decode books",
             Item::Developer => "Developer",
             Item::DisableCache => "Disable cache",
             Item::SetClock => "Set clock",
@@ -152,7 +154,7 @@ impl SettingsActivity {
 
     /// The rows that apply to this device, in display order. "Set clock" is
     /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 9> {
+    fn items(&self) -> heapless::Vec<Item, 10> {
         let mut items = heapless::Vec::new();
         if self.page == Page::Developer {
             let _ = items.push(Item::DisableCache);
@@ -165,6 +167,7 @@ impl SettingsActivity {
         let _ = items.push(Item::RefreshFrequency);
         let _ = items.push(Item::InactivityTimeout);
         let _ = items.push(Item::LightSleepDelay);
+        let _ = items.push(Item::PredecodeBooks);
         let _ = items.push(Item::Developer);
         if self.model.caps().rtc {
             let _ = items.push(Item::SetClock);
@@ -220,6 +223,13 @@ impl SettingsActivity {
             }
             Item::LightSleepDelay => {
                 let _ = value.push_str(self.settings.light_sleep_delay.label());
+            }
+            Item::PredecodeBooks => {
+                let _ = value.push_str(if self.settings.predecode_books {
+                    "On"
+                } else {
+                    "Off"
+                });
             }
             Item::Developer => {}
             Item::DisableCache => {
@@ -309,6 +319,10 @@ impl SettingsActivity {
             Item::Developer => Outcome::Push(ActivityKind::DeveloperSettings),
             Item::DisableCache => {
                 self.settings.disable_cache = !self.settings.disable_cache;
+                Outcome::UpdateSettings(self.settings)
+            }
+            Item::PredecodeBooks => {
+                self.settings.predecode_books = !self.settings.predecode_books;
                 Outcome::UpdateSettings(self.settings)
             }
             Item::SetClock => Outcome::Push(ActivityKind::SetClock),
@@ -410,7 +424,7 @@ impl Activity for SettingsActivity {
             confirm: match self.selected {
                 Item::FrontButtons => Some("Remap"),
                 Item::Developer => Some("Open"),
-                Item::TextAntialias | Item::DisableCache => Some("Toggle"),
+                Item::TextAntialias | Item::DisableCache | Item::PredecodeBooks => Some("Toggle"),
                 Item::SetClock => Some("Set"),
                 Item::FontSize
                 | Item::ImageTones

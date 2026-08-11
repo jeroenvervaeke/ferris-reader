@@ -3,7 +3,8 @@
 use ferris_core::doc::structured::section_position;
 use ferris_core::progress::Progress;
 use ferris_emulator::{
-    CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, StorageMetrics,
+    CountingStorage, DeviceProfile, Emulator, LatencyModel, MemoryStorage, PacedEmulator,
+    StorageMetrics,
 };
 use ferris_hal::Button;
 
@@ -93,5 +94,46 @@ fn cold_mid_book_restore_has_pinned_readable_and_complete_io_shape() {
             ..StorageMetrics::default()
         },
         "TTFR-complete I/O shape changed"
+    );
+}
+
+#[test]
+fn warm_mid_book_restore_streams_the_visible_image_for_first_present() {
+    let store = MemoryStorage::new();
+    store.seed(BOOK, EPUB);
+    let mut progress = Progress::default();
+    progress.set(
+        BOOK,
+        ferris_core::doc::Position {
+            block: section_position(21, 3_081),
+            within: 0,
+        },
+    );
+    progress
+        .save(&mut store.clone())
+        .expect("seed current-format bookmark");
+    let counted = CountingStorage::new(store, LatencyModel::X3_SD);
+    let probe = counted.probe();
+    let mut emu = Emulator::with_storage(DeviceProfile::x3(), Box::new(counted));
+    emu.finish_boot();
+    emu.press(Button::Confirm);
+    emu.press(Button::Confirm);
+    emu.run_background_to_idle();
+    emu.press(Button::Back);
+    let mut emu = PacedEmulator::new(emu);
+
+    probe.reset();
+    emu.press(Button::Confirm);
+    emu.step_background();
+    let used = probe.snapshot();
+
+    emu.advance_ms(ferris_core::present::RENDER_DEBOUNCE_MS);
+    assert!(
+        emu.reader_page_state().is_some_and(|page| page.complete()),
+        "the warm restored page must be complete on its first present"
+    );
+    assert!(
+        used.read_file_bytes + used.read_at_bytes < 64 * 1024,
+        "first present eagerly read a full resident image: {used:?}"
     );
 }

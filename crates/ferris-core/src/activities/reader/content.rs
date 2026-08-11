@@ -1,81 +1,20 @@
 //! What a book *is*: recognise its format from the path, resolve where the
 //! readable content lives, and name it for the title strip.
 
-use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 
-use ferris_hal::{Storage, StorageError};
-
-use crate::book::{EpubError, InflatePool, OpenOptions, Prepared, ZipError};
-
-/// A book's readable content: a directly paged text/Markdown file, or a prepared
-/// EPUB (its section-cache paths plus the resumable background build). The EPUB
-/// variant is boxed — it carries the sizeable [`Builder`] — so the enum stays
-/// small (it is a transient, moved straight into [`ReaderActivity::open`]).
-///
-/// [`Builder`]: crate::book::Builder
-/// [`ReaderActivity::open`]: super::ReaderActivity::open
+/// Directly pageable formats. EPUB never enters this type: it is opened by the
+/// decoder service and returned to the reader as cache metadata.
 pub(super) enum Content {
     Text(String),
     Markdown(String),
-    Epub(Box<Prepared>),
 }
 
-/// The result of resolving a book path. A book is either readable content or a
-/// notice explaining why it cannot be read; callers cannot construct both (or
-/// neither).
-pub(super) enum ResolvedContent {
-    Readable(Content),
-    Notice {
-        message: &'static str,
-        retryable: bool,
-    },
-}
-
-/// Decide where a book's readable content lives and whether it can be rendered.
-/// An EPUB has its first section decoded here (or every section re-decoded when
-/// the options request it); a decode failure degrades to a notice rather than
-/// an error screen, and saves no reading position.
-pub(super) fn resolve_content(
-    path: &str,
-    options: OpenOptions,
-    storage: &mut dyn Storage,
-    pool: &mut InflatePool,
-    env: &dyn crate::book::EnvFactory,
-) -> ResolvedContent {
-    crate::profile_scope!("content.resolve");
+pub(super) fn resolve_content(path: &str) -> Option<Content> {
     match format_of(path) {
-        Format::Text => ResolvedContent::Readable(Content::Text(path.to_string())),
-        Format::Markdown => ResolvedContent::Readable(Content::Markdown(path.to_string())),
-        Format::Epub => {
-            match env.open_epub(path, storage, options, pool) {
-                Ok(prepared) => ResolvedContent::Readable(Content::Epub(Box::new(prepared))),
-                Err(EpubError::Zip(ZipError::Storage(StorageError::NotAvailable))) => {
-                    ResolvedContent::Notice {
-                        message: "No SD card",
-                        retryable: true,
-                    }
-                }
-                Err(EpubError::Zip(ZipError::Storage(_))) => ResolvedContent::Notice {
-                    message: "Storage error",
-                    retryable: true,
-                },
-                // A decode that ran out of heap gets its own message; everything
-                // else (bad zip, malformed EPUB) is one generic notice.
-                Err(EpubError::OutOfMemory) => ResolvedContent::Notice {
-                    message: "Book too large to open",
-                    retryable: false,
-                },
-                Err(EpubError::InvalidMimetype) => ResolvedContent::Notice {
-                    message: "Invalid EPUB file",
-                    retryable: false,
-                },
-                Err(_) => ResolvedContent::Notice {
-                    message: "Can't open this EPUB",
-                    retryable: false,
-                },
-            }
-        }
+        Format::Text => Some(Content::Text(path.to_string())),
+        Format::Markdown => Some(Content::Markdown(path.to_string())),
+        Format::Epub => None,
     }
 }
 
@@ -103,11 +42,13 @@ fn format_of(path: &str) -> Format {
     }
 }
 
+pub(super) fn is_epub(path: &str) -> bool {
+    matches!(format_of(path), Format::Epub)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::MemStorage;
-
     #[test]
     fn display_name_strips_directory_and_extension() {
         assert_eq!(
@@ -130,108 +71,24 @@ mod tests {
 
     #[test]
     fn resolve_content_pages_a_txt_directly() {
-        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
-        let env = storage.clone();
-        let mut pool = InflatePool::new();
-        let resolved = resolve_content(
-            "/Books/a.txt",
-            OpenOptions {
-                cache: crate::book::CachePolicy::Reuse,
-                image_width: 480,
-                target: None,
-                index_images: true,
-                restore_window: crate::book::RestoreWindow::default(),
-            },
-            &mut storage,
-            &mut pool,
-            &env,
-        );
+        let resolved = resolve_content("/Books/a.txt");
         assert!(matches!(
             resolved,
-            ResolvedContent::Readable(Content::Text(path)) if path == "/Books/a.txt"
+            Some(Content::Text(path)) if path == "/Books/a.txt"
         ));
     }
 
     #[test]
     fn resolve_content_pages_markdown_directly() {
-        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
-        let env = storage.clone();
-        let mut pool = InflatePool::new();
-        let resolved = resolve_content(
-            "/Books/a.md",
-            OpenOptions {
-                cache: crate::book::CachePolicy::Reuse,
-                image_width: 480,
-                target: None,
-                index_images: true,
-                restore_window: crate::book::RestoreWindow::default(),
-            },
-            &mut storage,
-            &mut pool,
-            &env,
-        );
+        let resolved = resolve_content("/Books/a.md");
         assert!(matches!(
             resolved,
-            ResolvedContent::Readable(Content::Markdown(path)) if path == "/Books/a.md"
+            Some(Content::Markdown(path)) if path == "/Books/a.md"
         ));
     }
 
     #[test]
-    fn resolve_content_degrades_a_broken_epub_to_a_notice() {
-        let mut storage = crate::book::SyncEnv::new(MemStorage::default());
-        storage.with_sync(|s, _| s.seed("/Books/broken.epub", b"this is not a zip archive"));
-        let env = storage.clone();
-        let mut pool = InflatePool::new();
-        let resolved = resolve_content(
-            "/Books/broken.epub",
-            OpenOptions {
-                cache: crate::book::CachePolicy::Reuse,
-                image_width: 480,
-                target: None,
-                index_images: true,
-                restore_window: crate::book::RestoreWindow::default(),
-            },
-            &mut storage,
-            &mut pool,
-            &env,
-        );
-        assert!(matches!(
-            resolved,
-            ResolvedContent::Notice {
-                message: "Can't open this EPUB",
-                retryable: false
-            }
-        ));
-    }
-
-    #[test]
-    fn resolve_content_makes_storage_errors_retryable() {
-        let memory = MemStorage {
-            broken: true,
-            ..MemStorage::default()
-        };
-        let mut storage = crate::book::SyncEnv::new(memory);
-        let env = storage.clone();
-        let mut pool = InflatePool::new();
-        let resolved = resolve_content(
-            "/Books/book.epub",
-            OpenOptions {
-                cache: crate::book::CachePolicy::Reuse,
-                image_width: 480,
-                target: None,
-                index_images: true,
-                restore_window: crate::book::RestoreWindow::default(),
-            },
-            &mut storage,
-            &mut pool,
-            &env,
-        );
-        assert!(matches!(
-            resolved,
-            ResolvedContent::Notice {
-                message: "No SD card",
-                retryable: true
-            }
-        ));
+    fn epub_is_reserved_for_the_decoder_service() {
+        assert!(resolve_content("/Books/book.epub").is_none());
     }
 }

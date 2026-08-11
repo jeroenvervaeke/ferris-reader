@@ -79,6 +79,10 @@ fn try_scene<'a>(reader: &'a ReaderActivity, ctx: RenderCtx) -> Option<Widget<'a
     children.push(Widget::Spacer { height: TITLE_GAP });
 
     let pager = match &reader.body {
+        ReaderBody::Loading => {
+            children.push(widgets::note("Preparing book"));
+            return with_overlay(reader, ctx, body(children));
+        }
         ReaderBody::Notice { message, .. } => {
             children.push(widgets::note(message));
             return with_overlay(reader, ctx, body(children));
