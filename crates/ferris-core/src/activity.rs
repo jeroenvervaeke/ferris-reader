@@ -41,7 +41,7 @@ pub struct Ctx<'a> {
 /// mappings.
 /// [`Event::Battery`], [`Event::Clock`], and [`Event::ClockWritten`] are
 /// ambient shell state handled by [`crate::App`] and never reach an activity.
-/// Sleep requests and physical Power short-presses are likewise app-owned.
+/// Inactivity power-off and physical Power gestures are likewise app-owned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A hardware-position event from a driver, emulator, or serial injection.

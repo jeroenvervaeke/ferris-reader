@@ -483,6 +483,7 @@ pub struct StaticBwImage {
     width: u16,
     height: u16,
     bits: &'static [u8],
+    outlined_on_dark: bool,
 }
 
 impl StaticBwImage {
@@ -498,7 +499,17 @@ impl StaticBwImage {
             width,
             height,
             bits,
+            outlined_on_dark: false,
         }
+    }
+
+    /// Keep the image's normal black pixels and add a white two-pixel halo,
+    /// including beyond tightly cropped edges, while leaving distant white
+    /// paper transparent over a dark background.
+    #[must_use]
+    pub const fn outlined_on_dark(mut self) -> Self {
+        self.outlined_on_dark = true;
+        self
     }
 
     #[must_use]
@@ -788,6 +799,7 @@ pub(crate) fn execute_pass_with_text_aa(
                 *w,
                 *h,
                 pass,
+                image.outlined_on_dark,
             ),
             Element::Image {
                 x,
@@ -906,7 +918,18 @@ fn draw_image(
     h: u32,
     pass: RenderPass,
 ) {
-    draw_image_bits(fb, &image.bits, image.width, image.height, x, y, w, h, pass);
+    draw_image_bits(
+        fb,
+        &image.bits,
+        image.width,
+        image.height,
+        x,
+        y,
+        w,
+        h,
+        pass,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -920,8 +943,13 @@ fn draw_image_bits(
     w: u32,
     h: u32,
     pass: RenderPass,
+    outlined_on_dark: bool,
 ) {
     if w == 0 || h == 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    if outlined_on_dark {
+        draw_outlined_image_bits(fb, bits, src_w, src_h, x, y, w, h, pass);
         return;
     }
     let stride = GrayImage::stride(src_w);
@@ -937,6 +965,72 @@ fn draw_image_bits(
         };
         blit_image_row(fb, row, src_w, x, py, w, pass);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_outlined_image_bits(
+    fb: &mut FrameBuffer,
+    bits: &[u8],
+    src_w: u16,
+    src_h: u16,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pass: RenderPass,
+) {
+    const RADIUS: i32 = 2;
+    let stride = GrayImage::stride(src_w);
+    let level_at = |dx: i32, dy: i32| {
+        if dx < 0 || dy < 0 || dx >= w as i32 || dy >= h as i32 {
+            return LEVEL_WHITE;
+        }
+        let sx = ((dx as u64 * u64::from(src_w)) / u64::from(w)).min(u64::from(src_w - 1));
+        let sy = source_row(dy as u32, src_h, h);
+        packed_image_level(bits, stride, src_w, src_h, sx as i32, i32::from(sy))
+    };
+    for dy in -RADIUS..h as i32 + RADIUS {
+        let py = y + dy;
+        if py < 0 {
+            continue;
+        }
+        for dx in -RADIUS..w as i32 + RADIUS {
+            let px = x + dx;
+            if px < 0 {
+                continue;
+            }
+            let level = level_at(dx, dy);
+            let ink = if level != LEVEL_WHITE {
+                ink_for_level(level)
+            } else {
+                let mut outlined = false;
+                'neighbors: for oy in -RADIUS..=RADIUS {
+                    for ox in -RADIUS..=RADIUS {
+                        if ox * ox + oy * oy <= RADIUS * RADIUS
+                            && level_at(dx + ox, dy + oy) != LEVEL_WHITE
+                        {
+                            outlined = true;
+                            break 'neighbors;
+                        }
+                    }
+                }
+                if !outlined {
+                    continue;
+                }
+                Ink::White
+            };
+            fb.set_pixel(px as u32, py as u32, ink.for_pass(pass) == BinaryColor::On);
+        }
+    }
+}
+
+fn packed_image_level(bits: &[u8], stride: usize, width: u16, height: u16, x: i32, y: i32) -> u8 {
+    if x < 0 || y < 0 || x >= i32::from(width) || y >= i32::from(height) {
+        return LEVEL_WHITE;
+    }
+    let start = y as usize * stride;
+    bits.get(start..start + stride)
+        .map_or(LEVEL_WHITE, |row| packed_row_level(row, x as u16))
 }
 
 /// Blit a [`BandImage`] into the box `(x, y, w, h)` for one render pass —
@@ -1546,6 +1640,80 @@ mod tests {
         assert!(fb.pixel(13, 22), "fill far corner inked");
         assert!(!fb.pixel(14, 20), "one past the fill stays white");
         assert_eq!(black_pixels(&fb), 4 * 3, "exactly the rect is inked");
+    }
+
+    #[test]
+    fn outlined_static_image_keeps_normal_ink_and_dark_background() {
+        // Five white rows with one black source pixel in the middle.
+        const DOT: StaticBwImage = StaticBwImage::new(
+            5,
+            5,
+            &[0xff, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xff, 0xff],
+        );
+        let elements = [
+            Element::Fill {
+                x: 0,
+                y: 0,
+                w: 20,
+                h: 20,
+                color: Ink::Black,
+            },
+            Element::Image {
+                x: 5,
+                y: 5,
+                w: 5,
+                h: 5,
+                id: ImageId::NONE,
+                data: ImageData::Static(DOT.outlined_on_dark()),
+            },
+        ];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &elements,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
+
+        assert!(fb.pixel(7, 7), "the normal black source pixel stays black");
+        assert!(!fb.pixel(7, 5), "the source pixel gets a white halo");
+        assert!(!fb.pixel(6, 6), "the halo rounds the diagonal");
+        assert!(fb.pixel(5, 5), "distant source paper stays transparent");
+    }
+
+    #[test]
+    fn outlined_static_image_continues_past_cropped_edges() {
+        const CROPPED_DOT: StaticBwImage = StaticBwImage::new(1, 1, &[0x3f]);
+        let elements = [
+            Element::Fill {
+                x: 0,
+                y: 0,
+                w: 20,
+                h: 20,
+                color: Ink::Black,
+            },
+            Element::Image {
+                x: 5,
+                y: 5,
+                w: 1,
+                h: 1,
+                id: ImageId::NONE,
+                data: ImageData::Static(CROPPED_DOT.outlined_on_dark()),
+            },
+        ];
+        let mut fb = FrameBuffer::new(DeviceModel::X4.geometry(), Rotation::Portrait);
+        execute(
+            &elements,
+            &mut fb,
+            &mut MemStorage::default(),
+            &mut alloc::vec::Vec::new(),
+        );
+
+        assert!(fb.pixel(5, 5), "the cropped source pixel stays black");
+        assert!(!fb.pixel(3, 5), "the left edge receives its full halo");
+        assert!(!fb.pixel(7, 5), "the right edge receives its full halo");
+        assert!(!fb.pixel(5, 3), "the top edge receives its full halo");
+        assert!(!fb.pixel(5, 7), "the bottom edge receives its full halo");
     }
 
     #[test]

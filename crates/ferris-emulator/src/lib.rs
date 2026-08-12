@@ -425,7 +425,7 @@ impl Emulator {
         // Mirror the app's sleep flag onto the panel typestate around the
         // present — the firmware loop's order: wake *before* presenting (the
         // queued Full flash lands on a woken panel), deep-sleep *after* (the
-        // sleep badge is on glass before the controller sleeps).
+        // power-off frame is on glass before the controller sleeps).
         if !self.app.is_sleeping() {
             self.sync_panel();
         }
@@ -472,9 +472,15 @@ impl Emulator {
         let _infallible: Option<RefreshMode> = result.unwrap_or_else(|e| match e {});
     }
 
-    /// True while the emulated device sleeps (Power short-press toggles it).
+    /// True while the emulated device is powered off (Power long-press or the
+    /// configured inactivity timeout enters it).
     pub fn is_sleeping(&self) -> bool {
         self.app.is_sleeping()
+    }
+
+    /// True while buttons are locked or the emulated device is powered off.
+    pub fn is_standby(&self) -> bool {
+        self.app.is_standby()
     }
 
     /// How many times the panel has been deep-slept — asserts the shell

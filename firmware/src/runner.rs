@@ -583,7 +583,7 @@ async fn synchronize_decoder(
 /// but the *repaint* is debounced ([`RENDER_DEBOUNCE`]) so a burst of physical
 /// presses coalesces into a single panel flash on the final state instead of
 /// walking the multi-second e-ink refresh through every intermediate frame.
-/// Sleep/wake transitions, light-sleep resume presses, and scripted serial
+/// Standby/power transitions, light-sleep resume presses, and scripted serial
 /// commands bypass the debounce and present immediately (a wake must feel
 /// responsive; tooling expects a `shot` right after a `press` to capture the
 /// new frame).
@@ -796,7 +796,7 @@ pub async fn run_app<'d, P: EinkPanel>(
         let mut env = env_mutex.lock().await;
         let (storage, pool) = &mut *env;
         apply_decode_events(&mut app, storage, decode_events);
-        let was_sleeping = app.is_sleeping();
+        let was_device_mode = (app.is_standby(), app.is_sleeping());
         let wake = match &action {
             LoopAction::Event(Event::PhysicalInput(_)) if resumed_from_light_sleep => Wake::Resume,
             LoopAction::Event(_) => Wake::Event,
@@ -1128,13 +1128,13 @@ pub async fn run_app<'d, P: EinkPanel>(
             _ => {}
         }
         // Hand the policy what the app observed; it decides present vs hold
-        // (route changes, sleep transitions, and state-changing commands
+        // (route changes, standby/power transitions, and state-changing commands
         // bypass the debounce — see `ferris_core::present`).
         let observed = Observed {
             navigated: app.take_navigated(),
             defer_navigation_presentation: app.defer_navigation_presentation(),
             needs_render: app.needs_render(),
-            sleep_changed: app.is_sleeping() != was_sleeping,
+            device_mode_changed: (app.is_standby(), app.is_sleeping()) != was_device_mode,
         };
         let decision = presenter.decide(wake, observed, Instant::now());
         if decision == Decision::Dirty && trace {
@@ -1174,7 +1174,7 @@ pub async fn run_app<'d, P: EinkPanel>(
 
         // Mirror the app's sleep flag onto the panel typestate *around* the
         // render: wake before it (the queued Full flash lands on a woken panel),
-        // deep-sleep after it (the sleep badge is on glass before the controller
+        // deep-sleep after it (the power-off frame is on glass before the controller
         // sleeps — the e-ink then holds that frame at zero power). The [POWER]
         // lines go through DebugTx so they serialize with command responses.
         if presented && slot.is_asleep() && !sleeping {

@@ -70,8 +70,8 @@ impl ButtonSet {
 }
 
 /// Hide the button that woke a fresh boot until it has been released once.
-/// Otherwise that release becomes a new short press and immediately sleeps
-/// the device again.
+/// Otherwise the held wake becomes a new gesture and immediately locks or
+/// powers off the freshly resumed device again.
 pub fn suppress_held_until_released(
     mut raw: ButtonSet,
     button: Button,

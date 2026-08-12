@@ -153,7 +153,7 @@ fn autosave_never_overwrites_a_pending_restore() {
         for _ in 0..3 {
             emu.step_background();
         }
-        emu.press(Button::Power); // and a sleep for good measure
+        emu.press(Button::Power); // and a lock for good measure
                                   // closed mid-restore
     }
     let mut third = open_book(store);

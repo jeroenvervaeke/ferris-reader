@@ -308,11 +308,14 @@ pub struct App {
     /// changes immediately instead of debouncing them. A Reader open waits
     /// until its decoder hands back something worth presenting.
     navigated: bool,
-    /// True while the device sleeps (Power short-press toggles it). The panel
-    /// holds its last frame at zero power, so sleeping draws nothing: input
-    /// (except the Power wake press) is swallowed, background work pauses,
-    /// and rendering is suppressed. The shell mirrors this flag onto the
-    /// panel typestate (`EinkPanel::deep_sleep` / `SleepingPanel::wake`).
+    /// Whether physical buttons are locked behind the bottom lock badge. A
+    /// Power short-press toggles this; the app and transparent MCU light sleep
+    /// otherwise keep running.
+    buttons_locked: bool,
+    /// True after a Power long-press requests real power-off. The panel holds
+    /// the power-off frame at zero power, input is swallowed, background work
+    /// pauses, and the shell mirrors this onto the panel typestate before
+    /// deep-sleeping the MCU.
     sleeping: bool,
     /// Logical screen rotation, applied to the framebuffer each render. The
     /// app owns it (not the shell) so one path serves both a manual control
@@ -333,8 +336,9 @@ pub struct App {
     /// A normal book open still waiting for its first presentable decoder
     /// handoff. Cleared when the settled page is queued for presentation.
     reader_open_pending: bool,
-    /// The reader's explicit Refresh button requested the panel's strongest
-    /// cleaning sequence for the next Full presentation.
+    /// The next Full presentation needs the panel's strongest cleaning
+    /// sequence, either for the reader's explicit Refresh action or a
+    /// black/white lock or power-off transition.
     clean_refresh_pending: bool,
     /// User rotation parked while direct benchmark mode fixes presentation.
     benchmark_rotation_original: Option<Rotation>,
@@ -387,6 +391,7 @@ impl App {
             clock_label: heapless::String::new(),
             clock_write_pending: None,
             navigated: false,
+            buttons_locked: false,
             sleeping: false,
             rotation: Rotation::default(),
             band_scratch: crate::render::warm_band_scratch(),
@@ -484,9 +489,9 @@ impl App {
     /// is not. That repaint is *quiet* — a Fast that redraws only the
     /// `HH:MM` corner and is exempt from the ghost-clearing escalation (see
     /// [`RefreshPolicy`](crate::refresh)), so a once-a-minute clock tick never
-    /// flashes the whole panel. Suppressed while asleep: the panel holds its
-    /// last frame at zero power, and the wake press already queues a Full flash.
-    /// Same-minute readings (from a sub-minute poll) store silently.
+    /// flashes the whole panel. Suppressed only while powered off; the lock
+    /// badge leaves the clock visible. Same-minute readings (from a sub-minute
+    /// poll) store silently.
     pub fn set_clock(&mut self, clock: Clock) {
         let minute_rolled = self.clock != Some(clock);
         self.clock = Some(clock);
@@ -524,6 +529,12 @@ impl App {
         self.sleeping
     }
 
+    /// True while buttons are locked or the device is entering deep sleep.
+    #[must_use]
+    pub fn is_standby(&self) -> bool {
+        self.buttons_locked || self.sleeping
+    }
+
     /// The current logical screen rotation.
     #[must_use]
     pub fn rotation(&self) -> Rotation {
@@ -532,9 +543,8 @@ impl App {
 
     /// Set the logical screen rotation. A change queues a Full flash so the
     /// whole screen repaints in the new orientation (no-op if unchanged).
-    /// While asleep it only stores the value — the panel holds its frame at
-    /// zero power, and the wake press already queues the Full flash that
-    /// paints it in the new rotation.
+    /// While powered off it only stores the value; waking already queues the
+    /// Full flash that paints the retained screen in the new rotation.
     pub fn set_rotation(&mut self, rotation: Rotation) {
         if rotation == self.rotation {
             return;
@@ -991,16 +1001,16 @@ impl App {
             self.ack_clock_write(clock);
             return;
         }
-        // Sleep/wake is device policy owned here, like the battery intercept:
-        // a Power short-press toggles it and no activity ever sees Power
-        // (Power is not part of the front-button remap either).
+        // Power and button-lock policy live here, above every activity and the
+        // front-button remap. Short Power toggles the lock badge; long Power requests
+        // real panel/MCU deep sleep.
         if self.sleeping {
-            // Asleep, the panel holds its last frame at zero power; everything
-            // but the wake press is swallowed — including Tick, so no timer-
-            // driven behaviour (auto page turn later) can advance a sleeping
-            // device.
+            // Deep asleep, everything but the wake press is swallowed. Firmware
+            // actually reboots on that edge; this branch gives the emulator the
+            // same observable wake behavior.
             if event == Event::PhysicalInput(InputEvent::Press(Button::Power)) {
                 self.sleeping = false;
+                self.buttons_locked = false;
                 // The shell deep-slept the panel, whose RAM does not survive:
                 // a differential is impossible, and a Full flash also clears
                 // any ghosting accumulated before sleep.
@@ -1008,26 +1018,37 @@ impl App {
             }
             return;
         }
-        // Automatic sleep waits for decode work to drain. A physical Power
-        // press remains explicit user intent and still sleeps immediately.
+        // Configured automatic power-off waits for decode work to drain. Long
+        // Power remains explicit user intent and powers off immediately.
         if event == Event::InactivityTimeout && self.has_decode_work() {
             return;
         }
-        if matches!(
-            event,
-            Event::PhysicalInput(InputEvent::Press(Button::Power)) | Event::InactivityTimeout
-        ) && !self.is_booting()
+        if event == Event::PhysicalInput(InputEvent::LongPress(Button::Power))
+            || event == Event::InactivityTimeout && !self.is_booting()
         {
-            // Sleeping is "I put the book down": persist the reader's place
-            // first, so a battery that dies (or a reflash) while asleep can't
-            // roll the book back to its last Back-exit.
             self.save_reader_place(storage);
             self.sleeping = true;
-            // One last paint before the shell deep-sleeps the panel: the
-            // button sheet is replaced by the sleep badge (see `scene`), so
-            // the held frame explains why the buttons do nothing. Quiet — only
-            // the sheet strip changes, and sleeping isn't a navigation.
-            self.refresh.request_quiet();
+            // The X3 Full waveform assumes a white old-frame baseline. Make
+            // that true on glass before driving the black power-off frame,
+            // otherwise old black chrome ghosts back as white.
+            self.clean_refresh_pending = true;
+            self.refresh.request(Some(RefreshMode::Full));
+            return;
+        }
+        if event == Event::PhysicalInput(InputEvent::Press(Button::Power)) && !self.is_booting() {
+            self.buttons_locked = !self.buttons_locked;
+            if self.buttons_locked {
+                // Locking is "I put the book down": make the current place
+                // durable before covering it with the lock badge.
+                self.save_reader_place(storage);
+            }
+            // Scrub before both lock transitions so the broad black badge does
+            // not retain stale button-sheet chrome.
+            self.clean_refresh_pending = true;
+            self.refresh.request(Some(RefreshMode::Full));
+            return;
+        }
+        if self.buttons_locked && matches!(event, Event::PhysicalInput(_)) {
             return;
         }
         if event == Event::Tick {
@@ -1313,7 +1334,8 @@ impl App {
     }
 
     /// The current on-screen scene as structured [`Element`]s — the activity's
-    /// own scene plus the button-sheet chrome, exactly what
+    /// own scene plus the button-sheet or lock chrome, or the full-screen
+    /// power-off view, exactly what
     /// [`render_if_needed`](Self::render_if_needed) paints. Lets the serial
     /// debug channel dump the screen as data without scraping pixels. The list
     /// carries no clear element; `execute` clears to white before drawing.
@@ -1350,12 +1372,13 @@ impl App {
         let Some(mut sink) = ElementSink::with_reserve(SCENE_ELEMENTS_CAP) else {
             return Vec::new();
         };
-        self.top().scene(ctx).layout(body_rect, &mut sink);
-        // Asleep, the sheet's labels would lie (buttons do nothing): the
-        // strip carries the sleep badge instead, over the untouched body —
-        // the reader keeps their page while the badge explains the buttons.
         if self.sleeping {
-            crate::ui::widgets::sleep_badge(&mut sink, dimensions);
+            crate::ui::widgets::power_off_screen(&mut sink, self.model, self.rotation, dimensions);
+            return sink.into_elements().unwrap_or_default();
+        }
+        self.top().scene(ctx).layout(body_rect, &mut sink);
+        if self.buttons_locked {
+            crate::ui::widgets::lock_badge(&mut sink, dimensions);
         } else {
             self.append_button_sheet(&mut sink, dimensions);
             // Side-button tabs are app chrome like the sheet: the activity
@@ -2039,7 +2062,7 @@ mod tests {
     }
 
     #[test]
-    fn predecode_work_blocks_automatic_but_not_explicit_sleep() {
+    fn predecode_work_blocks_automatic_but_not_explicit_power_off() {
         let mut storage = crate::book::SyncEnv::new(MemStorage::default());
         let env = storage.clone();
         let mut pool = crate::book::InflatePool::new();
@@ -2061,14 +2084,17 @@ mod tests {
         assert!(app.has_background_work(), "the library sweep is queued");
 
         handle(&mut app, Event::InactivityTimeout, &mut storage);
-        assert!(!app.is_sleeping(), "automatic sleep must wait for decoding");
+        assert!(
+            !app.is_sleeping(),
+            "automatic power-off must wait for decoding"
+        );
 
         handle(
             &mut app,
-            Event::PhysicalInput(InputEvent::Press(Button::Power)),
+            Event::PhysicalInput(InputEvent::LongPress(Button::Power)),
             &mut storage,
         );
-        assert!(app.is_sleeping(), "Power remains an explicit override");
+        assert!(app.is_sleeping(), "long Power remains an explicit override");
         handle(
             &mut app,
             Event::PhysicalInput(InputEvent::Press(Button::Power)),
@@ -2086,7 +2112,7 @@ mod tests {
             "empty library sweep must finish"
         );
         handle(&mut app, Event::InactivityTimeout, &mut storage);
-        assert!(app.is_sleeping(), "automatic sleep resumes once idle");
+        assert!(app.is_sleeping(), "automatic power-off resumes once idle");
     }
 
     #[test]

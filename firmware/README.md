@@ -171,9 +171,17 @@ preserves every front/side button. The panel's high-voltage drive powers off on
 the next 10-second idle heartbeat. USB traffic unconditionally keeps both awake
 so debug and flashing stay reliable.
 
-A short Power press paints the full-width "⏾ sleeping" badge, persists the
-reader bookmark, retains the current route and rotation in RTC memory, then
-deep-sleeps both panel and MCU. GPIO3 is the sole deep-sleep wake source.
+A short Power press persists the reader bookmark, locks the physical buttons,
+and replaces the button sheet with a square-edged black key banner labeled
+"locked" over the retained screen. Both lock and unlock use the
+panel's clean full refresh (white scrub, then target drive) so stale black
+chrome cannot invert on the new frame. A second short press unlocks and restores
+the sheet; application work and transparent MCU light sleep continue while locked. A
+long Power press (or configured Auto sleep timeout) paints a separate black
+power-off screen with the normal Ferris mark outlined in white, "Ferris reader",
+and a rotation-aware "turn on" arrow aimed at the physical Power key; it retains
+the current route and rotation in RTC memory, then deep-sleeps both panel and
+MCU. GPIO3 is the sole deep-sleep wake source.
 Power wake skips the boot splash, suppresses the held wake press until release,
 and restores the retained screen (reopening a reader at its saved bookmark).
 The serial device disconnects during deep sleep and re-enumerates after wake.
@@ -183,8 +191,8 @@ Not ported yet: IMU tilt input.
 Hardware-verified on real X3 units: boot, panel init + all refresh modes
 (clean screen, no ghosting), I2C probe 3/3, battery readout, all seven
 buttons, battery-idle light sleep with side-button wake, and Power deep sleep
-(sleep badge painted, panel + MCU asleep, GPIO3 wake restores the same reader
-frame without replaying the wake press), and 4-level grayscale (the
+(power-off frame painted, panel + MCU asleep, GPIO3 wake restores the same
+reader frame without replaying the wake press), and 4-level grayscale (the
 `gray` test card's base + gray-refresh sequence runs clean — gray refresh
 ~230ms — and the first refresh after it is the residue-clearing Half
 scrub, leaving the next screen artifact-free).

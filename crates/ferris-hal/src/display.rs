@@ -232,7 +232,7 @@ impl<P: EinkPanel> PanelSlot<P> {
     /// `self` (the typestate transitions take the panel by value). Shells
     /// order the two directions around the present — wake *before* rendering
     /// (the queued Full flash lands on a woken panel), deep-sleep *after* it
-    /// (the sleep badge is on glass before the controller sleeps) — by
+    /// (the power-off frame is on glass before the controller sleeps) — by
     /// calling this with the matching flag on each side.
     pub async fn sync(self, sleeping: bool) -> Result<Self, P::Error> {
         Ok(match (self, sleeping) {

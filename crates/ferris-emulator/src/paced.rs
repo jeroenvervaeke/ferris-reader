@@ -56,7 +56,7 @@ impl PacedEmulator {
     /// Press and release a button at the current virtual instant. Like a
     /// physical press on device, the repaint is debounced: nothing presents
     /// until [`advance_ms`](Self::advance_ms) walks time past the deadline
-    /// (route changes and sleep/wake still present immediately).
+    /// (route and standby/power changes still present immediately).
     pub fn press(&mut self, button: Button) {
         self.handle(InputEvent::Press(button).into());
     }
@@ -125,13 +125,13 @@ impl PacedEmulator {
     /// shared presenter decide, and run the emulator's settle tail (persist +
     /// panel typestate around the present) when it says present.
     fn wake(&mut self, wake: Wake, handle: impl FnOnce(&mut Emulator)) {
-        let was_sleeping = self.emu.is_sleeping();
+        let was_device_mode = (self.emu.is_standby(), self.emu.is_sleeping());
         handle(&mut self.emu);
         let observed = Observed {
             navigated: self.emu.take_navigated(),
             defer_navigation_presentation: self.emu.defer_navigation_presentation(),
             needs_render: self.emu.needs_render(),
-            sleep_changed: self.emu.is_sleeping() != was_sleeping,
+            device_mode_changed: (self.emu.is_standby(), self.emu.is_sleeping()) != was_device_mode,
         };
         if self.presenter.decide(wake, observed, self.now_ms) == Decision::Present {
             self.emu.settle();

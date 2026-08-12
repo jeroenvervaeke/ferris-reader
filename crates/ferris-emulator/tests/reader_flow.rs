@@ -433,24 +433,24 @@ fn the_dwell_heartbeat_persists_the_place_while_storage_is_busy() {
 }
 
 #[test]
-fn sleeping_saves_the_place() {
+fn locking_saves_the_place() {
     let store = MemoryStorage::new();
     store.seed("/book.txt", multi_page_book().as_bytes());
-    let slept_page = {
+    let locked_page = {
         let mut emu = open_book(store.clone());
         emu.press(Button::Down);
         emu.press(Button::Down);
         emu.press(Button::Down);
         let page = frame(&emu);
-        emu.press(Button::Power); // sleep = "I put the book down"
+        emu.press(Button::Power); // lock = "I put the book down"
         page
-        // battery dies overnight: no wake, no Back
+        // battery dies before an unlock or Back
     };
     let second = open_book(store);
     assert_eq!(
         frame(&second),
-        slept_page,
-        "sleep must persist the place before the panel powers down"
+        locked_page,
+        "locking must persist the place before covering the reader"
     );
 }
 
@@ -829,10 +829,7 @@ fn pages_into_a_section_that_is_still_decoding() {
 }
 
 #[test]
-fn background_decode_pauses_while_sleeping_and_resumes_on_wake() {
-    // Asleep, the MCU should park on its event channel: the decode (resumable
-    // by design — the cache marker records progress) must report no pending
-    // work until the wake press.
+fn background_decode_continues_locked_but_pauses_when_powered_off() {
     let store = MemoryStorage::new();
     let big = format!("<p>{}</p>", "Body sentence for the frontier. ".repeat(800));
     store.seed(
@@ -843,19 +840,28 @@ fn background_decode_pauses_while_sleeping_and_resumes_on_wake() {
     let mut emu = open_book(store);
     assert!(emu.has_background_work(), "the body is still decoding");
     emu.press(Button::Power);
+    assert!(emu.is_standby());
+    assert!(!emu.is_sleeping());
+    assert!(
+        emu.has_background_work(),
+        "locking buttons must not stop application work"
+    );
+    assert!(emu.step_background(), "decode advances behind standby");
+
+    emu.long_press(Button::Power);
     assert!(emu.is_sleeping());
     assert!(
         !emu.has_background_work(),
-        "decode must pause while sleeping so the shell can park"
+        "decode must pause while powered off so the shell can park"
     );
     assert!(
         !emu.step_background(),
-        "a background step while asleep is a no-op"
+        "a background step while powered off is a no-op"
     );
     emu.press(Button::Power);
     assert!(
         emu.has_background_work(),
-        "the paused decode must resume on wake"
+        "the paused decode must resume after power wake"
     );
     emu.run_background_to_idle();
     assert!(!emu.has_background_work(), "decode completes after waking");

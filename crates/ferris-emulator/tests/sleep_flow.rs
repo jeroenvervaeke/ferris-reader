@@ -1,18 +1,14 @@
-//! Sleep/wake flow tests: a Power short-press toggles device sleep. Sleep
-//! entry paints once — the button sheet is replaced by the full-width
-//! wake badge over the untouched body — then the panel holds that
-//! frame at zero power: input is swallowed, nothing else repaints, and the
-//! wake press repaints with a Full flash on the freshly woken panel.
+//! Power flows: short Power locks/unlocks the physical buttons behind a banner;
+//! long Power paints the dark off screen and deep-sleeps the panel/device.
 
 use std::path::PathBuf;
 
-use ferris_core::render::Element;
-use ferris_core::typography::text_width;
+use ferris_core::render::{Element, ImageData, Ink};
+use ferris_core::typography::{text_width, Align, Font, Weight};
 use ferris_core::Rotation;
 use ferris_emulator::{DeviceProfile, Emulator};
-use ferris_hal::{BatteryReading, Button, RefreshMode};
+use ferris_hal::{BatteryReading, Button, DeviceModel, RefreshMode};
 
-/// Booted-to-Home emulator, the state most tests start from.
 fn on_home() -> Emulator {
     let mut emu = Emulator::new(DeviceProfile::x4());
     emu.finish_boot();
@@ -26,195 +22,394 @@ fn snapshot(emu: &Emulator, name: &str) {
     emu.save_png(&path).expect("write snapshot png");
 }
 
-/// The battery indicator is the only chrome showing a `%`-suffixed label.
-fn has_battery_indicator(emu: &Emulator) -> bool {
-    scene_has_text(emu, "%")
-}
-
 fn scene_has_text(emu: &Emulator, needle: &str) -> bool {
     emu.scene()
         .iter()
         .any(|e| matches!(e, Element::Text { text, .. } if text.contains(needle)))
 }
 
-/// The sleep badge: its wake hint plus the full-width filled bar.
-fn has_sleep_badge(emu: &Emulator) -> bool {
-    let (width, _) = emu.screen_size();
-    scene_has_text(emu, "Power to wake")
-        && emu
-            .scene()
-            .iter()
-            .any(|e| matches!(e, Element::FillRounded { x: 0, w, .. } if *w == width))
+fn assert_lock_badge(emu: &Emulator) {
+    let (width, height) = emu.screen_size();
+    let scene = emu.scene();
+    assert!(scene.iter().any(|element| matches!(
+        element,
+        Element::Fill { x: 0, y, w, color: Ink::Black, .. }
+            if *y > height as i32 / 2 && *w == width
+    )));
+    assert!(!scene.iter().any(|element| matches!(
+        element,
+        Element::FillRounded { x: 0, y, w, .. } if *y > height as i32 / 2 && *w == width
+    )));
+    let key_y = scene.iter().find_map(|element| match element {
+        Element::Fill {
+            y,
+            w: 19,
+            h: 5,
+            color: Ink::White,
+            ..
+        } => Some(*y),
+        _ => None,
+    });
+    assert!(scene.iter().any(|element| matches!(
+        element,
+        Element::Text {
+            text,
+            font: Font::Medium,
+            align: Align::Center,
+            color: Ink::White,
+            ..
+        } if text.as_ref() == "locked"
+    )));
+    let label_y = scene.iter().find_map(|element| match element {
+        Element::Text { text, y, .. } if text.as_ref() == "locked" => Some(*y),
+        _ => None,
+    });
+    assert_eq!(key_y.map(|y| y + 2), label_y.map(|y| y - 2));
+    assert!(
+        scene_has_text(emu, "Library"),
+        "the current page stays visible"
+    );
+    assert!(
+        !scene_has_text(emu, "Select"),
+        "the button sheet is replaced"
+    );
+    assert!(!scene_has_text(emu, "turn on"));
+    assert!(emu.pixel(0, height - 1));
+    assert!(emu.pixel(width - 1, height - 1));
+    assert!(
+        emu.ink_coverage() < 0.35,
+        "lock must retain the light page, got {:.1}% black",
+        emu.ink_coverage() * 100.0
+    );
+}
+
+fn assert_power_off(emu: &Emulator, model: DeviceModel, rotation: Rotation) {
+    let (width, height) = emu.screen_size();
+    let scene = emu.scene();
+    assert!(matches!(
+        scene.first(),
+        Some(Element::Fill {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            color: Ink::Black,
+        }) if (*w, *h) == (width, height)
+    ));
+    let logo = scene.iter().find_map(|element| match element {
+        Element::Image {
+            x,
+            y,
+            w,
+            h,
+            data: ImageData::Static(_),
+            ..
+        } => Some((*x, *y, *w, *h)),
+        _ => None,
+    });
+    let (logo_x, logo_y, logo_w, logo_h) = logo.expect("off screen Ferris logo");
+    assert_eq!(logo_x, (width - logo_w) as i32 / 2);
+    let title = scene.iter().find_map(|element| match element {
+        Element::Text {
+            text,
+            font: Font::Title,
+            align: Align::Center,
+            x,
+            y,
+            color: Ink::White,
+            ..
+        } if text.as_ref() == "Ferris reader" => Some((*x, *y)),
+        _ => None,
+    });
+    let (title_x, title_y) = title.expect("off screen product name");
+    assert_eq!(title_x, width as i32 / 2);
+    assert_eq!(
+        2 * logo_y + logo_h as i32 + 24 + Font::Title.line_advance() as i32,
+        height as i32,
+        "logo and title form one vertically centered group"
+    );
+    assert_eq!(
+        title_y,
+        logo_y + logo_h as i32 + 24 + Font::Title.line_advance() as i32 / 2
+    );
+
+    let hint = scene.iter().find_map(|element| match element {
+        Element::Text {
+            text,
+            font: Font::Medium,
+            align,
+            x,
+            y,
+            color: Ink::White,
+            ..
+        } if text.as_ref() == "turn on" => Some((*x, *y, *align)),
+        _ => None,
+    });
+    let cue_nudge = text_width(Font::Medium, Weight::Regular, "on") as i32;
+    let expected_hint = match (model, rotation) {
+        (DeviceModel::X3, Rotation::Portrait) => {
+            (width as i32 - 49 - cue_nudge, 34 + cue_nudge, Align::Center)
+        }
+        (DeviceModel::X3, Rotation::PortraitInverted) => (48, height as i32 - 34, Align::Center),
+        (DeviceModel::X3, Rotation::LandscapeCcw) => (28, 48, Align::Left),
+        (DeviceModel::X3, Rotation::LandscapeCw) => {
+            (width as i32 - 28, height as i32 - 49, Align::Right)
+        }
+        (DeviceModel::X4, Rotation::Portrait) => (width as i32 - 28, 146, Align::Right),
+        (DeviceModel::X4, Rotation::PortraitInverted) => (28, height as i32 - 147, Align::Left),
+        (DeviceModel::X4, Rotation::LandscapeCcw) => (146, 34, Align::Center),
+        (DeviceModel::X4, Rotation::LandscapeCw) => {
+            (width as i32 - 147, height as i32 - 34, Align::Center)
+        }
+    };
+    assert_eq!(hint, Some(expected_hint), "hint points at the physical key");
+    if model == DeviceModel::X3 && rotation == Rotation::Portrait {
+        assert!(
+            !emu.pixel(
+                (width as i32 - 49 - cue_nudge) as u32,
+                (1 + cue_nudge) as u32
+            ),
+            "the arrow moves left and down with the hint"
+        );
+        assert!(
+            emu.pixel(width - 49, 1),
+            "the arrow must leave its old position"
+        );
+    }
+    assert!(!scene_has_text(emu, "Library"));
+    assert!(!scene_has_text(emu, "locked"));
+    for (x, y) in [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ] {
+        assert!(emu.pixel(x, y), "off-screen corner ({x},{y}) must be black");
+    }
+    assert!(
+        emu.ink_coverage() > 0.95,
+        "off screen must be a black field, got {:.1}% black",
+        emu.ink_coverage() * 100.0
+    );
+    let white_logo_pixels = (logo_y as u32..logo_y as u32 + logo_h)
+        .map(|y| {
+            (logo_x as u32..logo_x as u32 + logo_w)
+                .filter(|&x| !emu.pixel(x, y))
+                .count()
+        })
+        .sum::<usize>();
+    assert!(
+        white_logo_pixels > 0 && white_logo_pixels < logo_w as usize * logo_h as usize / 2,
+        "the normal mark needs a white outline, not an inverted white tile"
+    );
 }
 
 #[test]
-fn power_press_paints_the_sleep_badge_once() {
+fn short_power_press_locks_buttons_behind_the_banner() {
     let mut emu = on_home();
     let frames = emu.frames().len();
+    let busy = emu.display_busy_ms();
+    let half_ms = DeviceProfile::x4().timings.half_ms;
+
     emu.press(Button::Power);
-    assert!(emu.is_sleeping());
-    assert_eq!(
-        emu.frames().len(),
-        frames + 1,
-        "sleep entry paints exactly once (the badge); the panel then holds that frame"
-    );
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Fast),
-        "only the sheet strip changes — no full flash to fall asleep"
-    );
-    assert!(has_sleep_badge(&emu), "the badge must be on the held frame");
+
+    assert!(emu.is_standby());
     assert!(
-        !scene_has_text(&emu, "Select"),
-        "the button sheet is replaced by the badge, not overdrawn"
+        !emu.is_sleeping(),
+        "a short press must not turn the device off"
     );
-    assert!(
-        scene_has_text(&emu, "Library"),
-        "the body stays on screen — a reader keeps their page"
+    assert_eq!(emu.panel_sleeps(), 0, "the panel remains awake");
+    assert_eq!(emu.frames().len(), frames + 1);
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(
+        emu.display_busy_ms() - busy,
+        2 * half_ms,
+        "lock must scrub white before driving the banner"
     );
-    snapshot(&emu, "x4-sleep-badge");
+    assert_lock_badge(&emu);
+    snapshot(&emu, "x4-buttons-locked");
 }
 
 #[test]
-fn wake_hint_fits_both_profiles_and_orientations() {
+fn second_short_power_press_unlocks_without_deep_sleep() {
+    let mut emu = on_home();
+    emu.press(Button::Power);
+    emu.press(Button::Power);
+
+    assert!(!emu.is_standby());
+    assert!(!emu.is_sleeping());
+    assert_eq!(emu.panel_sleeps(), 0);
+    assert_eq!(emu.activity(), "home");
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert!(!scene_has_text(&emu, "locked"));
+    assert!(scene_has_text(&emu, "Select"));
+}
+
+#[test]
+fn lock_banner_works_on_both_profiles_and_orientations() {
     for mut emu in [
         Emulator::new(DeviceProfile::x3()),
         Emulator::new(DeviceProfile::x4()),
     ] {
         emu.finish_boot();
-        for rotation in [Rotation::Portrait, Rotation::LandscapeCcw] {
+        for rotation in [
+            Rotation::Portrait,
+            Rotation::PortraitInverted,
+            Rotation::LandscapeCcw,
+            Rotation::LandscapeCw,
+        ] {
             emu.set_rotation(rotation);
             emu.press(Button::Power);
-            let (width, height) = emu.screen_size();
-            let (font, weight, x, y) = emu
-                .scene()
-                .iter()
-                .find_map(|element| match element {
-                    Element::Text {
-                        text,
-                        font,
-                        weight,
-                        x,
-                        y,
-                        ..
-                    } if text == "Power to wake" => Some((*font, *weight, *x, *y)),
-                    _ => None,
-                })
-                .expect("wake hint");
-            let half = text_width(font, weight, "Power to wake") as i32 / 2;
-            assert!(x - half >= 0 && x + half < width as i32);
-            assert!(y >= 0 && y < height as i32);
+            assert_lock_badge(&emu);
             emu.press(Button::Power);
         }
     }
 }
 
 #[test]
-fn power_press_drives_the_panel_typestate() {
-    let mut emu = on_home();
-    assert_eq!(emu.panel_sleeps(), 0);
-    emu.press(Button::Power);
-    assert_eq!(emu.panel_sleeps(), 1, "the shell must deep-sleep the panel");
-    emu.press(Button::Power);
-    assert_eq!(emu.panel_sleeps(), 1, "waking is not another sleep");
-    emu.press(Button::Power);
-    assert_eq!(
-        emu.panel_sleeps(),
-        2,
-        "a second sleep round-trips the typestate"
-    );
+fn power_off_screen_tracks_each_models_power_key_through_rotation() {
+    for profile in [DeviceProfile::x3(), DeviceProfile::x4()] {
+        let mut emu = Emulator::new(profile);
+        emu.finish_boot();
+        for rotation in [
+            Rotation::Portrait,
+            Rotation::PortraitInverted,
+            Rotation::LandscapeCcw,
+            Rotation::LandscapeCw,
+        ] {
+            emu.set_rotation(rotation);
+            emu.long_press(Button::Power);
+            assert_power_off(&emu, profile.model, rotation);
+            if profile.model == DeviceModel::X3 && rotation == Rotation::Portrait {
+                snapshot(&emu, "x3-power-off");
+            }
+            emu.press(Button::Power);
+        }
+    }
 }
 
 #[test]
-fn wake_repaints_once_with_a_full_flash() {
+fn physical_input_is_swallowed_while_buttons_are_locked() {
     let mut emu = on_home();
     emu.press(Button::Power);
     let frames = emu.frames().len();
-    emu.press(Button::Power);
-    assert!(!emu.is_sleeping());
-    assert_eq!(
-        emu.frames().len(),
-        frames + 1,
-        "wake paints exactly one frame"
-    );
-    assert_eq!(
-        emu.last_refresh(),
-        Some(RefreshMode::Full),
-        "the woken panel's RAM is gone (and pre-sleep ghosting is stale): wake is a Full flash"
-    );
-    assert_eq!(emu.activity(), "home", "wake returns to the same screen");
-    assert!(
-        !has_sleep_badge(&emu),
-        "the badge leaves with the sleep it announced"
-    );
-    assert!(
-        scene_has_text(&emu, "Select"),
-        "the button sheet is back once the buttons work again"
-    );
-}
 
-#[test]
-fn input_is_swallowed_while_sleeping() {
-    let mut emu = on_home();
-    emu.press(Button::Power);
-    let frames = emu.frames().len();
     emu.press(Button::Confirm);
     emu.press(Button::Down);
     emu.long_press(Button::Back);
-    assert!(
-        emu.is_sleeping(),
-        "non-Power input must not wake the device"
-    );
-    assert_eq!(emu.frames().len(), frames, "swallowed input must not paint");
+
+    assert!(emu.is_standby());
+    assert!(!emu.is_sleeping());
+    assert_eq!(emu.frames().len(), frames);
     emu.press(Button::Power);
     assert_eq!(
         emu.activity(),
         "home",
-        "swallowed presses must not have navigated (Confirm would have opened the Library)"
+        "locked presses must not navigate the underlying screen"
     );
 }
 
 #[test]
-fn ticks_are_swallowed_while_sleeping() {
+fn configured_inactivity_still_powers_off() {
+    let mut emu = on_home();
+    emu.sleep_for_inactivity();
+
+    assert!(emu.is_standby());
+    assert!(emu.is_sleeping());
+    assert_eq!(emu.panel_sleeps(), 1);
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_power_off(&emu, DeviceModel::X4, Rotation::Portrait);
+}
+
+#[test]
+fn long_power_press_really_turns_off() {
+    let mut emu = on_home();
+    let frames = emu.frames().len();
+
+    emu.long_press(Button::Power);
+
+    assert!(emu.is_sleeping());
+    assert!(emu.is_standby());
+    assert_eq!(emu.frames().len(), frames + 1);
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Half));
+    assert_eq!(emu.panel_sleeps(), 1);
+    assert_power_off(&emu, DeviceModel::X4, Rotation::Portrait);
+    snapshot(&emu, "x4-power-off");
+}
+
+#[test]
+fn long_power_press_turns_off_from_the_lock_banner() {
     let mut emu = on_home();
     emu.press(Button::Power);
     let frames = emu.frames().len();
-    // finish_boot dispatches the shell's Tick heartbeat.
-    emu.finish_boot();
-    assert!(emu.is_sleeping(), "a tick must not wake the device");
-    assert_eq!(emu.frames().len(), frames);
+
+    emu.long_press(Button::Power);
+
+    assert!(emu.is_sleeping());
+    assert_eq!(emu.panel_sleeps(), 1);
+    assert_eq!(
+        emu.frames().len(),
+        frames + 1,
+        "the lock banner must be replaced by the distinct off screen"
+    );
+    assert_power_off(&emu, DeviceModel::X4, Rotation::Portrait);
 }
 
 #[test]
-fn long_press_power_does_not_sleep() {
+fn power_wake_repaints_the_retained_screen() {
     let mut emu = on_home();
     emu.long_press(Button::Power);
-    assert!(
-        !emu.is_sleeping(),
-        "only a short press toggles sleep (long press stays reserved for power-off)"
-    );
+    let frames = emu.frames().len();
+
+    emu.press(Button::Power);
+
+    assert!(!emu.is_sleeping());
+    assert!(!emu.is_standby());
+    assert_eq!(emu.frames().len(), frames + 1);
+    assert_eq!(emu.last_refresh(), Some(RefreshMode::Full));
+    assert_eq!(emu.activity(), "home");
+    assert!(scene_has_text(&emu, "Select"));
 }
 
 #[test]
-fn power_press_during_boot_skips_the_splash_instead_of_sleeping() {
+fn input_and_ticks_are_swallowed_while_powered_off() {
+    let mut emu = on_home();
+    emu.long_press(Button::Power);
+    let frames = emu.frames().len();
+
+    emu.press(Button::Confirm);
+    emu.press(Button::Down);
+    emu.long_press(Button::Back);
+    emu.tick();
+
+    assert!(emu.is_sleeping());
+    assert_eq!(emu.frames().len(), frames);
+    emu.press(Button::Power);
+    assert_eq!(emu.activity(), "home");
+}
+
+#[test]
+fn short_power_press_during_boot_skips_the_splash() {
     let mut emu = Emulator::new(DeviceProfile::x4());
     emu.press(Button::Power);
-    assert!(
-        !emu.is_sleeping(),
-        "sleep is refused while the splash owns the screen"
-    );
-    assert_eq!(
-        emu.activity(),
-        "home",
-        "on the splash, Power acts as a plain skip-to-Home press"
-    );
+    assert!(!emu.is_standby());
+    assert_eq!(emu.activity(), "home");
 }
 
 #[test]
-fn battery_readings_are_stored_while_sleeping() {
+fn long_power_press_during_boot_turns_off() {
+    let mut emu = Emulator::new(DeviceProfile::x4());
+    emu.long_press(Button::Power);
+    assert!(emu.is_sleeping());
+    assert_eq!(emu.panel_sleeps(), 1);
+    assert_power_off(&emu, DeviceModel::X4, Rotation::Portrait);
+}
+
+#[test]
+fn battery_readings_are_stored_while_powered_off() {
     let mut emu = Emulator::new(DeviceProfile::x3());
     emu.finish_boot();
-    emu.press(Button::Power);
+    emu.long_press(Button::Power);
     let frames = emu.frames().len();
     emu.set_battery(BatteryReading {
         percent: 73,
@@ -222,14 +417,12 @@ fn battery_readings_are_stored_while_sleeping() {
         milliamps: -100,
     })
     .expect("the X3 has a fuel gauge");
-    assert_eq!(
-        emu.frames().len(),
-        frames,
-        "a battery poll never paints, asleep or not"
-    );
+    assert_eq!(emu.frames().len(), frames);
+
     emu.press(Button::Power);
+
     assert!(
-        has_battery_indicator(&emu),
-        "the reading stored during sleep must show on the wake repaint"
+        scene_has_text(&emu, "%"),
+        "the reading stored while off must show on the wake repaint"
     );
 }
