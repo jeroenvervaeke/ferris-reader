@@ -17,3 +17,45 @@ async fn main() -> io::Result<()> {
     println!("Ferris Reader website listening on http://{address}");
     axum::serve(listener, app).await
 }
+
+#[cfg(test)]
+mod tests {
+    const PAGE: &str = include_str!("../public/index.html");
+
+    #[test]
+    fn publishes_social_preview_metadata() {
+        for tag in [
+            r#"<link rel="canonical" href="https://ferrisreader.com/">"#,
+            r#"<link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">"#,
+            r#"<meta property="og:title" content="Ferris Reader — Better firmware for technical books">"#,
+            r#"<meta property="og:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
+            r#"<meta property="og:url" content="https://ferrisreader.com/">"#,
+            r#"<meta property="og:image" content="https://ferrisreader.com/assets/social-card.png">"#,
+            r#"<meta property="og:image:width" content="1200">"#,
+            r#"<meta property="og:image:height" content="630">"#,
+            r#"<meta name="twitter:card" content="summary_large_image">"#,
+            r#"<meta name="twitter:title" content="Ferris Reader — Better firmware for technical books">"#,
+            r#"<meta name="twitter:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
+            r#"<meta name="twitter:image" content="https://ferrisreader.com/assets/social-card.png">"#,
+        ] {
+            assert!(PAGE.contains(tag), "missing metadata: {tag}");
+        }
+
+        assert!(PAGE.contains("Both Xteink X3 and X4 are fully supported."));
+        assert_png_size(
+            include_bytes!("../public/assets/social-card.png"),
+            1200,
+            630,
+        );
+        assert_png_size(include_bytes!("../public/assets/favicon.png"), 64, 64);
+    }
+
+    fn assert_png_size(image: &[u8], width: u32, height: u32) {
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
+        assert_eq!(
+            u32::from_be_bytes(image[20..24].try_into().unwrap()),
+            height
+        );
+    }
+}

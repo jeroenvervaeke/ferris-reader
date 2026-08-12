@@ -30,6 +30,11 @@ jobs:
         env:
           RUST_TEST_THREADS: 1
         run: cargo test --all-targets
+      - name: website — fmt, clippy, test
+        run: |
+          cargo fmt --manifest-path website/Cargo.toml --all --check
+          cargo clippy --manifest-path website/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path website/Cargo.toml --all-targets
 
   # Firmware workspace (firmware/): riscv32imc, no_std/no_main. The riscv
   # target is pinned in firmware/rust-toolchain.toml (rustup auto-installs it).
