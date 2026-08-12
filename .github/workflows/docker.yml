@@ -16,6 +16,23 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Stage released firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
+          test -n "$tag"
+          mkdir -p website/public/firmware
+          gh release download "$tag" --pattern ferris-reader-x3.bin --dir website/public/firmware
+          image=website/public/firmware/ferris-reader-x3.bin
+          jq -n \
+            --arg version "$tag" \
+            --arg file "ferris-reader-x3.bin" \
+            --arg sha256 "$(sha256sum "$image" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c %s "$image")" \
+            '{version: $version, file: $file, size: $size, sha256: $sha256}' \
+            > website/public/firmware/release.json
+
       - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}

@@ -34,9 +34,18 @@
   <link rel="stylesheet" href="styles.css">
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.13.0/lottie_light.min.js"></script>
   <script defer src="app.js"></script>
+  <script type="module">
+    import init from '/wasm/ferris_reader_web_flasher.js';
+    init().catch(() => {
+      const action = document.querySelector('#flash-action');
+      action.disabled = true;
+      action.textContent = 'Installer unavailable';
+      document.querySelector('#flash-state').textContent = 'LOAD ERROR';
+      document.querySelector('#flash-message').textContent = 'The Rust installer could not load. Refresh the page or try again later.';
+    });
+  </script>
 </head>
 <body>
-  <div class="release-banner" role="status"><div class="release-banner-copy"><strong>Website in progress</strong><span>Firmware coming soon</span></div></div>
   <header class="site-nav">
     <a class="brand" href="#top" aria-label="Ferris Reader home">
       <img class="brand-logo" src="assets/ferris-reader-logo.svg" alt="">
@@ -275,16 +284,21 @@
         <p class="eyebrow">07 / WEB FLASHER</p>
         <h2>From browser to book<br>in one cable.</h2>
         <p>Connect an unlocked Xteink X3 or X4 over USB-C. The installer verifies compatibility before it writes anything.</p>
-        <div class="safety-note"><b>Locked device?</b><span>The installer refuses to flash. Ferris Reader does not yet provide a safe recovery path for USB-locked units.</span></div>
+        <div class="safety-note"><b>Safety first</b><span>USB-locked units are refused. On supported readers, the current firmware stays in its recovery slot until the new image passes an on-device checksum.</span></div>
       </div>
-      <div class="flasher reveal">
-        <div class="flasher-head"><span>FERRIS FLASH / WEB SERIAL</span><i>SECURE STATE: IDLE</i></div>
+      <div class="flasher reveal" id="flasher" aria-busy="false">
+        <div class="flasher-head"><span>FERRIS FLASH / RUST + WEB SERIAL</span><i>SECURE STATE: <span id="flash-state">CHECKING</span></i></div>
         <div class="flasher-body">
-          <div class="flash-step done"><b>01</b><span><strong>Browser check</strong><small>Web Serial available</small></span><i>READY</i></div>
-          <div class="flash-step"><b>02</b><span><strong>Connect X3 / X4</strong><small>USB-C data cable · device awake</small></span><i>WAITING</i></div>
-          <div class="flash-step muted"><b>03</b><span><strong>Verify + install</strong><small>Unavailable until device check passes</small></span><i>LOCKED</i></div>
-          <button class="connect-button" type="button">Connect X3 / X4 <span>→</span></button>
-          <p class="flasher-message" role="status">Prototype only—no device access is requested.</p>
+          <div class="flash-step muted" id="flash-step-1"><b>01</b><span><strong>Browser check</strong><small id="flash-step-1-detail">Loading the Rust installer</small></span><i id="flash-step-1-status">WAIT</i></div>
+          <div class="flash-step" id="flash-step-2"><b>02</b><span><strong>Inspect X3 / X4</strong><small id="flash-step-2-detail">USB-C data cable · unlocked reader</small></span><i id="flash-step-2-status">WAITING</i></div>
+          <div class="flash-step muted" id="flash-step-3"><b>03</b><span><strong>Verify + install</strong><small id="flash-step-3-detail">Unavailable until the read-only check passes</small></span><i id="flash-step-3-status">LOCKED</i></div>
+          <div class="flash-progress-row">
+            <progress id="flash-progress" max="100" value="0" hidden aria-label="Firmware installation progress"></progress>
+            <span id="flash-progress-label" aria-hidden="true"></span>
+          </div>
+          <button class="connect-button" id="flash-action" type="button" disabled>Checking browser…</button>
+          <p class="flasher-message" id="flash-message" role="status" aria-live="polite">Checking browser support. No device access is requested automatically.</p>
+          <noscript><p class="flasher-message">JavaScript and WebAssembly are required for browser installation.</p></noscript>
         </div>
       </div>
     </section>

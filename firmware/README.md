@@ -31,9 +31,9 @@ cargo espflash flash --release --features bench-profile \
 ```
 
 From the repository root, `just bin` builds
-`target/ferris-reader-x3.bin`, an app-only release image accepted by
-[CrossPoint Flash Tools](https://crosspointreader.com/#flash-tools). The recipe
-fails if the image exceeds CrossPoint's `0x640000`-byte app slot.
+`target/ferris-reader-x3.bin`, the app-only release image used by the website
+installer and cable recovery. The recipe fails if the image exceeds the
+`0x640000`-byte app slot.
 
 Cable flashing explicitly configures the device's 16 MB flash, uses
 [`partitions.csv`](partitions.csv), writes `app0`, and clears only `otadata`

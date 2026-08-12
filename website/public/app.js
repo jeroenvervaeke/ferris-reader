@@ -31,11 +31,6 @@ if (requestedSection) {
   addEventListener('load', scrollToSection, { once: true });
 }
 
-document.querySelector('.connect-button').addEventListener('click', event => {
-  event.currentTarget.textContent = 'Prototype only';
-  document.querySelector('.flasher-message').textContent = 'The production design will request Web Serial only after the safety check and explicit consent.';
-});
-
 const decodeRoute = [338, 413, 488, 563, 638, 713, 263, 188, 38, 788, 863];
 const routeKeyframes = decodeRoute.slice(0, -1).map((x, index) => ({
   t: index * 24,

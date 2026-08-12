@@ -113,8 +113,7 @@ cd firmware
 cargo build --release
 ```
 
-Build the app-only image for
-[CrossPoint Flash Tools](https://crosspointreader.com/#flash-tools):
+Build the app-only image used by the website installer and cable recovery:
 
 ```bash
 just bin

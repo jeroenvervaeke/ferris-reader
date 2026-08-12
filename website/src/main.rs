@@ -56,6 +56,20 @@ mod tests {
         assert_png_size(include_bytes!("../public/assets/favicon.png"), 64, 64);
     }
 
+    #[test]
+    fn ships_the_rust_web_installer_controls() {
+        for marker in [
+            "/wasm/ferris_reader_web_flasher.js",
+            "id=\"flash-action\"",
+            "id=\"flash-progress\"",
+            "id=\"flash-message\" role=\"status\"",
+            "No device access is requested automatically.",
+        ] {
+            assert!(PAGE.contains(marker), "missing installer marker: {marker}");
+        }
+        assert!(!PAGE.contains("Prototype only"));
+    }
+
     fn assert_png_size(image: &[u8], width: u32, height: u32) {
         assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);

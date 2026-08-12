@@ -1,4 +1,4 @@
-# Build the X3 app-only image accepted by CrossPoint Flash Tools.
+# Build the app-only image used by the browser installer and cable recovery.
 bin:
     cd firmware && cargo build --release
     mkdir -p target

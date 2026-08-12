@@ -41,35 +41,6 @@ a { color: inherit; text-decoration: none; }
 button { color: inherit; font: inherit; }
 img { display: block; max-width: 100%; }
 
-.release-banner {
-  --banner-size: 300px;
-  position: fixed;
-  z-index: 30;
-  bottom: 0;
-  right: 0;
-  width: var(--banner-size);
-  height: var(--banner-size);
-  background: var(--orange);
-  clip-path: polygon(100% 0, 100% 100%, 0 100%);
-  color: #1d2a3c;
-  font: 10px/1.25 var(--mono);
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}
-.release-banner-copy {
-  position: absolute;
-  top: 66.667%;
-  left: 66.667%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  transform: translate(-50%, -50%) rotate(-45deg);
-  text-align: center;
-  white-space: nowrap;
-}
-.release-banner strong { font-size: 11px; }
-
 .blueprint-grid {
   background-image:
     linear-gradient(var(--line) 1px, transparent 1px),
@@ -371,6 +342,7 @@ h1 em { color: #a9c9ef; font-style: normal; }
 .flasher { border: 1px solid rgba(255,255,255,.5); background: #edf0ed; color: #152333; box-shadow: 18px 18px 0 rgba(6,29,66,.4); }
 .flasher-head { display: flex; justify-content: space-between; gap: 20px; padding: 14px 18px; border-bottom: 1px solid #8494a1; font: 8px var(--mono); letter-spacing: .08em; }
 .flasher-head i { color: #677887; font-style: normal; }
+.flasher-head i span { color: #284e75; }
 .flasher-body { padding: clamp(20px, 4vw, 42px); }
 .flash-step { display: grid; grid-template-columns: 35px 1fr auto; align-items: center; gap: 16px; padding: 18px 0; border-bottom: 1px solid #a7b1b7; }
 .flash-step b { color: var(--blue); font: 10px var(--mono); }
@@ -379,9 +351,19 @@ h1 em { color: #a9c9ef; font-style: normal; }
 .flash-step small { color: #6c7b84; font: 9px var(--mono); }
 .flash-step i { color: #74838c; font: 8px var(--mono); font-style: normal; }
 .flash-step.done i { color: #167043; }
+.flash-step.active { border-bottom-color: var(--blue); background: linear-gradient(90deg, rgba(23,75,145,.09), transparent 72%); }
+.flash-step.active i { color: var(--blue); }
+.flash-step.error i { color: #a32d28; }
 .flash-step.muted { opacity: .45; }
-.connect-button { width: 100%; min-height: 54px; display: flex; justify-content: space-between; align-items: center; margin-top: 28px; padding: 0 18px; border: 0; background: var(--orange); color: #222c37; cursor: pointer; font: 11px var(--mono); font-weight: 700; text-transform: uppercase; }
+.flash-progress-row { min-height: 28px; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px; margin-top: 18px; }
+.flash-progress-row progress { width: 100%; height: 8px; border: 0; accent-color: var(--blue); }
+.flash-progress-row progress[hidden] { display: none; }
+.flash-progress-row span { color: #5f707d; font: 8px var(--mono); }
+.connect-button { width: 100%; min-height: 54px; margin-top: 6px; padding: 0 18px; border: 0; background: var(--orange); color: #222c37; cursor: pointer; font: 11px var(--mono); font-weight: 700; text-transform: uppercase; }
+.connect-button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+.connect-button:disabled { cursor: wait; opacity: .62; }
 .flasher-message { min-height: 1.4em; margin: 12px 0 0; color: #6b7881; font: 8px var(--mono); }
+.flasher[data-state="error"] .flasher-message { color: #8b2824; }
 
 .roadmap { display: grid; grid-template-columns: .8fr 1.2fr; gap: clamp(50px, 10vw, 160px); background: #e8e7de; color: #15202a; }
 .roadmap-head > span { color: var(--blue); font: 9px var(--mono); letter-spacing: .12em; }
@@ -415,8 +397,6 @@ footer span { color: #849bb2; font-size: 12px; }
 }
 
 @media (max-width: 740px) {
-  .release-banner { --banner-size: 230px; font-size: 8px; }
-  .release-banner strong { font-size: 9px; }
   .site-nav { height: 64px; padding: 0 18px; }
   .brand-logo { width: 34px; height: 28px; }
   .nav-install { padding: 8px 9px; }
