@@ -23,20 +23,26 @@ mod tests {
     const PAGE: &str = include_str!("../public/index.html");
 
     #[test]
-    fn publishes_social_preview_metadata() {
+    fn publishes_search_and_social_metadata() {
         for tag in [
+            r#"<title>Ferris Reader — Xteink X3 &amp; X4 firmware</title>"#,
             r#"<link rel="canonical" href="https://ferrisreader.com/">"#,
             r#"<link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">"#,
-            r#"<meta property="og:title" content="Ferris Reader — Better firmware for technical books">"#,
+            r#"<meta property="og:title" content="Ferris Reader — Xteink X3 &amp; X4 firmware">"#,
             r#"<meta property="og:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
             r#"<meta property="og:url" content="https://ferrisreader.com/">"#,
             r#"<meta property="og:image" content="https://ferrisreader.com/assets/social-card.png">"#,
             r#"<meta property="og:image:width" content="1200">"#,
             r#"<meta property="og:image:height" content="630">"#,
             r#"<meta name="twitter:card" content="summary_large_image">"#,
-            r#"<meta name="twitter:title" content="Ferris Reader — Better firmware for technical books">"#,
+            r#"<meta name="twitter:title" content="Ferris Reader — Xteink X3 &amp; X4 firmware">"#,
             r#"<meta name="twitter:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
             r#"<meta name="twitter:image" content="https://ferrisreader.com/assets/social-card.png">"#,
+            r#"<script type="application/ld+json">"#,
+            r#""@context": "https://schema.org""#,
+            r#""@type": "WebSite""#,
+            r#""name": "Ferris Reader""#,
+            r#""url": "https://ferrisreader.com/""#,
         ] {
             assert!(PAGE.contains(tag), "missing metadata: {tag}");
         }
