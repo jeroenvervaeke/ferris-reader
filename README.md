@@ -27,10 +27,8 @@ and informed by the stock
 **Legend:** ✅ Implemented · 🟡 Partially implemented · 🧭 Planned
 (linked issue) · 🚫 Not planned
 
-> **Hardware status:** All implemented and partially implemented features below
-> are tested in the emulator and on a physical X3. The X4 profile is
-> emulator-tested, but physical X4 validation is still pending—the device is on
-> its way. Coming soon.
+> **Hardware status:** The Xteink X3 and X4 are fully supported and tested in
+> the emulator and on physical devices.
 
 ### Reading and library
 
@@ -55,8 +53,8 @@ and informed by the stock
 | ✅ | Responsive async input, rendering, storage, battery, and RTC tasks |
 | ✅ | E-ink refresh policy that uses fast updates while reading and periodic scrubs to control ghosting |
 | ✅ | X3 battery gauge, RTC clock, sleep/wake, and boot-time orientation detection |
+| ✅ | X4 SSD1677 display, ADC battery reporting, hardware controls, and sleep/wake |
 | ✅ | Browser-based emulator with the real application core, keyboard/clickable controls, PNG snapshots, and deterministic UI-flow tests |
-| 🧭 | X4 grayscale driver and emulator timing calibration are tracked in [#45](https://github.com/jeroenvervaeke/ferris-reader/issues/45) |
 
 ### EPUB support
 
@@ -108,7 +106,7 @@ Mount a host folder as the emulated SD card:
 cargo run -p ferris-emulator -- --device x3 --sd ./my-library
 ```
 
-Build the X3 firmware:
+Build the firmware (the device is detected at boot):
 
 ```bash
 cd firmware
@@ -140,8 +138,8 @@ the application.
 | Fuel gauge | ADC estimate | BQ27220 |
 | External RTC | — | DS3231 |
 
-The emulator models both profiles. Current real-hardware validation and
-benchmarking target the X3.
+The emulator and firmware support both profiles. TTFR benchmarking currently
+targets the X3.
 
 ## 🧠 Architecture
 

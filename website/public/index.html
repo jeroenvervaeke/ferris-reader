@@ -4,8 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#15458f">
-  <meta name="description" content="Ferris Reader firmware for technical books on the Xteink X3.">
+  <meta name="description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ferris Reader">
+  <meta property="og:title" content="Ferris Reader — Better firmware for technical books">
+  <meta property="og:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">
+  <meta property="og:url" content="https://ferrisreader.com/">
+  <meta property="og:image" content="https://ferrisreader.com/assets/social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Ferris Reader's orange crab mascot reading beside the words Better firmware for technical books">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Ferris Reader — Better firmware for technical books">
+  <meta name="twitter:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">
+  <meta name="twitter:image" content="https://ferrisreader.com/assets/social-card.png">
+  <meta name="twitter:image:alt" content="Ferris Reader's orange crab mascot reading beside the words Better firmware for technical books">
   <title>Ferris Reader — blueprint concept</title>
+  <link rel="canonical" href="https://ferrisreader.com/">
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
   <link rel="stylesheet" href="styles.css">
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.13.0/lottie_light.min.js"></script>
   <script defer src="app.js"></script>
@@ -25,17 +42,17 @@
       <a href="#benchmarks">Benchmarks</a>
       <a href="https://github.com/jeroenvervaeke/ferris-reader">GitHub ↗</a>
     </nav>
-    <a class="nav-install" href="#install">Install on X3</a>
+    <a class="nav-install" href="#install">Install X3 / X4</a>
   </header>
 
   <main id="top">
     <section class="hero blueprint-grid" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="status-dot"></span> Open-source firmware · Xteink X3</p>
+        <p class="eyebrow"><span class="status-dot"></span> Open-source firmware · Xteink X3 + X4</p>
         <h1 id="hero-title">Technical books deserve <em>better firmware.</em></h1>
         <p class="hero-summary">Tables stay structured. Formulas stay legible. Books open before they finish decoding.</p>
         <div class="hero-actions">
-          <a class="button button-primary" href="#install">Install on X3 <span>→</span></a>
+          <a class="button button-primary" href="#install">Install X3 / X4 <span>→</span></a>
           <a class="button button-secondary" href="#emulator">Try live emulator <span>↗</span></a>
         </div>
         <dl class="hero-facts">
@@ -111,7 +128,7 @@
       <div class="emulator-copy reveal">
         <p class="eyebrow">01 / TRY BEFORE FLASHING</p>
         <h2>Try the reader before you install it.</h2>
-        <p>The emulator runs the same deterministic application state machine as the firmware. Browse a library, open a technical EPUB, and test the controls without touching your X3.</p>
+        <p>The emulator runs the same deterministic application state machine as the firmware. Browse a library, open a technical EPUB, and test the controls without touching your X3 or X4.</p>
         <a class="button button-primary" href="#">Launch live emulator <span>↗</span></a>
       </div>
       <div class="emulator-window reveal" aria-label="Ferris Reader emulator preview">
@@ -172,7 +189,7 @@
         <article class="feature-card reveal"><span>POSITION / 09</span><h3>Reading position survives reflow</h3><p>Content-based positions remain meaningful when font size moves page boundaries. Per-book progress, page-history Back, whole-book page mapping, and exact page resume use the same model.</p></article>
         <article class="feature-card reveal"><span>OPEN / 10</span><h3>Resume-first loading</h3><p>The saved section becomes readable first. Nearby pages and the remaining book decode afterward in bounded background slices; completed caches reopen immediately.</p></article>
         <article class="feature-card reveal"><span>MEMORY / 11</span><h3>Bounded on difficult books</h3><p>ZIP, XHTML, CSS, tables, and images stream through fixed-size work. Long chapters, giant cells, large images, malformed content, and allocation failures take bounded or fallible paths.</p></article>
-        <article class="feature-card feature-card-wide reveal"><span>ROBUSTNESS / 12</span><h3>Tested from parser to glass</h3><p>An ever-growing suite covers parsers, codecs, pagination, memory pressure, deterministic emulator flows, and rendered-pixel snapshots. X3 hardware checks, TTFR benchmarks, and profiling verify the same application core on the actual device.</p><ul><li>Emulator tests</li><li>Snapshot testing</li><li>X3 hardware</li><li>TTFR benchmarks</li></ul></article>
+        <article class="feature-card feature-card-wide reveal"><span>ROBUSTNESS / 12</span><h3>Tested from parser to glass</h3><p>An ever-growing suite covers parsers, codecs, pagination, memory pressure, deterministic emulator flows, and rendered-pixel snapshots. X3 and X4 hardware checks, TTFR benchmarks, and profiling verify the same application core on actual devices.</p><ul><li>Emulator tests</li><li>Snapshot testing</li><li>X3 + X4 hardware</li><li>TTFR benchmarks</li></ul></article>
       </div>
     </section>
 
@@ -238,9 +255,9 @@
     </section>
 
     <section class="roadmap">
-      <div class="roadmap-head reveal"><span>06 / ACTIVE DEVELOPMENT</span><h2>Next on the drawing board.</h2></div>
+      <div class="roadmap-head reveal"><span>06 / PROJECT STATUS</span><h2>What ships, and what’s next.</h2></div>
       <div class="roadmap-items reveal">
-        <article><span>WIP / 01</span><h3>Xteink X4</h3><p>Emulator support exists. Physical-device validation and the grayscale driver are in progress.</p></article>
+        <article><span>SHIPPED / 01</span><h3>Xteink X3 + X4</h3><p>Both Xteink X3 and X4 are fully supported. One firmware image detects the attached hardware at boot.</p></article>
         <article><span>WIP / 02</span><h3>Wi-Fi + Calibre</h3><p>Wireless library syncing through a companion Calibre plugin is under development.</p></article>
       </div>
     </section>
@@ -249,16 +266,16 @@
       <div class="install-copy reveal">
         <p class="eyebrow">07 / WEB FLASHER</p>
         <h2>From browser to book<br>in one cable.</h2>
-        <p>Connect an unlocked Xteink X3 over USB-C. The installer verifies compatibility before it writes anything.</p>
+        <p>Connect an unlocked Xteink X3 or X4 over USB-C. The installer verifies compatibility before it writes anything.</p>
         <div class="safety-note"><b>Locked device?</b><span>The installer refuses to flash. Ferris Reader does not yet provide a safe recovery path for USB-locked units.</span></div>
       </div>
       <div class="flasher reveal">
         <div class="flasher-head"><span>FERRIS FLASH / WEB SERIAL</span><i>SECURE STATE: IDLE</i></div>
         <div class="flasher-body">
           <div class="flash-step done"><b>01</b><span><strong>Browser check</strong><small>Web Serial available</small></span><i>READY</i></div>
-          <div class="flash-step"><b>02</b><span><strong>Connect X3</strong><small>USB-C data cable · device awake</small></span><i>WAITING</i></div>
+          <div class="flash-step"><b>02</b><span><strong>Connect X3 / X4</strong><small>USB-C data cable · device awake</small></span><i>WAITING</i></div>
           <div class="flash-step muted"><b>03</b><span><strong>Verify + install</strong><small>Unavailable until device check passes</small></span><i>LOCKED</i></div>
-          <button class="connect-button" type="button">Connect X3 <span>→</span></button>
+          <button class="connect-button" type="button">Connect X3 / X4 <span>→</span></button>
           <p class="flasher-message" role="status">Prototype only—no device access is requested.</p>
         </div>
       </div>
