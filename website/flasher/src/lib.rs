@@ -10,11 +10,11 @@ const ESCAPED_ESCAPE: u8 = 0xdd;
 
 const SYNC: u8 = 0x08;
 const WRITE_REGISTER: u8 = 0x09;
+const SET_FLASH_PARAMETERS: u8 = 0x0b;
 const ATTACH_FLASH: u8 = 0x0d;
 const READ_FLASH: u8 = 0x0e;
 const FLASH_BEGIN: u8 = 0x02;
 const FLASH_DATA: u8 = 0x03;
-const FLASH_END: u8 = 0x04;
 const FLASH_MD5: u8 = 0x13;
 const SECURITY_INFO: u8 = 0x14;
 
@@ -24,6 +24,14 @@ const PARTITION_TABLE_SIZE: usize = 0xc00;
 const SECTOR_SIZE: usize = 0x1000;
 const WRITE_BLOCK_SIZE: usize = 0x400;
 const MAX_FLASH_ADDRESS: u32 = 0x0100_0000;
+#[cfg(any(target_arch = "wasm32", test))]
+const DOWNLOAD_MODE_SIGNALS: [(bool, bool, i32); 5] = [
+    (false, false, 100),
+    (true, false, 100),
+    (true, true, 0),
+    (false, true, 100),
+    (false, false, 0),
+];
 
 pub type FlashResult<T> = Result<T, String>;
 
@@ -89,6 +97,8 @@ impl<C: SerialChannel> RomSession<C> {
         let security = self.command(SECURITY_INFO, &[], 0, 3_000).await?;
         let chip_revision = check_security(&security)?;
         self.command(ATTACH_FLASH, &[0; 8], 0, 3_000).await?;
+        self.command(SET_FLASH_PARAMETERS, &flash_parameters(), 0, 3_000)
+            .await?;
 
         let table = self
             .read_flash(PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE)
@@ -141,8 +151,6 @@ impl<C: SerialChannel> RomSession<C> {
         self.write_flash(address, &metadata, |_| {}).await?;
         self.verify_flash(address, &metadata).await?;
 
-        self.command(FLASH_END, &1u32.to_le_bytes(), 0, 3_000)
-            .await?;
         Ok(())
     }
 
@@ -513,6 +521,21 @@ fn operation_timeout(size: usize, milliseconds_per_megabyte: u32) -> u32 {
         .max(10_000) as u32
 }
 
+fn flash_parameters() -> [u8; 24] {
+    let mut payload = [0; 24];
+    for (chunk, value) in payload.chunks_exact_mut(4).zip([
+        0,
+        MAX_FLASH_ADDRESS,
+        64 * 1024,
+        SECTOR_SIZE as u32,
+        256,
+        0xffff,
+    ]) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    payload
+}
+
 fn ota_sequence(bytes: &[u8]) -> Option<u32> {
     if bytes.len() < 32 {
         return None;
@@ -615,6 +638,7 @@ mod tests {
         write_block: usize,
         security_flags: u32,
         bad_digest: bool,
+        flash_configured: bool,
     }
 
     impl MockReader {
@@ -627,6 +651,7 @@ mod tests {
                 write_block: 0,
                 security_flags: 0,
                 bad_digest: false,
+                flash_configured: false,
             };
             reader.partition(0, 0x10, 0x1_0000, 0x64_0000);
             reader.partition(0, 0x11, 0x65_0000, 0x64_0000);
@@ -699,7 +724,7 @@ mod tests {
                 }
             }
             let response = match operation {
-                SYNC | ATTACH_FLASH | WRITE_REGISTER | FLASH_END => Vec::new(),
+                SYNC | ATTACH_FLASH | WRITE_REGISTER => Vec::new(),
                 SECURITY_INFO => {
                     let mut data = vec![0; 20];
                     data[..4].copy_from_slice(&self.security_flags.to_le_bytes());
@@ -714,7 +739,17 @@ mod tests {
                     data[..count].copy_from_slice(&self.flash[offset..offset + count]);
                     data
                 }
+                SET_FLASH_PARAMETERS => {
+                    if payload != flash_parameters() {
+                        return Err("mock received invalid flash parameters".into());
+                    }
+                    self.flash_configured = true;
+                    Vec::new()
+                }
                 FLASH_BEGIN => {
+                    if !self.flash_configured {
+                        return Err("mock flash parameters were not configured".into());
+                    }
                     let erase = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
                     self.write_block =
                         u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
@@ -776,6 +811,20 @@ mod tests {
         image
     }
 
+    #[test]
+    fn download_mode_keeps_boot_strap_low_while_reset_is_released() {
+        assert_eq!(
+            DOWNLOAD_MODE_SIGNALS,
+            [
+                (false, false, 100),
+                (true, false, 100),
+                (true, true, 0),
+                (false, true, 100),
+                (false, false, 0),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn mock_flash_preserves_the_running_slot_until_verification() {
         assert_eq!(ota_crc(1), 0x4743_989a);
@@ -789,6 +838,20 @@ mod tests {
         let firmware = image(WRITE_BLOCK_SIZE + 37);
 
         session.install(&plan, &firmware, |_| {}).await.unwrap();
+
+        let configured = session
+            .channel
+            .operations
+            .iter()
+            .position(|operation| *operation == SET_FLASH_PARAMETERS)
+            .unwrap();
+        let erase = session
+            .channel
+            .operations
+            .iter()
+            .position(|operation| *operation == FLASH_BEGIN)
+            .unwrap();
+        assert!(configured < erase);
 
         assert_eq!(
             &session.channel.flash[0x65_0000..0x65_0000 + firmware.len()],

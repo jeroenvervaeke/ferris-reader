@@ -3,7 +3,7 @@ use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlProgressElement, Response, Window};
 
-use crate::{FlashResult, Progress, RomSession, SerialChannel};
+use crate::{FlashResult, Progress, RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS};
 
 const USB_VENDOR: u16 = 0x303a;
 const USB_PRODUCT: u16 = 0x1001;
@@ -34,7 +34,8 @@ pub fn start() -> Result<(), JsValue> {
         };
         spawn_local(async move {
             match install(ui.clone(), selection).await {
-                Ok(()) => ui.complete(),
+                Ok(true) => ui.complete(),
+                Ok(false) => ui.cancelled(),
                 Err(error) => ui.fail(&error),
             }
         });
@@ -44,15 +45,17 @@ pub fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
-async fn install(ui: Ui, selection: Promise) -> FlashResult<()> {
-    let port = JsFuture::from(selection).await.map_err(|error| {
-        let error = js_message(error);
-        if error.contains("NotFoundError") {
-            "No reader was selected. Check the USB-C data cable, then try again.".into()
-        } else {
-            error
+async fn install(ui: Ui, selection: Promise) -> FlashResult<bool> {
+    let port = match JsFuture::from(selection).await {
+        Ok(port) => port,
+        Err(error) => {
+            let error = js_message(error);
+            if error.contains("NotFoundError") {
+                return Ok(false);
+            }
+            return Err(error);
         }
-    })?;
+    };
     ui.loading_release();
     let release = Release::fetch().await?;
     let mut serial = BrowserSerial::open(port).await?;
@@ -84,27 +87,6 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<()> {
             return Err(error);
         }
     };
-    let question = format!(
-        "Install Ferris Reader {} to {}?\n\nThe current firmware stays in the other slot for recovery. Keep the USB cable connected until verification finishes.",
-        release.version,
-        plan.slot_name()
-    );
-    let confirmed = match window().confirm_with_message(&question) {
-        Ok(confirmed) => confirmed,
-        Err(error) => {
-            let mut serial = session.into_channel();
-            serial.restart().await;
-            serial.close().await;
-            return Err(js_message(error));
-        }
-    };
-    if !confirmed {
-        let mut serial = session.into_channel();
-        serial.restart().await;
-        serial.close().await;
-        return Err("Installation cancelled before any firmware was written.".into());
-    }
-
     ui.installing(image.len());
     let progress_ui = ui.clone();
     let result = session
@@ -115,7 +97,8 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<()> {
     let mut serial = session.into_channel();
     serial.restart().await;
     serial.close().await;
-    result
+    result?;
+    Ok(true)
 }
 
 #[derive(Clone)]
@@ -139,10 +122,11 @@ impl Ui {
 
     fn ready(&self) {
         self.button.set_disabled(false);
-        self.button.set_text_content(Some("Connect X3 / X4  →"));
+        self.button
+            .set_text_content(Some("Choose reader & install  →"));
         self.state("READY");
         self.step(1, "ready", "AVAILABLE", "Web Serial ready");
-        self.message("Choose Connect when the reader is attached with a USB-C data cable.");
+        self.message("Choose your reader when it is attached with a USB-C data cable.");
     }
 
     fn unsupported(&self, reason: &str) {
@@ -192,11 +176,11 @@ impl Ui {
             "VERIFIED",
             "Unlocked ESP32-C3 with two recovery slots",
         );
-        self.step(3, "active", "READY", "Awaiting explicit confirmation");
-        self.state("DEVICE SAFE");
+        self.step(3, "active", "CHECKING", "Downloading the released firmware");
+        self.state("VERIFYING RELEASE");
         self.button.set_text_content(Some("Verifying release…"));
         self.message(&format!(
-            "Downloading and checking release {version} before confirmation…"
+            "Downloading and checking release {version} before any firmware is written…"
         ));
     }
 
@@ -208,7 +192,9 @@ impl Ui {
         progress.set_max(total as f64);
         progress.set_value(0.0);
         progress.remove_attribute("hidden").ok();
-        self.message("Installing to the inactive slot. The current firmware remains untouched.");
+        self.message(
+            "Release size and SHA-256 verified. Installing to the inactive recovery slot…",
+        );
     }
 
     fn progress(&self, progress: Progress) {
@@ -263,6 +249,20 @@ impl Ui {
         self.state("STOPPED SAFELY");
         self.step(3, "error", "STOPPED", "No unverified firmware was selected");
         self.message(error);
+    }
+
+    fn cancelled(&self) {
+        self.hide_progress();
+        self.button.set_disabled(false);
+        self.button
+            .set_text_content(Some("Choose reader & install  →"));
+        let flasher = self.element("flasher");
+        flasher.set_attribute("aria-busy", "false").ok();
+        flasher.remove_attribute("data-state").ok();
+        self.state("READY");
+        self.step(2, "ready", "WAITING", "USB-C data cable · unlocked reader");
+        self.step(3, "muted", "LOCKED", "No firmware was written");
+        self.message("Cancelled safely. Nothing was written; connect again whenever you're ready.");
     }
 
     fn state(&self, text: &str) {
@@ -416,13 +416,13 @@ impl BrowserSerial {
     }
 
     async fn enter_recovery(&mut self) -> FlashResult<()> {
-        self.signals(false, false).await?;
-        pause(100).await;
-        self.signals(true, false).await?;
-        pause(100).await;
-        self.signals(false, true).await?;
-        pause(100).await;
-        self.signals(false, false).await
+        for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS {
+            self.signals(dtr, rts).await?;
+            if delay_ms > 0 {
+                pause(delay_ms).await;
+            }
+        }
+        Ok(())
     }
 
     async fn restart(&mut self) {

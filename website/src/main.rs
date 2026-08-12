@@ -21,6 +21,7 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     const PAGE: &str = include_str!("../public/index.html");
+    const INSTALLER: &str = include_str!("../flasher/src/browser.rs");
 
     #[test]
     fn publishes_search_and_social_metadata() {
@@ -68,6 +69,8 @@ mod tests {
             assert!(PAGE.contains(marker), "missing installer marker: {marker}");
         }
         assert!(!PAGE.contains("Prototype only"));
+        assert!(!PAGE.contains("flash-confirmation"));
+        assert!(!INSTALLER.contains("confirm_with_message"));
     }
 
     fn assert_png_size(image: &[u8], width: u32, height: u32) {
