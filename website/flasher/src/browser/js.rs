@@ -52,17 +52,21 @@ pub(super) async fn await_call(
         .map_err(js_message)
 }
 
-pub(super) async fn with_timeout(promise: Promise, timeout_ms: u32) -> FlashResult<JsValue> {
-    let timeout = Promise::new(&mut |_, reject| {
+pub(super) async fn with_timeout(
+    promise: Promise,
+    timeout_ms: u32,
+) -> FlashResult<Option<JsValue>> {
+    let timeout = Promise::new(&mut |resolve, _| {
         let _ = window()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&reject, timeout_ms as i32);
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, timeout_ms as i32);
     });
     let choices = Array::new();
     choices.push(&promise);
     choices.push(&timeout);
-    JsFuture::from(Promise::race(&choices))
+    let value = JsFuture::from(Promise::race(&choices))
         .await
-        .map_err(|_| "The reader stopped responding over USB.".to_owned())
+        .map_err(js_message)?;
+    Ok((!value.is_undefined()).then_some(value))
 }
 
 pub(super) async fn pause(milliseconds: i32) {

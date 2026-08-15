@@ -1,5 +1,7 @@
 mod js;
 mod release;
+mod resync;
+mod retry;
 mod serial;
 mod ui;
 
@@ -10,10 +12,12 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use self::{
     js::js_message,
     release::Release,
+    resync::inspect_with_boot_resync,
+    retry::{complete_after_boot, continue_after_install, handle_confirmation},
     serial::{browser_support, request_port, BrowserSerial},
     ui::Ui,
 };
-use crate::{FlashResult, RomSession};
+use crate::{FlashResult, RecoveryAction, RomSession};
 
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
@@ -40,8 +44,8 @@ pub fn start() -> Result<(), JsValue> {
         };
         spawn_local(async move {
             match install(ui.clone(), selection).await {
-                Ok(true) => ui.complete(),
-                Ok(false) => ui.cancelled(),
+                Ok(completed) if completed => ui.complete(),
+                Ok(_) => ui.cancelled(),
                 Err(error) => ui.fail(&error),
             }
         });
@@ -64,45 +68,48 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<bool> {
     };
     ui.loading_release();
     let release = Release::fetch().await?;
+    ui.downloading(&release.version);
+    let image = release.download().await?;
     let mut serial = BrowserSerial::open(port).await?;
-    if let Err(error) = serial.enter_recovery().await {
-        serial.restart().await;
-        serial.close().await;
-        return Err(error);
-    }
 
     ui.checking();
-    let mut session = RomSession::new(serial);
-    let plan = match session.inspect().await {
-        Ok(plan) => plan,
-        Err(error) => {
-            let mut serial = session.into_channel();
-            serial.restart().await;
-            serial.close().await;
-            return Err(error);
-        }
-    };
+    if let Err(error) = serial.enter_recovery().await {
+        return Err(close_only(serial, error).await);
+    }
 
-    ui.downloading(&release.version);
-    let image = match release.download().await {
-        Ok(image) => image,
-        Err(error) => {
-            let mut serial = session.into_channel();
-            serial.restart().await;
-            serial.close().await;
-            return Err(error);
+    let (mut session, action) = inspect_with_boot_resync(RomSession::new(serial)).await?;
+    if let Err(error) = release.verify_image(&image, &action) {
+        return Err(close_only(session.into_channel(), error).await);
+    }
+
+    match action {
+        RecoveryAction::Install(plan) => {
+            match session.booted_image_matches(&plan, &image).await {
+                Ok(true) => {
+                    return complete_after_boot(&ui, session.into_channel(), &release).await;
+                }
+                Ok(false) => {}
+                Err(error) => return Err(close_only(session.into_channel(), error).await),
+            }
+            ui.installing(image.len());
+            let progress_ui = ui.clone();
+            if let Err(error) = session
+                .install(&plan, &image, move |progress| {
+                    progress_ui.progress(progress)
+                })
+                .await
+            {
+                return Err(close_only(session.into_channel(), error).await);
+            }
+            continue_after_install(&ui, session.into_channel(), &release, &image).await
         }
-    };
-    ui.installing(image.len());
-    let progress_ui = ui.clone();
-    let result = session
-        .install(&plan, &image, move |progress| {
-            progress_ui.progress(progress)
-        })
-        .await;
-    let mut serial = session.into_channel();
-    serial.restart().await;
+        RecoveryAction::Confirm(plan) => {
+            handle_confirmation(&ui, session, plan, &release, &image).await
+        }
+    }
+}
+
+async fn close_only(mut serial: BrowserSerial, error: String) -> String {
     serial.close().await;
-    result?;
-    Ok(true)
+    error
 }

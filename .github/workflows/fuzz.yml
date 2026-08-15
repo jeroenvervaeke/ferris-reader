@@ -15,7 +15,7 @@ permissions:
 jobs:
   fuzz:
     name: ${{ matrix.target }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 370
     strategy:
       fail-fast: false
@@ -36,15 +36,17 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       FUZZ_SECONDS: ${{ inputs.duration }}
-      RUSTUP_TOOLCHAIN: nightly
+      RUSTUP_TOOLCHAIN: nightly-2026-08-01
       LSAN_OPTIONS: detect_leaks=0
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # nightly-2026-08-01
+        with:
+          toolchain: nightly-2026-08-01
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2
         with:
           tool: cargo-fuzz@0.13.1
       - name: Validate duration
@@ -56,11 +58,11 @@ jobs:
           fi
       - name: Fuzz
         run: >-
-          cargo +nightly fuzz run --fuzz-dir fuzz "${{ matrix.target }}" "${{ matrix.corpus }}" --
+          cargo +nightly-2026-08-01 fuzz run --fuzz-dir fuzz "${{ matrix.target }}" "${{ matrix.corpus }}" --
           -max_total_time="$FUZZ_SECONDS" -max_len=2097152 -timeout=20 -detect_leaks=0
       - name: Upload crash artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-${{ matrix.target }}-${{ github.run_id }}
           path: fuzz/artifacts/${{ matrix.target }}

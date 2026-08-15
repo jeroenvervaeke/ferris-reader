@@ -1,6 +1,9 @@
+mod bootloader;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod device;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+mod identity;
 mod layout;
 mod rom;
 mod session;
@@ -24,10 +27,34 @@ pub enum Progress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlan {
     destination: FlashRegion,
+    booted: FlashRegion,
     metadata_offset: u32,
     metadata_sector: u8,
     next_sequence: u32,
-    slot: u8,
+    chip_revision: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    Install(InstallPlan),
+    Confirm(ConfirmationPlan),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RetryInspection {
+    Action(RecoveryAction),
+    StableBootMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmationPlan {
+    destination: FlashRegion,
+    booted: FlashRegion,
+    healthy: bool,
+    metadata_offset: u32,
+    metadata_sector: u8,
+    sequence: u32,
+    state: u32,
     chip_revision: u16,
 }
 

@@ -15,14 +15,16 @@ env:
 
 jobs:
   # Host workspace (crates/): the deterministic core + emulator UI-flow tests.
-  # Toolchain (stable + rustfmt/clippy) comes from rust-toolchain.toml.
+  # Toolchain (Rust 1.97.1 + rustfmt/clippy) comes from rust-toolchain.toml.
   host:
     name: host — fmt, clippy, test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify immutable build inputs
+        run: sh scripts/test-supply-chain.sh
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2
         with:
           tool: wasm-bindgen-cli@0.2.127
       - name: fmt
@@ -49,18 +51,18 @@ jobs:
   # build (see CLAUDE.md). `just bin` is the release-path regression check.
   firmware:
     name: firmware — clippy, app binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: firmware
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           workspaces: firmware
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2
         with:
-          tool: just@1.48.0,espflash@3.2.0
+          tool: just@1.48.0,espflash@4.5.0
       - name: clippy
         run: cargo clippy --release -- -D warnings
       - name: build app binary

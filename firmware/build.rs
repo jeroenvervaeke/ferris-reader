@@ -13,6 +13,7 @@ const INPUTS: &[&str] = &[
     "firmware/Cargo.lock",
     "firmware/Cargo.toml",
     "firmware/build.rs",
+    "firmware/rtc-boot-record.x",
     "firmware/src",
     "firmware/vendor/embedded-fatfs",
     "rust-toolchain.toml",

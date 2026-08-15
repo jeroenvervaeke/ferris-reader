@@ -55,9 +55,39 @@ pub const EVENT_QUEUE_DEPTH: usize = 16;
 /// ponytail: a fixed 20s poll can lag the true minute boundary by up to 20s;
 /// align to the boundary (sleep `60 - seconds`) if that ever matters.
 const SENSOR_POLL: Duration = Duration::from_secs(20);
+const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_COMMIT: &str = env!("FERRIS_GIT_COMMIT");
 const GIT_DIRTY: &str = env!("FERRIS_GIT_DIRTY");
 const TREE_FINGERPRINT: &str = env!("FERRIS_TREE_FINGERPRINT");
+const WEB_FLASH_HEALTH: u32 = 0x4652_4f4b;
+const WEB_FLASH_HEALTH_ADDR: *mut u32 = 0x5000_1ff4 as *mut u32;
+
+fn mark_web_flash_healthy() {
+    // SAFETY: the reviewed bootloader reserves this custom RTC word outside
+    // its CRC and clears it immediately before every verified app launch. The
+    // fence publishes the RTC store before the following USB acknowledgement.
+    unsafe {
+        WEB_FLASH_HEALTH_ADDR.write_volatile(WEB_FLASH_HEALTH);
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+    }
+}
+
+fn write_firmware_identity(tx: &mut DebugTx<'_>) -> core::fmt::Result {
+    write!(
+        tx,
+        "[DBG] status firmware_version={FIRMWARE_VERSION} commit={GIT_COMMIT} image_id="
+    )?;
+    let image_id = crate::ESP_APP_DESC.app_elf_sha256().as_ptr();
+    for offset in 0..32 {
+        // SAFETY: `image_id` points to the static descriptor's 32-byte array,
+        // and this loop stays in bounds. Volatile reads are required because
+        // the image tool patches the post-link bytes; ordinary loads could be
+        // folded from the Rust initializer, which is intentionally all zero.
+        let byte = unsafe { core::ptr::read_volatile(image_id.add(offset)) };
+        write!(tx, "{byte:02x}")?;
+    }
+    write!(tx, " ")
+}
 
 #[derive(Clone, Copy, Default)]
 struct TtfrSd {
@@ -988,6 +1018,7 @@ pub async fn run_app<'d, P: EinkPanel>(
                     tx.flush();
                 }
                 other => {
+                    let status = matches!(&other, Ok(DebugCommand::Status));
                     tx.begin();
                     handle_command(
                         other,
@@ -1000,7 +1031,12 @@ pub async fn run_app<'d, P: EinkPanel>(
                         &mut trace,
                         &mut upload,
                     );
-                    tx.flush();
+                    let flushed = tx.flush();
+                    if status && flushed && !tx.gave_up() {
+                        mark_web_flash_healthy();
+                        let _ = writeln!(tx, "[DBG] status complete");
+                        tx.flush();
+                    }
                 }
             },
             LoopAction::Benchmark => {
@@ -1548,9 +1584,10 @@ fn handle_command(
             let _ = writeln!(tx, "[DBG] gray card opened");
         }
         DebugCommand::Status => {
+            let _ = write_firmware_identity(tx);
             let _ = writeln!(
                 tx,
-                "[DBG] status {} heap_free={} light_sleeps={}",
+                "{} heap_free={} light_sleeps={}",
                 app.debug_status(),
                 esp_alloc::HEAP.free(),
                 crate::power::light_sleep_count()

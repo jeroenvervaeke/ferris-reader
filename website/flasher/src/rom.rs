@@ -3,21 +3,48 @@ use md5::{Digest, Md5};
 use crate::{
     layout::{MAX_FLASH_ADDRESS, SECTOR_SIZE},
     slip::{encode_frame, take_frame},
-    FlashResult, RomSession, SerialChannel,
+    ConfirmationPlan, FlashResult, InstallPlan, RomSession, SerialChannel,
 };
+
+mod jedec;
+mod program;
 
 pub(crate) const FLASH_BEGIN: u8 = 0x02;
 pub(crate) const FLASH_DATA: u8 = 0x03;
 pub(crate) const SYNC: u8 = 0x08;
 pub(crate) const WRITE_REGISTER: u8 = 0x09;
+pub(crate) const READ_REGISTER: u8 = 0x0a;
 pub(crate) const SET_FLASH_PARAMETERS: u8 = 0x0b;
 pub(crate) const ATTACH_FLASH: u8 = 0x0d;
 pub(crate) const READ_FLASH: u8 = 0x0e;
 pub(crate) const FLASH_MD5: u8 = 0x13;
 pub(crate) const SECURITY_INFO: u8 = 0x14;
 pub(crate) const WRITE_BLOCK_SIZE: usize = 0x400;
+const EFUSE_BLOCK1_READ_BASE: u32 = 0x6000_8844;
+const EFUSE_BLOCK1_WORD3: u32 = EFUSE_BLOCK1_READ_BASE + 0x0c;
+const EFUSE_BLOCK1_WORD5: u32 = EFUSE_BLOCK1_READ_BASE + 0x14;
 
 impl<C: SerialChannel> RomSession<C> {
+    pub(crate) async fn read_chip_revision(&mut self) -> FlashResult<u16> {
+        let word3 = self.read_register(EFUSE_BLOCK1_WORD3).await?;
+        let word5 = self.read_register(EFUSE_BLOCK1_WORD5).await?;
+        let minor_lo = (word3 >> 18) & 0x7;
+        let minor_hi = (word5 >> 23) & 0x1;
+        let major = (word5 >> 24) & 0x3;
+        u16::try_from(major * 100 + ((minor_hi << 3) | minor_lo))
+            .map_err(|_| "The reader reported an invalid chip revision.".into())
+    }
+
+    pub(crate) async fn read_register(&mut self, address: u32) -> FlashResult<u32> {
+        let value = self
+            .command(READ_REGISTER, &address.to_le_bytes(), 0, 3_000)
+            .await?;
+        let bytes: [u8; 4] = value
+            .try_into()
+            .map_err(|_| "The reader returned an invalid register value.".to_owned())?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
     pub(crate) async fn write_register(&mut self, address: u32, value: u32) -> FlashResult<()> {
         let mut payload = Vec::with_capacity(16);
         payload.extend(address.to_le_bytes());
@@ -92,7 +119,25 @@ impl<C: SerialChannel> RomSession<C> {
         Ok(())
     }
 
-    pub(crate) async fn verify_flash(&mut self, offset: u32, expected: &[u8]) -> FlashResult<()> {
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) async fn booted_image_matches(
+        &mut self,
+        plan: &InstallPlan,
+        expected: &[u8],
+    ) -> FlashResult<bool> {
+        self.flash_matches(plan.booted.offset, expected).await
+    }
+
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) async fn candidate_image_matches(
+        &mut self,
+        plan: &ConfirmationPlan,
+        expected: &[u8],
+    ) -> FlashResult<bool> {
+        self.flash_matches(plan.destination.offset, expected).await
+    }
+
+    async fn flash_matches(&mut self, offset: u32, expected: &[u8]) -> FlashResult<bool> {
         let mut payload = Vec::with_capacity(16);
         payload.extend(offset.to_le_bytes());
         payload.extend((expected.len() as u32).to_le_bytes());
@@ -107,8 +152,15 @@ impl<C: SerialChannel> RomSession<C> {
             .await?;
         let received = std::str::from_utf8(&received)
             .map_err(|_| "The reader returned an invalid verification result.".to_owned())?;
+        if received.len() != 32 || !received.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("The reader returned an invalid verification result.".into());
+        }
         let expected = format!("{:x}", Md5::digest(expected));
-        if received.eq_ignore_ascii_case(&expected) {
+        Ok(received.eq_ignore_ascii_case(&expected))
+    }
+
+    pub(crate) async fn verify_flash(&mut self, offset: u32, expected: &[u8]) -> FlashResult<()> {
+        if self.flash_matches(offset, expected).await? {
             Ok(())
         } else {
             Err("Verification failed; the previous firmware is still selected.".into())
@@ -146,6 +198,9 @@ impl<C: SerialChannel> RomSession<C> {
                     "The reader rejected serial command 0x{operation:02x} (code {}).",
                     body[body.len() - 3]
                 ));
+            }
+            if operation == READ_REGISTER {
+                return Ok(response[4..8].to_vec());
             }
             return Ok(body[..body.len() - 4].to_vec());
         }

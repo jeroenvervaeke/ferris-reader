@@ -1,0 +1,187 @@
+diff --git a/components/bootloader_support/src/bootloader_common_loader.c b/components/bootloader_support/src/bootloader_common_loader.c
+--- a/components/bootloader_support/src/bootloader_common_loader.c
++++ b/components/bootloader_support/src/bootloader_common_loader.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "string.h"
++#include <stddef.h>
+ #include "sdkconfig.h"
+ #include "esp_err.h"
+ #include "esp_log.h"
+@@ -75,7 +76,23 @@
+ 
+ bool bootloader_common_ota_select_valid(const esp_ota_select_entry_t *s)
+ {
+-    return bootloader_common_ota_select_invalid(s) == false && s->crc == bootloader_common_ota_select_crc(s);
++    _Static_assert(sizeof(esp_ota_select_entry_t) == 32, "unexpected OTA record size");
++    _Static_assert(offsetof(esp_ota_select_entry_t, seq_label) == 4, "unexpected OTA label offset");
++    _Static_assert(offsetof(esp_ota_select_entry_t, ota_state) == 24, "unexpected OTA state offset");
++    _Static_assert(offsetof(esp_ota_select_entry_t, crc) == 28, "unexpected OTA CRC offset");
++    uint32_t inverse_seq;
++    uint32_t inverse_state;
++    uint32_t label_tail[3];
++    memcpy(&inverse_seq, &s->seq_label[0], sizeof(inverse_seq));
++    memcpy(&inverse_state, &s->seq_label[4], sizeof(inverse_state));
++    memcpy(label_tail, &s->seq_label[8], sizeof(label_tail));
++    return bootloader_common_ota_select_invalid(s) == false && s->ota_seq != 0 &&
++           s->crc != UINT32_MAX && s->crc == bootloader_common_ota_select_crc(s) &&
++           inverse_seq == ~s->ota_seq &&
++           (inverse_state == ~s->ota_state ||
++            (s->ota_state == ESP_OTA_IMG_VALID && inverse_state == ~ESP_OTA_IMG_PENDING_VERIFY)) &&
++           label_tail[0] == UINT32_MAX && label_tail[1] == UINT32_MAX &&
++           label_tail[2] == UINT32_MAX;
+ }
+ 
+ int bootloader_common_get_active_otadata(esp_ota_select_entry_t *two_otadata)
+diff --git a/components/bootloader_support/src/bootloader_utility.c b/components/bootloader_support/src/bootloader_utility.c
+--- a/components/bootloader_support/src/bootloader_utility.c
++++ b/components/bootloader_support/src/bootloader_utility.c
+@@ -309,9 +309,35 @@
+ 
+ static esp_err_t write_otadata(esp_ota_select_entry_t *otadata, uint32_t offset, bool write_encrypted)
+ {
+-    esp_err_t err = bootloader_flash_erase_sector(offset / FLASH_SECTOR_SIZE);
++    uint32_t inverse_seq = ~otadata->ota_seq;
++    uint32_t inverse_state = ~otadata->ota_state;
++    memcpy(&otadata->seq_label[0], &inverse_seq, sizeof(inverse_seq));
++    memcpy(&otadata->seq_label[4], &inverse_state, sizeof(inverse_state));
++    memset(&otadata->seq_label[8], UINT8_MAX, sizeof(otadata->seq_label) - 8);
++
++    esp_ota_select_entry_t staged = *otadata;
++    staged.crc = UINT32_MAX;
++    esp_ota_select_entry_t readback;
++    esp_err_t err = write_encrypted || otadata->crc == UINT32_MAX ? ESP_ERR_NOT_SUPPORTED :
++                    bootloader_flash_erase_sector(offset / FLASH_SECTOR_SIZE);
+     if (err == ESP_OK) {
+-        err = bootloader_flash_write(offset, otadata, sizeof(esp_ota_select_entry_t), write_encrypted);
++        err = bootloader_flash_write(offset, &staged, sizeof(staged), false);
++    }
++    if (err == ESP_OK) {
++        err = bootloader_flash_read(offset, &readback, sizeof(readback), false);
++    }
++    if (err == ESP_OK && memcmp(&readback, &staged, sizeof(staged)) != 0) {
++        err = ESP_FAIL;
++    }
++    if (err == ESP_OK) {
++        err = bootloader_flash_write(offset + offsetof(esp_ota_select_entry_t, crc),
++                                     &otadata->crc, sizeof(otadata->crc), false);
++    }
++    if (err == ESP_OK) {
++        err = bootloader_flash_read(offset, &readback, sizeof(readback), false);
++    }
++    if (err == ESP_OK && memcmp(&readback, otadata, sizeof(readback)) != 0) {
++        err = ESP_FAIL;
+     }
+     if (err != ESP_OK) {
+         ESP_LOGE(TAG, "Error in write_otadata operation. err = 0x%x", err);
+@@ -319,6 +345,20 @@
+     return err;
+ }
+ 
++static bool ota_is_standard_new(const esp_ota_select_entry_t *otadata,
++                                const esp_ota_select_entry_t *other)
++{
++    uint32_t inverse_seq;
++    memcpy(&inverse_seq, &otadata->seq_label[0], sizeof(inverse_seq));
++    return !bootloader_common_ota_select_valid(otadata) &&
++           bootloader_common_ota_select_valid(other) && other->ota_state == ESP_OTA_IMG_VALID &&
++           other->ota_seq < UINT32_MAX - 1 && otadata->ota_seq == other->ota_seq + 1 &&
++           otadata->crc != UINT32_MAX &&
++           otadata->crc == bootloader_common_ota_select_crc(otadata) &&
++           otadata->ota_state == ESP_OTA_IMG_NEW &&
++           (otadata->ota_seq & inverse_seq) != 0;
++}
++
+ static bool check_anti_rollback(const esp_partition_pos_t *partition)
+ {
+ #ifdef CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK
+@@ -396,17 +436,27 @@
+ #ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+     bool write_encrypted = esp_flash_encryption_enabled();
+     for (int i = 0; i < 2; ++i) {
+-        if (otadata[i].ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
++        if (ota_is_standard_new(&otadata[i], &otadata[1 - i])) {
++            if (write_otadata(&otadata[i], bs->ota_info.offset + FLASH_SECTOR_SIZE * i, write_encrypted) != ESP_OK) {
++                bootloader_reset();
++            }
++        }
++    }
++    for (int i = 0; i < 2; ++i) {
++        if (bootloader_common_ota_select_valid(&otadata[i]) &&
++                otadata[i].ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+             ESP_LOGD(TAG, "otadata[%d] is marking as ABORTED", i);
+             otadata[i].ota_state = ESP_OTA_IMG_ABORTED;
+-            write_otadata(&otadata[i], bs->ota_info.offset + FLASH_SECTOR_SIZE * i, write_encrypted);
++            if (write_otadata(&otadata[i], bs->ota_info.offset + FLASH_SECTOR_SIZE * i, write_encrypted) != ESP_OK) {
++                bootloader_reset();
++            }
+         }
+     }
+ #endif
+ 
+ #ifndef CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK
+-    if ((bootloader_common_ota_select_invalid(&otadata[0]) &&
+-            bootloader_common_ota_select_invalid(&otadata[1])) ||
++    if ((!bootloader_common_ota_select_valid(&otadata[0]) &&
++            !bootloader_common_ota_select_valid(&otadata[1])) ||
+             bs->app_count == 0) {
+         ESP_LOGD(TAG, "OTA sequence numbers both empty (all-0xFF) or partition table does not have bootable ota_apps (app_count=%"PRIu32")", bs->app_count);
+         if (bs->factory.offset != 0) {
+@@ -416,8 +466,8 @@
+             ESP_LOGI(TAG, "No factory image, trying OTA 0");
+             boot_index = 0;
+             // Try to boot from ota_0.
+-            if ((otadata[0].ota_seq == UINT32_MAX || otadata[0].crc != bootloader_common_ota_select_crc(&otadata[0])) &&
+-                    (otadata[1].ota_seq == UINT32_MAX || otadata[1].crc != bootloader_common_ota_select_crc(&otadata[1]))) {
++            if (!bootloader_common_ota_select_valid(&otadata[0]) &&
++                    !bootloader_common_ota_select_valid(&otadata[1])) {
+                 // Factory is not found and both otadata are initial(0xFFFFFFFF) or incorrect crc.
+                 // will set correct ota_seq.
+                 ota_has_initial_contents = true;
+@@ -429,8 +479,8 @@
+     ESP_LOGI(TAG, "Enabled a check secure version of app for anti rollback");
+     ESP_LOGI(TAG, "Secure version (from eFuse) = %"PRIu32, esp_efuse_read_secure_version());
+     // When CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK is enabled factory partition should not be in partition table, only two ota_app are there.
+-    if ((otadata[0].ota_seq == UINT32_MAX || otadata[0].crc != bootloader_common_ota_select_crc(&otadata[0])) &&
+-            (otadata[1].ota_seq == UINT32_MAX || otadata[1].crc != bootloader_common_ota_select_crc(&otadata[1]))) {
++    if (!bootloader_common_ota_select_valid(&otadata[0]) &&
++            !bootloader_common_ota_select_valid(&otadata[1])) {
+         ESP_LOGI(TAG, "otadata[0..1] in initial state");
+         // both otadata are initial(0xFFFFFFFF) or incorrect crc.
+         // will set correct ota_seq.
+@@ -447,7 +497,9 @@
+             if (otadata[active_otadata].ota_state == ESP_OTA_IMG_NEW) {
+                 ESP_LOGD(TAG, "otadata[%d] is selected as new and marked PENDING_VERIFY state", active_otadata);
+                 otadata[active_otadata].ota_state = ESP_OTA_IMG_PENDING_VERIFY;
+-                write_otadata(&otadata[active_otadata], bs->ota_info.offset + FLASH_SECTOR_SIZE * active_otadata, write_encrypted);
++                if (write_otadata(&otadata[active_otadata], bs->ota_info.offset + FLASH_SECTOR_SIZE * active_otadata, write_encrypted) != ESP_OK) {
++                    bootloader_reset();
++                }
+             }
+ #endif // CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+ 
+@@ -498,19 +550,18 @@
+         otadata.crc = bootloader_common_ota_select_crc(&otadata);
+ 
+         bool write_encrypted = esp_flash_encryption_enabled();
+-        write_otadata(&otadata, bs->ota_info.offset + FLASH_SECTOR_SIZE * 0, write_encrypted);
++        if (write_otadata(&otadata, bs->ota_info.offset + FLASH_SECTOR_SIZE * 0, write_encrypted) != ESP_OK) {
++            bootloader_reset();
++        }
+         ESP_LOGI(TAG, "Set actual ota_seq=%"PRIu32" in otadata[0]", otadata.ota_seq);
+ #ifdef CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK
+         update_anti_rollback(&bs->ota[index]);
+ #endif
+     }
+ #if CONFIG_BOOTLOADER_RESERVE_RTC_MEM
+-#ifdef CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP
++    memset(bootloader_common_get_rtc_retain_mem()->custom, 0, CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE);
+     esp_partition_pos_t partition = index_to_partition(bs, index);
+     bootloader_common_update_rtc_retain_mem(&partition, true);
+-#else
+-    bootloader_common_update_rtc_retain_mem(NULL, true);
+-#endif
+ #endif // CONFIG_BOOTLOADER_RESERVE_RTC_MEM
+ }
+ 

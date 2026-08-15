@@ -23,7 +23,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         -h|--help)
             echo "usage: $0 [--cache disabled|enabled] [--record FILE] [serial-port] [runs]"
-            echo "requires firmware flashed from firmware/ with: cargo espflash flash --release --features bench-profile --flash-size 16mb --partition-table partitions.csv --target-app-partition app0 --erase-parts otadata"
+            echo "requires: (cd firmware && cargo build --release --features bench-profile), then ./scripts/provision-reader.sh /dev/ttyACM1"
             echo "defaults: FERRIS_PORT=/dev/ttyACM1 FERRIS_TTFR_RUNS=5 FERRIS_TTFR_BOOK=/pg30155-images.epub"
             echo "          FERRIS_TTFR_POSITION=9223372127049092105.0"
             echo "          FERRIS_TTFR_PROFILE_RECORD=benchmarks/ttfr/profiles/<UTC>-xteink-x3-pg30155-images-cache-<mode>.json"

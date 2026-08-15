@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 md-5 = "0.10.6"
+sha2 = "0.10.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.104"
@@ -21,6 +22,8 @@ web-sys = { version = "0.3.104", features = [
   "HtmlElement",
   "HtmlProgressElement",
   "Navigator",
+  "RequestCache",
+  "RequestInit",
   "Response",
   "Window",
 ] }

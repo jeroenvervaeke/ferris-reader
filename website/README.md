@@ -4,6 +4,22 @@ The site is self-contained under `website/` and served by a minimal Axum binary.
 Its browser installer is Rust compiled to WebAssembly; only the generated
 `wasm-bindgen` loader is JavaScript.
 
+First stage the exact firmware bundle from the repository root. The staging
+script derives the manifest size, checksums, and ESP app identity from the
+binary instead of trusting an old local manifest:
+
+```bash
+just bin
+python3 website/scripts/web_release.py stage \
+  target/ferris-reader-x3.bin website/public/firmware \
+  --version "local-$(git rev-parse --short HEAD)" \
+  --commit "$(git rev-parse HEAD)"
+python3 website/scripts/web_release.py check website/public/firmware
+```
+
+Both files are intentionally ignored by Git. Re-run staging after every
+firmware build.
+
 Run locally:
 
 ```bash
@@ -18,12 +34,23 @@ cargo run
 Open <http://127.0.0.1:8080/>. Override the listener or static directory with
 `BIND` and `PUBLIC_DIR`.
 
-Run with Docker from this directory:
+Run with Docker from the repository root:
 
 ```bash
-docker build -t ferris-reader-website .
+docker build -t ferris-reader-website website
 docker run --rm -p 8080:8080 ferris-reader-website
 ```
+
+The Docker build runs the same bundle validator and refuses missing, stale, or
+mismatched firmware. Its container smoke test is
+`website/scripts/test_container.sh`; it also proves both invalid-bundle builds
+fail before starting the tested image.
+
+Published firmware builds are pinned and GitHub-provenanced, not hermetic. The
+website workflow requires the approved asset checksum, release/tag commit, and
+SLSA provenance from the exact firmware publisher workflow. Remaining external
+trust roots are GitHub's hosted Ubuntu 24.04 image, Actions and `gh` attestation
+services, crates.io, and the pinned action and tool registries.
 
 ## Browser installer
 
@@ -39,14 +66,13 @@ partition table. It writes only the inactive app slot, verifies its MD5 on the
 reader, then updates one redundant OTA metadata sector. A failed verification
 never selects the new image.
 
-The first browser install preserves the original app in slot A. If the new app
-does not boot, install `espflash`, connect the reader, then restore slot A by
-erasing only the OTA selection metadata from the repository root:
+The rollback bootloader automatically restores the previous app if a new app
+does not boot. For cable recovery, build the desired release and use the same
+gated provisioning path from the repository root:
 
 ```bash
-cd firmware
-espflash erase-parts --chip esp32c3 --before usb-reset \
-  --partition-table partitions.csv otadata
+(cd firmware && cargo build --release)
+./scripts/provision-reader.sh /dev/ttyACM1
 ```
 
 USB-locked or encrypted readers are intentionally unsupported because the

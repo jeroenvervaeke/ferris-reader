@@ -69,15 +69,21 @@ impl Ui {
             "CHECKING",
             "Reading chip security and recovery layout",
         );
+        self.step(
+            3,
+            "done",
+            "VERIFIED",
+            "Release checksum and identity verified",
+        );
         self.message("The installer is checking compatibility. Nothing is being written.");
     }
 
     pub(super) fn downloading(&self, version: &str) {
         self.step(
             2,
-            "done",
-            "VERIFIED",
-            "Unlocked ESP32-C3 with two recovery slots",
+            "active",
+            "SELECTED",
+            "Device permission granted; recovery has not started",
         );
         self.step(3, "active", "CHECKING", "Downloading the released firmware");
         self.state("VERIFYING RELEASE");
@@ -132,6 +138,27 @@ impl Ui {
         }
     }
 
+    pub(super) fn boot_verifying(&self) {
+        self.hide_progress();
+        self.button.set_text_content(Some("Verifying startup…"));
+        self.state("BOOT VERIFY");
+        self.step(
+            3,
+            "active",
+            "BOOT",
+            "Restarting and checking the exact firmware identity",
+        );
+        self.message("Waiting for the reader to boot and report the verified release identity…");
+    }
+
+    pub(super) fn confirming(&self) {
+        self.hide_progress();
+        self.button.set_text_content(Some("Confirming firmware…"));
+        self.state("CONFIRMING");
+        self.step(3, "active", "CONFIRM", "Marking the verified boot as valid");
+        self.message("The verified firmware booted successfully. Confirming its OTA record…");
+    }
+
     pub(super) fn complete(&self) {
         self.button.set_disabled(false);
         self.button.set_text_content(Some("Install again  →"));
@@ -139,7 +166,7 @@ impl Ui {
         flasher.set_attribute("aria-busy", "false").ok();
         flasher.set_attribute("data-state", "complete").ok();
         self.state("COMPLETE");
-        self.step(3, "done", "DONE", "Verified, selected, and restarted");
+        self.step(3, "done", "DONE", "Booted with the exact verified identity");
         self.message("Ferris Reader is installed. If startup fails, reconnect here to reinstall; the previous slot was preserved.");
     }
 
@@ -149,8 +176,8 @@ impl Ui {
         let flasher = self.element("flasher");
         flasher.set_attribute("aria-busy", "false").ok();
         flasher.set_attribute("data-state", "error").ok();
-        self.state("STOPPED SAFELY");
-        self.step(3, "error", "STOPPED", "No unverified firmware was selected");
+        self.state("INCOMPLETE");
+        self.step(3, "error", "STOPPED", "Installation did not reach COMPLETE");
         self.message(error);
     }
 

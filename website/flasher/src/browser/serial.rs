@@ -4,10 +4,15 @@ use wasm_bindgen::JsValue;
 use super::js::{
     await_call, call, js_message, number_field, pause, promise_call, window, with_timeout,
 };
-use crate::{FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS};
+use crate::{
+    identity::{parse_status_identity, FirmwareIdentity},
+    FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS,
+};
 
 const USB_VENDOR: u16 = 0x303a;
 const USB_PRODUCT: u16 = 0x1001;
+const MAX_STATUS_BYTES: usize = 32 * 1024;
+const READ_TIMEOUT: &str = "The reader stopped responding over USB.";
 
 pub(super) struct BrowserSerial {
     port: JsValue,
@@ -64,6 +69,56 @@ impl BrowserSerial {
         })
     }
 
+    pub(super) fn port_clone(&self) -> JsValue {
+        self.port.clone()
+    }
+
+    pub(super) async fn reopen(port: JsValue) -> FlashResult<Self> {
+        let mut last_error = "The reader did not reconnect after restarting.".to_owned();
+        for _ in 0..20 {
+            match Self::open(port.clone()).await {
+                Ok(serial) => return Ok(serial),
+                Err(error) => last_error = error,
+            }
+            pause(500).await;
+        }
+        Err(format!(
+            "The reader did not reconnect after restarting: {last_error}"
+        ))
+    }
+
+    pub(super) async fn query_identity(&mut self) -> FlashResult<FirmwareIdentity> {
+        self.query_identity_with(40, 500).await
+    }
+
+    async fn query_identity_with(
+        &mut self,
+        attempts: u8,
+        timeout_ms: u32,
+    ) -> FlashResult<FirmwareIdentity> {
+        let mut output = Vec::new();
+        for attempt in 0..attempts {
+            if attempt % 4 == 0 {
+                self.write(b"status\n").await?;
+            }
+            match self.read(timeout_ms).await {
+                Ok(bytes) if bytes.is_empty() => break,
+                Ok(bytes) => {
+                    if bytes.len() > MAX_STATUS_BYTES.saturating_sub(output.len()) {
+                        return Err("The reader firmware produced too much status output.".into());
+                    }
+                    output.extend(bytes);
+                    if let Some(identity) = parse_status_identity(&output)? {
+                        return Ok(identity);
+                    }
+                }
+                Err(error) if error == READ_TIMEOUT => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err("The reader firmware did not report a valid identity before the timeout.".into())
+    }
+
     pub(super) async fn enter_recovery(&mut self) -> FlashResult<()> {
         for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS {
             self.signals(dtr, rts).await?;
@@ -74,13 +129,17 @@ impl BrowserSerial {
         Ok(())
     }
 
-    pub(super) async fn restart(&mut self) {
+    pub(super) async fn settle_normal_boot(&self) {
+        pause(2_000).await;
+    }
+
+    pub(super) async fn restart(&mut self) -> FlashResult<()> {
         pause(100).await;
-        let _ = self.signals(false, false).await;
+        self.signals(false, false).await?;
         pause(100).await;
-        let _ = self.signals(false, true).await;
+        self.signals(false, true).await?;
         pause(100).await;
-        let _ = self.signals(false, false).await;
+        self.signals(false, false).await
     }
 
     async fn signals(&mut self, dtr: bool, rts: bool) -> FlashResult<()> {
@@ -117,8 +176,17 @@ impl SerialChannel for BrowserSerial {
                 read
             }
         };
-        let result = with_timeout(read, timeout_ms).await?;
-        self.pending_read = None;
+        let result = match with_timeout(read, timeout_ms).await {
+            Ok(None) => return Err(READ_TIMEOUT.into()),
+            Ok(Some(result)) => {
+                self.pending_read = None;
+                result
+            }
+            Err(error) => {
+                self.pending_read = None;
+                return Err(error);
+            }
+        };
         if Reflect::get(&result, &"done".into())
             .map_err(js_message)?
             .as_bool()

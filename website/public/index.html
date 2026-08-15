@@ -23,27 +23,9 @@
   <title>Ferris Reader — Xteink X3 &amp; X4 firmware</title>
   <link rel="canonical" href="https://ferrisreader.com/">
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
-  <script type="application/ld+json">
-    {
-      "@context": "https://schema.org",
-      "@type": "WebSite",
-      "name": "Ferris Reader",
-      "url": "https://ferrisreader.com/"
-    }
-  </script>
   <link rel="stylesheet" href="styles.css">
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.13.0/lottie_light.min.js"></script>
   <script defer src="app.js"></script>
-  <script type="module">
-    import init from '/wasm/ferris_reader_web_flasher.js';
-    init().catch(() => {
-      const action = document.querySelector('#flash-action');
-      action.disabled = true;
-      action.textContent = 'Installer unavailable';
-      document.querySelector('#flash-state').textContent = 'LOAD ERROR';
-      document.querySelector('#flash-message').textContent = 'The Rust installer could not load. Refresh the page or try again later.';
-    });
-  </script>
+  <script type="module" src="flasher.js"></script>
 </head>
 <body>
   <header class="site-nav">
@@ -223,9 +205,9 @@
         </div>
         <div class="chart" aria-label="Placeholder comparison chart pending measurements">
           <div class="chart-scale"><span>0</span><span>time to readable page →</span><span>MAX</span></div>
-          <div class="chart-row"><b>Stock Xteink</b><i style="--bar:82%"><span>Benchmark</span></i></div>
-          <div class="chart-row"><b>CrossPoint</b><i style="--bar:62%"><span>Benchmark</span></i></div>
-          <div class="chart-row ferris-row"><b>Ferris Reader</b><i style="--bar:34%"><span>Benchmark</span></i></div>
+          <div class="chart-row stock-row"><b>Stock Xteink</b><i><span>Benchmark</span></i></div>
+          <div class="chart-row crosspoint-row"><b>CrossPoint</b><i><span>Benchmark</span></i></div>
+          <div class="chart-row ferris-row"><b>Ferris Reader</b><i><span>Benchmark</span></i></div>
         </div>
         <p class="benchmark-note">Bars are layout placeholders—not performance claims. Final results will publish firmware versions, cache state, median, and range.</p>
       </div>
@@ -263,7 +245,6 @@
             <span class="forward">22<small>3</small></span><span class="forward">23<small>3</small></span><span class="forward interrupt-point">24<small>3</small><em>↑ INPUT / YIELD</em></span><span class="forward">25<small>3</small></span><span class="forward">26<small>3</small></span>
             <span class="remaining">…</span><span class="remaining">END<small>5</small></span>
           </div>
-          <div id="lottie-flow" aria-hidden="true"></div>
         </div>
 
         <ol class="decode-order"><li><b>1</b> Saved section text → readable</li><li><b>2</b> Saved-page images</li><li><b>3</b> ~5 pages forward</li><li><b>4</b> ~2 pages back</li><li><b>5</b> Remaining book → SD cache</li></ol>

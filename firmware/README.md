@@ -18,16 +18,16 @@ File map:
 
 ```bash
 rustup target add riscv32imc-unknown-none-elf
+cargo install espflash --version =4.5.0 --locked
 cargo build --release
 
-# flash + monitor (requires: cargo install espflash)
-cargo run --release
+# flash safely from the repository root
+cd ..
+./scripts/provision-reader.sh /dev/ttyACM1
 
 # diagnostic-only fixed-memory profiler build
-cargo espflash flash --release --features bench-profile \
-  --flash-size 16mb --partition-table partitions.csv \
-  --target-app-partition app0 \
-  --erase-parts otadata
+(cd firmware && cargo build --release --features bench-profile)
+./scripts/provision-reader.sh /dev/ttyACM1
 ```
 
 From the repository root, `just bin` builds
@@ -38,7 +38,9 @@ installer and cable recovery. The recipe fails if the image exceeds the
 Cable flashing explicitly configures the device's 16 MB flash, uses
 [`partitions.csv`](partitions.csv), writes `app0`, and clears only `otadata`
 so the bootloader selects that slot. NVS and the other data partitions are
-preserved.
+preserved. First provision the rollback-capable bootloader with
+[`scripts/provision-reader.sh`](../scripts/provision-reader.sh); browser updates
+then remain confined to the inactive application slot and OTA metadata.
 
 The build probes the X3-only I2C peripherals at boot and selects either the
 **Xteink X3** (UC8253 792x528) or **Xteink X4** (SSD1677 800x480) panel driver.
@@ -46,7 +48,7 @@ The build probes the X3-only I2C peripherals at boot and selects either the
 What it does on real hardware:
 
 - **Serial logging** over USB-Serial-JTAG (esp-println) + panic backtraces
-  (esp-backtrace). `cargo run --release` gives you the live monitor.
+  (esp-backtrace). Use a serial monitor after gated provisioning.
 - **Serial debug channel** over the *same* USB-Serial-JTAG, so an agent or
   developer can drive the device without touching the buttons. The app loop
   reads newline-terminated commands and answers with `[...]`-prefixed lines
