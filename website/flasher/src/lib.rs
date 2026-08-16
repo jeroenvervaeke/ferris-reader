@@ -28,6 +28,7 @@ pub enum Progress {
 pub struct InstallPlan {
     destination: FlashRegion,
     booted: FlashRegion,
+    legacy: bool,
     metadata_offset: u32,
     metadata_sector: u8,
     next_sequence: u32,

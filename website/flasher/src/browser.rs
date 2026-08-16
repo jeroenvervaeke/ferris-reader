@@ -13,7 +13,10 @@ use self::{
     js::js_message,
     release::Release,
     resync::inspect_with_boot_resync,
-    retry::{complete_after_boot, continue_after_install, handle_confirmation},
+    retry::{
+        complete_after_boot, complete_legacy_after_install, continue_after_install,
+        handle_confirmation,
+    },
     serial::{browser_support, request_port, BrowserSerial},
     ui::Ui,
 };
@@ -86,6 +89,10 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<bool> {
         RecoveryAction::Install(plan) => {
             match session.booted_image_matches(&plan, &image).await {
                 Ok(true) => {
+                    if plan.legacy {
+                        session.into_channel().close().await;
+                        return Ok(true);
+                    }
                     return complete_after_boot(&ui, session.into_channel(), &release).await;
                 }
                 Ok(false) => {}
@@ -100,6 +107,10 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<bool> {
                 .await
             {
                 return Err(close_only(session.into_channel(), error).await);
+            }
+            if plan.legacy {
+                complete_legacy_after_install(session.into_channel()).await?;
+                return Ok(true);
             }
             continue_after_install(&ui, session.into_channel(), &release, &image).await
         }

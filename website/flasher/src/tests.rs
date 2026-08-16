@@ -10,9 +10,9 @@ use crate::{
     },
     identity::{matches_expected, parse_status_identity, FirmwareIdentity},
     layout::{
-        ota_crc, ota_record, parse_ota_record, parse_ota_records, OtaRecord, PartitionLayout,
-        OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID, PARTITION_TABLE_OFFSET,
-        PARTITION_TABLE_SIZE,
+        legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records, OtaRecord,
+        PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID,
+        PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
     rom::{
         flash_parameters, operation_timeout, ATTACH_FLASH, FLASH_BEGIN, FLASH_DATA, FLASH_MD5,
@@ -2071,6 +2071,7 @@ async fn rollback_install_requires_the_original_candidate_and_old_boot_slot() {
         metadata_sector: 1,
         next_sequence: 4,
         chip_revision: 3,
+        legacy: false,
     };
 
     let action = RecoveryAction::Install(plan.clone());
@@ -2390,24 +2391,21 @@ fn browser_can_skip_install_only_after_the_booted_flash_digest_matches() {
 }
 
 #[tokio::test]
-async fn missing_or_unknown_bootloader_is_rejected_before_writing() {
-    for missing in [true, false] {
-        let mut reader = MockReader::unlocked();
-        if missing {
-            reader.flash[..bootloader::LENGTH].fill(0xff);
-        } else {
-            reader.flash[128] ^= 1;
-        }
-        let original = reader.flash.clone();
-        let mut session = RomSession::new(reader);
+async fn stock_bootloader_uses_the_legacy_browser_install_path() {
+    let mut reader = MockReader::unlocked();
+    reader.flash[..bootloader::LENGTH].fill(0xff);
+    let mut session = RomSession::new(reader);
 
-        let error = session.inspect().await.unwrap_err();
+    let plan = session.inspect().await.unwrap();
 
-        assert!(error.contains("rollback bootloader"), "{error}");
-        assert_eq!(session.channel.flash, original);
-        assert!(!session.channel.operations.contains(&FLASH_BEGIN));
-        assert!(!session.channel.operations.contains(&FLASH_DATA));
-    }
+    assert!(plan.legacy);
+    session.install(&plan, &image(80), |_| {}).await.unwrap();
+    assert_eq!(
+        &session.channel.flash[plan.metadata_offset as usize
+            + usize::from(plan.metadata_sector) * SECTOR_SIZE
+            ..plan.metadata_offset as usize + usize::from(plan.metadata_sector) * SECTOR_SIZE + 32],
+        &legacy_ota_record(plan.next_sequence)
+    );
 }
 
 #[tokio::test]

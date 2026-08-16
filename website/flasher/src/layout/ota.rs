@@ -34,18 +34,17 @@ impl PartitionLayout {
         chip_revision: u16,
         booted: FlashRegion,
         healthy: bool,
-    ) -> FlashResult<RecoveryAction> {
-        self.action(records, chip_revision, booted, healthy)
-    }
-
-    fn action(
-        &self,
-        records: [Option<OtaRecord>; 2],
-        chip_revision: u16,
-        booted: FlashRegion,
-        healthy: bool,
+        legacy: bool,
     ) -> FlashResult<RecoveryAction> {
         let active = active_record(records)?;
+        if legacy {
+            return Ok(RecoveryAction::Install(self.install_plan(
+                active,
+                chip_revision,
+                booted,
+                true,
+            )?));
+        }
         if let Some((sector, record)) = active {
             if record.sequence == 0 {
                 return Err("The reader OTA sequence is invalid; use cable recovery.".into());
@@ -68,15 +67,20 @@ impl PartitionLayout {
                 _ => return Err("The reader OTA state is unsupported; use cable recovery.".into()),
             }
         }
-        Ok(RecoveryAction::Install(
-            self.install_plan(active, chip_revision)?,
-        ))
+        Ok(RecoveryAction::Install(self.install_plan(
+            active,
+            chip_revision,
+            booted,
+            false,
+        )?))
     }
 
     fn install_plan(
         &self,
         active: Option<(usize, OtaRecord)>,
         chip_revision: u16,
+        booted: FlashRegion,
+        legacy: bool,
     ) -> FlashResult<InstallPlan> {
         let active_slot = active
             .map(|(_, record)| ((record.sequence - 1) % 2) as usize)
@@ -97,12 +101,28 @@ impl PartitionLayout {
         }
         Ok(InstallPlan {
             destination: self.slots[target_slot],
-            booted: self.slots[active_slot],
+            booted: if legacy {
+                booted
+            } else {
+                self.slots[active_slot]
+            },
+            legacy,
             metadata_offset: self.metadata.offset,
             metadata_sector,
             next_sequence,
             chip_revision,
         })
+    }
+
+    pub(crate) fn booted_region(
+        &self,
+        records: [Option<OtaRecord>; 2],
+    ) -> FlashResult<FlashRegion> {
+        let active = active_record(records)?;
+        let slot = active
+            .map(|(_, record)| ((record.sequence - 1) % 2) as usize)
+            .unwrap_or(0);
+        Ok(self.slots[slot])
     }
 }
 
@@ -208,6 +228,13 @@ pub(crate) fn ota_record(sequence: u32, state: u32) -> [u8; 32] {
     bytes[4..8].copy_from_slice(&(!sequence).to_le_bytes());
     bytes[8..12].copy_from_slice(&(!state).to_le_bytes());
     bytes[24..28].copy_from_slice(&state.to_le_bytes());
+    bytes[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(sequence).to_le_bytes());
+    bytes
+}
+
+pub(crate) fn legacy_ota_record(sequence: u32) -> [u8; 32] {
+    let mut bytes = [0xff; 32];
+    bytes[..4].copy_from_slice(&sequence.to_le_bytes());
     bytes[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(sequence).to_le_bytes());
     bytes
 }

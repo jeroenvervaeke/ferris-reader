@@ -89,6 +89,12 @@ pub(super) async fn complete_after_boot(
     Ok(true)
 }
 
+pub(super) async fn complete_legacy_after_install(mut serial: BrowserSerial) -> FlashResult<()> {
+    let result = serial.restart().await;
+    serial.close().await;
+    result
+}
+
 async fn rollback_and_reinstall(
     ui: &Ui,
     session: RomSession<BrowserSerial>,

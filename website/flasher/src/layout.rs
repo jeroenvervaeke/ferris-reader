@@ -10,8 +10,8 @@ pub(crate) use ota::parse_ota_record;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use ota::OTA_PENDING_VERIFY;
 pub(crate) use ota::{
-    confirmation_is_current, ota_record, parse_ota_records, OtaRecord, OTA_CRC_OFFSET, OTA_NEW,
-    OTA_VALID,
+    confirmation_is_current, legacy_ota_record, ota_record, parse_ota_records, OtaRecord,
+    OTA_CRC_OFFSET, OTA_NEW, OTA_VALID,
 };
 
 pub(crate) const PARTITION_TABLE_OFFSET: u32 = 0x8000;

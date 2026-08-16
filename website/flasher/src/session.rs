@@ -1,10 +1,10 @@
 use crate::{
     bootloader,
-    device::{check_security, validate_image},
+    device::{check_security, validate_header, validate_image},
     layout::{
-        confirmation_is_current, ota_record, parse_ota_records, OtaRecord, PartitionLayout,
-        OTA_CRC_OFFSET, OTA_NEW, OTA_VALID, PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE,
-        SECTOR_SIZE,
+        confirmation_is_current, legacy_ota_record, ota_record, parse_ota_records, OtaRecord,
+        PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_VALID, PARTITION_TABLE_OFFSET,
+        PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
     rom::{flash_parameters, ATTACH_FLASH, SECURITY_INFO, SET_FLASH_PARAMETERS, SYNC},
     ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, Progress, RecoveryAction,
@@ -39,8 +39,9 @@ impl<C: SerialChannel> RomSession<C> {
 
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) async fn inspect_for_resume(&mut self) -> FlashResult<RetryInspection> {
-        let (layout, records, chip_revision, booted, healthy) = self.inspect_state().await?;
-        let action = layout.retry_action(records, chip_revision, booted, healthy)?;
+        let (layout, records, chip_revision, booted, healthy, legacy) =
+            self.inspect_state().await?;
+        let action = layout.retry_action(records, chip_revision, booted, healthy, legacy)?;
         let expected = match &action {
             RecoveryAction::Install(plan) => plan.booted,
             RecoveryAction::Confirm(_) => return Ok(RetryInspection::Action(action)),
@@ -63,6 +64,7 @@ impl<C: SerialChannel> RomSession<C> {
         u16,
         FlashRegion,
         bool,
+        bool,
     )> {
         self.synchronize().await?;
 
@@ -77,15 +79,25 @@ impl<C: SerialChannel> RomSession<C> {
         let installed_bootloader = self
             .read_flash(bootloader::OFFSET, bootloader::LENGTH)
             .await?;
-        bootloader::validate(&installed_bootloader)?;
+        let legacy = bootloader::validate(&installed_bootloader).is_err();
 
         let table = self
             .read_flash(PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE)
             .await?;
         let layout = PartitionLayout::parse(&table)?;
-        let (booted, healthy) = self.read_booted_region(layout.slots).await?;
         let records = self.read_ota_records(layout.metadata.offset).await?;
-        Ok((layout, records, chip_revision, booted, healthy))
+        let (booted, healthy) = if legacy {
+            let booted = layout.booted_region(records)?;
+            let header = self.read_flash(booted.offset, 24).await?;
+            validate_header(&header, booted, chip_revision).map_err(|_| {
+                "The selected boot slot has no compatible ESP32-C3 app; use cable recovery."
+                    .to_owned()
+            })?;
+            (booted, false)
+        } else {
+            self.read_booted_region(layout.slots).await?
+        };
+        Ok((layout, records, chip_revision, booted, healthy, legacy))
     }
 
     async fn read_booted_region(
@@ -127,7 +139,9 @@ impl<C: SerialChannel> RomSession<C> {
         F: FnMut(Progress),
     {
         validate_image(image, plan.destination, plan.chip_revision)?;
-        self.require_booted_region(plan.booted).await?;
+        if !plan.legacy {
+            self.require_booted_region(plan.booted).await?;
+        }
         self.disable_watchdog().await?;
 
         progress(Progress::Writing {
@@ -146,7 +160,11 @@ impl<C: SerialChannel> RomSession<C> {
         self.verify_flash(plan.destination.offset, image).await?;
 
         progress(Progress::Activating);
-        let metadata = ota_record(plan.next_sequence, OTA_NEW);
+        let metadata = if plan.legacy {
+            legacy_ota_record(plan.next_sequence)
+        } else {
+            ota_record(plan.next_sequence, OTA_NEW)
+        };
         let address = plan.metadata_offset + u32::from(plan.metadata_sector) * SECTOR_SIZE as u32;
         self.commit_ota_record(address, metadata).await
     }
