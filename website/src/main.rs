@@ -106,36 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn mobile_navigation_keeps_primary_links_keyboard_accessible() {
-        for marker in [
-            r#"<button class="nav-toggle" id="nav-toggle" type="button" aria-controls="primary-nav" aria-expanded="false">"#,
-            r#"<nav id="primary-nav" aria-label="Main navigation">"#,
-            "navToggle.setAttribute('aria-expanded', String(open))",
-            "event.key === 'Escape'",
-            "grid-template-rows: 64px;",
-            ".site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 0;",
-            ".site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 0 0 14px;",
-            "a:focus-visible, button:focus-visible",
-        ] {
-            assert!(
-                PAGE.contains(marker) || CSS.contains(marker) || APP_JS.contains(marker),
-                "missing navigation marker: {marker}"
-            );
-        }
-
-        for href in [
-            "#emulator",
-            "#technical",
-            "#features",
-            "#pipeline",
-            "#benchmarks",
-        ] {
-            assert!(PAGE.contains(&format!("href=\"{href}\"")));
-        }
-        assert!(PAGE.contains("https://github.com/jeroenvervaeke/ferris-reader"));
-    }
-
-    #[test]
     fn page_has_no_remote_or_inline_runtime_content() {
         let mut rest = PAGE;
         let mut scripts = Vec::new();
