@@ -14,6 +14,18 @@ from web_release import IMAGE_NAME, MANIFEST_NAME, stage, validate_bundle
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 IMAGE_ID = bytes(range(1, 33))
+SITE = Path(__file__).parent.parent / "public"
+FONT_FILES = (
+    "Inter-latin.woff2",
+    "IBM-Plex-Mono-Regular.woff2",
+    "IBM-Plex-Mono-Medium.woff2",
+    "IBM-Plex-Mono-Bold.woff2",
+)
+PRELOADED_FONT_FILES = (
+    "Inter-latin.woff2",
+    "IBM-Plex-Mono-Regular.woff2",
+    "IBM-Plex-Mono-Bold.woff2",
+)
 
 
 def fixture_image():
@@ -141,6 +153,28 @@ class WebReleaseTests(unittest.TestCase):
             reseal(data)
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, message):
                 stage_bytes(data)
+
+
+class WebsiteFontTests(unittest.TestCase):
+    def test_declared_fonts_are_self_hosted_and_preloaded(self):
+        html = (SITE / "index.html").read_text("utf-8")
+        css = (SITE / "styles.css").read_text("utf-8")
+
+        self.assertNotIn("fonts.googleapis.com", html + css)
+        self.assertEqual(css.count("font-display: swap"), len(FONT_FILES))
+        for name in FONT_FILES:
+            self.assertIn(f'"/assets/fonts/{name}"', css)
+            self.assertEqual((SITE / "assets" / "fonts" / name).read_bytes()[:4], b"wOF2")
+        for name in PRELOADED_FONT_FILES:
+            self.assertIn(f'<link rel="preload" href="/assets/fonts/{name}"', html)
+        self.assertNotIn(
+            '<link rel="preload" href="/assets/fonts/IBM-Plex-Mono-Medium.woff2"',
+            html,
+        )
+
+        self.assertIn("font-weight: 100 900", css)
+        self.assertIn("font-family: var(--sans)", css)
+        self.assertIn("font: 11px var(--mono)", css)
 
 
 def reseal(data):
