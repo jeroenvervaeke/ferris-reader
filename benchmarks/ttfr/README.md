@@ -65,12 +65,8 @@ Function-level profiles live separately in `profiles/` and use
 flash profiling firmware, then record a series:
 
 ```bash
-cd firmware
-cargo espflash flash --release --features bench-profile \
-  --flash-size 16mb --partition-table partitions.csv \
-  --target-app-partition app0 \
-  --erase-parts otadata
-cd ..
+(cd firmware && cargo build --release --features bench-profile)
+./scripts/provision-reader.sh /dev/ttyACM1
 scripts/profile-ttfr.sh --cache disabled
 scripts/profile-ttfr.sh --cache enabled
 ```

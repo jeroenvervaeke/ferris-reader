@@ -1,5 +1,8 @@
 /target
 firmware/target
+firmware/bootloader/build
+firmware/bootloader/sdkconfig
+firmware/bootloader/sdkconfig.old
 *.png.new
 # Real books pulled off the device for local profiling/fixtures (see CLAUDE.md
 # "Real book fixtures"). Never committed — books are user data, not source.

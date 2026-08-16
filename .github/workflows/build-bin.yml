@@ -5,21 +5,28 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
     name: Xteink X3 app binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: firmware
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@1.48.0,espflash@3.2.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build app binary
-        run: just bin
+        run: |
+          set -euo pipefail
+          test ! -e target
+          test ! -e firmware/target
+          cargo install espflash --version =4.5.0 --locked
+          (cd firmware && cargo build --locked --release)
+          mkdir -p target
+          espflash save-image --chip esp32c3 --flash-size 16mb --partition-table firmware/partitions.csv --target-app-partition app0 firmware/target/riscv32imc-unknown-none-elf/release/ferris-firmware target/ferris-reader-x3.bin
+      - name: Attest app binary provenance
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-path: target/ferris-reader-x3.bin
       - name: Publish app binary
         env:
           GH_TOKEN: ${{ github.token }}

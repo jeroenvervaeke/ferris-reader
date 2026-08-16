@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 axum = "0.8.9"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
-tower-http = { version = "0.7.0", features = ["fs"] }
+tower-http = { version = "0.7.0", features = ["fs", "set-header"] }
 
 [workspace]
+members = ["flasher"]

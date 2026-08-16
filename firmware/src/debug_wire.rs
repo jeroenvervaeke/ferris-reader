@@ -84,14 +84,24 @@ impl<'d> DebugTx<'d> {
     /// True once a write hit [`TX_STALL_LIMIT`] with no host draining the FIFO.
     /// A long streaming response (`get`) polls this to stop early instead of
     /// grinding the whole file to a sink no one is reading.
-    fn gave_up(&self) -> bool {
+    pub(crate) fn gave_up(&self) -> bool {
         self.give_up
     }
 
     /// Push the FIFO's trailing partial packet (autoflush only fires at 64-byte
-    /// boundaries); non-blocking, so a departed host can't wedge here either.
-    pub(crate) fn flush(&mut self) {
-        let _ = self.tx.flush_tx_nb();
+    /// boundaries), waiting only as long as an ordinary byte write.
+    pub(crate) fn flush(&mut self) -> bool {
+        if self.give_up {
+            return false;
+        }
+        let start = Instant::now();
+        while self.tx.flush_tx_nb().is_err() {
+            if start.elapsed() > TX_STALL_LIMIT {
+                self.give_up = true;
+                return false;
+            }
+        }
+        true
     }
 }
 

@@ -1,8 +1,29 @@
-use std::{env, io, net::SocketAddr};
+use std::{env, io, net::SocketAddr, path::Path};
 
-use axum::Router;
+use axum::{
+    http::{
+        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY},
+        HeaderValue,
+    },
+    Router,
+};
 use tokio::net::TcpListener;
-use tower_http::services::ServeDir;
+use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+
+const CSP: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'";
+
+fn app(public_dir: impl AsRef<Path>) -> Router {
+    Router::new()
+        .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
+        .layer(SetResponseHeaderLayer::overriding(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+}
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -11,8 +32,7 @@ async fn main() -> io::Result<()> {
         .parse::<SocketAddr>()
         .expect("BIND must be an IP address and port, for example 0.0.0.0:8080");
     let public_dir = env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".into());
-    let app = Router::new()
-        .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true));
+    let app = app(public_dir);
     let listener = TcpListener::bind(address).await?;
     println!("Ferris Reader website listening on http://{address}");
     axum::serve(listener, app).await
@@ -20,7 +40,22 @@ async fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    const APP_JS: &str = include_str!("../public/app.js");
+    const CSS: &str = include_str!("../public/styles.css");
+    const FLASHER_LOADER: &str = include_str!("../public/flasher.js");
     const PAGE: &str = include_str!("../public/index.html");
+    const ORCHESTRATOR: &str = include_str!("../flasher/src/browser.rs");
+    const RETRY: &str = include_str!("../flasher/src/browser/retry.rs");
+    const JS: &str = include_str!("../flasher/src/browser/js.rs");
+    const SERIAL: &str = include_str!("../flasher/src/browser/serial.rs");
+    const BROWSER_MODULES: &[&str] = &[
+        ORCHESTRATOR,
+        JS,
+        include_str!("../flasher/src/browser/release.rs"),
+        RETRY,
+        SERIAL,
+        include_str!("../flasher/src/browser/ui.rs"),
+    ];
 
     #[test]
     fn publishes_search_and_social_metadata() {
@@ -38,11 +73,6 @@ mod tests {
             r#"<meta name="twitter:title" content="Ferris Reader — Xteink X3 &amp; X4 firmware">"#,
             r#"<meta name="twitter:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
             r#"<meta name="twitter:image" content="https://ferrisreader.com/assets/social-card.png">"#,
-            r#"<script type="application/ld+json">"#,
-            r#""@context": "https://schema.org""#,
-            r#""@type": "WebSite""#,
-            r#""name": "Ferris Reader""#,
-            r#""url": "https://ferrisreader.com/""#,
         ] {
             assert!(PAGE.contains(tag), "missing metadata: {tag}");
         }
@@ -56,6 +86,185 @@ mod tests {
         assert_png_size(include_bytes!("../public/assets/favicon.png"), 64, 64);
     }
 
+    #[test]
+    fn ships_the_rust_web_installer_controls() {
+        for marker in [
+            "<script type=\"module\" src=\"flasher.js\"></script>",
+            "id=\"flash-action\"",
+            "id=\"flash-progress\"",
+            "id=\"flash-message\" role=\"status\"",
+            "No device access is requested automatically.",
+        ] {
+            assert!(PAGE.contains(marker), "missing installer marker: {marker}");
+        }
+        assert!(!PAGE.contains("Prototype only"));
+        assert!(!PAGE.contains("flash-confirmation"));
+        assert!(!BROWSER_MODULES
+            .iter()
+            .any(|source| source.contains("confirm_with_message")));
+        assert!(FLASHER_LOADER.contains("from '/wasm/ferris_reader_web_flasher.js'"));
+    }
+
+    #[test]
+    fn page_has_no_remote_or_inline_runtime_content() {
+        let mut rest = PAGE;
+        let mut scripts = Vec::new();
+        while let Some(start) = rest.find("<script") {
+            rest = &rest[start..];
+            let tag_end = rest.find('>').unwrap();
+            let close = rest.find("</script>").unwrap();
+            scripts.push(&rest[..=tag_end]);
+            assert!(rest[tag_end + 1..close].trim().is_empty());
+            rest = &rest[close + "</script>".len()..];
+        }
+        assert_eq!(
+            scripts,
+            [
+                r#"<script defer src="app.js">"#,
+                r#"<script type="module" src="flasher.js">"#,
+            ]
+        );
+        assert!(!PAGE.contains("application/ld+json"));
+        assert!(!PAGE.contains(" src=\"http"));
+        assert!(!PAGE.contains("<style"));
+        assert!(!PAGE.to_ascii_lowercase().contains("javascript:"));
+        assert_no_inline_attributes(PAGE);
+        assert!(!APP_JS.contains(".style"));
+        assert!(!APP_JS.contains("lottie"));
+        assert!(!APP_JS.contains("http:"));
+        assert!(!APP_JS.contains("https:"));
+        assert!(!FLASHER_LOADER.contains("http:"));
+        assert!(!FLASHER_LOADER.contains("https:"));
+        assert!(!CSS.contains("@import"));
+        assert!(!CSS.contains("http:"));
+        assert!(!CSS.contains("https:"));
+        assert!(!CSS.contains("lottie"));
+    }
+
+    #[test]
+    fn webserial_promises_are_not_poisoned_by_timeouts() {
+        let open = SERIAL
+            .split_once("pub(super) async fn open")
+            .unwrap()
+            .1
+            .split_once("pub(super) fn port_clone")
+            .unwrap()
+            .0;
+        assert!(open.contains("await_call(&port, \"open\""));
+        assert!(!open.contains("with_timeout"));
+
+        let read = SERIAL.split_once("async fn read(&mut self").unwrap().1;
+        assert_eq!(
+            read.matches("promise_call(&self.reader, \"read\"").count(),
+            1
+        );
+        assert_eq!(read.matches("self.pending_read = None").count(), 2);
+        assert!(read.contains("Ok(None) => return Err(READ_TIMEOUT.into())"));
+        let success = read
+            .split_once("Ok(Some(result)) =>")
+            .unwrap()
+            .1
+            .split_once("Err(error) =>")
+            .unwrap()
+            .0;
+        assert!(success.contains("self.pending_read = None"));
+        let rejection = read.split_once("Err(error) =>").unwrap().1;
+        assert!(rejection.contains("self.pending_read = None"));
+        assert!(rejection.contains("return Err(error)"));
+
+        let timeout = JS
+            .split_once("pub(super) async fn with_timeout")
+            .unwrap()
+            .1
+            .split_once("pub(super) async fn pause")
+            .unwrap()
+            .0;
+        assert!(timeout.contains("Promise::new(&mut |resolve, _|"));
+        assert!(timeout.contains("map_err(js_message)?"));
+    }
+
+    #[test]
+    fn completion_is_gated_by_restart_identity_and_confirmation() {
+        assert_eq!(RETRY.matches("\n    Ok(true)\n").count(), 1);
+        let install = ORCHESTRATOR
+            .split_once("async fn install")
+            .unwrap()
+            .1
+            .split_once("async fn close_only")
+            .unwrap()
+            .0;
+        assert!(
+            install.find("release.download").unwrap()
+                < install.find("serial.enter_recovery").unwrap()
+        );
+        assert!(
+            install.find("release.verify_image").unwrap()
+                < install.find("session.booted_image_matches").unwrap()
+        );
+        assert!(
+            install.find("session.booted_image_matches").unwrap()
+                < install.find(".install(&plan").unwrap()
+        );
+        assert!(!install.contains("try_query_identity"));
+        let completion = RETRY
+            .split_once("async fn complete_after_boot")
+            .unwrap()
+            .1
+            .split_once("async fn restart_and_verify")
+            .unwrap()
+            .0;
+        assert!(
+            completion.find("restart_and_verify").unwrap() < completion.find("Ok(true)").unwrap()
+        );
+
+        let restart = RETRY
+            .split_once("async fn restart_and_verify")
+            .unwrap()
+            .1
+            .split_once("async fn restart_and_query")
+            .unwrap()
+            .0;
+        assert!(
+            restart.find("restart_and_query").unwrap() < restart.find("require_runtime").unwrap()
+        );
+        let query = RETRY
+            .split_once("async fn restart_and_query")
+            .unwrap()
+            .1
+            .split_once("async fn restart_and_reopen")
+            .unwrap()
+            .0;
+        assert!(query.find("restart_and_reopen").unwrap() < query.find("query_identity").unwrap());
+        let reopen = RETRY
+            .split_once("async fn restart_and_reopen")
+            .unwrap()
+            .1
+            .split_once("async fn cleanup_unconfirmed")
+            .unwrap()
+            .0;
+        assert!(
+            reopen.find("serial.restart().await").unwrap()
+                < reopen.find("serial.close().await").unwrap()
+        );
+        assert!(
+            reopen.find("serial.close().await").unwrap()
+                < reopen.find("BrowserSerial::reopen").unwrap()
+        );
+
+        let confirmation = RETRY
+            .split_once("async fn confirm_then_complete")
+            .unwrap()
+            .1
+            .split_once("async fn restart_and_verify")
+            .unwrap()
+            .0;
+        assert!(
+            confirmation.find("session.confirm").unwrap()
+                < confirmation.find("complete_after_boot").unwrap()
+        );
+        assert!(confirmation.contains("cleanup_unconfirmed(session.into_channel(), error)"));
+    }
+
     fn assert_png_size(image: &[u8], width: u32, height: u32) {
         assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
@@ -63,5 +272,45 @@ mod tests {
             u32::from_be_bytes(image[20..24].try_into().unwrap()),
             height
         );
+    }
+
+    fn assert_no_inline_attributes(page: &str) {
+        for tag in page
+            .split('<')
+            .skip(1)
+            .filter_map(|tag| tag.split_once('>'))
+        {
+            let source: String = tag
+                .0
+                .to_ascii_lowercase()
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_whitespace() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            for (index, _) in source.match_indices(' ') {
+                let tail = &source[index + 1..];
+                let end = tail
+                    .find(|character: char| character.is_ascii_whitespace() || character == '=')
+                    .unwrap_or(tail.len());
+                let name = &tail[..end];
+                let assigned = tail[end..].trim_start().starts_with('=');
+                if assigned {
+                    assert_ne!(name, "style", "inline style attribute");
+                    assert!(
+                        !(name.len() > 2
+                            && name.starts_with("on")
+                            && name[2..]
+                                .chars()
+                                .all(|character| character.is_ascii_alphabetic())),
+                        "inline event handler: {name}"
+                    );
+                }
+            }
+        }
     }
 }

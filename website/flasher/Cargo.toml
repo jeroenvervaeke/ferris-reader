@@ -1,0 +1,32 @@
+[package]
+name = "ferris-reader-web-flasher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+md-5 = "0.10.6"
+sha2 = "0.10.9"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.104"
+wasm-bindgen = "0.2.127"
+wasm-bindgen-futures = "0.4.77"
+web-sys = { version = "0.3.104", features = [
+  "Document",
+  "Element",
+  "HtmlButtonElement",
+  "HtmlElement",
+  "HtmlProgressElement",
+  "Navigator",
+  "RequestCache",
+  "RequestInit",
+  "Response",
+  "Window",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

@@ -2,5 +2,4 @@
 target = "riscv32imc-unknown-none-elf"
 
 [target.riscv32imc-unknown-none-elf]
-rustflags = ["-C", "link-arg=-Tlinkall.x", "-C", "link-arg=-Tstack-budget.x"]
-runner = "espflash flash --monitor --flash-size 16mb --partition-table partitions.csv --target-app-partition app0 --erase-parts otadata"
+rustflags = ["-C", "link-arg=-Tlinkall.x", "-C", "link-arg=-Tstack-budget.x", "-C", "link-arg=-Trtc-boot-record.x"]

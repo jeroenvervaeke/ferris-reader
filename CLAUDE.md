@@ -33,16 +33,12 @@ in `crates/ferris-emulator/tests/`. Interactive front-end:
 **Real hardware (the build detects Xteink X3/X4 at boot):**
 
 ```bash
-cd firmware
-cargo build --release
-espflash flash --port /dev/ttyACM1 --flash-size 16mb \
-  --partition-table partitions.csv \
-  --target-app-partition app0 --erase-parts otadata \
-  target/riscv32imc-unknown-none-elf/release/ferris-firmware
+(cd firmware && cargo build --release)
+./scripts/provision-reader.sh /dev/ttyACM1
 ```
 
-(`espflash reset` can strand the board in download mode — "waiting for
-download" on serial; re-run `espflash flash` to boot normally.)
+The provisioning script performs read-only identity, security, flash-size, and
+partition-table checks before writing the reviewed rollback bootloader.
 
 Then drive it **as an AI, without physically touching the device**, over the
 serial debug channel — inject button presses, dump the screen as structured
@@ -151,12 +147,8 @@ For bottleneck work, flash the diagnostic-only build and use the separate
 profile workflow:
 
 ```bash
-cd firmware
-cargo espflash flash --release --features bench-profile \
-  --flash-size 16mb --partition-table partitions.csv \
-  --target-app-partition app0 \
-  --erase-parts otadata
-cd ..
+(cd firmware && cargo build --release --features bench-profile)
+./scripts/provision-reader.sh /dev/ttyACM1
 scripts/profile-ttfr.sh --cache disabled
 scripts/profile-ttfr.sh --cache enabled
 ```
