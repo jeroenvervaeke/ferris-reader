@@ -422,10 +422,10 @@ footer span { color: #849bb2; font-size: 12px; }
   .site-nav { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; height: auto; min-height: 64px; background: var(--blue); }
   .nav-toggle { display: inline-block; grid-column: 3; margin-left: 0; }
   .site-nav nav { display: none; }
-  .site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 0 10px; padding: 10px 0 14px; border-top: 1px solid rgba(255,255,255,.25); }
+  .site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 12px 10px 0; padding: 10px 12px 14px; border: 1px solid rgba(255,255,255,.25); background: rgba(9,34,72,.18); }
   .site-nav.nav-open nav a { padding: 12px 0; }
   .site-nav .nav-install { display: none; }
-  .site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 0 10px 14px; }
+  .site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 12px 10px 16px; }
   .hero { grid-template-columns: 1fr 1fr; gap: 25px; }
   .hero-facts { grid-template-columns: repeat(2, 1fr); }
   .proof-gallery, .emulator, .install, .roadmap { grid-template-columns: 1fr; }
