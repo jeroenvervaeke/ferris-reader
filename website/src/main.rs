@@ -112,7 +112,8 @@ mod tests {
             r#"<nav id="primary-nav" aria-label="Main navigation">"#,
             "navToggle.setAttribute('aria-expanded', String(open))",
             "event.key === 'Escape'",
-            ".site-nav.nav-open nav { display: grid;",
+            ".site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 0 10px;",
+            ".site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 0 10px 14px;",
             "a:focus-visible, button:focus-visible",
         ] {
             assert!(
