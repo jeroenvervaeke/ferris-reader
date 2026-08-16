@@ -63,7 +63,7 @@ done
 csp=$(curl -fsSI "http://127.0.0.1:$port/" \
     | tr -d '\r' \
     | sed -n 's/^content-security-policy: //Ip')
-expected_csp="default-src 'none'; base-uri 'none'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'"
+expected_csp="default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'"
 if [ "$csp" != "$expected_csp" ]; then
     echo "Website did not serve the strict Content-Security-Policy" >&2
     exit 1
