@@ -419,13 +419,13 @@ footer span { color: #849bb2; font-size: 12px; }
 .reveal.in-view { opacity: 1; transform: none; }
 
 @media (max-width: 1050px) {
-  .site-nav { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; height: auto; min-height: 64px; background: var(--blue); }
+  .site-nav { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: 64px; row-gap: 0; height: auto; min-height: 64px; background: var(--blue); }
   .nav-toggle { display: inline-block; grid-column: 3; margin-left: 0; }
   .site-nav nav { display: none; }
-  .site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 12px 0 0; padding: 10px 12px 14px; border: 1px solid rgba(255,255,255,.25); background: rgba(9,34,72,.18); }
+  .site-nav.nav-open nav { display: grid; grid-column: 1 / -1; grid-row: 2; gap: 0; margin: 0; padding: 10px 0 14px; border-top: 1px solid rgba(255,255,255,.25); }
   .site-nav.nav-open nav a { padding: 12px 0; }
   .site-nav .nav-install { display: none; }
-  .site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 12px 0 16px; }
+  .site-nav.nav-open .nav-install { display: inline-block; grid-column: 1 / -1; grid-row: 3; justify-self: start; margin: 0 0 14px; }
   .hero { grid-template-columns: 1fr 1fr; gap: 25px; }
   .hero-facts { grid-template-columns: repeat(2, 1fr); }
   .proof-gallery, .emulator, .install, .roadmap { grid-template-columns: 1fr; }
@@ -436,7 +436,7 @@ footer span { color: #849bb2; font-size: 12px; }
 }
 
 @media (max-width: 740px) {
-  .site-nav { gap: 10px; grid-template-columns: minmax(0, 1fr) auto; min-height: 64px; padding: 0 18px; }
+  .site-nav { column-gap: 10px; row-gap: 0; grid-template-columns: minmax(0, 1fr) auto; min-height: 64px; padding: 0 18px; }
   .brand-logo { width: 34px; height: 28px; }
   .nav-toggle { grid-column: 2; }
   .nav-install { padding: 8px 9px; }
