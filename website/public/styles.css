@@ -69,6 +69,7 @@ body[data-preview] .reveal { opacity: 1; transform: none; transition: none; }
 a { color: inherit; text-decoration: none; }
 button { color: inherit; font: inherit; }
 img { display: block; max-width: 100%; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--orange); outline-offset: 4px; }
 
 .blueprint-grid {
   background-image:
@@ -97,6 +98,7 @@ img { display: block; max-width: 100%; }
 }
 .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; }
 .brand-logo { width: 38px; height: 32px; object-fit: contain; }
+.nav-toggle { display: none; border: 1px solid currentColor; padding: 10px 14px; background: transparent; cursor: pointer; font: 11px var(--mono); letter-spacing: .04em; }
 .site-nav nav { display: flex; gap: 28px; margin-left: auto; }
 .site-nav nav a { opacity: .72; transition: opacity .2s; }
 .site-nav nav a:hover { opacity: 1; }
@@ -417,8 +419,12 @@ footer span { color: #849bb2; font-size: 12px; }
 .reveal.in-view { opacity: 1; transform: none; }
 
 @media (max-width: 1050px) {
+  .site-nav { position: relative; flex-wrap: wrap; height: auto; min-height: 64px; background: var(--blue); }
+  .nav-toggle { display: inline-block; order: 2; margin-left: auto; }
   .site-nav nav { display: none; }
-  .site-nav .nav-install { margin-left: auto; }
+  .site-nav.nav-open nav { display: grid; flex: 0 0 100%; order: 4; gap: 0; margin: 0; padding: 10px 0 14px; border-top: 1px solid rgba(255,255,255,.25); }
+  .site-nav.nav-open nav a { padding: 12px 0; }
+  .site-nav .nav-install { order: 3; margin-left: 12px; }
   .hero { grid-template-columns: 1fr 1fr; gap: 25px; }
   .hero-facts { grid-template-columns: repeat(2, 1fr); }
   .proof-gallery, .emulator, .install, .roadmap { grid-template-columns: 1fr; }
@@ -429,7 +435,7 @@ footer span { color: #849bb2; font-size: 12px; }
 }
 
 @media (max-width: 740px) {
-  .site-nav { height: 64px; padding: 0 18px; }
+  .site-nav { gap: 10px; min-height: 64px; padding: 0 18px; }
   .brand-logo { width: 34px; height: 28px; }
   .nav-install { padding: 8px 9px; }
   .hero { grid-template-columns: 1fr; padding: 105px 20px 80px; }

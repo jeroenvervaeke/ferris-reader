@@ -7,6 +7,22 @@ const revealObserver = new IntersectionObserver(entries => {
 }, { threshold: .12 });
 document.querySelectorAll('.reveal').forEach(element => revealObserver.observe(element));
 
+const siteNav = document.querySelector('.site-nav');
+const navToggle = document.querySelector('#nav-toggle');
+const primaryNav = document.querySelector('#primary-nav');
+const setNavOpen = open => {
+  siteNav.classList.toggle('nav-open', open);
+  navToggle.setAttribute('aria-expanded', String(open));
+};
+navToggle.addEventListener('click', () => setNavOpen(navToggle.getAttribute('aria-expanded') !== 'true'));
+primaryNav.querySelectorAll('a').forEach(link => link.addEventListener('click', () => setNavOpen(false)));
+addEventListener('keydown', event => {
+  if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') {
+    setNavOpen(false);
+    navToggle.focus();
+  }
+});
+
 const previewSection = new URLSearchParams(location.search).get('view');
 const requestedSection = previewSection || location.hash.slice(1);
 if (requestedSection) {
