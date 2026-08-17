@@ -1,4 +1,5 @@
 /target
+.playwright-mcp/
 firmware/target
 firmware/bootloader/build
 firmware/bootloader/sdkconfig
