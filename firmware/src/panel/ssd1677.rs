@@ -9,8 +9,8 @@
 use esp_hal::gpio::{Input, Output};
 use esp_println::println;
 use ferris_hal::{
-    BusyHook, DeviceModel, EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode,
-    SleepingPanel,
+    resolve_initial_refresh_mode, ssd1677_sequence, BusyHook, DeviceModel, EinkPanel, GrayPlane,
+    PackedFrame, PanelGeometry, RefreshMode, SleepingPanel, Ssd1677Profile,
 };
 
 use super::bus::{EpdBus, PanelError, PanelResult};
@@ -46,10 +46,6 @@ const CTRL1_BYPASS_RED: u8 = 0x40;
 const BORDER_INIT: u8 = 0x80;
 const BORDER_REFRESH: u8 = 0xC0;
 const HALF_TEMP: u8 = 0x5A;
-const SEQ_FULL: u8 = 0xF7;
-const SEQ_HALF: u8 = 0xD7;
-const SEQ_FAST: u8 = 0xFC;
-
 #[derive(Clone, Copy)]
 enum GrayState {
     Bw,
@@ -209,11 +205,7 @@ impl<'d> Ssd1677X4Panel<'d> {
         if mode == RefreshMode::Half {
             self.bus.cmd_data(CMD_WRITE_TEMP, &[HALF_TEMP]).await?;
         }
-        let sequence = match mode {
-            RefreshMode::Full => SEQ_FULL,
-            RefreshMode::Half => SEQ_HALF,
-            RefreshMode::Fast => SEQ_FAST,
-        };
+        let sequence = ssd1677_sequence(Ssd1677Profile::X4, mode);
         self.trigger_update(sequence, "X4_DRF", overlap).await
     }
 
@@ -260,10 +252,8 @@ impl<'d> Ssd1677X4Panel<'d> {
             GEOMETRY,
             "frame rendered for a different panel geometry"
         );
-        if self.needs_initial_full {
-            mode = RefreshMode::Full;
-            self.needs_initial_full = false;
-        }
+        mode = resolve_initial_refresh_mode(self.needs_initial_full, mode);
+        self.needs_initial_full = false;
         self.revert_gray(overlap).await?;
         self.set_ram_area().await?;
         self.bus

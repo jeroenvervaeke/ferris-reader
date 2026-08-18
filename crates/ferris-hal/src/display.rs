@@ -20,6 +20,43 @@ pub enum RefreshMode {
     Fast,
 }
 
+/// SSD1677 waveform profile used by the controller-specific mode decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ssd1677Profile {
+    X4,
+    Stock,
+}
+
+/// Resolve the first X4 base paint. Only a differential Fast refresh needs an
+/// absolute Full bootstrap; explicit Half and Full requests remain explicit.
+#[must_use]
+pub const fn resolve_initial_refresh_mode(
+    needs_initial_full: bool,
+    mode: RefreshMode,
+) -> RefreshMode {
+    if needs_initial_full {
+        match mode {
+            RefreshMode::Fast => RefreshMode::Full,
+            _ => mode,
+        }
+    } else {
+        mode
+    }
+}
+
+/// Return the SSD1677 display-update control sequence for a profile and mode.
+#[must_use]
+pub const fn ssd1677_sequence(profile: Ssd1677Profile, mode: RefreshMode) -> u8 {
+    match mode {
+        RefreshMode::Full => 0xF7,
+        RefreshMode::Half => 0xD7,
+        RefreshMode::Fast => match profile {
+            Ssd1677Profile::X4 => 0x1C,
+            Ssd1677Profile::Stock => 0xFC,
+        },
+    }
+}
+
 /// One of the two 1bpp grayscale nudge planes (see [`EinkPanel`]'s grayscale
 /// contract). The names match the freeink-sdk convention: the LSB plane goes
 /// to the controller's "old" RAM (DTM1), the MSB plane to its "new" RAM
@@ -240,5 +277,50 @@ impl<P: EinkPanel> PanelSlot<P> {
             (PanelSlot::Asleep(panel), false) => PanelSlot::Awake(panel.wake().await?),
             (slot, _) => slot,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_x4_only_promotes_fast() {
+        assert_eq!(
+            resolve_initial_refresh_mode(true, RefreshMode::Fast),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_initial_refresh_mode(true, RefreshMode::Half),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_initial_refresh_mode(true, RefreshMode::Full),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_initial_refresh_mode(false, RefreshMode::Fast),
+            RefreshMode::Fast
+        );
+    }
+
+    #[test]
+    fn ssd1677_sequences_keep_x4_fast_du_and_stock_modes() {
+        assert_eq!(
+            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Fast),
+            0x1C
+        );
+        assert_eq!(
+            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Full),
+            0xF7
+        );
+        assert_eq!(
+            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Half),
+            0xD7
+        );
+        assert_eq!(
+            ssd1677_sequence(Ssd1677Profile::Stock, RefreshMode::Fast),
+            0xFC
+        );
     }
 }
