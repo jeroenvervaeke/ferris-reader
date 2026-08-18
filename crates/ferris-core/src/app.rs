@@ -1801,6 +1801,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum PanelOp {
         Base,
+        Finish,
         Lsb,
         Msb,
         Refresh,
@@ -1822,6 +1823,7 @@ mod tests {
         ops: std::vec::Vec<PanelOp>,
         fail_at: Option<usize>,
         pending_base_once: bool,
+        pending_trigger: bool,
         boundary: Option<Rc<RefCell<std::vec::Vec<BoundaryOp>>>>,
         base_fingerprint: Option<u64>,
         rebase_fingerprint: Option<u64>,
@@ -1833,6 +1835,7 @@ mod tests {
                 ops: std::vec::Vec::new(),
                 fail_at,
                 pending_base_once: false,
+                pending_trigger: false,
                 boundary: None,
                 base_fingerprint: None,
                 rebase_fingerprint: None,
@@ -1844,6 +1847,7 @@ mod tests {
                 ops: std::vec::Vec::new(),
                 fail_at: None,
                 pending_base_once: true,
+                pending_trigger: false,
                 boundary: None,
                 base_fingerprint: None,
                 rebase_fingerprint: None,
@@ -1910,8 +1914,27 @@ mod tests {
             frame: PackedFrame<'_>,
             _mode: RefreshMode,
         ) -> Result<(), Self::Error> {
+            self.finish_frame().await?;
             self.wait_base().await;
             self.finish_base(frame)
+        }
+
+        async fn trigger_frame(
+            &mut self,
+            frame: PackedFrame<'_>,
+            _mode: RefreshMode,
+        ) -> Result<(), Self::Error> {
+            self.finish_frame().await?;
+            self.pending_trigger = true;
+            self.finish_base(frame)
+        }
+
+        async fn finish_frame(&mut self) -> Result<(), Self::Error> {
+            if self.pending_trigger {
+                self.record(PanelOp::Finish)?;
+                self.pending_trigger = false;
+            }
+            Ok(())
         }
 
         async fn push_frame_overlapping(
@@ -1920,6 +1943,7 @@ mod tests {
             mode: RefreshMode,
             overlap: BusyHook<'_>,
         ) -> Result<(), Self::Error> {
+            self.finish_frame().await?;
             let Some(order) = self.boundary.clone() else {
                 let result = self.push_frame(frame, mode).await;
                 overlap();
@@ -2536,6 +2560,31 @@ mod tests {
         assert_eq!(
             panel.base_fingerprint, panel.rebase_fingerprint,
             "the final RAM rebase must reproduce the exact BW base"
+        );
+    }
+
+    #[test]
+    fn deferred_frame_finishes_before_next_operation_and_finish_is_idempotent() {
+        let geometry = DeviceModel::X3.geometry();
+        let bits = std::vec![0; geometry.frame_bytes()];
+        let frame = PackedFrame::new(&bits, geometry).expect("packed frame");
+        let mut panel = RecordingPanel::new(None);
+
+        ready(panel.trigger_frame(frame, RefreshMode::Fast)).expect("trigger");
+        ready(panel.finish_frame()).expect("first finish");
+        ready(panel.finish_frame()).expect("idempotent finish");
+        ready(panel.trigger_frame(frame, RefreshMode::Fast)).expect("second trigger");
+        ready(panel.push_frame(frame, RefreshMode::Half)).expect("drained push");
+
+        assert_eq!(
+            panel.ops,
+            [
+                PanelOp::Base,
+                PanelOp::Finish,
+                PanelOp::Base,
+                PanelOp::Finish,
+                PanelOp::Base
+            ]
         );
     }
 

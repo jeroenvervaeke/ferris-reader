@@ -57,6 +57,25 @@ pub const fn ssd1677_sequence(profile: Ssd1677Profile, mode: RefreshMode) -> u8 
     }
 }
 
+/// Keep a later differential refresh safe when the controller's old-frame
+/// plane is no longer a valid baseline.
+#[must_use]
+pub const fn resolve_ssd1677_refresh_mode(
+    needs_initial_full: bool,
+    red_baseline_valid: bool,
+    mode: RefreshMode,
+) -> RefreshMode {
+    let mode = resolve_initial_refresh_mode(needs_initial_full, mode);
+    if !red_baseline_valid {
+        match mode {
+            RefreshMode::Fast => RefreshMode::Half,
+            _ => mode,
+        }
+    } else {
+        mode
+    }
+}
+
 /// One of the two 1bpp grayscale nudge planes (see [`EinkPanel`]'s grayscale
 /// contract). The names match the freeink-sdk convention: the LSB plane goes
 /// to the controller's "old" RAM (DTM1), the MSB plane to its "new" RAM
@@ -135,6 +154,23 @@ pub trait EinkPanel: Sized {
         frame: PackedFrame<'_>,
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
+
+    /// Issue a frame refresh and return after its activation command. The
+    /// caller may do CPU/RAM-only work, then must call [`finish_frame`](Self::finish_frame)
+    /// before any other panel or shared-bus operation.
+    async fn trigger_frame(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+    ) -> Result<(), Self::Error> {
+        self.push_frame(frame, mode).await
+    }
+
+    /// Complete a refresh started by [`trigger_frame`](Self::trigger_frame).
+    /// Blocking/default panels have nothing deferred to finish.
+    async fn finish_frame(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Present a frame while running one bounded unit of independent work in
     /// a controller-BUSY window.
@@ -300,6 +336,26 @@ mod tests {
         );
         assert_eq!(
             resolve_initial_refresh_mode(false, RefreshMode::Fast),
+            RefreshMode::Fast
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Fast),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Fast),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Half),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Full),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, true, RefreshMode::Fast),
             RefreshMode::Fast
         );
     }

@@ -66,6 +66,24 @@ impl<'d> EinkPanel for DevicePanel<'d> {
         }
     }
 
+    async fn trigger_frame(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::X3(panel) => panel.trigger_frame(frame, mode).await,
+            Self::X4(panel) => panel.trigger_frame(frame, mode).await,
+        }
+    }
+
+    async fn finish_frame(&mut self) -> Result<(), Self::Error> {
+        match self {
+            Self::X3(panel) => panel.finish_frame().await,
+            Self::X4(panel) => panel.finish_frame().await,
+        }
+    }
+
     async fn push_frame_overlapping(
         &mut self,
         frame: PackedFrame<'_>,
