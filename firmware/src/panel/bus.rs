@@ -305,7 +305,7 @@ impl<'d> EpdBus<'d> {
                 }
             }
             println!(
-                "[PANEL] wait complete: {} ({}ms)",
+                "[PANEL] wait complete (poll): {} ({}ms)",
                 tag,
                 start.elapsed().as_millis()
             );
@@ -328,7 +328,7 @@ impl<'d> EpdBus<'d> {
             }
         }
         println!(
-            "[PANEL] wait complete: {} ({}ms)",
+            "[PANEL] wait complete (poll): {} ({}ms)",
             tag,
             start.elapsed().as_millis()
         );
@@ -337,18 +337,27 @@ impl<'d> EpdBus<'d> {
 
     /// Wait for a refresh completion edge without waking once per millisecond.
     ///
-    /// The level poll before arming prevents the idle level from being
-    /// mistaken for a completed refresh. The edge future is polled once before
-    /// the level is checked again, so a completion in that narrow gap remains
-    /// latched by the GPIO interrupt.
+    /// The refresh must first be observed at its active level; otherwise the
+    /// idle level is indistinguishable from a completed refresh and the legacy
+    /// poller is safer. The edge future is polled once before the level is
+    /// checked again, so a completion in that narrow gap remains latched by
+    /// the GPIO interrupt.
     pub async fn wait_refresh_complete(&mut self, tag: &str) -> PanelResult {
         let (active, completed) = match self.model {
             DeviceModel::X3 => (Level::Low, Level::High),
             DeviceModel::X4 => (Level::High, Level::Low),
         };
         let start = Instant::now();
-        while self.busy.level() != active && start.elapsed() < Duration::from_millis(20) {
-            Timer::after(Duration::from_millis(1)).await;
+        let active_seen = if self.busy.level() == active {
+            true
+        } else {
+            while self.busy.level() != active && start.elapsed() < Duration::from_millis(20) {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            self.busy.level() == active
+        };
+        if !active_seen {
+            return self.wait_busy(tag).await;
         }
 
         let edge_event = match self.model {
@@ -375,7 +384,7 @@ impl<'d> EpdBus<'d> {
         .await;
         if already_completed {
             println!(
-                "[PANEL] wait complete: {} ({}ms)",
+                "[PANEL] wait complete (edge): {} ({}ms)",
                 tag,
                 start.elapsed().as_millis()
             );
@@ -385,7 +394,7 @@ impl<'d> EpdBus<'d> {
         match select(edge, Timer::after(Duration::from_secs(30))).await {
             Either::First(()) => {
                 println!(
-                    "[PANEL] wait complete: {} ({}ms)",
+                    "[PANEL] wait complete (edge): {} ({}ms)",
                     tag,
                     start.elapsed().as_millis()
                 );

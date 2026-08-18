@@ -445,13 +445,13 @@ impl<'d> EinkPanel for Ssd1677X4Panel<'d> {
             GrayPlane::Lsb => CMD_WRITE_RAM_BW,
             GrayPlane::Msb => CMD_WRITE_RAM_RED,
         };
-        self.bus.send_plane_x4_raw(command, frame.bits()).await?;
         match plane {
-            GrayPlane::Lsb => {
-                self.bw_baseline_valid = false;
-                self.gray = self.gray.write_lsb();
-            }
+            GrayPlane::Lsb => self.bw_baseline_valid = false,
             GrayPlane::Msb => self.red_baseline_valid = false,
+        }
+        self.bus.send_plane_x4_raw(command, frame.bits()).await?;
+        if plane == GrayPlane::Lsb {
+            self.gray = self.gray.write_lsb();
         }
         Ok(())
     }

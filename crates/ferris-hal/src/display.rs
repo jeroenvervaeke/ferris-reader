@@ -57,16 +57,16 @@ pub const fn ssd1677_sequence(profile: Ssd1677Profile, mode: RefreshMode) -> u8 
     }
 }
 
-/// Keep a later differential refresh safe when the controller's old-frame
-/// plane is no longer a valid baseline.
+/// Keep a later differential refresh safe when the controller's dual-plane
+/// old-frame baseline is no longer valid.
 #[must_use]
 pub const fn resolve_ssd1677_refresh_mode(
     needs_initial_full: bool,
-    red_baseline_valid: bool,
+    dual_plane_baseline_valid: bool,
     mode: RefreshMode,
 ) -> RefreshMode {
     let mode = resolve_initial_refresh_mode(needs_initial_full, mode);
-    if !red_baseline_valid {
+    if !dual_plane_baseline_valid {
         match mode {
             RefreshMode::Fast => RefreshMode::Half,
             _ => mode,
@@ -157,7 +157,8 @@ pub trait EinkPanel: Sized {
 
     /// Issue a frame refresh and return after its activation command. The
     /// caller may do CPU/RAM-only work, then must call [`finish_frame`](Self::finish_frame)
-    /// before any other panel or shared-bus operation.
+    /// before any other panel or shared-bus operation. No SD or other shared-SPI
+    /// operation is legal while the refresh is pending.
     async fn trigger_frame(
         &mut self,
         frame: PackedFrame<'_>,
