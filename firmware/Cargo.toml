@@ -13,6 +13,9 @@ exclude = ["vendor/embedded-fatfs"]
 [features]
 default = []
 bench-profile = ["ferris-core/bench-profile"]
+# 40 MHz exceeds the SSD1677 write specification; enable only after full X4
+# pixel validation. X3 remains capped at its 20 MHz default.
+x4-panel-overclock = []
 
 [dependencies]
 ferris-hal = { path = "../crates/ferris-hal" }

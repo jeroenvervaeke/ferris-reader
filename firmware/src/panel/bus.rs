@@ -85,13 +85,15 @@ async fn lock_for_panel(
     PanelError,
 > {
     let mut spi = bus.lock().await;
+    let frequency_mhz = match model {
+        DeviceModel::X3 => 20,
+        DeviceModel::X4 if cfg!(feature = "x4-panel-overclock") => 40,
+        DeviceModel::X4 => 20,
+    };
     embassy_embedded_hal::SetConfig::set_config(
         &mut *spi,
         &Config::default()
-            .with_frequency(Rate::from_mhz(match model {
-                DeviceModel::X3 => 16,
-                DeviceModel::X4 => 5,
-            }))
+            .with_frequency(Rate::from_mhz(frequency_mhz))
             .with_mode(Mode::_0),
     )
     .map_err(|_| PanelError::Spi(esp_hal::spi::Error::Unsupported))?;

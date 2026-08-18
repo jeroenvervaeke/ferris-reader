@@ -351,10 +351,10 @@ async fn main(spawner: Spawner) {
     // The bus is async with DMA (#41): SD transfers are awaited by the
     // executor instead of stuffing the FIFO with the CPU, and the panel's
     // plane pushes ride the same DMA. Per-device rates are applied at use
-    // (panel 16 MHz per burst, SD 25/40 MHz per transaction); the initial config
+    // (panel 20 MHz per burst, SD 25/40 MHz per transaction); the initial config
     // here is just a valid placeholder.
     let spi_config = esp_hal::spi::master::Config::default()
-        .with_frequency(Rate::from_mhz(16))
+        .with_frequency(Rate::from_mhz(20))
         .with_mode(Mode::_0);
     let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = esp_hal::dma_buffers!(4096);
     let dma_rx = esp_hal::dma::DmaRxBuf::new(rx_descriptors, rx_buffer).expect("dma rx buf");
