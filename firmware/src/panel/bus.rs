@@ -24,9 +24,13 @@
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
 
+use core::future::Future;
+use core::task::Poll;
+
+use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::spi::SpiBus;
-use esp_hal::gpio::{Input, Level, Output};
+use esp_hal::gpio::{Event, Input, Level, Output};
 use esp_hal::spi::master::Config;
 use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
@@ -329,5 +333,68 @@ impl<'d> EpdBus<'d> {
             start.elapsed().as_millis()
         );
         Ok(())
+    }
+
+    /// Wait for a refresh completion edge without waking once per millisecond.
+    ///
+    /// The level poll before arming prevents the idle level from being
+    /// mistaken for a completed refresh. The edge future is polled once before
+    /// the level is checked again, so a completion in that narrow gap remains
+    /// latched by the GPIO interrupt.
+    pub async fn wait_refresh_complete(&mut self, tag: &str) -> PanelResult {
+        let (active, completed) = match self.model {
+            DeviceModel::X3 => (Level::Low, Level::High),
+            DeviceModel::X4 => (Level::High, Level::Low),
+        };
+        let start = Instant::now();
+        while self.busy.level() != active && start.elapsed() < Duration::from_millis(20) {
+            Timer::after(Duration::from_millis(1)).await;
+        }
+
+        let edge_event = match self.model {
+            DeviceModel::X3 => Event::RisingEdge,
+            DeviceModel::X4 => Event::FallingEdge,
+        };
+        let busy: *mut Input<'d> = &mut self.busy;
+        let mut edge = core::pin::pin!(self.busy.wait_for(edge_event));
+        // `Input` exposes the GPIO level through a shared borrow, while the
+        // edge future owns a mutable borrow until it completes. The future is
+        // only polled here and in `select`; this pointer is the one immediate
+        // level recheck required after its interrupt is armed.
+        let already_completed = core::future::poll_fn(|cx| {
+            if edge.as_mut().poll(cx).is_ready() {
+                Poll::Ready(true)
+            } else {
+                // SAFETY: `edge` and this read run on the same executor; the
+                // GPIO future does not access the Rust `Input` value after its
+                // poll returns pending.
+                let level = unsafe { (*busy).level() };
+                Poll::Ready(level == completed)
+            }
+        })
+        .await;
+        if already_completed {
+            println!(
+                "[PANEL] wait complete: {} ({}ms)",
+                tag,
+                start.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+
+        match select(edge, Timer::after(Duration::from_secs(30))).await {
+            Either::First(()) => {
+                println!(
+                    "[PANEL] wait complete: {} ({}ms)",
+                    tag,
+                    start.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Either::Second(()) => {
+                println!("[PANEL] BUSY TIMEOUT: {tag} — panel hung");
+                Err(PanelError::BusyTimeout)
+            }
+        }
     }
 }

@@ -540,6 +540,10 @@ struct DecodeWindow {
 }
 
 impl DecodeWindow {
+    fn has_request(self) -> bool {
+        self.request.is_some()
+    }
+
     /// Start exactly one requested decode slice inside a panel driver's
     /// declared BUSY window.
     fn start(self) {
@@ -1444,8 +1448,12 @@ async fn run_present_job<P: EinkPanel>(
     let mode = job.mode();
     match job {
         PreparedPresent::Bw(job) => {
-            let mut overlap = move || decode.start();
-            let commit = job.push_overlapping(fb, panel, &mut overlap).await;
+            let commit = if decode.has_request() {
+                let mut overlap = move || decode.start();
+                job.push_overlapping(fb, panel, &mut overlap).await
+            } else {
+                job.push(fb, panel).await
+            };
             decode.finish().await;
             let commit = commit?;
             let mut app = app_mutex.lock().await;
@@ -1460,8 +1468,12 @@ async fn run_present_job<P: EinkPanel>(
             }))
         }
         PreparedPresent::Gray(job) => {
-            let mut overlap = move || decode.start();
-            let job = job.push_base_overlapping(fb, panel, &mut overlap).await;
+            let job = if decode.has_request() {
+                let mut overlap = move || decode.start();
+                job.push_base_overlapping(fb, panel, &mut overlap).await
+            } else {
+                job.push_base(fb, panel).await
+            };
             decode.finish().await;
             let job = job?;
             let (job, decode_progressed) = {
