@@ -1,0 +1,25 @@
+accepted = [
+  "MIT",
+  "Apache-2.0",
+  "ISC",
+  "Unicode-3.0",
+  "0BSD",
+  "BSL-1.0",
+  "Zlib",
+  "Unlicense",
+]
+targets = ["riscv32imc-unknown-none-elf"]
+ignore-dev-dependencies = true
+
+[u8g2-fonts.clarify]
+license = "MIT OR Apache-2.0"
+
+[[u8g2-fonts.clarify.files]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "fe87c00042541e987d9c5fe4a6f3cd6a9440ed23312bf36275f0473ab41f6bf8"
+
+[[u8g2-fonts.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"

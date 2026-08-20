@@ -45,6 +45,15 @@ then remain confined to the inactive application slot and OTA metadata.
 The build probes the X3-only I2C peripherals at boot and selects either the
 **Xteink X3** (UC8253 792x528) or **Xteink X4** (SSD1677 800x480) panel driver.
 
+## Releases
+
+Run the **Release firmware** workflow and choose `major`, `minor`, `patch`, or
+`specific` (use `specific` for versions such as `1.0.0-rc.1`). The workflow
+opens a version/changelog PR; merging it publishes both model-named binaries,
+release notes, the project license, and generated third-party licenses.
+Both binary names contain the same firmware because model detection happens at
+boot. Pre-release SemVer versions are published as GitHub prereleases.
+
 What it does on real hardware:
 
 - **Serial logging** over USB-Serial-JTAG (esp-println) + panic backtraces
