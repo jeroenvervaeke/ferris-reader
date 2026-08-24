@@ -174,6 +174,7 @@ let build_step = (named-step $release "Build X3 and X4 app binaries")
 let attest = (named-step $release "Attest app binary provenance")
 let publish = (named-step $release "Publish release")
 check ($attest.uses == "actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661") "provenance action changed"
+check ($attest.if == "steps.version.outputs.release == 'true' && github.event.repository.visibility == 'public'") "provenance must only run for public repositories"
 check (($attest.with | get subject-path) == "target/ferris-reader-*.bin") "provenance subjects changed"
 let ordered = [$install $build_step $attest $publish] | each {|wanted| $release_steps | enumerate | where {|row| $row.item == $wanted } | get 0.index }
 check ($ordered == ($ordered | sort)) "firmware must be built, attested, then released"
