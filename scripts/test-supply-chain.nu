@@ -127,7 +127,12 @@ check (($release_app.with | get permission-contents) == "write") "release app la
 check (($release_app.with | get permission-pull-requests) == "write") "release app lacks pull request write permission"
 let prepare_checkout = ($prepare.steps | where {|action| ($action | get -o uses | default "") == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" })
 check (($prepare_checkout | length) == 1 and ($prepare_checkout.0.with | get token) == '${{ steps.release-app.outputs.token }}') "prepare checkout must use the release app token"
-check ((named-step $prepare "Open release PR").env.GH_TOKEN == '${{ steps.release-app.outputs.token }}') "release PR must use the release app token"
+let release_pr = (named-step $prepare "Open release PR")
+check ($release_pr.uses == "peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1") "release PR action changed"
+check (($release_pr.with | get token) == '${{ steps.release-app.outputs.token }}') "release PR must use the release app token"
+check (($release_pr.with | get sign-commits) == true) "release PR commits must be signed"
+check (($release_pr.with | get branch) == 'release/v${{ steps.version.outputs.version }}') "release PR branch changed"
+check (($release_pr.with | get add-paths | lines) == [Cargo.toml Cargo.lock firmware/Cargo.toml firmware/Cargo.lock CHANGELOG.md]) "release PR file set changed"
 
 let prepare_tools = (run-lines (named-step $prepare "Install git-cliff").run)
 let release_tools = (run-lines (named-step $release "Install release tools").run)

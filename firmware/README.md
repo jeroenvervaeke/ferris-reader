@@ -55,7 +55,8 @@ Both binary names contain the same firmware because model detection happens at
 boot. Pre-release SemVer versions are published as GitHub prereleases.
 The repository needs `RELEASE_APP_CLIENT_ID` and the installed GitHub App's PEM
 as the `RELEASE_APP_PRIVATE_KEY` Actions secrets; the app needs Contents and
-Pull requests read/write access.
+Pull requests read/write access. Release-preparation commits are signed as the
+installed App's bot account.
 
 What it does on real hardware:
 
