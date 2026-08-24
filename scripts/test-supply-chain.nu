@@ -121,7 +121,7 @@ check (not ($publisher_source =~ 'rust-cache|actions/cache|cache-(?:from|to):|re
 let release_app = (named-step $prepare "Create release app token")
 check ($release_app.uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1") "release app token action changed"
 check (($release_app | get id) == "release-app") "release app token step ID changed"
-check (($release_app.with | get client-id) == '${{ vars.RELEASE_APP_CLIENT_ID }}') "release app client ID changed"
+check (($release_app.with | get client-id) == '${{ secrets.RELEASE_APP_CLIENT_ID }}') "release app client ID changed"
 check (($release_app.with | get private-key) == '${{ secrets.RELEASE_APP_PRIVATE_KEY }}') "release app private key changed"
 check (($release_app.with | get permission-contents) == "write") "release app lacks contents write permission"
 check (($release_app.with | get permission-pull-requests) == "write") "release app lacks pull request write permission"

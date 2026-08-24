@@ -53,9 +53,9 @@ opens a version/changelog PR; merging it publishes both model-named binaries,
 release notes, the project license, and generated third-party licenses.
 Both binary names contain the same firmware because model detection happens at
 boot. Pre-release SemVer versions are published as GitHub prereleases.
-The repository needs `RELEASE_APP_CLIENT_ID` as an Actions variable and the
-installed GitHub App's PEM as the `RELEASE_APP_PRIVATE_KEY` Actions secret; the
-app needs Contents and Pull requests read/write access.
+The repository needs `RELEASE_APP_CLIENT_ID` and the installed GitHub App's PEM
+as the `RELEASE_APP_PRIVATE_KEY` Actions secrets; the app needs Contents and
+Pull requests read/write access.
 
 What it does on real hardware:
 
