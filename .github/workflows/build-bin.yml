@@ -1,40 +1,184 @@
-name: Build firmware binary
+name: Release firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version to release
+        required: true
+        type: choice
+        options: [patch, minor, major, specific]
+      version:
+        description: Specific SemVer (for example 1.0.0-rc.1)
+        required: false
+        type: string
+  push:
+    branches: [master]
+    paths:
+      - Cargo.toml
+      - firmware/Cargo.toml
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+concurrency:
+  group: firmware-release
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Xteink X3 app binary
+  prepare:
+    name: Prepare release PR
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build app binary
+        with:
+          fetch-depth: 0
+      - name: Install git-cliff
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/git-cliff.tar.gz"
+          curl --fail --location --silent --show-error \
+            https://github.com/orhun/git-cliff/releases/download/v2.13.1/git-cliff-2.13.1-x86_64-unknown-linux-musl.tar.gz \
+            --output "$archive"
+          echo "200d2535da6d9703f3bcc8a4d159c3b55eacdb01cf2148c55b3eee9dd04d5249  $archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --strip-components=1 \
+            --directory "$RUNNER_TEMP" git-cliff-2.13.1/git-cliff
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Bump versions and changelog
+        id: version
+        env:
+          RELEASE_KIND: ${{ inputs.bump }}
+          SPECIFIC_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/master
+          current="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' firmware/Cargo.toml)"
+          [[ "$current" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+          IFS=. read -r major minor patch <<< "${current%%[-+]*}"
+          case "$RELEASE_KIND" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+            specific) version="${SPECIFIC_VERSION#v}" ;;
+            *) exit 1 ;;
+          esac
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+          test "$version" != "$current"
+          test -z "$(git tag --list "v$version")"
+          sed -i "s/^version = \"$current\"$/version = \"$version\"/" Cargo.toml firmware/Cargo.toml
+          test "$(grep -Fxc "version = \"$version\"" Cargo.toml)" -eq 1
+          test "$(grep -Fxc "version = \"$version\"" firmware/Cargo.toml)" -eq 1
+          cargo metadata --format-version 1 >/dev/null
+          cargo metadata --manifest-path firmware/Cargo.toml --format-version 1 >/dev/null
+          git-cliff --tag "v$version" --output CHANGELOG.md
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="release/v$VERSION"
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add Cargo.toml Cargo.lock firmware/Cargo.toml firmware/Cargo.lock CHANGELOG.md
+          git diff --cached --check
+          git commit -m "chore(release): prepare for v$VERSION"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base master --head "$branch" \
+            --title "chore(release): prepare for v$VERSION" \
+            --body "Bumps the firmware to v$VERSION and updates the changelog. Merging publishes the release."
+
+  release:
+    name: Build and publish firmware
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Verify release version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' firmware/Cargo.toml)"
+          previous="$(git show HEAD^:firmware/Cargo.toml | sed -n 's/^version = "\([^"]*\)"$/\1/p')"
+          if test "$version" = "$previous"; then
+            echo 'release=false' >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+          test "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)" = "$version"
+          test -z "$(git tag --list "v$version")"
+          cargo metadata --locked --format-version 1 >/dev/null
+          cargo metadata --locked --manifest-path firmware/Cargo.toml --format-version 1 >/dev/null
+          echo 'release=true' >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install release tools
+        if: steps.version.outputs.release == 'true'
         run: |
           set -euo pipefail
           test ! -e target
           test ! -e firmware/target
           cargo install espflash --version =4.5.0 --locked
+          tools="$RUNNER_TEMP/release-tools"
+          mkdir "$tools"
+          curl --fail --location --silent --show-error \
+            https://github.com/orhun/git-cliff/releases/download/v2.13.1/git-cliff-2.13.1-x86_64-unknown-linux-musl.tar.gz \
+            --output "$tools/git-cliff.tar.gz"
+          echo "200d2535da6d9703f3bcc8a4d159c3b55eacdb01cf2148c55b3eee9dd04d5249  $tools/git-cliff.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$tools/git-cliff.tar.gz" --strip-components=1 \
+            --directory "$tools" git-cliff-2.13.1/git-cliff
+          curl --fail --location --silent --show-error \
+            https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.2/cargo-about-0.9.2-x86_64-unknown-linux-musl.tar.gz \
+            --output "$tools/cargo-about.tar.gz"
+          echo "9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af  $tools/cargo-about.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$tools/cargo-about.tar.gz" --strip-components=1 \
+            --directory "$tools" cargo-about-0.9.2-x86_64-unknown-linux-musl/cargo-about
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Generate release files
+        if: steps.version.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git-cliff --unreleased --tag "v$VERSION" --strip header --output RELEASE_NOTES.md
+          cargo about generate --fail --locked --manifest-path firmware/Cargo.toml \
+            --output-file THIRD_PARTY_LICENSES.html about.hbs
+      - name: Build X3 and X4 app binaries
+        if: steps.version.outputs.release == 'true'
+        run: |
+          set -euo pipefail
           (cd firmware && cargo build --locked --release)
           mkdir -p target
           espflash save-image --chip esp32c3 --flash-size 16mb --partition-table firmware/partitions.csv --target-app-partition app0 firmware/target/riscv32imc-unknown-none-elf/release/ferris-firmware target/ferris-reader-x3.bin
+          cp target/ferris-reader-x3.bin target/ferris-reader-x4.bin
       - name: Attest app binary provenance
+        if: steps.version.outputs.release == 'true'
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:
-          subject-path: target/ferris-reader-x3.bin
-      - name: Publish app binary
+          subject-path: target/ferris-reader-*.bin
+      - name: Publish release
+        if: steps.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "build-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+          set -euo pipefail
+          args=()
+          if [[ "$VERSION" == *-* ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          gh release create "v$VERSION" \
             target/ferris-reader-x3.bin \
+            target/ferris-reader-x4.bin \
+            RELEASE_NOTES.md LICENSE THIRD_PARTY_LICENSES.html \
             --target "$GITHUB_SHA" \
-            --title "Ferris Reader build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
-            --notes "Development build from commit ${GITHUB_SHA}." \
-            --prerelease \
-            --latest=false
+            --title "Ferris Reader v$VERSION" \
+            --notes-file RELEASE_NOTES.md \
+            "${args[@]}"

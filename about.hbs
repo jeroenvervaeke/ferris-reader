@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferris Reader third-party licenses</title>
+  <style>
+    body { font: 16px/1.5 sans-serif; margin: 2rem auto; max-width: 70rem; padding: 0 1rem; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Ferris Reader third-party licenses</h1>
+  {{#each licenses}}
+  <section id="{{id}}">
+    <h2>{{name}}</h2>
+    <p>Used by:
+      {{#each used_by}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/each}}
+    </p>
+    <pre>{{text}}</pre>
+  </section>
+  {{/each}}
+</body>
+</html>
