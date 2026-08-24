@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-blockstream"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aligned",
  "block-device-driver",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "allocator-api2",
  "critical-section",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-firmware"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aligned",
  "block-device-adapters",
@@ -949,18 +949,18 @@ dependencies = [
 
 [[package]]
 name = "ferris-hal"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ferris-input"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferris-hal",
 ]
 
 [[package]]
 name = "ferris-sdspi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "find-msvc-tools"
