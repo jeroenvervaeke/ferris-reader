@@ -167,7 +167,7 @@ jobs:
           espflash save-image --chip esp32c3 --flash-size 16mb --partition-table firmware/partitions.csv --target-app-partition app0 firmware/target/riscv32imc-unknown-none-elf/release/ferris-firmware target/ferris-reader-x3.bin
           cp target/ferris-reader-x3.bin target/ferris-reader-x4.bin
       - name: Attest app binary provenance
-        if: steps.version.outputs.release == 'true'
+        if: steps.version.outputs.release == 'true' && github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:
           subject-path: target/ferris-reader-*.bin
