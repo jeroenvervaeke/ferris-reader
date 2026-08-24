@@ -1,7 +1,7 @@
 [package]
 name = "ferris-firmware"
 description = "ESP32-C3 firmware shell: Embassy executor + esp-hal drivers around ferris-core"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 
