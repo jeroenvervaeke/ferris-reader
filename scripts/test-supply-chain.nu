@@ -114,9 +114,20 @@ let publisher = (open .github/workflows/build-bin.yml)
 let publisher_source = (open --raw .github/workflows/build-bin.yml)
 let prepare = $publisher.jobs.prepare
 let release = $publisher.jobs.release
-check ($prepare.permissions == {contents: write, pull-requests: write}) "prepare job permissions changed"
+check ($prepare.permissions == {contents: read}) "prepare job permissions changed"
 check ($release.permissions == {contents: write, id-token: write, attestations: write}) "release job permissions changed"
 check (not ($publisher_source =~ 'rust-cache|actions/cache|cache-(?:from|to):|restore-keys:|install-action|cargo-binstall|binstall|(?:^|[^\w-])just(?:[^\w-]|$)')) "firmware publisher must not use caches or external installers"
+
+let release_app = (named-step $prepare "Create release app token")
+check ($release_app.uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1") "release app token action changed"
+check (($release_app | get id) == "release-app") "release app token step ID changed"
+check (($release_app.with | get client-id) == '${{ vars.RELEASE_APP_CLIENT_ID }}') "release app client ID changed"
+check (($release_app.with | get private-key) == '${{ secrets.RELEASE_APP_PRIVATE_KEY }}') "release app private key changed"
+check (($release_app.with | get permission-contents) == "write") "release app lacks contents write permission"
+check (($release_app.with | get permission-pull-requests) == "write") "release app lacks pull request write permission"
+let prepare_checkout = ($prepare.steps | where {|action| ($action | get -o uses | default "") == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" })
+check (($prepare_checkout | length) == 1 and ($prepare_checkout.0.with | get token) == '${{ steps.release-app.outputs.token }}') "prepare checkout must use the release app token"
+check ((named-step $prepare "Open release PR").env.GH_TOKEN == '${{ steps.release-app.outputs.token }}') "release PR must use the release app token"
 
 let prepare_tools = (run-lines (named-step $prepare "Install git-cliff").run)
 let release_tools = (run-lines (named-step $release "Install release tools").run)
