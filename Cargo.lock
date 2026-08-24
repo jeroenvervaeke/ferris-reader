@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-blockstream"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aligned",
  "block-device-driver",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "allocator-api2 0.3.1",
  "critical-section",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-debug"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ferris-core",
  "ferris-emulator",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-emulator"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "ferris-core",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-fontgen"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "embedded-graphics",
  "fontdue",
@@ -364,18 +364,18 @@ dependencies = [
 
 [[package]]
 name = "ferris-hal"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ferris-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ferris-hal",
 ]
 
 [[package]]
 name = "ferris-sdspi"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "flate2"

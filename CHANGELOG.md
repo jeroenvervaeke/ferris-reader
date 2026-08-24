@@ -2,7 +2,7 @@
 
 All notable changes to Ferris Reader are documented here.
 
-## 0.1.1 - 2026-08-24
+## 0.1.2 - 2026-08-24
 ### Bug fixes
 - **firmware:** Enable eFuse ADC calibration — makes all 7 buttons work
 - **emulator:** Render panel at native pixel size
@@ -72,6 +72,7 @@ All notable changes to Ferris Reader are documented here.
 - **website:** Add mobile navigation (#252)
 - **release:** Authenticate as GitHub App (#256)
 - **release:** Read client ID secret (#257)
+- **release:** Skip private attestations (#259)
 ### Documentation
 - Reframe project as inspired by CrossPoint, not a port
 - Mark the TXT reader landed
