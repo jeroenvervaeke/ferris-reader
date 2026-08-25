@@ -190,3 +190,32 @@ jobs:
             --title "Ferris Reader v$VERSION" \
             --notes-file RELEASE_NOTES.md \
             "${args[@]}"
+      - name: Publish release to the object store
+        if: steps.version.outputs.release == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.S3_REGION || 'us-east-1' }}
+          AWS_EC2_METADATA_DISABLED: "true"
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_PREFIX: ${{ secrets.S3_PREFIX || 'firmware' }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          aws --version
+          bundle="$RUNNER_TEMP/object-store"
+          mkdir "$bundle"
+          python3 website/scripts/web_release.py stage \
+            target/ferris-reader-x3.bin "$bundle" \
+            --version "v$VERSION" \
+            --commit "$GITHUB_SHA"
+          cp target/ferris-reader-x4.bin RELEASE_NOTES.md LICENSE THIRD_PARTY_LICENSES.html "$bundle"
+          aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress --recursive \
+            "$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"
+          if [[ "$VERSION" == *-* ]]; then
+            exit
+          fi
+          aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress \
+            "$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"

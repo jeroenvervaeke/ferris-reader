@@ -69,14 +69,16 @@ for dockerfile in $dockerfiles {
   }
 }
 
-let website_bases = (open --raw website/Dockerfile | lines | each { str trim })
+let website_dockerfile = (open --raw website/Dockerfile)
+let website_bases = ($website_dockerfile | lines | each { str trim })
 for base in [
-  "FROM python:3.13-slim-bookworm@sha256:00faa2debb87529f9f0764e9491d8ba400a3678976616c3bd7cb193745ac20d1 AS release-files"
   "FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder"
   "FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241"
 ] {
   check ($base in $website_bases) "website Docker bases differ from reviewed pins"
 }
+check (not ($website_dockerfile | str contains "public/firmware")) "the website image must not bake in a firmware bundle"
+check ("public/firmware" in (open --raw website/.dockerignore | lines)) "a local firmware bundle must stay out of the image context"
 
 for path in $workflow_paths {
   for row in ((open $path).jobs | transpose name job) {
@@ -176,8 +178,9 @@ let publish = (named-step $release "Publish release")
 check ($attest.uses == "actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661") "provenance action changed"
 check ($attest.if == "steps.version.outputs.release == 'true' && github.event.repository.visibility == 'public'") "provenance must only run for public repositories"
 check (($attest.with | get subject-path) == "target/ferris-reader-*.bin") "provenance subjects changed"
-let ordered = [$install $build_step $attest $publish] | each {|wanted| $release_steps | enumerate | where {|row| $row.item == $wanted } | get 0.index }
-check ($ordered == ($ordered | sort)) "firmware must be built, attested, then released"
+let objects = (named-step $release "Publish release to the object store")
+let ordered = [$install $build_step $attest $publish $objects] | each {|wanted| $release_steps | enumerate | where {|row| $row.item == $wanted } | get 0.index }
+check ($ordered == ($ordered | sort)) "firmware must be built, attested, released, then published to the object store"
 let publish_lines = (run-lines $publish.run)
 for command in [
   'gh release create "v$VERSION" \'
@@ -194,27 +197,39 @@ for command in [
 let deployment = (open .github/workflows/docker.yml)
 let deployment_source = (open --raw .github/workflows/docker.yml)
 let deploy_job = ($deployment.jobs | get build-and-push)
-check ($deploy_job.permissions.attestations == "read") "website deployment lacks attestation read permission"
 check (not ($deployment_source =~ 'cache-(?:from|to):')) "website deployment must not use build caches"
-let stage = (run-lines (named-step $deploy_job "Stage released firmware").run)
-for command in [
-  'test "$commit" = "$approved_commit"'
-  'test "$tag_commit" = "$approved_commit"'
-  '--repo "$GITHUB_REPOSITORY" \'
-  '--signer-workflow "github.com/${GITHUB_REPOSITORY}/.github/workflows/build-bin.yml" \'
-  '--source-digest "$approved_commit" \'
-  "--deny-self-hosted-runners \\"
-  "--predicate-type https://slsa.dev/provenance/v1"
-  '--expected-sha256 "$approved_sha256"'
-] {
-  check ($command in $stage) $"firmware provenance check changed: ($command)"
+check (($deploy_job.permissions | get -o attestations) == null) "website deployment no longer verifies attestations"
+for banned in ["web_release.py stage" "gh release download" "gh attestation verify" "firmware_release_tag"] {
+  check (not ($deployment_source | str contains $banned)) $"the website image must not bundle firmware: ($banned)"
 }
-check (not ($stage | any {|line| $line | str contains '--signer-digest "$approved_commit"' })) "source commit cannot be the signer digest"
-let download_index = ($stage | enumerate | where {|row| $row.item == 'gh release download "$tag" --pattern "$asset" --dir "$temporary"' } | get -o 0.index)
-let verify_index = ($stage | enumerate | where {|row| $row.item == 'gh attestation verify "$temporary/$asset" \' } | get -o 0.index)
-let predicate_index = ($stage | enumerate | where {|row| $row.item == "--predicate-type https://slsa.dev/provenance/v1" } | get -o 0.index)
-let stage_index = ($stage | enumerate | where {|row| $row.item == "python3 website/scripts/web_release.py stage \\" } | get -o 0.index)
-check ($download_index != null and $verify_index == $download_index + 1) "attestation must immediately follow download"
-check ($predicate_index != null and $stage_index == $predicate_index + 1) "staging must immediately follow attestation"
+check ((named-step $deploy_job "Smoke-test website image").run | str contains "website/scripts/test_container.sh") "website smoke test changed"
 
+let object_store = (run-lines (named-step $release "Publish release to the object store").run)
+for command in [
+  "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  "python3 website/scripts/web_release.py stage \\"
+  'target/ferris-reader-x3.bin "$bundle" \'
+  '--version "v$VERSION" \'
+  '--commit "$GITHUB_SHA"'
+  'cp target/ferris-reader-x4.bin RELEASE_NOTES.md LICENSE THIRD_PARTY_LICENSES.html "$bundle"'
+  'aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress --recursive \'
+  '"$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"'
+  'if [[ "$VERSION" == *-* ]]; then'
+  '"$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"'
+] {
+  check ($command in $object_store) $"object store publish changed: ($command)"
+}
+
+# The step runs on a PATH no earlier step can write to.
+let path_index = ($object_store | enumerate | where {|row| $row.item == "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } | get -o 0.index)
+check ($path_index == 1) "the credentialed step must reset PATH before running anything"
+
+# Promotion is one signed object, written last and never for a prerelease.
+let versioned_index = ($object_store | enumerate | where {|row| $row.item == '"$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"' } | get -o 0.index)
+let guard_index = ($object_store | enumerate | where {|row| $row.item == 'if [[ "$VERSION" == *-* ]]; then' } | get -o 0.index)
+let pointer_index = ($object_store | enumerate | where {|row| $row.item == '"$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"' } | get -o 0.index)
+check ($versioned_index != null and $guard_index != null and $pointer_index != null) "object store publish lost a step"
+check ($versioned_index < $guard_index and $guard_index < $pointer_index) "a prerelease must not be promoted to latest"
+check (($object_store | get ($guard_index + 1)) == "exit") "the prerelease guard must stop the step"
+check (($object_store | where {|line| $line | str contains "latest" } | length) == 1) "latest must be written exactly once"
 print "supply-chain checks passed"

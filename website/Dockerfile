@@ -1,10 +1,3 @@
-FROM python:3.13-slim-bookworm@sha256:00faa2debb87529f9f0764e9491d8ba400a3678976616c3bd7cb193745ac20d1 AS release-files
-
-WORKDIR /site
-COPY scripts/web_release.py ./scripts/web_release.py
-COPY public ./public
-RUN python3 scripts/web_release.py check public/firmware
-
 FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder
 
 WORKDIR /app
@@ -22,7 +15,9 @@ FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639
 
 WORKDIR /app
 COPY --from=builder /app/target/release/ferris-reader-website /usr/local/bin/ferris-reader-website
-COPY --from=release-files /site/public ./public
+# The firmware is not baked in: the server reads the promoted release from the
+# object store named by S3_ENDPOINT (see README.md).
+COPY public ./public
 COPY --from=builder /wasm ./public/wasm
 
 ENV BIND=0.0.0.0:8080

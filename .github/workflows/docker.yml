@@ -2,19 +2,6 @@ name: Build and push website image
 
 on:
   workflow_dispatch:
-    inputs:
-      firmware_release_tag:
-        description: Stable firmware release tag to bundle
-        required: true
-        type: string
-      firmware_commit:
-        description: Approved firmware commit (40 lowercase hex)
-        required: true
-        type: string
-      firmware_sha256:
-        description: Approved firmware asset SHA-256 (64 lowercase hex)
-        required: true
-        type: string
 
 env:
   REGISTRY: ghcr.io
@@ -25,7 +12,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      attestations: read
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -33,49 +19,8 @@ jobs:
       - name: Test firmware bundle validator
         run: python3 website/scripts/test_web_release.py
 
-      - name: Stage released firmware
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FIRMWARE_RELEASE_TAG: ${{ inputs.firmware_release_tag }}
-          FIRMWARE_COMMIT: ${{ inputs.firmware_commit }}
-          FIRMWARE_SHA256: ${{ inputs.firmware_sha256 }}
-        run: |
-          set -euo pipefail
-          tag="$FIRMWARE_RELEASE_TAG"
-          approved_commit="$FIRMWARE_COMMIT"
-          approved_sha256="$FIRMWARE_SHA256"
-          test -n "$tag"
-          [[ "$approved_commit" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$approved_sha256" =~ ^[0-9a-f]{64}$ ]]
-          release="$(gh release view "$tag" --json tagName,targetCommitish,isDraft,isPrerelease)"
-          jq -e --arg tag "$tag" \
-            '.tagName == $tag and .isDraft == false and .isPrerelease == false' \
-            <<<"$release" >/dev/null
-          target="$(jq -er '.targetCommitish | select(type == "string" and length > 0)' <<<"$release")"
-          commit="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/commits" \
-            -f sha="$target" -f per_page=1 --jq '.[0].sha')"
-          tag_commit="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/commits" \
-            -f sha="$tag" -f per_page=1 --jq '.[0].sha')"
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          test "$commit" = "$approved_commit"
-          test "$tag_commit" = "$approved_commit"
-
-          temporary="$(mktemp -d)"
-          trap 'rm -r -- "$temporary"' EXIT
-          asset=ferris-reader-x3.bin
-          gh release download "$tag" --pattern "$asset" --dir "$temporary"
-          gh attestation verify "$temporary/$asset" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "github.com/${GITHUB_REPOSITORY}/.github/workflows/build-bin.yml" \
-            --source-digest "$approved_commit" \
-            --deny-self-hosted-runners \
-            --predicate-type https://slsa.dev/provenance/v1
-          python3 website/scripts/web_release.py stage \
-            "$temporary/$asset" website/public/firmware \
-            --version "$tag" \
-            --commit "$approved_commit" \
-            --expected-sha256 "$approved_sha256"
-
+      # The image carries no firmware: it reads the promoted release from the
+      # object store, so publishing firmware never rebuilds the website.
       - name: Smoke-test website image
         run: website/scripts/test_container.sh
 
