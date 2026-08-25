@@ -2,6 +2,9 @@
 
 All notable changes to Ferris Reader are documented here.
 
+## 0.1.3 - 2026-08-25
+### Features
+- **release:** Serve firmware from the release object store (#261)
 ## 0.1.2 - 2026-08-24
 ### Bug fixes
 - **firmware:** Enable eFuse ADC calibration — makes all 7 buttons work
