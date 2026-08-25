@@ -1,64 +1,60 @@
 #!/bin/sh
 set -eu
 
+# Smoke-tests the published image. The firmware bundle is no longer baked in,
+# so the two build-time rejection cases this script used to prove now live
+# where the checks moved to: scripts/test_web_release.py covers what the
+# publisher refuses to stage, and the server's Rust tests cover what it
+# refuses to serve from the object store.
+
 site=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 temporary=$(mktemp -d)
 context="$temporary/context"
 image="ferris-reader-website-smoke-$$"
-container=
+containers=
 
 cleanup() {
-    if [ -n "$container" ]; then
+    for container in $containers; do
         docker rm -f "$container" >/dev/null 2>&1 || true
-    fi
+    done
     docker image rm "$image" >/dev/null 2>&1 || true
     rm -r -- "$temporary"
 }
 trap cleanup EXIT INT TERM
 
+start() {
+    container=$(docker run -d -p 127.0.0.1::8080 "$@" "$image")
+    containers="$containers $container"
+    address=$(docker port "$container" 8080/tcp)
+    port=${address##*:}
+    attempt=0
+    until curl -fsS "http://127.0.0.1:$port/" >/dev/null; do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 30 ]; then
+            docker logs "$container" >&2
+            echo "Website container did not become ready" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+status() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$1"
+}
+
 mkdir "$context"
-tar -C "$site" --exclude=target --exclude=scripts/__pycache__ \
+tar -C "$site" --exclude=target --exclude=scripts/__pycache__ --exclude=public/firmware \
     -cf "$temporary/context.tar" .
 tar -C "$context" -xf "$temporary/context.tar"
-if [ "${1:-}" = "--fixture" ]; then
-    python3 "$site/scripts/test_web_release.py" fixture "$context/public/firmware"
-else
-    python3 "$site/scripts/web_release.py" check "$context/public/firmware"
-fi
-mkdir "$temporary/bundle"
-cp "$context/public/firmware/release.json" "$temporary/bundle/release.json"
-cp "$context/public/firmware/ferris-reader-x3.bin" "$temporary/bundle/ferris-reader-x3.bin"
-
-python3 "$site/scripts/test_web_release.py" old-schema "$context/public/firmware"
-if docker build --target release-files "$context" >"$temporary/old-schema.log" 2>&1; then
-    echo "Docker accepted a stale firmware manifest" >&2
-    exit 1
-fi
-
-cp "$temporary/bundle/release.json" "$context/public/firmware/release.json"
-cp "$temporary/bundle/ferris-reader-x3.bin" "$context/public/firmware/ferris-reader-x3.bin"
-python3 "$site/scripts/test_web_release.py" mismatch "$context/public/firmware"
-if docker build --target release-files "$context" >"$temporary/mismatch.log" 2>&1; then
-    echo "Docker accepted a mismatched firmware image" >&2
-    exit 1
-fi
-
-cp "$temporary/bundle/release.json" "$context/public/firmware/release.json"
-cp "$temporary/bundle/ferris-reader-x3.bin" "$context/public/firmware/ferris-reader-x3.bin"
 docker build -t "$image" "$context"
-container=$(docker run -d -p 127.0.0.1::8080 "$image")
-address=$(docker port "$container" 8080/tcp)
-port=${address##*:}
-attempt=0
-until curl -fsS "http://127.0.0.1:$port/" >/dev/null; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 30 ]; then
-        docker logs "$container" >&2
-        echo "Website container did not become ready" >&2
-        exit 1
-    fi
-    sleep 1
-done
+
+# A staged local bundle is served straight from the image directory, which is
+# the path a developer runs against.
+mkdir "$temporary/local"
+python3 "$site/scripts/test_web_release.py" fixture "$temporary/local/firmware"
+chmod -R a+rX "$temporary/local"
+start -v "$temporary/local/firmware:/app/public/firmware:ro"
 
 csp=$(curl -fsSI "http://127.0.0.1:$port/" \
     | tr -d '\r' \
@@ -90,3 +86,23 @@ digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256
 curl -fsS "http://127.0.0.1:$port/firmware/ferris-reader-x3.bin?sha256=$digest" \
     -o "$temporary/fetched/ferris-reader-x3.bin"
 python3 "$site/scripts/web_release.py" check "$temporary/fetched"
+
+# A configured object store takes over both installer downloads. An unreachable
+# store must report a bad gateway, never fall back to something baked into the
+# image and never serve a 404 the installer would read as a missing release.
+start -e S3_ENDPOINT=http://127.0.0.1:1 -e S3_BUCKET=releases \
+    -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret
+for path in /firmware/release.json /firmware/ferris-reader-x3.bin; do
+    code=$(status "$path")
+    if [ "$code" != 502 ]; then
+        echo "Website answered $code for $path with an unreachable object store" >&2
+        exit 1
+    fi
+done
+
+# A half-configured object store is a deployment mistake, not a reason to serve
+# the wrong firmware.
+if docker run --rm -e S3_BUCKET=releases "$image" >"$temporary/misconfigured.log" 2>&1; then
+    echo "Website started with an incomplete object store configuration" >&2
+    exit 1
+fi

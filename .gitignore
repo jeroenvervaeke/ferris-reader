@@ -8,3 +8,7 @@ firmware/bootloader/sdkconfig.old
 # Real books pulled off the device for local profiling/fixtures (see CLAUDE.md
 # "Real book fixtures"). Never committed — books are user data, not source.
 /ereader-books
+
+# Local object-store credentials used to verify a release before it ships.
+# Never committed: it holds live keys.
+/.env

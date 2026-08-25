@@ -1,4 +1,4 @@
-use std::{env, io, net::SocketAddr, path::Path};
+use std::{env, io, net::SocketAddr, path::Path, process};
 
 use axum::{
     http::{
@@ -10,10 +10,19 @@ use axum::{
 use tokio::net::TcpListener;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
+mod firmware;
+
 const CSP: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'";
 
-fn app(public_dir: impl AsRef<Path>) -> Router {
-    Router::new()
+/// The firmware routes come from the release object store when one is
+/// configured, and from `public/firmware` otherwise, which is how a local
+/// build serves a bundle staged by `scripts/web_release.py`.
+fn app(public_dir: impl AsRef<Path>, store: Option<firmware::ReleaseStore>) -> Router {
+    let router = match store {
+        Some(store) => Router::new().merge(firmware::router(store)),
+        None => Router::new(),
+    };
+    router
         .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
         .layer(SetResponseHeaderLayer::overriding(
             CONTENT_SECURITY_POLICY,
@@ -32,7 +41,14 @@ async fn main() -> io::Result<()> {
         .parse::<SocketAddr>()
         .expect("BIND must be an IP address and port, for example 0.0.0.0:8080");
     let public_dir = env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".into());
-    let app = app(public_dir);
+    let store = firmware::ReleaseStore::from_env().unwrap_or_else(|error| {
+        eprintln!("firmware: {error}");
+        process::exit(1)
+    });
+    if store.is_none() {
+        println!("Ferris Reader website serving firmware from {public_dir}");
+    }
+    let app = app(public_dir, store);
     let listener = TcpListener::bind(address).await?;
     println!("Ferris Reader website listening on http://{address}");
     axum::serve(listener, app).await
