@@ -15,7 +15,7 @@
 
 use std::{
     env,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,6 +42,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -50,6 +51,15 @@ const IMAGE_NAME: &str = "ferris-reader-x3.bin";
 const MANIFEST_NAME: &str = "release.json";
 /// Mutable pointer folder overwritten when a stable release is promoted.
 const POINTER: &str = "latest";
+/// The promoted release: one object holding the manifest and the signature
+/// over it. Keeping them in a single object makes promotion one atomic write,
+/// so a reader can never catch a new manifest beside an old signature and
+/// mistake an ordinary promotion for tampering.
+const POINTER_NAME: &str = "release.signed";
+/// A hex-encoded Ed25519 signature, on the envelope's first line.
+const SIGNATURE_HEX: usize = 128;
+/// Raw Ed25519 public key length, as 64 hex characters.
+const PUBLIC_KEY_HEX: usize = 64;
 const SERVICE: &str = "s3";
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// SHA-256 of the empty body every signed GET sends.
@@ -58,7 +68,25 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 const MAX_IMAGE: usize = 0x64_0000;
 const MIN_IMAGE: usize = 24;
 const MAX_MANIFEST: usize = 4096;
+const MAX_POINTER: usize = MAX_MANIFEST + SIGNATURE_HEX + 1;
+/// Every setting that only means something alongside `S3_ENDPOINT`. Naming one
+/// without the endpoint is a deployment mistake, not a reason to quietly fall
+/// back to the local bundle, so the whole list is checked and not just the
+/// credentials.
+const ENDPOINT_SETTINGS: &[&str] = &[
+    "S3_BUCKET",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "S3_REGION",
+    "S3_PREFIX",
+    "FIRMWARE_PUBLIC_KEY",
+    "FIRMWARE_TTL_SECONDS",
+];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a failing object store is left alone. Without it every visitor
+/// pays the full request timeout, twice over for a cold image, for as long as
+/// the store stays dark.
+const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_TTL: u64 = 300;
 
 type ObjectClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>;
@@ -73,6 +101,7 @@ pub struct ReleaseStore {
     region: String,
     key_id: String,
     secret: String,
+    public_key: Vec<u8>,
     ttl: Duration,
     cache: RwLock<Cache>,
 }
@@ -83,16 +112,26 @@ impl ReleaseStore {
     /// directory instead. A half-configured store is an error, never a silent
     /// fallback.
     pub fn from_env() -> Result<Option<Self>, String> {
-        let Some(endpoint) = optional("S3_ENDPOINT") else {
-            for name in ["S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"] {
-                if optional(name).is_some() {
+        Self::configured(&optional)
+    }
+
+    /// `from_env` against an arbitrary setting source, so every branch of the
+    /// configuration contract is testable without mutating the process
+    /// environment.
+    fn configured(setting: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let required = |name: &str| {
+            setting(name).ok_or_else(|| format!("{name} must be set alongside S3_ENDPOINT"))
+        };
+        let Some(endpoint) = setting("S3_ENDPOINT") else {
+            for name in ENDPOINT_SETTINGS {
+                if setting(name).is_some() {
                     return Err(format!("{name} is set but S3_ENDPOINT is missing"));
                 }
             }
             return Ok(None);
         };
         let (scheme, authority) = origin(&endpoint)?;
-        let ttl = match optional("FIRMWARE_TTL_SECONDS") {
+        let ttl = match setting("FIRMWARE_TTL_SECONDS") {
             Some(value) => value
                 .parse::<u64>()
                 .map_err(|_| "FIRMWARE_TTL_SECONDS must be a whole number of seconds".to_owned())?,
@@ -102,11 +141,15 @@ impl ReleaseStore {
             client: object_client(),
             scheme,
             authority,
-            bucket: required("S3_BUCKET")?,
-            prefix: optional("S3_PREFIX").unwrap_or_else(|| "firmware".to_owned()),
-            region: optional("S3_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+            bucket: bucket(&required("S3_BUCKET")?)?,
+            prefix: match setting("S3_PREFIX") {
+                Some(value) => prefix(&value)?,
+                None => "firmware".to_owned(),
+            },
+            region: setting("S3_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
             key_id: required("S3_ACCESS_KEY_ID")?,
             secret: required("S3_SECRET_ACCESS_KEY")?,
+            public_key: public_key(&required("FIRMWARE_PUBLIC_KEY")?)?,
             ttl: Duration::from_secs(ttl),
             cache: RwLock::new(Cache::default()),
         }))
@@ -122,7 +165,9 @@ impl ReleaseStore {
             return Ok(cached);
         }
         let key = format!("{}/{}/{IMAGE_NAME}", self.prefix, release.version.0);
-        let bytes = self.get(&key, MAX_IMAGE).await?;
+        // The manifest states the exact length, so refuse to buffer more than
+        // that rather than the whole flashable slot.
+        let bytes = self.get(&key, release.size).await?;
         if bytes.len() != release.size {
             return Err(ReleaseError::Bundle(format!(
                 "{key} is {} bytes, the manifest says {}",
@@ -137,12 +182,10 @@ impl ReleaseStore {
                 release.sha256.0
             )));
         }
-        if let Ok(mut cache) = self.cache.write() {
-            cache.image = Some(CachedImage {
-                sha256: release.sha256.clone(),
-                bytes: bytes.clone(),
-            });
-        }
+        self.cache().image = Some(CachedImage {
+            sha256: release.sha256.clone(),
+            bytes: bytes.clone(),
+        });
         Ok(bytes)
     }
 
@@ -156,17 +199,18 @@ impl ReleaseStore {
         if let Some(fresh) = self.cached_manifest(Some(self.ttl)) {
             return Ok(fresh);
         }
-        let key = format!("{}/{POINTER}/{MANIFEST_NAME}", self.prefix);
-        let error = match self.get(&key, MAX_MANIFEST).await {
+        if let Some(stale) = self.backing_off() {
+            return Ok(stale);
+        }
+        let key = format!("{}/{POINTER}/{POINTER_NAME}", self.prefix);
+        let error = match self.signed_manifest(&key).await {
             Ok(bytes) => match parse_release(&bytes) {
                 Ok(release) => {
-                    if let Ok(mut cache) = self.cache.write() {
-                        cache.manifest = Some(CachedManifest {
-                            bytes: bytes.clone(),
-                            release: release.clone(),
-                            fetched: Instant::now(),
-                        });
-                    }
+                    self.cache().manifest = Some(CachedManifest {
+                        bytes: bytes.clone(),
+                        release: release.clone(),
+                        fetched: Instant::now(),
+                    });
                     return Ok((bytes, release));
                 }
                 Err(error) => ReleaseError::Bundle(format!("{key}: {error}")),
@@ -183,7 +227,7 @@ impl ReleaseStore {
     }
 
     fn cached_manifest(&self, ttl: Option<Duration>) -> Option<(Bytes, Release)> {
-        let cache = self.cache.read().ok()?;
+        let cache = self.cache();
         let cached = cache.manifest.as_ref()?;
         match ttl {
             Some(ttl) if cached.fetched.elapsed() >= ttl => None,
@@ -192,13 +236,94 @@ impl ReleaseStore {
     }
 
     fn cached_image(&self, release: &Release) -> Option<Bytes> {
-        let cache = self.cache.read().ok()?;
+        let cache = self.cache();
         let cached = cache.image.as_ref()?;
         (cached.sha256 == release.sha256).then(|| cached.bytes.clone())
     }
 
+    /// The cache, recovered rather than abandoned if a reader panicked while
+    /// holding the lock. `Cache` is two independent `Option`s with no invariant
+    /// spanning them, so a poisoned guard still holds usable data — and
+    /// discarding it would silently and permanently disable the fallback that
+    /// keeps the installer up when the object store is unreachable.
+    fn cache(&self) -> std::sync::RwLockWriteGuard<'_, Cache> {
+        self.cache.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The promoted release's manifest bytes, once its signature is verified.
+    ///
+    /// The envelope is a hex Ed25519 signature, a newline, then the manifest
+    /// verbatim. Nothing downstream sees the bytes until the signature over
+    /// them checks out, so a bucket write alone cannot change what is served.
+    async fn signed_manifest(&self, key: &str) -> Result<Bytes, ReleaseError> {
+        let envelope = self.get(key, MAX_POINTER).await?;
+        verified_manifest(&envelope, &self.public_key)
+            .map_err(|reason| ReleaseError::Bundle(format!("{key} {reason}")))
+    }
+
+    /// Whether the object store failed recently enough to be left alone.
+    fn failing(&self) -> bool {
+        self.cache()
+            .failed
+            .is_some_and(|at| at.elapsed() < RETRY_BACKOFF)
+    }
+
+    /// The last good release while a failing store is left alone, so a dark
+    /// object store costs one slow request rather than one per visitor.
+    fn backing_off(&self) -> Option<(Bytes, Release)> {
+        self.failing().then(|| self.cached_manifest(None)).flatten()
+    }
+
     /// Signed, size-capped GET of one object.
     async fn get(&self, key: &str, limit: usize) -> Result<Bytes, ReleaseError> {
+        if self.failing() {
+            return Err(ReleaseError::Origin(format!(
+                "{key} not requested while the object store is failing"
+            )));
+        }
+        let request = self.signed_request(key)?;
+        // The deadline covers the body too: a store that answers and then
+        // trickles would otherwise hold the request handler open forever.
+        let transfer = async {
+            let response =
+                self.client.request(request).await.map_err(|error| {
+                    ReleaseError::Origin(format!("{key} is unreachable: {error}"))
+                })?;
+            if response.status() != StatusCode::OK {
+                return Err(ReleaseError::Origin(format!(
+                    "{key} returned HTTP {}",
+                    response.status().as_u16()
+                )));
+            }
+            Limited::new(response.into_body(), limit)
+                .collect()
+                .await
+                .map_err(|error| ReleaseError::Origin(format!("{key} is unreadable: {error}")))
+        };
+        let body = match tokio::time::timeout(REQUEST_TIMEOUT, transfer).await {
+            Ok(Ok(body)) => body,
+            reached => {
+                self.cache().failed = Some(Instant::now());
+                return Err(match reached {
+                    Err(_) => ReleaseError::Origin(format!("{key} timed out")),
+                    Ok(Err(error)) => error,
+                    Ok(Ok(_)) => unreachable!("the success arm is matched above"),
+                });
+            }
+        };
+        self.cache().failed = None;
+        Ok(body.to_bytes())
+    }
+
+    /// The signed GET for one object key.
+    ///
+    /// `Host` is set here rather than left to hyper. Hyper derives it from the
+    /// URI, and in doing so drops an explicit default port (`:443` under https,
+    /// `:80` under http) and strips the brackets off an IPv6 authority — either
+    /// would send a `Host` the signature does not cover, which the store
+    /// rejects as a bad signature. Signing and sending the one string cannot
+    /// drift.
+    fn signed_request(&self, key: &str) -> Result<Request<Empty<Bytes>>, ReleaseError> {
         let path = encoded_path(&self.bucket, key);
         let amz_date = amz_date(SystemTime::now()).map_err(ReleaseError::Origin)?;
         let host = self.authority.as_str();
@@ -221,38 +346,16 @@ impl ReleaseStore {
         let uri = Uri::builder()
             .scheme(self.scheme.clone())
             .authority(self.authority.clone())
-            .path_and_query(path.clone())
+            .path_and_query(path)
             .build()
             .map_err(|error| ReleaseError::Origin(format!("{key} has no valid URL: {error}")))?;
-        // `Host` is left to hyper, which derives it from this same authority.
-        let request = Request::get(uri)
+        Request::get(uri)
+            .header(HOST, host)
             .header("x-amz-content-sha256", EMPTY_SHA256)
             .header("x-amz-date", &amz_date.0)
             .header(AUTHORIZATION, authorization)
             .body(Empty::<Bytes>::new())
-            .map_err(|error| ReleaseError::Origin(format!("{key} is unrequestable: {error}")))?;
-        // The deadline covers the body too: a store that answers and then
-        // trickles would otherwise hold the request handler open forever.
-        let transfer = async {
-            let response =
-                self.client.request(request).await.map_err(|error| {
-                    ReleaseError::Origin(format!("{key} is unreachable: {error}"))
-                })?;
-            if response.status() != StatusCode::OK {
-                return Err(ReleaseError::Origin(format!(
-                    "{key} returned HTTP {}",
-                    response.status().as_u16()
-                )));
-            }
-            Limited::new(response.into_body(), limit)
-                .collect()
-                .await
-                .map_err(|error| ReleaseError::Origin(format!("{key} is unreadable: {error}")))
-        };
-        let body = tokio::time::timeout(REQUEST_TIMEOUT, transfer)
-            .await
-            .map_err(|_| ReleaseError::Origin(format!("{key} timed out")))??;
-        Ok(body.to_bytes())
+            .map_err(|error| ReleaseError::Origin(format!("{key} is unrequestable: {error}")))
     }
 }
 
@@ -335,6 +438,8 @@ impl Sha256Hex {
 struct Cache {
     manifest: Option<CachedManifest>,
     image: Option<CachedImage>,
+    /// When the object store last failed, so it can be left alone briefly.
+    failed: Option<Instant>,
 }
 
 struct CachedManifest {
@@ -367,7 +472,7 @@ struct SigningInput<'a> {
     /// Already URI-encoded, beginning with `/`.
     path: &'a str,
     query: &'a str,
-    /// Lowercase header names, sorted by name, with trimmed values.
+    /// Lowercase header names with trimmed values, in any order.
     headers: &'a [(&'a str, &'a str)],
     payload_sha256: &'a str,
     key_id: &'a str,
@@ -395,6 +500,33 @@ fn served(bytes: Bytes, content_type: &'static str) -> Response {
         .into_response()
 }
 
+/// The manifest inside a signed envelope, once the release key's signature
+/// over it verifies.
+///
+/// The envelope is a hex Ed25519 signature, a newline, then the manifest
+/// verbatim. Nothing downstream sees the bytes until the signature over them
+/// checks out, so write access to the bucket alone cannot change what is
+/// served.
+fn verified_manifest(envelope: &Bytes, public_key: &[u8]) -> Result<Bytes, String> {
+    let split = envelope
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or("is not a signed release")?;
+    if split != SIGNATURE_HEX {
+        return Err("does not start with a hex Ed25519 signature".to_owned());
+    }
+    let signature = std::str::from_utf8(&envelope[..split])
+        .ok()
+        .filter(|value| lowercase_hex(value, SIGNATURE_HEX))
+        .and_then(decode_hex)
+        .ok_or("has a malformed signature")?;
+    let manifest = envelope.slice(split + 1..);
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&manifest, &signature)
+        .map_err(|_| "is not signed by the release key".to_owned())?;
+    Ok(manifest)
+}
+
 fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     let manifest: Manifest =
         serde_json::from_slice(bytes).map_err(|error| format!("unreadable manifest: {error}"))?;
@@ -419,6 +551,50 @@ fn parse_release(bytes: &[u8]) -> Result<Release, String> {
         size: manifest.size,
         sha256: Sha256Hex::parse(&manifest.sha256)?,
     })
+}
+
+/// A bucket is one path segment. A slash inside it would be percent-encoded
+/// into that segment and silently address a bucket that does not exist.
+/// The release signing key, as raw bytes. Verification is not optional once a
+/// store is configured: the alternative is trusting whoever can write to the
+/// bucket, which is exactly what signing exists to stop.
+fn public_key(value: &str) -> Result<Vec<u8>, String> {
+    if !lowercase_hex(value, PUBLIC_KEY_HEX) {
+        return Err(format!(
+            "FIRMWARE_PUBLIC_KEY must be {PUBLIC_KEY_HEX} lowercase hex characters"
+        ));
+    }
+    decode_hex(value).ok_or_else(|| "FIRMWARE_PUBLIC_KEY is not hexadecimal".to_owned())
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    value
+        .len()
+        .is_multiple_of(2)
+        .then(|| {
+            (0..value.len() / 2)
+                .map(|index| u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .flatten()
+}
+
+fn bucket(value: &str) -> Result<String, String> {
+    if value.contains('/') {
+        return Err(format!("S3_BUCKET must not contain a slash: {value:?}"));
+    }
+    Ok(value.to_owned())
+}
+
+/// Surrounding or doubled slashes would become empty key segments, asking the
+/// store for `//latest/release.json` — a 404 the operator reads as a missing
+/// release rather than as the typo it is.
+fn prefix(value: &str) -> Result<String, String> {
+    let trimmed = value.trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains("//") {
+        return Err(format!("S3_PREFIX must name a key prefix: {value:?}"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn origin(endpoint: &str) -> Result<(Scheme, Authority), String> {
@@ -468,14 +644,18 @@ fn uri_encode(segment: &str) -> String {
 }
 
 fn authorization(input: &SigningInput) -> String {
-    let signed_headers = input
-        .headers
+    // Sorted here rather than asked of the caller: canonical headers out of
+    // order produce a signature the store rejects, and a prose contract would
+    // be one added header away from a production-only 403.
+    let mut headers = input.headers.to_vec();
+    headers.sort_by_key(|(name, _)| *name);
+    let signed_headers = headers
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>()
         .join(";");
     let mut canonical = format!("{}\n{}\n{}\n", input.method, input.path, input.query);
-    for (name, value) in input.headers {
+    for (name, value) in &headers {
         canonical.push_str(&format!("{name}:{value}\n"));
     }
     canonical.push_str(&format!("\n{signed_headers}\n{}", input.payload_sha256));
@@ -505,6 +685,8 @@ fn authorization(input: &SigningInput) -> String {
 }
 
 fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
+    // Infallible: `new_from_slice` only rejects a key length, and HMAC is
+    // defined for every length, so the `hmac` crate never returns `Err` here.
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(message);
@@ -584,14 +766,15 @@ fn object_client() -> ObjectClient {
 }
 
 fn optional(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    env::var(name).ok().and_then(|value| blank_to_none(&value))
 }
 
-fn required(name: &str) -> Result<String, String> {
-    optional(name).ok_or_else(|| format!("{name} must be set alongside S3_ENDPOINT"))
+/// A blank setting counts as unset, so a commented-out line left as `S3_PREFIX=`
+/// in an env file falls back to the default instead of pointing the server at an
+/// empty prefix, and a stray newline never becomes part of a signing key.
+fn blank_to_none(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]
@@ -601,7 +784,13 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
+    use std::sync::OnceLock;
+
     use axum::{extract::Path, http::HeaderMap};
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
@@ -609,6 +798,17 @@ mod tests {
 
     const IMAGE: &[u8] = b"an image that stands in for a signed firmware build";
     const VERSION: &str = "v1.2.3";
+    /// Every setting a deployment must supply; the rest have defaults.
+    /// An arbitrary well-formed release key, for the settings fixtures.
+    const SETTINGS_PUBLIC_KEY: &str =
+        "7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d";
+    const COMPLETE: &[(&str, &str)] = &[
+        ("S3_ENDPOINT", "https://s3.example.com"),
+        ("S3_BUCKET", "releases"),
+        ("S3_ACCESS_KEY_ID", "key"),
+        ("S3_SECRET_ACCESS_KEY", "secret"),
+        ("FIRMWARE_PUBLIC_KEY", SETTINGS_PUBLIC_KEY),
+    ];
 
     #[test]
     fn signs_the_documented_aws_example_request() {
@@ -662,6 +862,54 @@ mod tests {
             ),
             "unexpected signature: {signed}"
         );
+    }
+
+    #[test]
+    fn sends_the_host_header_the_signature_covers() {
+        // Left to hyper, `Host` is rebuilt from the URI: an explicit default
+        // port is dropped and an IPv6 authority loses its brackets, so the
+        // store would hash a different `Host` than the one that was signed.
+        for authority in ["s3.example.com", "s3.example.com:443", "127.0.0.1:9000"] {
+            let store = ReleaseStore {
+                authority: authority.parse().unwrap(),
+                ..store_at("s3.example.com")
+            };
+            let request = store
+                .signed_request(&format!("firmware/{POINTER}/{MANIFEST_NAME}"))
+                .unwrap();
+
+            assert_eq!(request.headers().get(HOST).unwrap(), authority);
+            let amz_date = AmzDate(
+                request
+                    .headers()
+                    .get("x-amz-date")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            let expected = authorization(&SigningInput {
+                method: "GET",
+                path: &format!("/bucket/firmware/{POINTER}/{MANIFEST_NAME}"),
+                query: "",
+                headers: &[
+                    (HOST.as_str(), authority),
+                    ("x-amz-content-sha256", EMPTY_SHA256),
+                    ("x-amz-date", &amz_date.0),
+                ],
+                payload_sha256: EMPTY_SHA256,
+                key_id: "key",
+                secret: "secret",
+                region: "eu-west-1",
+                service: SERVICE,
+                amz_date: &amz_date,
+            });
+            assert_eq!(
+                request.headers().get(AUTHORIZATION).unwrap(),
+                &expected,
+                "signature does not cover the sent Host for {authority}"
+            );
+        }
     }
 
     #[test]
@@ -787,6 +1035,291 @@ mod tests {
         assert_eq!(authority.as_str(), "127.0.0.1:9000");
     }
 
+    #[test]
+    fn defaults_every_optional_object_store_setting() {
+        let store = configured(COMPLETE).unwrap().expect("a configured store");
+        assert_eq!(store.scheme, Scheme::HTTPS);
+        assert_eq!(store.authority.as_str(), "s3.example.com");
+        assert_eq!(store.bucket, "releases");
+        assert_eq!(store.prefix, "firmware");
+        assert_eq!(store.region, "us-east-1");
+        assert_eq!(store.ttl, Duration::from_secs(DEFAULT_TTL));
+    }
+
+    #[test]
+    fn overrides_every_optional_object_store_setting() {
+        let mut settings = COMPLETE.to_vec();
+        settings.extend([
+            ("S3_PREFIX", "builds"),
+            ("S3_REGION", "eu-west-1"),
+            ("FIRMWARE_TTL_SECONDS", "30"),
+        ]);
+        let store = configured(&settings).unwrap().expect("a configured store");
+        assert_eq!(store.prefix, "builds");
+        assert_eq!(store.region, "eu-west-1");
+        assert_eq!(store.ttl, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn requires_a_well_formed_release_key_alongside_a_store() {
+        let mut without: Vec<(&str, &str)> = COMPLETE
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "FIRMWARE_PUBLIC_KEY")
+            .collect();
+        assert_eq!(
+            configuration_error(&without),
+            "FIRMWARE_PUBLIC_KEY must be set alongside S3_ENDPOINT"
+        );
+
+        for malformed in [
+            "",
+            "not-hex",
+            &"a".repeat(PUBLIC_KEY_HEX - 2),
+            &"A".repeat(PUBLIC_KEY_HEX),
+            &"a".repeat(PUBLIC_KEY_HEX + 2),
+        ] {
+            without.push(("FIRMWARE_PUBLIC_KEY", malformed));
+            let error = configuration_error(&without);
+            assert!(
+                error.contains("FIRMWARE_PUBLIC_KEY"),
+                "accepted {malformed:?}: {error}"
+            );
+            without.pop();
+        }
+    }
+
+    #[test]
+    fn serves_the_local_bundle_when_no_object_store_is_configured() {
+        assert!(configured(&[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_object_store_settings_without_an_endpoint() {
+        // The README and `from_env`'s own doc comment both promise this for
+        // every endpoint setting, not only the credentials.
+        for name in ENDPOINT_SETTINGS {
+            let error = configuration_error(&[(name, "1")]);
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_bucket_that_is_not_one_path_segment() {
+        let mut settings = COMPLETE.to_vec();
+        settings.retain(|(name, _)| *name != "S3_BUCKET");
+        settings.push(("S3_BUCKET", "releases/firmware"));
+        let error = configuration_error(&settings);
+        assert!(error.contains("S3_BUCKET"), "{error}");
+    }
+
+    #[test]
+    fn trims_surrounding_slashes_from_the_key_prefix() {
+        let mut settings = COMPLETE.to_vec();
+        settings.push(("S3_PREFIX", "/firmware/"));
+        let store = configured(&settings).unwrap().expect("a configured store");
+        assert_eq!(
+            store.prefix, "firmware",
+            "a stray slash would ask the store for an empty key segment"
+        );
+    }
+
+    #[test]
+    fn refuses_a_key_prefix_that_is_only_slashes() {
+        for value in ["/", "///", "a//b"] {
+            let mut settings = COMPLETE.to_vec();
+            settings.push(("S3_PREFIX", value));
+            let error = configuration_error(&settings);
+            assert!(error.contains("S3_PREFIX"), "accepted {value}: {error}");
+        }
+    }
+
+    #[test]
+    fn refuses_an_endpoint_missing_a_bucket_or_credentials() {
+        for missing in ["S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"] {
+            let settings: Vec<(&str, &str)> = COMPLETE
+                .iter()
+                .copied()
+                .filter(|(name, _)| *name != missing)
+                .collect();
+            let error = configuration_error(&settings);
+            assert!(error.contains(missing), "{error}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_cache_lifetime_that_is_not_a_whole_number_of_seconds() {
+        for value in ["five minutes", "-1", "1.5"] {
+            let mut settings = COMPLETE.to_vec();
+            settings.push(("FIRMWARE_TTL_SECONDS", value));
+            assert!(configured(&settings).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn treats_a_blank_setting_as_unset() {
+        let mut settings = COMPLETE.to_vec();
+        settings.extend([("S3_PREFIX", "  "), ("S3_REGION", " eu-west-1\n")]);
+        let store = configured(&settings).unwrap().expect("a configured store");
+        assert_eq!(store.prefix, "firmware");
+        assert_eq!(store.region, "eu-west-1");
+    }
+
+    /// A signature produced by the OpenSSL invocation the release workflow
+    /// runs, over a fixed message, under a throwaway key whose private half was
+    /// discarded. It proves the publisher and this verifier agree on the wire
+    /// format, which a signature produced by this crate's own signer cannot.
+    #[test]
+    fn verifies_a_signature_produced_by_the_release_workflow() {
+        const PUBLIC_KEY: &str = "7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d";
+        const SIGNATURE: &str = "8dddf57994ce9e428a78cdbd7955dc491abbbb0c9ed12460fd19eebd2dbb6d09\
+                                 e79b88b76448d516050f1ac1244373a3ec79ccdffcf02e6aa35984c1212d1906";
+        const MESSAGE: &str = "ferris-reader release signing interop fixture";
+
+        let key = decode_hex(PUBLIC_KEY).unwrap();
+        let envelope = Bytes::from(format!("{SIGNATURE}\n{MESSAGE}"));
+        assert_eq!(
+            verified_manifest(&envelope, &key).unwrap(),
+            Bytes::from(MESSAGE)
+        );
+
+        let tampered = Bytes::from(format!("{SIGNATURE}\n{MESSAGE} "));
+        assert_eq!(
+            verified_manifest(&tampered, &key).unwrap_err(),
+            "is not signed by the release key"
+        );
+    }
+
+    #[test]
+    fn sorts_canonical_headers_regardless_of_the_order_given() {
+        let signed = |headers: &[(&str, &str)]| {
+            authorization(&SigningInput {
+                method: "GET",
+                path: "/test.txt",
+                query: "",
+                headers,
+                payload_sha256: EMPTY_SHA256,
+                key_id: "AKIAIOSFODNN7EXAMPLE",
+                secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                region: "us-east-1",
+                service: "s3",
+                amz_date: &AmzDate("20130524T000000Z".to_owned()),
+            })
+        };
+        let ordered = [
+            ("host", "examplebucket.s3.amazonaws.com"),
+            ("range", "bytes=0-9"),
+            ("x-amz-content-sha256", EMPTY_SHA256),
+            ("x-amz-date", "20130524T000000Z"),
+        ];
+        let mut shuffled = ordered;
+        shuffled.reverse();
+        assert_eq!(signed(&ordered), signed(&shuffled));
+        assert!(signed(&shuffled).ends_with(
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        ));
+    }
+
+    #[test]
+    fn refuses_an_envelope_that_is_not_a_signed_release() {
+        let key = signing_key().1.clone();
+        let manifest = manifest_json(VERSION, IMAGE);
+        let valid = signed(&manifest);
+        let signature = valid.split_once('\n').unwrap().0.to_owned();
+
+        for (envelope, expected) in [
+            (
+                manifest.clone(),
+                "does not start with a hex Ed25519 signature",
+            ),
+            (signature.clone(), "is not a signed release"),
+            (
+                format!("{signature}0\n{manifest}"),
+                "does not start with a hex Ed25519 signature",
+            ),
+            (
+                format!("{}\n{manifest}", signature.to_uppercase()),
+                "has a malformed signature",
+            ),
+            (
+                format!("{}\n{manifest}", "z".repeat(SIGNATURE_HEX)),
+                "has a malformed signature",
+            ),
+        ] {
+            assert_eq!(
+                verified_manifest(&Bytes::from(envelope), &key).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_envelope_signed_by_another_key() {
+        let random = SystemRandom::new();
+        let other = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let envelope = signed_by(other.as_ref(), &manifest_json(VERSION, IMAGE));
+        assert_eq!(
+            verified_manifest(&Bytes::from(envelope), &signing_key().1).unwrap_err(),
+            "is not signed by the release key"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_promoted_release_the_release_key_did_not_sign() {
+        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
+        let store = origin.store();
+        let manifest = manifest_json(VERSION, IMAGE);
+        // A bucket write alone: the manifest is replaced, the signature is not.
+        let signature = signed(&manifest).split_once('\n').unwrap().0.to_owned();
+        origin.serve_envelope(&format!(
+            "{signature}\n{}",
+            manifest.replace(VERSION, "v6.6.6")
+        ));
+
+        let error = store.manifest().await.unwrap_err();
+        assert!(matches!(error, ReleaseError::Bundle(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("is not signed by the release key"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leaves_a_failing_object_store_alone_before_retrying() {
+        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
+        let store = ReleaseStore {
+            ttl: Duration::ZERO,
+            ..origin.store()
+        };
+        assert!(store.manifest().await.is_ok());
+        assert!(store.image().await.is_ok());
+        let settled = origin.requests();
+
+        origin.fail();
+        assert!(
+            store.manifest().await.is_ok(),
+            "the stale release still serves"
+        );
+        let after_failure = origin.requests();
+        assert_eq!(
+            after_failure,
+            settled + 1,
+            "one request discovers the failure"
+        );
+
+        for _ in 0..5 {
+            assert!(store.manifest().await.is_ok());
+            assert!(store.image().await.is_ok());
+        }
+        assert_eq!(
+            origin.requests(),
+            after_failure,
+            "a failing object store must not be retried by every visitor"
+        );
+    }
+
     #[tokio::test]
     async fn serves_and_caches_the_promoted_release() {
         let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
@@ -798,7 +1331,7 @@ mod tests {
         assert_eq!(
             origin.paths(),
             vec![
-                format!("/bucket/firmware/{POINTER}/{MANIFEST_NAME}"),
+                format!("/bucket/firmware/{POINTER}/{POINTER_NAME}"),
                 format!("/bucket/firmware/{VERSION}/{IMAGE_NAME}"),
             ]
         );
@@ -814,11 +1347,15 @@ mod tests {
 
         let headers = origin.headers();
         let authorization = headers.get(AUTHORIZATION).unwrap().to_str().unwrap();
+        // The scope date comes from the request's own timestamp, so this
+        // neither re-derives it from the code under test nor breaks when the
+        // suite happens to straddle midnight UTC.
+        let sent = headers.get("x-amz-date").unwrap().to_str().unwrap();
         assert!(
             authorization.starts_with(&format!(
                 "{ALGORITHM} Credential=key/{}/eu-west-1/s3/aws4_request, \
                  SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=",
-                amz_date(SystemTime::now()).unwrap().stamp()
+                &sent[..8]
             )),
             "unexpected authorization: {authorization}"
         );
@@ -830,16 +1367,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_an_image_that_does_not_match_the_manifest() {
+    async fn refuses_an_image_whose_size_does_not_match_the_manifest() {
         let origin =
             FakeOrigin::start(manifest_json(VERSION, IMAGE), b"a different build".to_vec()).await;
         let store = origin.store();
 
         let error = store.image().await.unwrap_err();
-        assert!(matches!(error, ReleaseError::Bundle(_)), "{error}");
+        assert!(
+            matches!(&error, ReleaseError::Bundle(message) if message.contains("bytes, the manifest says")),
+            "{error}"
+        );
         assert!(store
             .cached_image(&parse_release(manifest_json(VERSION, IMAGE).as_bytes()).unwrap())
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn refuses_an_image_whose_digest_does_not_match_the_manifest() {
+        // The size check runs first, so only a same-length body reaches the
+        // digest comparison — the one control between a compromised object
+        // store and a flashed device.
+        let mut tampered = IMAGE.to_vec();
+        tampered[0] ^= 0xff;
+        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), tampered).await;
+        let store = origin.store();
+
+        let error = store.image().await.unwrap_err();
+        assert!(
+            matches!(&error, ReleaseError::Bundle(message) if message.contains("hashes to")),
+            "{error}"
+        );
+        assert!(store
+            .cached_image(&parse_release(manifest_json(VERSION, IMAGE).as_bytes()).unwrap())
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn follows_the_pointer_to_a_newly_promoted_release() {
+        const NEXT: &[u8] = b"the build promoted while the server was already running";
+        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
+        let store = ReleaseStore {
+            ttl: Duration::ZERO,
+            ..origin.store()
+        };
+        assert_eq!(store.image().await.unwrap(), Bytes::from_static(IMAGE));
+
+        origin.promote(manifest_json("v1.2.4", NEXT), NEXT.to_vec());
+
+        assert_eq!(
+            store.image().await.unwrap(),
+            Bytes::from_static(NEXT),
+            "a promoted release must replace the cached image"
+        );
+        assert_eq!(
+            origin.paths().last().unwrap(),
+            &format!("/bucket/firmware/v1.2.4/{IMAGE_NAME}"),
+            "the image key must follow the version the pointer names"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_image_larger_than_the_flashable_slot() {
+        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
+        origin.promote(manifest_json(VERSION, IMAGE), vec![0; MAX_IMAGE + 1]);
+
+        let error = origin.store().image().await.unwrap_err();
+        assert!(matches!(error, ReleaseError::Origin(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_manifest_larger_than_the_published_schema() {
+        let padded = format!(
+            "{}{}",
+            manifest_json(VERSION, IMAGE),
+            " ".repeat(MAX_MANIFEST)
+        );
+        let origin = FakeOrigin::start(padded, IMAGE.to_vec()).await;
+
+        let error = origin.store().manifest().await.unwrap_err();
+        assert!(matches!(error, ReleaseError::Origin(_)), "{error}");
     }
 
     #[tokio::test]
@@ -953,6 +1559,34 @@ mod tests {
         )
     }
 
+    /// One Ed25519 key for the whole test run, standing in for the release
+    /// signing key the publisher holds.
+    fn signing_key() -> &'static (Vec<u8>, Vec<u8>) {
+        static KEYS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        KEYS.get_or_init(|| {
+            let random = SystemRandom::new();
+            let document = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+            let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+            (
+                document.as_ref().to_vec(),
+                pair.public_key().as_ref().to_vec(),
+            )
+        })
+    }
+
+    /// The envelope the publisher writes: hex signature, newline, manifest.
+    fn signed(manifest: &str) -> String {
+        signed_by(&signing_key().0, manifest)
+    }
+
+    fn signed_by(pkcs8: &[u8], manifest: &str) -> String {
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8).unwrap();
+        format!(
+            "{}\n{manifest}",
+            hex(pair.sign(manifest.as_bytes()).as_ref())
+        )
+    }
+
     struct FakeOrigin {
         address: SocketAddr,
         state: Arc<OriginState>,
@@ -960,8 +1594,11 @@ mod tests {
 
     #[derive(Default)]
     struct OriginState {
-        manifest: String,
-        image: Vec<u8>,
+        /// Replaces the signed envelope wholesale, for the cases where the
+        /// envelope itself is what is under test.
+        envelope: RwLock<Option<String>>,
+        manifest: RwLock<String>,
+        image: RwLock<Vec<u8>>,
         paths: RwLock<Vec<String>>,
         headers: RwLock<Option<HeaderMap>>,
         requests: AtomicUsize,
@@ -971,8 +1608,8 @@ mod tests {
     impl FakeOrigin {
         async fn start(manifest: String, image: Vec<u8>) -> Self {
             let state = Arc::new(OriginState {
-                manifest,
-                image,
+                manifest: RwLock::new(manifest),
+                image: RwLock::new(image),
                 ..OriginState::default()
             });
             let router = Router::new()
@@ -987,22 +1624,21 @@ mod tests {
         }
 
         fn store(&self) -> ReleaseStore {
-            ReleaseStore {
-                client: object_client(),
-                scheme: Scheme::HTTP,
-                authority: self.address.to_string().parse().unwrap(),
-                bucket: "bucket".to_owned(),
-                prefix: "firmware".to_owned(),
-                region: "eu-west-1".to_owned(),
-                key_id: "key".to_owned(),
-                secret: "secret".to_owned(),
-                ttl: Duration::from_secs(DEFAULT_TTL),
-                cache: RwLock::new(Cache::default()),
-            }
+            store_at(&self.address.to_string())
         }
 
         fn fail(&self) {
             self.state.failing.store(true, Ordering::SeqCst);
+        }
+
+        fn serve_envelope(&self, envelope: &str) {
+            *self.state.envelope.write().unwrap() = Some(envelope.to_owned());
+        }
+
+        /// Replaces both objects, the way promoting a new release does.
+        fn promote(&self, manifest: String, image: Vec<u8>) {
+            *self.state.manifest.write().unwrap() = manifest;
+            *self.state.image.write().unwrap() = image;
         }
 
         fn paths(&self) -> Vec<String> {
@@ -1029,10 +1665,57 @@ mod tests {
         if state.failing.load(Ordering::SeqCst) {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        if path.ends_with(MANIFEST_NAME) {
-            state.manifest.clone().into_response()
+        if path.ends_with(POINTER_NAME) {
+            let override_envelope = state.envelope.read().unwrap().clone();
+            match override_envelope {
+                Some(envelope) => envelope.into_response(),
+                None => signed(&state.manifest.read().unwrap().clone()).into_response(),
+            }
+        } else if path.ends_with(MANIFEST_NAME) {
+            state.manifest.read().unwrap().clone().into_response()
         } else {
-            state.image.clone().into_response()
+            state.image.read().unwrap().clone().into_response()
         }
+    }
+
+    fn store_at(authority: &str) -> ReleaseStore {
+        ReleaseStore {
+            client: object_client(),
+            scheme: Scheme::HTTP,
+            authority: authority.parse().unwrap(),
+            bucket: "bucket".to_owned(),
+            prefix: "firmware".to_owned(),
+            region: "eu-west-1".to_owned(),
+            key_id: "key".to_owned(),
+            secret: "secret".to_owned(),
+            public_key: signing_key().1.clone(),
+            ttl: Duration::from_secs(DEFAULT_TTL),
+            cache: RwLock::new(Cache::default()),
+        }
+    }
+
+    /// The error `ReleaseStore::configured` reports for a setting table it
+    /// refuses. `ReleaseStore` deliberately has no `Debug`, since it holds the
+    /// signing secret, so `unwrap_err` is not available here.
+    fn configuration_error(settings: &[(&str, &str)]) -> String {
+        match configured(settings) {
+            Err(error) => error,
+            Ok(_) => panic!("accepted {settings:?}"),
+        }
+    }
+
+    /// `ReleaseStore::configured` over a fixed setting table, normalized exactly
+    /// the way the environment reader normalizes real values.
+    fn configured(settings: &[(&str, &str)]) -> Result<Option<ReleaseStore>, String> {
+        let settings: Vec<(String, String)> = settings
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        ReleaseStore::configured(&|name| {
+            settings
+                .iter()
+                .find(|(candidate, _)| candidate == name)
+                .and_then(|(_, value)| blank_to_none(value))
+        })
     }
 }

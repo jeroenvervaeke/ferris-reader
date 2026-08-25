@@ -46,6 +46,17 @@ async fn main() -> io::Result<()> {
         process::exit(1)
     });
     if store.is_none() {
+        // Without a store and without a staged bundle the firmware routes
+        // would answer 404 forever while the site itself kept returning 200,
+        // so a liveness probe would never notice.
+        let manifest = Path::new(&public_dir).join("firmware").join("release.json");
+        if !manifest.is_file() {
+            eprintln!(
+                "firmware: no S3_ENDPOINT is configured and there is no staged bundle at {}",
+                manifest.display()
+            );
+            process::exit(1);
+        }
         println!("Ferris Reader website serving firmware from {public_dir}");
     }
     let app = app(public_dir, store);

@@ -91,7 +91,8 @@ python3 "$site/scripts/web_release.py" check "$temporary/fetched"
 # store must report a bad gateway, never fall back to something baked into the
 # image and never serve a 404 the installer would read as a missing release.
 start -e S3_ENDPOINT=http://127.0.0.1:1 -e S3_BUCKET=releases \
-    -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret
+    -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret \
+    -e FIRMWARE_PUBLIC_KEY=7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d
 for path in /firmware/release.json /firmware/ferris-reader-x3.bin; do
     code=$(status "$path")
     if [ "$code" != 502 ]; then
@@ -100,9 +101,39 @@ for path in /firmware/release.json /firmware/ferris-reader-x3.bin; do
     fi
 done
 
+# Neither an object store nor a staged bundle means the firmware routes would
+# answer 404 for ever while the site itself kept returning 200, which no
+# liveness probe would catch. It has to be fatal instead.
+code=0
+timeout 30 docker run --rm "$image" >"$temporary/unconfigured.log" 2>&1 || code=$?
+if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+    echo "Website started with no object store and no staged bundle" >&2
+    exit 1
+fi
+if ! grep -q 'no S3_ENDPOINT is configured and there is no staged bundle' \
+    "$temporary/unconfigured.log"; then
+    echo "Website exited for the wrong reason:" >&2
+    cat "$temporary/unconfigured.log" >&2
+    exit 1
+fi
+
 # A half-configured object store is a deployment mistake, not a reason to serve
-# the wrong firmware.
-if docker run --rm -e S3_BUCKET=releases "$image" >"$temporary/misconfigured.log" 2>&1; then
+# the wrong firmware. The timeout keeps a regression here a failure rather than
+# a hung job, and the log has to name the missing setting so that this cannot
+# pass on some unrelated startup failure.
+code=0
+timeout 30 docker run --rm -e S3_BUCKET=releases "$image" \
+    >"$temporary/misconfigured.log" 2>&1 || code=$?
+if [ "$code" -eq 0 ]; then
     echo "Website started with an incomplete object store configuration" >&2
+    exit 1
+fi
+if [ "$code" -eq 124 ]; then
+    echo "Website did not exit on an incomplete object store configuration" >&2
+    exit 1
+fi
+if ! grep -q 'S3_BUCKET is set but S3_ENDPOINT is missing' "$temporary/misconfigured.log"; then
+    echo "Website exited for the wrong reason:" >&2
+    cat "$temporary/misconfigured.log" >&2
     exit 1
 fi

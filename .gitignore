@@ -9,6 +9,6 @@ firmware/bootloader/sdkconfig.old
 # "Real book fixtures"). Never committed — books are user data, not source.
 /ereader-books
 
-# Live object-store credentials. Never committed; .env.example is the
-# committed template.
-/.env
+# Live object-store credentials, in any directory. Never committed;
+# .env.example is the committed template.
+.env
