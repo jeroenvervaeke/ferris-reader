@@ -42,7 +42,6 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -51,15 +50,6 @@ const IMAGE_NAME: &str = "ferris-reader-x3.bin";
 const MANIFEST_NAME: &str = "release.json";
 /// Mutable pointer folder overwritten when a stable release is promoted.
 const POINTER: &str = "latest";
-/// The promoted release: one object holding the manifest and the signature
-/// over it. Keeping them in a single object makes promotion one atomic write,
-/// so a reader can never catch a new manifest beside an old signature and
-/// mistake an ordinary promotion for tampering.
-const POINTER_NAME: &str = "release.signed";
-/// A hex-encoded Ed25519 signature, on the envelope's first line.
-const SIGNATURE_HEX: usize = 128;
-/// Raw Ed25519 public key length, as 64 hex characters.
-const PUBLIC_KEY_HEX: usize = 64;
 const SERVICE: &str = "s3";
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// SHA-256 of the empty body every signed GET sends.
@@ -68,7 +58,6 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 const MAX_IMAGE: usize = 0x64_0000;
 const MIN_IMAGE: usize = 24;
 const MAX_MANIFEST: usize = 4096;
-const MAX_POINTER: usize = MAX_MANIFEST + SIGNATURE_HEX + 1;
 /// Every setting that only means something alongside `S3_ENDPOINT`. Naming one
 /// without the endpoint is a deployment mistake, not a reason to quietly fall
 /// back to the local bundle, so the whole list is checked and not just the
@@ -79,7 +68,6 @@ const ENDPOINT_SETTINGS: &[&str] = &[
     "S3_SECRET_ACCESS_KEY",
     "S3_REGION",
     "S3_PREFIX",
-    "FIRMWARE_PUBLIC_KEY",
     "FIRMWARE_TTL_SECONDS",
 ];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,7 +89,6 @@ pub struct ReleaseStore {
     region: String,
     key_id: String,
     secret: String,
-    public_key: Vec<u8>,
     ttl: Duration,
     cache: RwLock<Cache>,
 }
@@ -149,7 +136,6 @@ impl ReleaseStore {
             region: setting("S3_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
             key_id: required("S3_ACCESS_KEY_ID")?,
             secret: required("S3_SECRET_ACCESS_KEY")?,
-            public_key: public_key(&required("FIRMWARE_PUBLIC_KEY")?)?,
             ttl: Duration::from_secs(ttl),
             cache: RwLock::new(Cache::default()),
         }))
@@ -202,8 +188,8 @@ impl ReleaseStore {
         if let Some(stale) = self.backing_off() {
             return Ok(stale);
         }
-        let key = format!("{}/{POINTER}/{POINTER_NAME}", self.prefix);
-        let error = match self.signed_manifest(&key).await {
+        let key = format!("{}/{POINTER}/{MANIFEST_NAME}", self.prefix);
+        let error = match self.get(&key, MAX_MANIFEST).await {
             Ok(bytes) => match parse_release(&bytes) {
                 Ok(release) => {
                     self.cache().manifest = Some(CachedManifest {
@@ -248,17 +234,6 @@ impl ReleaseStore {
     /// keeps the installer up when the object store is unreachable.
     fn cache(&self) -> std::sync::RwLockWriteGuard<'_, Cache> {
         self.cache.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The promoted release's manifest bytes, once its signature is verified.
-    ///
-    /// The envelope is a hex Ed25519 signature, a newline, then the manifest
-    /// verbatim. Nothing downstream sees the bytes until the signature over
-    /// them checks out, so a bucket write alone cannot change what is served.
-    async fn signed_manifest(&self, key: &str) -> Result<Bytes, ReleaseError> {
-        let envelope = self.get(key, MAX_POINTER).await?;
-        verified_manifest(&envelope, &self.public_key)
-            .map_err(|reason| ReleaseError::Bundle(format!("{key} {reason}")))
     }
 
     /// Whether the object store failed recently enough to be left alone.
@@ -500,33 +475,6 @@ fn served(bytes: Bytes, content_type: &'static str) -> Response {
         .into_response()
 }
 
-/// The manifest inside a signed envelope, once the release key's signature
-/// over it verifies.
-///
-/// The envelope is a hex Ed25519 signature, a newline, then the manifest
-/// verbatim. Nothing downstream sees the bytes until the signature over them
-/// checks out, so write access to the bucket alone cannot change what is
-/// served.
-fn verified_manifest(envelope: &Bytes, public_key: &[u8]) -> Result<Bytes, String> {
-    let split = envelope
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .ok_or("is not a signed release")?;
-    if split != SIGNATURE_HEX {
-        return Err("does not start with a hex Ed25519 signature".to_owned());
-    }
-    let signature = std::str::from_utf8(&envelope[..split])
-        .ok()
-        .filter(|value| lowercase_hex(value, SIGNATURE_HEX))
-        .and_then(decode_hex)
-        .ok_or("has a malformed signature")?;
-    let manifest = envelope.slice(split + 1..);
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&manifest, &signature)
-        .map_err(|_| "is not signed by the release key".to_owned())?;
-    Ok(manifest)
-}
-
 fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     let manifest: Manifest =
         serde_json::from_slice(bytes).map_err(|error| format!("unreadable manifest: {error}"))?;
@@ -555,30 +503,6 @@ fn parse_release(bytes: &[u8]) -> Result<Release, String> {
 
 /// A bucket is one path segment. A slash inside it would be percent-encoded
 /// into that segment and silently address a bucket that does not exist.
-/// The release signing key, as raw bytes. Verification is not optional once a
-/// store is configured: the alternative is trusting whoever can write to the
-/// bucket, which is exactly what signing exists to stop.
-fn public_key(value: &str) -> Result<Vec<u8>, String> {
-    if !lowercase_hex(value, PUBLIC_KEY_HEX) {
-        return Err(format!(
-            "FIRMWARE_PUBLIC_KEY must be {PUBLIC_KEY_HEX} lowercase hex characters"
-        ));
-    }
-    decode_hex(value).ok_or_else(|| "FIRMWARE_PUBLIC_KEY is not hexadecimal".to_owned())
-}
-
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    value
-        .len()
-        .is_multiple_of(2)
-        .then(|| {
-            (0..value.len() / 2)
-                .map(|index| u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok())
-                .collect::<Option<Vec<u8>>>()
-        })
-        .flatten()
-}
-
 fn bucket(value: &str) -> Result<String, String> {
     if value.contains('/') {
         return Err(format!("S3_BUCKET must not contain a slash: {value:?}"));
@@ -771,7 +695,7 @@ fn optional(name: &str) -> Option<String> {
 
 /// A blank setting counts as unset, so a commented-out line left as `S3_PREFIX=`
 /// in an env file falls back to the default instead of pointing the server at an
-/// empty prefix, and a stray newline never becomes part of a signing key.
+/// empty prefix, and a stray newline never becomes part of a credential.
 fn blank_to_none(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -784,13 +708,7 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use std::sync::OnceLock;
-
     use axum::{extract::Path, http::HeaderMap};
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
-    };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
@@ -799,15 +717,11 @@ mod tests {
     const IMAGE: &[u8] = b"an image that stands in for a signed firmware build";
     const VERSION: &str = "v1.2.3";
     /// Every setting a deployment must supply; the rest have defaults.
-    /// An arbitrary well-formed release key, for the settings fixtures.
-    const SETTINGS_PUBLIC_KEY: &str =
-        "7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d";
     const COMPLETE: &[(&str, &str)] = &[
         ("S3_ENDPOINT", "https://s3.example.com"),
         ("S3_BUCKET", "releases"),
         ("S3_ACCESS_KEY_ID", "key"),
         ("S3_SECRET_ACCESS_KEY", "secret"),
-        ("FIRMWARE_PUBLIC_KEY", SETTINGS_PUBLIC_KEY),
     ];
 
     #[test]
@@ -1061,35 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_well_formed_release_key_alongside_a_store() {
-        let mut without: Vec<(&str, &str)> = COMPLETE
-            .iter()
-            .copied()
-            .filter(|(name, _)| *name != "FIRMWARE_PUBLIC_KEY")
-            .collect();
-        assert_eq!(
-            configuration_error(&without),
-            "FIRMWARE_PUBLIC_KEY must be set alongside S3_ENDPOINT"
-        );
-
-        for malformed in [
-            "",
-            "not-hex",
-            &"a".repeat(PUBLIC_KEY_HEX - 2),
-            &"A".repeat(PUBLIC_KEY_HEX),
-            &"a".repeat(PUBLIC_KEY_HEX + 2),
-        ] {
-            without.push(("FIRMWARE_PUBLIC_KEY", malformed));
-            let error = configuration_error(&without);
-            assert!(
-                error.contains("FIRMWARE_PUBLIC_KEY"),
-                "accepted {malformed:?}: {error}"
-            );
-            without.pop();
-        }
-    }
-
-    #[test]
     fn serves_the_local_bundle_when_no_object_store_is_configured() {
         assert!(configured(&[]).unwrap().is_none());
     }
@@ -1165,31 +1050,6 @@ mod tests {
         assert_eq!(store.region, "eu-west-1");
     }
 
-    /// A signature produced by the OpenSSL invocation the release workflow
-    /// runs, over a fixed message, under a throwaway key whose private half was
-    /// discarded. It proves the publisher and this verifier agree on the wire
-    /// format, which a signature produced by this crate's own signer cannot.
-    #[test]
-    fn verifies_a_signature_produced_by_the_release_workflow() {
-        const PUBLIC_KEY: &str = "7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d";
-        const SIGNATURE: &str = "8dddf57994ce9e428a78cdbd7955dc491abbbb0c9ed12460fd19eebd2dbb6d09\
-                                 e79b88b76448d516050f1ac1244373a3ec79ccdffcf02e6aa35984c1212d1906";
-        const MESSAGE: &str = "ferris-reader release signing interop fixture";
-
-        let key = decode_hex(PUBLIC_KEY).unwrap();
-        let envelope = Bytes::from(format!("{SIGNATURE}\n{MESSAGE}"));
-        assert_eq!(
-            verified_manifest(&envelope, &key).unwrap(),
-            Bytes::from(MESSAGE)
-        );
-
-        let tampered = Bytes::from(format!("{SIGNATURE}\n{MESSAGE} "));
-        assert_eq!(
-            verified_manifest(&tampered, &key).unwrap_err(),
-            "is not signed by the release key"
-        );
-    }
-
     #[test]
     fn sorts_canonical_headers_regardless_of_the_order_given() {
         let signed = |headers: &[(&str, &str)]| {
@@ -1218,72 +1078,6 @@ mod tests {
         assert!(signed(&shuffled).ends_with(
             "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         ));
-    }
-
-    #[test]
-    fn refuses_an_envelope_that_is_not_a_signed_release() {
-        let key = signing_key().1.clone();
-        let manifest = manifest_json(VERSION, IMAGE);
-        let valid = signed(&manifest);
-        let signature = valid.split_once('\n').unwrap().0.to_owned();
-
-        for (envelope, expected) in [
-            (
-                manifest.clone(),
-                "does not start with a hex Ed25519 signature",
-            ),
-            (signature.clone(), "is not a signed release"),
-            (
-                format!("{signature}0\n{manifest}"),
-                "does not start with a hex Ed25519 signature",
-            ),
-            (
-                format!("{}\n{manifest}", signature.to_uppercase()),
-                "has a malformed signature",
-            ),
-            (
-                format!("{}\n{manifest}", "z".repeat(SIGNATURE_HEX)),
-                "has a malformed signature",
-            ),
-        ] {
-            assert_eq!(
-                verified_manifest(&Bytes::from(envelope), &key).unwrap_err(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn refuses_an_envelope_signed_by_another_key() {
-        let random = SystemRandom::new();
-        let other = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
-        let envelope = signed_by(other.as_ref(), &manifest_json(VERSION, IMAGE));
-        assert_eq!(
-            verified_manifest(&Bytes::from(envelope), &signing_key().1).unwrap_err(),
-            "is not signed by the release key"
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_a_promoted_release_the_release_key_did_not_sign() {
-        let origin = FakeOrigin::start(manifest_json(VERSION, IMAGE), IMAGE.to_vec()).await;
-        let store = origin.store();
-        let manifest = manifest_json(VERSION, IMAGE);
-        // A bucket write alone: the manifest is replaced, the signature is not.
-        let signature = signed(&manifest).split_once('\n').unwrap().0.to_owned();
-        origin.serve_envelope(&format!(
-            "{signature}\n{}",
-            manifest.replace(VERSION, "v6.6.6")
-        ));
-
-        let error = store.manifest().await.unwrap_err();
-        assert!(matches!(error, ReleaseError::Bundle(_)), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("is not signed by the release key"),
-            "{error}"
-        );
     }
 
     #[tokio::test]
@@ -1331,7 +1125,7 @@ mod tests {
         assert_eq!(
             origin.paths(),
             vec![
-                format!("/bucket/firmware/{POINTER}/{POINTER_NAME}"),
+                format!("/bucket/firmware/{POINTER}/{MANIFEST_NAME}"),
                 format!("/bucket/firmware/{VERSION}/{IMAGE_NAME}"),
             ]
         );
@@ -1559,34 +1353,6 @@ mod tests {
         )
     }
 
-    /// One Ed25519 key for the whole test run, standing in for the release
-    /// signing key the publisher holds.
-    fn signing_key() -> &'static (Vec<u8>, Vec<u8>) {
-        static KEYS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-        KEYS.get_or_init(|| {
-            let random = SystemRandom::new();
-            let document = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
-            let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
-            (
-                document.as_ref().to_vec(),
-                pair.public_key().as_ref().to_vec(),
-            )
-        })
-    }
-
-    /// The envelope the publisher writes: hex signature, newline, manifest.
-    fn signed(manifest: &str) -> String {
-        signed_by(&signing_key().0, manifest)
-    }
-
-    fn signed_by(pkcs8: &[u8], manifest: &str) -> String {
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8).unwrap();
-        format!(
-            "{}\n{manifest}",
-            hex(pair.sign(manifest.as_bytes()).as_ref())
-        )
-    }
-
     struct FakeOrigin {
         address: SocketAddr,
         state: Arc<OriginState>,
@@ -1594,9 +1360,6 @@ mod tests {
 
     #[derive(Default)]
     struct OriginState {
-        /// Replaces the signed envelope wholesale, for the cases where the
-        /// envelope itself is what is under test.
-        envelope: RwLock<Option<String>>,
         manifest: RwLock<String>,
         image: RwLock<Vec<u8>>,
         paths: RwLock<Vec<String>>,
@@ -1631,10 +1394,6 @@ mod tests {
             self.state.failing.store(true, Ordering::SeqCst);
         }
 
-        fn serve_envelope(&self, envelope: &str) {
-            *self.state.envelope.write().unwrap() = Some(envelope.to_owned());
-        }
-
         /// Replaces both objects, the way promoting a new release does.
         fn promote(&self, manifest: String, image: Vec<u8>) {
             *self.state.manifest.write().unwrap() = manifest;
@@ -1665,13 +1424,7 @@ mod tests {
         if state.failing.load(Ordering::SeqCst) {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        if path.ends_with(POINTER_NAME) {
-            let override_envelope = state.envelope.read().unwrap().clone();
-            match override_envelope {
-                Some(envelope) => envelope.into_response(),
-                None => signed(&state.manifest.read().unwrap().clone()).into_response(),
-            }
-        } else if path.ends_with(MANIFEST_NAME) {
+        if path.ends_with(MANIFEST_NAME) {
             state.manifest.read().unwrap().clone().into_response()
         } else {
             state.image.read().unwrap().clone().into_response()
@@ -1688,7 +1441,6 @@ mod tests {
             region: "eu-west-1".to_owned(),
             key_id: "key".to_owned(),
             secret: "secret".to_owned(),
-            public_key: signing_key().1.clone(),
             ttl: Duration::from_secs(DEFAULT_TTL),
             cache: RwLock::new(Cache::default()),
         }

@@ -91,8 +91,7 @@ python3 "$site/scripts/web_release.py" check "$temporary/fetched"
 # store must report a bad gateway, never fall back to something baked into the
 # image and never serve a 404 the installer would read as a missing release.
 start -e S3_ENDPOINT=http://127.0.0.1:1 -e S3_BUCKET=releases \
-    -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret \
-    -e FIRMWARE_PUBLIC_KEY=7622fe56b02f5b2718944ab6400886ce60ec0ec76167c2a295eef619ab11515d
+    -e S3_ACCESS_KEY_ID=key -e S3_SECRET_ACCESS_KEY=secret
 for path in /firmware/release.json /firmware/ferris-reader-x3.bin; do
     code=$(status "$path")
     if [ "$code" != 502 ]; then

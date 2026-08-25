@@ -212,29 +212,22 @@ for command in [
   '--version "v$VERSION" \'
   '--commit "$GITHUB_SHA"'
   'cp target/ferris-reader-x4.bin RELEASE_NOTES.md LICENSE THIRD_PARTY_LICENSES.html "$bundle"'
-  "(umask 077 && printf '%s\\n' \"$SIGNING_KEY\" > \"$signing_key\")"
-  'openssl pkeyutl -sign -inkey "$signing_key" -rawin \'
-  '-in "$bundle/release.json" -out "$RUNNER_TEMP/release.sig"'
-  'cat "$bundle/release.json" >> "$bundle/release.signed"'
   'aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress --recursive \'
   '"$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"'
   'if [[ "$VERSION" == *-* ]]; then'
-  '"$bundle/release.signed" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.signed"'
+  '"$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"'
 ] {
   check ($command in $object_store) $"object store publish changed: ($command)"
 }
 
-# The release key never reaches the workspace, and the step runs on a PATH no
-# earlier step can write to.
+# The step runs on a PATH no earlier step can write to.
 let path_index = ($object_store | enumerate | where {|row| $row.item == "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } | get -o 0.index)
 check ($path_index == 1) "the credentialed step must reset PATH before running anything"
-check ($object_store | any {|line| $line == "trap 'rm -f \"$signing_key\"' EXIT" }) "the signing key must be removed when the step ends"
-check (($object_store | where {|line| $line | str contains "$SIGNING_KEY" } | length) == 1) "the signing key must be written exactly once"
 
 # Promotion is one signed object, written last and never for a prerelease.
 let versioned_index = ($object_store | enumerate | where {|row| $row.item == '"$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"' } | get -o 0.index)
 let guard_index = ($object_store | enumerate | where {|row| $row.item == 'if [[ "$VERSION" == *-* ]]; then' } | get -o 0.index)
-let pointer_index = ($object_store | enumerate | where {|row| $row.item == '"$bundle/release.signed" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.signed"' } | get -o 0.index)
+let pointer_index = ($object_store | enumerate | where {|row| $row.item == '"$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"' } | get -o 0.index)
 check ($versioned_index != null and $guard_index != null and $pointer_index != null) "object store publish lost a step"
 check ($versioned_index < $guard_index and $guard_index < $pointer_index) "a prerelease must not be promoted to latest"
 check (($object_store | get ($guard_index + 1)) == "exit") "the prerelease guard must stop the step"

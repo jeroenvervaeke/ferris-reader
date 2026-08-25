@@ -200,7 +200,6 @@ jobs:
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_BUCKET: ${{ secrets.S3_BUCKET }}
           S3_PREFIX: ${{ secrets.S3_PREFIX || 'firmware' }}
-          SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
@@ -213,21 +212,10 @@ jobs:
             --version "v$VERSION" \
             --commit "$GITHUB_SHA"
           cp target/ferris-reader-x4.bin RELEASE_NOTES.md LICENSE THIRD_PARTY_LICENSES.html "$bundle"
-          signing_key="$RUNNER_TEMP/signing-key.pem"
-          trap 'rm -f "$signing_key"' EXIT
-          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$signing_key")
-          openssl pkeyutl -sign -inkey "$signing_key" -rawin \
-            -in "$bundle/release.json" -out "$RUNNER_TEMP/release.sig"
-          od -An -v -tx1 < "$RUNNER_TEMP/release.sig" | tr -d ' \n' > "$bundle/release.signed"
-          printf '\n' >> "$bundle/release.signed"
-          cat "$bundle/release.json" >> "$bundle/release.signed"
-          openssl pkeyutl -verify -pubin \
-            -inkey <(openssl pkey -in "$signing_key" -pubout) -rawin \
-            -in "$bundle/release.json" -sigfile "$RUNNER_TEMP/release.sig"
           aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress --recursive \
             "$bundle" "s3://$S3_BUCKET/$S3_PREFIX/v$VERSION/"
           if [[ "$VERSION" == *-* ]]; then
             exit
           fi
           aws s3 cp --endpoint-url "$S3_ENDPOINT" --no-progress \
-            "$bundle/release.signed" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.signed"
+            "$bundle/release.json" "s3://$S3_BUCKET/$S3_PREFIX/latest/release.json"

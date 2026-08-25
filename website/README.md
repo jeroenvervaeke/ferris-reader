@@ -15,36 +15,21 @@ overwriting one small pointer object:
 <bucket>/firmware/v0.1.2/ferris-reader-x3.bin
 <bucket>/firmware/v0.1.2/ferris-reader-x4.bin
 <bucket>/firmware/v0.1.2/release.json
-<bucket>/firmware/v0.1.2/release.signed
 <bucket>/firmware/v0.1.2/RELEASE_NOTES.md, LICENSE, THIRD_PARTY_LICENSES.html
-<bucket>/firmware/latest/release.signed    <- the promoted release
+<bucket>/firmware/latest/release.json      <- the promoted release
 ```
 
-`release.signed` is the manifest with an Ed25519 signature over it on the first
-line. Manifest and signature share one object so that promotion is a single
-atomic write: a reader can never catch a new manifest beside an old signature
-and mistake an ordinary promotion for tampering.
+The server follows `latest/release.json`, derives the image key from the
+version it names, and caches both objects in memory. It checks the manifest
+schema, the firmware identity, and the image size and SHA-256 before caching
+or serving anything, and keeps serving the last good release while the object
+store is unreachable. Prereleases are uploaded but never promoted.
 
-The server follows `latest/release.signed`, verifies the signature against
-`FIRMWARE_PUBLIC_KEY` before anything downstream sees the bytes, derives the
-image key from the version the manifest names, and caches both objects in
-memory. It then checks the manifest schema, the firmware identity, and the
-image size and SHA-256 before caching or serving anything, and keeps serving
-the last good release while the object store is unreachable. Prereleases are
-uploaded but never promoted.
-
-Signing is what keeps write access to the bucket from being enough to change
-the firmware people flash: the image is checked against a manifest, so without
-a signature over that manifest the two would only have to agree with each
-other. The private half lives in the `FIRMWARE_SIGNING_KEY` repository secret
-and is used only by the release workflow. Rotating means generating a new pair,
-replacing the secret, and updating `FIRMWARE_PUBLIC_KEY` wherever the site
-runs:
-
-```bash
-openssl genpkey -algorithm ed25519 -out release-signing-key.pem
-openssl pkey -in release-signing-key.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32
-```
+That checksum is a consistency check, not provenance: the image is verified
+against a manifest that lives in the same bucket, so write access to the bucket
+is enough to replace both. Treat the bucket's write credentials as able to
+change the firmware the installer offers, and keep them to the release workflow.
+The GitHub release assets remain independently attested.
 
 Configure it with the variables below; `.env.example` in the repository
 root is a fill-in template for both this container and the repository
@@ -57,7 +42,6 @@ secrets the release workflow reads:
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | — | Read-only credentials; every request is SigV4-signed. |
 | `S3_REGION` | `us-east-1` | Signing region. |
 | `S3_PREFIX` | `firmware` | Key prefix of the release folders. The release workflow reads the same name as a secret; change both together. |
-| `FIRMWARE_PUBLIC_KEY` | — | Ed25519 release key, 64 lowercase hex characters. Required alongside `S3_ENDPOINT`. |
 | `FIRMWARE_TTL_SECONDS` | `300` | How long a promoted release is cached, so also how long a new release takes to appear. |
 
 Addressing is path-style (`<endpoint>/<bucket>/<key>`), which is what RustFS
@@ -70,7 +54,7 @@ firmware routes would answer 404 for ever while the site itself kept returning
 **The bucket has to be seeded before the site is pointed at it.** The upload
 step only runs when a push to `master` changes the version, so merging the
 change that introduced it does not backfill the release already published.
-Until a release is cut and promoted there is no `latest/release.signed`, and
+Until a release is cut and promoted there is no `latest/release.json`, and
 every visitor gets a 502 — after plugging in a reader and granting serial
 access, since the installer resolves the device chooser first. Either cut a
 release, or promote an existing one by hand. Certificate
