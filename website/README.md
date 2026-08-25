@@ -25,7 +25,9 @@ schema, the firmware identity, and the image size and SHA-256 before caching
 or serving anything, and keeps serving the last good release while the object
 store is unreachable. Prereleases are uploaded but never promoted.
 
-Configure it with:
+Configure it with the variables below; `.env.example` in the repository
+root is a fill-in template for both this container and the repository
+secrets the release workflow reads:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
