@@ -14,9 +14,8 @@ use crate::{
     },
     layout::{
         legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records,
-        parse_stock_ota_records, OtaRecord,
-        PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID,
-        PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
+        parse_stock_ota_records, OtaRecord, PartitionLayout, OTA_CRC_OFFSET, OTA_NEW,
+        OTA_PENDING_VERIFY, OTA_VALID, PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
     rom::{
         flash_parameters, operation_timeout, ATTACH_FLASH, FLASH_BEGIN, FLASH_DATA, FLASH_MD5,
@@ -3351,7 +3350,8 @@ fn activation_outranks_the_records_already_on_the_reader() {
     let (legacy, stock) = crosspoint_over_ferris_records();
     let reader = MockReader::unlocked();
     let start = PARTITION_TABLE_OFFSET as usize;
-    let layout = PartitionLayout::parse(&reader.flash[start..start + PARTITION_TABLE_SIZE]).unwrap();
+    let layout =
+        PartitionLayout::parse(&reader.flash[start..start + PARTITION_TABLE_SIZE]).unwrap();
     let booted = FlashRegion {
         offset: 0x1_0000,
         size: 0x64_0000,
