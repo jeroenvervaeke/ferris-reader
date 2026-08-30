@@ -2,6 +2,13 @@
 
 All notable changes to Ferris Reader are documented here.
 
+## 0.1.4 - 2026-08-30
+### Bug fixes
+- **flasher:** Complete the browser install instead of timing out (#264)
+### Features
+- **website:** Re-enable the preview build banner (#263)
+### Testing
+- **core:** Count allocations per thread in the progress OOM test (#265)
 ## 0.1.3 - 2026-08-25
 ### Features
 - **release:** Serve firmware from the release object store (#261)
