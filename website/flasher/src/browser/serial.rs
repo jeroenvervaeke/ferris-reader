@@ -2,25 +2,38 @@ use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsValue;
 
 use super::js::{
-    await_call, call, js_message, now_ms, number_field, pause, promise_call, window, with_timeout,
+    await_call, call, js_message, now_ms, number_field, promise_call, window, with_timeout,
 };
 use crate::{
     identity::{self, FirmwareIdentity, IDENTITY_BUDGET_MS},
-    FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
+    FlashResult, SerialChannel, READ_TIMEOUT,
 };
 
 const USB_VENDOR: u16 = 0x303a;
 const USB_PRODUCT: u16 = 0x1001;
 
 pub(super) struct BrowserSerial {
-    port: JsValue,
-    reader: JsValue,
-    writer: JsValue,
-    pending_read: Option<Promise>,
+    pub(super) port: JsValue,
+    pub(super) reader: JsValue,
+    pub(super) writer: JsValue,
+    pub(super) pending_read: Option<Promise>,
 }
 
 impl BrowserSerial {
+    /// Open for a fresh session and idle the reset signals, so the reader is
+    /// running and `enter_recovery` starts from the state esptool assumes.
     pub(super) async fn open(port: JsValue) -> FlashResult<Self> {
+        Self::open_with(port, true).await
+    }
+
+    /// Open without touching DTR or RTS, so a reader already sitting in ROM
+    /// download mode stays there. Idling the pair would reset it straight back
+    /// into a normal boot and the ROM loader would stop answering.
+    pub(super) async fn open_preserving_signals(port: JsValue) -> FlashResult<Self> {
+        Self::open_with(port, false).await
+    }
+
+    async fn open_with(port: JsValue, idle_signals: bool) -> FlashResult<Self> {
         let info = call(&port, "getInfo", &[])?;
         let vendor = number_field(&info, "usbVendorId")?;
         let product = number_field(&info, "usbProductId")?;
@@ -72,9 +85,11 @@ impl BrowserSerial {
         // into download mode. That stray boot runs the rollback bootloader,
         // which aborts an installed-but-unconfirmed candidate before the
         // flasher can confirm it.
-        if let Err(error) = serial.signals(false, false).await {
-            serial.close().await;
-            return Err(error);
+        if idle_signals {
+            if let Err(error) = serial.signals(false, false).await {
+                serial.close().await;
+                return Err(error);
+            }
         }
         Ok(serial)
     }
@@ -83,54 +98,8 @@ impl BrowserSerial {
         self.port.clone()
     }
 
-    pub(super) async fn reopen(port: JsValue) -> FlashResult<Self> {
-        let mut last_error = "The reader did not reconnect after restarting.".to_owned();
-        for _ in 0..20 {
-            match Self::open(port.clone()).await {
-                Ok(serial) => return Ok(serial),
-                Err(error) => last_error = error,
-            }
-            pause(500).await;
-        }
-        Err(format!(
-            "The reader did not reconnect after restarting: {last_error}"
-        ))
-    }
-
     pub(super) async fn query_identity(&mut self) -> FlashResult<FirmwareIdentity> {
         identity::query_identity(self, now_ms, IDENTITY_BUDGET_MS).await
-    }
-
-    pub(super) async fn enter_recovery(&mut self) -> FlashResult<()> {
-        for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS {
-            self.signals(dtr, rts).await?;
-            if delay_ms > 0 {
-                pause(delay_ms).await;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn settle_normal_boot(&self) {
-        pause(2_000).await;
-    }
-
-    pub(super) async fn restart(&mut self) -> FlashResult<()> {
-        pause(100).await;
-        self.signals(false, false).await?;
-        pause(100).await;
-        self.signals(false, true).await?;
-        pause(100).await;
-        self.signals(false, false).await
-    }
-
-    async fn signals(&mut self, dtr: bool, rts: bool) -> FlashResult<()> {
-        let values = Object::new();
-        Reflect::set(&values, &"dataTerminalReady".into(), &dtr.into()).map_err(js_message)?;
-        Reflect::set(&values, &"requestToSend".into(), &rts.into()).map_err(js_message)?;
-        await_call(&self.port, "setSignals", &[values.into()])
-            .await
-            .map(|_| ())
     }
 
     pub(super) async fn close(&mut self) {

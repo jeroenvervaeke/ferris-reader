@@ -2019,8 +2019,11 @@ fn browser_retry_is_one_click_and_pending_never_reboots_as_candidate() {
         .unwrap();
     assert!(cleanup.contains("serial.close().await"));
     assert!(!cleanup.contains("restart"));
-    let serial = include_str!("browser/serial.rs");
-    let settle = serial.split("async fn settle_normal_boot").nth(1).unwrap();
+    let recovery = include_str!("browser/recovery.rs");
+    let settle = recovery
+        .split("async fn settle_normal_boot")
+        .nth(1)
+        .unwrap();
     assert!(settle.starts_with("(&self) {\n        pause(2_000).await;"));
     assert_eq!(
         include_str!("browser.rs").matches("request_port()").count(),
@@ -2380,25 +2383,51 @@ fn browser_identity_query_is_budgeted_without_replacing_a_pending_read() {
 #[test]
 fn browser_open_idles_the_reset_signals_before_any_recovery_sequence() {
     let serial = include_str!("browser/serial.rs");
-    let open = serial.split("pub(super) async fn open").nth(1).unwrap();
-    let idled = open
-        .find("serial.signals(false, false).await")
-        .expect("open must idle DTR/RTS before handing the port back");
-    // It has to happen before `open` returns, or `enter_recovery`'s own first
-    // step becomes the signal change that resets the reader, adding a normal
-    // boot that aborts an unconfirmed candidate.
-    assert!(idled < open.find("Ok(serial)").unwrap());
-    let recovery = serial
+    let open = serial.split("async fn open_with").nth(1).unwrap();
+    // A fresh session idles DTR/RTS, or `enter_recovery`'s own first step
+    // becomes the signal change that resets the reader, adding a normal boot
+    // that aborts an unconfirmed candidate.
+    assert!(open.contains("if idle_signals {"));
+    assert!(
+        open.find("serial.signals(false, false).await").unwrap() < open.find("Ok(serial)").unwrap()
+    );
+    assert!(serial.contains("Self::open_with(port, true).await"));
+    assert!(serial.contains("Self::open_with(port, false).await"));
+}
+
+#[test]
+fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
+    let source = include_str!("browser/recovery.rs");
+    let recovery = source
         .split("pub(super) async fn enter_recovery")
         .nth(1)
+        .unwrap()
+        .split("pub(super) async fn settle_normal_boot")
+        .next()
         .unwrap();
     assert!(recovery.contains("for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS"));
-    // The sequence itself stays esptool's; the idle state is what makes its
-    // leading (false, false) step a no-op instead of a reset.
-    let lib = include_str!("lib.rs");
-    assert!(lib.contains(
-        "const DOWNLOAD_MODE_SIGNALS: [(bool, bool, i32); 5] = [\n    (false, false, 100),"
-    ));
+    // The browser drops the handle across the app-to-ROM USB handover, so the
+    // port has to be reopened - and reopened without touching the signals,
+    // since idling them resets the reader out of download mode.
+    assert!(
+        recovery.find("DOWNLOAD_MODE_SIGNALS").unwrap()
+            < recovery.find("self.close().await").unwrap()
+    );
+    assert!(
+        recovery.find("self.close().await").unwrap()
+            < recovery
+                .find("Self::reopen_preserving_signals(port)")
+                .unwrap()
+    );
+    let reopen = source
+        .split("async fn reopen_preserving_signals")
+        .nth(1)
+        .unwrap()
+        .split("pub(super) async fn enter_recovery")
+        .next()
+        .unwrap();
+    assert!(reopen.contains("Self::open_preserving_signals(port.clone()).await"));
+    assert!(!reopen.contains("signals(false, false)"));
 }
 
 #[test]
