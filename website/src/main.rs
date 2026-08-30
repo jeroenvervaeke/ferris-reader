@@ -269,10 +269,10 @@ mod tests {
             .split_once("async fn cleanup_unconfirmed")
             .unwrap()
             .0;
-        assert!(
-            reopen.find("serial.restart().await").unwrap()
-                < reopen.find("serial.close().await").unwrap()
-        );
+        // Reopening the port already resets the reader. A second reset here
+        // would cost the candidate the single boot the bootloader promotes it
+        // on, aborting and rolling it back before it could be confirmed.
+        assert!(!reopen.contains("serial.restart().await"));
         assert!(
             reopen.find("serial.close().await").unwrap()
                 < reopen.find("BrowserSerial::reopen").unwrap()
