@@ -3,16 +3,19 @@ use md5::{Digest, Md5};
 use crate::{FlashRegion, FlashResult};
 
 mod ota;
+mod records;
+
 #[cfg(test)]
 pub(crate) use ota::ota_crc;
-#[cfg(test)]
-pub(crate) use ota::parse_ota_record;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use ota::OTA_PENDING_VERIFY;
 pub(crate) use ota::{
-    confirmation_is_current, legacy_ota_record, ota_record, parse_ota_records, OtaRecord,
-    OTA_CRC_OFFSET, OTA_NEW, OTA_VALID,
+    confirmation_is_current, legacy_ota_record, ota_record, OtaRecord, OTA_CRC_OFFSET, OTA_NEW,
+    OTA_VALID,
 };
+#[cfg(test)]
+pub(crate) use records::parse_ota_record;
+pub(crate) use records::{parse_ota_records, parse_stock_ota_records};
 
 pub(crate) const PARTITION_TABLE_OFFSET: u32 = 0x8000;
 pub(crate) const PARTITION_TABLE_SIZE: usize = 0xc00;

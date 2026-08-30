@@ -13,7 +13,8 @@ use crate::{
         IDENTITY_BUDGET_MS,
     },
     layout::{
-        legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records, OtaRecord,
+        legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records,
+        parse_stock_ota_records, OtaRecord,
         PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID,
         PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
@@ -1866,7 +1867,7 @@ fn bootloader_and_firmware_implement_the_health_handshake_in_order() {
     assert!(patch.contains("memcpy(&inverse_seq, &otadata->seq_label[0], sizeof(inverse_seq));"));
     assert!(patch.contains("otadata->ota_state == ESP_OTA_IMG_NEW &&"));
     assert!(patch.contains("(otadata->ota_seq & inverse_seq) != 0;"));
-    let ota_parser = include_str!("layout/ota.rs");
+    let ota_parser = include_str!("layout/records.rs");
     assert!(ota_parser.contains("(record.sequence & inverse_sequence != 0).then_some(record)"));
     assert!(patch.contains("bootloader_common_ota_select_valid(&otadata[i])"));
     let bridge_new = patch.find("if (ota_is_standard_new").unwrap();
@@ -3299,4 +3300,96 @@ async fn a_reader_that_never_reaches_the_rom_loader_says_so() {
         "{error}"
     );
     assert_ne!(error, READ_TIMEOUT);
+}
+
+/// The two records read off an X4 after CrossPoint was installed over an
+/// earlier ferris install: our own legacy record, and CrossPoint's stock one.
+fn crosspoint_over_ferris_records() -> ([u8; 32], [u8; 32]) {
+    let mut legacy = [0xff; 32];
+    legacy[..4].copy_from_slice(&2_u32.to_le_bytes());
+    legacy[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(2).to_le_bytes());
+
+    let mut stock = [0xff; 32];
+    stock[..4].copy_from_slice(&3_u32.to_le_bytes());
+    stock[24..28].copy_from_slice(&OTA_NEW.to_le_bytes());
+    stock[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(3).to_le_bytes());
+    (legacy, stock)
+}
+
+/// Neither record can satisfy the hardened forms, so the rollback parser reads
+/// a populated `otadata` as blank. That is correct for the rollback path - it
+/// must not trust records it cannot verify - but a reader without the reviewed
+/// bootloader has to be read the way its own updater wrote it.
+#[test]
+fn stock_records_are_invisible_to_the_hardened_parser_but_not_the_stock_one() {
+    let (legacy, stock) = crosspoint_over_ferris_records();
+
+    assert_eq!(parse_ota_records(&legacy, &stock), [None, None]);
+
+    let records = parse_stock_ota_records(&legacy, &stock);
+    assert_eq!(
+        records,
+        [
+            Some(OtaRecord {
+                sequence: 2,
+                state: u32::MAX
+            }),
+            Some(OtaRecord {
+                sequence: 3,
+                state: OTA_NEW
+            }),
+        ]
+    );
+}
+
+/// Reading those records as absent made the installer pick a sequence that
+/// loses to the record actually in control: the write succeeded, verified, and
+/// the reader still booted its old firmware while the installer reported
+/// success. The activating sequence has to beat every sequence present.
+#[test]
+fn activation_outranks_the_records_already_on_the_reader() {
+    let (legacy, stock) = crosspoint_over_ferris_records();
+    let reader = MockReader::unlocked();
+    let start = PARTITION_TABLE_OFFSET as usize;
+    let layout = PartitionLayout::parse(&reader.flash[start..start + PARTITION_TABLE_SIZE]).unwrap();
+    let booted = FlashRegion {
+        offset: 0x1_0000,
+        size: 0x64_0000,
+    };
+
+    let blind = layout
+        .retry_action(
+            parse_ota_records(&legacy, &stock),
+            3,
+            booted,
+            false,
+            true,
+            BootProof::Derived,
+        )
+        .unwrap();
+    let RecoveryAction::Install(blind) = blind else {
+        panic!("expected an install plan");
+    };
+    assert!(blind.next_sequence <= 3, "the bug: {}", blind.next_sequence);
+
+    let seeing = layout
+        .retry_action(
+            parse_stock_ota_records(&legacy, &stock),
+            3,
+            booted,
+            false,
+            true,
+            BootProof::Derived,
+        )
+        .unwrap();
+    let RecoveryAction::Install(seeing) = seeing else {
+        panic!("expected an install plan");
+    };
+    assert!(
+        seeing.next_sequence > 3,
+        "activation must outrank seq 3, got {}",
+        seeing.next_sequence
+    );
+    // CrossPoint booted from app0, so ferris belongs in the other slot.
+    assert_eq!(seeing.destination.offset, 0x65_0000);
 }

@@ -2,8 +2,8 @@ use crate::{
     bootloader,
     device::{check_security, validate_header},
     layout::{
-        parse_ota_records, OtaRecord, PartitionLayout, PARTITION_TABLE_OFFSET,
-        PARTITION_TABLE_SIZE, SECTOR_SIZE,
+        parse_ota_records, parse_stock_ota_records, OtaRecord, PartitionLayout,
+        PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
     rom::{flash_parameters, ATTACH_FLASH, SECURITY_INFO, SET_FLASH_PARAMETERS},
     BootProof, FlashRegion, FlashResult, InstallPlan, RecoveryAction, RetryInspection, RomSession,
@@ -75,7 +75,11 @@ impl<C: SerialChannel> RomSession<C> {
             .read_flash(PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE)
             .await?;
         let layout = PartitionLayout::parse(&table)?;
-        let records = self.read_ota_records(layout.metadata.offset).await?;
+        let records = if legacy {
+            self.read_stock_ota_records(layout.metadata.offset).await?
+        } else {
+            self.read_ota_records(layout.metadata.offset).await?
+        };
         if legacy {
             let booted = self.derive_booted(&layout, records, chip_revision).await?;
             return Ok((
@@ -176,10 +180,25 @@ impl<C: SerialChannel> RomSession<C> {
         &mut self,
         metadata_offset: u32,
     ) -> FlashResult<[Option<OtaRecord>; 2]> {
+        let (first, second) = self.read_ota_sectors(metadata_offset).await?;
+        Ok(parse_ota_records(&first, &second))
+    }
+
+    /// For readers without the reviewed rollback bootloader, which keep their
+    /// `otadata` in the stock format the hardened parser cannot read.
+    async fn read_stock_ota_records(
+        &mut self,
+        metadata_offset: u32,
+    ) -> FlashResult<[Option<OtaRecord>; 2]> {
+        let (first, second) = self.read_ota_sectors(metadata_offset).await?;
+        Ok(parse_stock_ota_records(&first, &second))
+    }
+
+    async fn read_ota_sectors(&mut self, metadata_offset: u32) -> FlashResult<(Vec<u8>, Vec<u8>)> {
         let first = self.read_flash(metadata_offset, 32).await?;
         let second = self
             .read_flash(metadata_offset + SECTOR_SIZE as u32, 32)
             .await?;
-        Ok(parse_ota_records(&first, &second))
+        Ok((first, second))
     }
 }
