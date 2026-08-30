@@ -1,28 +1,40 @@
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsValue;
+use wasm_bindgen_futures::JsFuture;
 
 use super::js::{
-    await_call, call, js_message, number_field, pause, promise_call, window, with_timeout,
+    await_call, call, js_message, now_ms, number_field, promise_call, window, with_timeout,
 };
 use crate::{
-    identity::{parse_status_identity, FirmwareIdentity},
-    FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS,
+    identity::{self, FirmwareIdentity, IDENTITY_BUDGET_MS},
+    FlashResult, SerialChannel, READ_TIMEOUT,
 };
 
 const USB_VENDOR: u16 = 0x303a;
 const USB_PRODUCT: u16 = 0x1001;
-const MAX_STATUS_BYTES: usize = 32 * 1024;
-const READ_TIMEOUT: &str = "The reader stopped responding over USB.";
 
 pub(super) struct BrowserSerial {
-    port: JsValue,
-    reader: JsValue,
-    writer: JsValue,
-    pending_read: Option<Promise>,
+    pub(super) port: JsValue,
+    pub(super) reader: JsValue,
+    pub(super) writer: JsValue,
+    pub(super) pending_read: Option<Promise>,
 }
 
 impl BrowserSerial {
+    /// Open for a fresh session and idle the reset signals, so the reader is
+    /// running and `enter_recovery` starts from the state esptool assumes.
     pub(super) async fn open(port: JsValue) -> FlashResult<Self> {
+        Self::open_with(port, true).await
+    }
+
+    /// Open without touching DTR or RTS, so a reader already sitting in ROM
+    /// download mode stays there. Idling the pair would reset it straight back
+    /// into a normal boot and the ROM loader would stop answering.
+    pub(super) async fn open_preserving_signals(port: JsValue) -> FlashResult<Self> {
+        Self::open_with(port, false).await
+    }
+
+    async fn open_with(port: JsValue, idle_signals: bool) -> FlashResult<Self> {
         let info = call(&port, "getInfo", &[])?;
         let vendor = number_field(&info, "usbVendorId")?;
         let product = number_field(&info, "usbProductId")?;
@@ -61,94 +73,34 @@ impl BrowserSerial {
                 return Err(error);
             }
         };
-        Ok(Self {
+        let mut serial = Self {
             port,
             reader,
             writer,
             pending_read: None,
-        })
+        };
+        // Chromium leaves DTR and RTS asserted after `open()`, but
+        // `enter_recovery` replays esptool's sequence, which assumes both are
+        // already idle. Without this its first step is itself a signal change,
+        // so the reader resets twice: once into a normal boot and only then
+        // into download mode. That stray boot runs the rollback bootloader,
+        // which aborts an installed-but-unconfirmed candidate before the
+        // flasher can confirm it.
+        if idle_signals {
+            if let Err(error) = serial.signals(false, false).await {
+                serial.close().await;
+                return Err(error);
+            }
+        }
+        Ok(serial)
     }
 
     pub(super) fn port_clone(&self) -> JsValue {
         self.port.clone()
     }
 
-    pub(super) async fn reopen(port: JsValue) -> FlashResult<Self> {
-        let mut last_error = "The reader did not reconnect after restarting.".to_owned();
-        for _ in 0..20 {
-            match Self::open(port.clone()).await {
-                Ok(serial) => return Ok(serial),
-                Err(error) => last_error = error,
-            }
-            pause(500).await;
-        }
-        Err(format!(
-            "The reader did not reconnect after restarting: {last_error}"
-        ))
-    }
-
     pub(super) async fn query_identity(&mut self) -> FlashResult<FirmwareIdentity> {
-        self.query_identity_with(40, 500).await
-    }
-
-    async fn query_identity_with(
-        &mut self,
-        attempts: u8,
-        timeout_ms: u32,
-    ) -> FlashResult<FirmwareIdentity> {
-        let mut output = Vec::new();
-        for attempt in 0..attempts {
-            if attempt % 4 == 0 {
-                self.write(b"status\n").await?;
-            }
-            match self.read(timeout_ms).await {
-                Ok(bytes) if bytes.is_empty() => break,
-                Ok(bytes) => {
-                    if bytes.len() > MAX_STATUS_BYTES.saturating_sub(output.len()) {
-                        return Err("The reader firmware produced too much status output.".into());
-                    }
-                    output.extend(bytes);
-                    if let Some(identity) = parse_status_identity(&output)? {
-                        return Ok(identity);
-                    }
-                }
-                Err(error) if error == READ_TIMEOUT => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err("The reader firmware did not report a valid identity before the timeout.".into())
-    }
-
-    pub(super) async fn enter_recovery(&mut self) -> FlashResult<()> {
-        for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS {
-            self.signals(dtr, rts).await?;
-            if delay_ms > 0 {
-                pause(delay_ms).await;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn settle_normal_boot(&self) {
-        pause(2_000).await;
-    }
-
-    pub(super) async fn restart(&mut self) -> FlashResult<()> {
-        pause(100).await;
-        self.signals(false, false).await?;
-        pause(100).await;
-        self.signals(false, true).await?;
-        pause(100).await;
-        self.signals(false, false).await
-    }
-
-    async fn signals(&mut self, dtr: bool, rts: bool) -> FlashResult<()> {
-        let values = Object::new();
-        Reflect::set(&values, &"dataTerminalReady".into(), &dtr.into()).map_err(js_message)?;
-        Reflect::set(&values, &"requestToSend".into(), &rts.into()).map_err(js_message)?;
-        await_call(&self.port, "setSignals", &[values.into()])
-            .await
-            .map(|_| ())
+        identity::query_identity(self, now_ms, IDENTITY_BUDGET_MS).await
     }
 
     pub(super) async fn close(&mut self) {
@@ -208,6 +160,27 @@ pub(super) fn browser_support() -> FlashResult<()> {
         return Err("Web Serial is unavailable. Use Chrome or Edge on a desktop computer.".into());
     }
     Ok(())
+}
+
+/// Ports this origin already has permission for. Recovery entry can
+/// re-enumerate the reader, and the handle the picker handed us stays bound to
+/// the instance that went away - it can never be reopened. The live instance
+/// shows up here instead, and needs no new user gesture because the permission
+/// is already granted.
+pub(super) async fn granted_ports() -> Vec<JsValue> {
+    let Ok(navigator) = Ok::<JsValue, ()>(window().navigator().into()) else {
+        return Vec::new();
+    };
+    let Ok(serial) = Reflect::get(&navigator, &"serial".into()) else {
+        return Vec::new();
+    };
+    let Ok(promise) = promise_call(&serial, "getPorts", &[]) else {
+        return Vec::new();
+    };
+    match JsFuture::from(promise).await {
+        Ok(ports) => Array::from(&ports).iter().collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub(super) fn request_port() -> FlashResult<Promise> {

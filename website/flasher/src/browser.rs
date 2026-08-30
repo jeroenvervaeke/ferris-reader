@@ -1,4 +1,5 @@
 mod js;
+mod recovery;
 mod release;
 mod resync;
 mod retry;

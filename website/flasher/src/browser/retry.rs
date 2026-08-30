@@ -220,11 +220,15 @@ async fn restart_and_query(
     }
 }
 
+/// Reopening the port is itself the restart: the browser asserts DTR and RTS
+/// on `open`, and dropping them back to idle resets the reader into a normal
+/// boot. Pulsing `restart()` as well would spend a second reset, and a
+/// candidate only survives one — the bootloader promotes NEW to PENDING_VERIFY
+/// on the boot it launches, then aborts it and rolls back on the next one,
+/// destroying the very state this is about to confirm.
 async fn restart_and_reopen(mut serial: BrowserSerial) -> FlashResult<BrowserSerial> {
     let port = serial.port_clone();
-    let reset = serial.restart().await;
     serial.close().await;
-    reset?;
     BrowserSerial::reopen(port).await
 }
 

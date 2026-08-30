@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use md5::{Digest, Md5};
 use sha2::Sha256;
@@ -8,7 +8,10 @@ use crate::{
     device::{
         bind_release_identity, validate_image, validate_release_identity, ImageIdentity, ESP32_C3,
     },
-    identity::{matches_expected, parse_status_identity, FirmwareIdentity},
+    identity::{
+        matches_expected, parse_status_identity, query_identity, FirmwareIdentity,
+        IDENTITY_BUDGET_MS,
+    },
     layout::{
         legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records, OtaRecord,
         PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID,
@@ -21,7 +24,7 @@ use crate::{
     },
     slip::{encode_frame, take_frame},
     ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction, RetryInspection,
-    RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS,
+    RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
 };
 
 const MOCK_SPI_BASE: u32 = 0x6000_2000;
@@ -1967,6 +1970,18 @@ fn browser_retry_is_one_click_and_pending_never_reboots_as_candidate() {
         continuation.find("inspect_for_retry").unwrap()
             < continuation.find("confirm_then_complete").unwrap()
     );
+    // Reopening the port already resets the reader. A candidate survives only
+    // the one boot the bootloader promotes it on, so a second reset here would
+    // abort and roll it back before it could ever be confirmed.
+    let reopen = retry
+        .split("async fn restart_and_reopen")
+        .nth(1)
+        .unwrap()
+        .split("async fn cleanup_unconfirmed")
+        .next()
+        .unwrap();
+    assert!(!reopen.contains(".restart()"));
+    assert!(reopen.find("serial.close().await") < reopen.find("BrowserSerial::reopen"));
     let runtime = retry
         .split("async fn restart_and_verify")
         .nth(1)
@@ -2004,8 +2019,11 @@ fn browser_retry_is_one_click_and_pending_never_reboots_as_candidate() {
         .unwrap();
     assert!(cleanup.contains("serial.close().await"));
     assert!(!cleanup.contains("restart"));
-    let serial = include_str!("browser/serial.rs");
-    let settle = serial.split("async fn settle_normal_boot").nth(1).unwrap();
+    let recovery = include_str!("browser/recovery.rs");
+    let settle = recovery
+        .split("async fn settle_normal_boot")
+        .nth(1)
+        .unwrap();
     assert!(settle.starts_with("(&self) {\n        pause(2_000).await;"));
     assert_eq!(
         include_str!("browser.rs").matches("request_port()").count(),
@@ -2347,20 +2365,73 @@ async fn retry_after_a_lost_confirmation_response_preserves_the_old_slot() {
 }
 
 #[test]
-fn browser_identity_query_resends_without_replacing_a_pending_read() {
+fn browser_identity_query_is_budgeted_without_replacing_a_pending_read() {
     let serial = include_str!("browser/serial.rs");
     assert!(!serial.contains("try_query_identity"));
-    assert!(serial.contains("self.query_identity_with(40, 500).await"));
-    let query = serial.split("async fn query_identity_with").nth(1).unwrap();
-    assert!(query.find("for attempt in 0..attempts") < query.find("attempt % 4 == 0"));
-    assert!(query.find("attempt % 4 == 0") < query.find("self.write(b\"status\\n\")"));
-    assert!(query.contains("if let Some(identity) = parse_status_identity(&output)?"));
+    // A count of reads is not a budget: Chromium delivers the reader's boot log
+    // in chunks as small as one byte, so counting spends it before boot ends.
+    assert!(!serial.contains("for attempt in"));
+    assert!(serial.contains("identity::query_identity(self, now_ms, IDENTITY_BUDGET_MS).await"));
     let read = serial
         .split("impl SerialChannel for BrowserSerial")
         .nth(1)
         .unwrap();
     assert!(read.contains("Some(read) => read.clone()"));
     assert!(read.contains("Ok(None) => return Err(READ_TIMEOUT.into())"));
+}
+
+#[test]
+fn browser_open_idles_the_reset_signals_before_any_recovery_sequence() {
+    let serial = include_str!("browser/serial.rs");
+    let open = serial.split("async fn open_with").nth(1).unwrap();
+    // A fresh session idles DTR/RTS, or `enter_recovery`'s own first step
+    // becomes the signal change that resets the reader, adding a normal boot
+    // that aborts an unconfirmed candidate.
+    assert!(open.contains("if idle_signals {"));
+    assert!(
+        open.find("serial.signals(false, false).await").unwrap() < open.find("Ok(serial)").unwrap()
+    );
+    assert!(serial.contains("Self::open_with(port, true).await"));
+    assert!(serial.contains("Self::open_with(port, false).await"));
+}
+
+#[test]
+fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
+    let source = include_str!("browser/recovery.rs");
+    let recovery = source
+        .split("pub(super) async fn enter_recovery")
+        .nth(1)
+        .unwrap()
+        .split("pub(super) async fn settle_normal_boot")
+        .next()
+        .unwrap();
+    assert!(recovery.contains("for (dtr, rts, delay_ms) in DOWNLOAD_MODE_SIGNALS"));
+    // The browser drops the handle across the app-to-ROM USB handover, so the
+    // port has to be reopened - and reopened without touching the signals,
+    // since idling them resets the reader out of download mode.
+    assert!(
+        recovery.find("DOWNLOAD_MODE_SIGNALS").unwrap()
+            < recovery.find("self.close().await").unwrap()
+    );
+    assert!(
+        recovery.find("self.close().await").unwrap()
+            < recovery
+                .find("Self::reopen_preserving_signals(port)")
+                .unwrap()
+    );
+    let reopen = source
+        .split("async fn reopen_preserving_signals")
+        .nth(1)
+        .unwrap()
+        .split("pub(super) async fn enter_recovery")
+        .next()
+        .unwrap();
+    assert!(reopen.contains("open_live(&port, false).await"));
+    assert!(!reopen.contains("signals(false, false)"));
+    // A re-enumeration during recovery entry leaves the picker's handle bound
+    // to the device that went away, so a stale open falls back to the ports
+    // this origin is already permitted to use.
+    assert!(source.contains("for candidate in granted_ports().await"));
 }
 
 #[test]
@@ -2892,4 +2963,220 @@ fn production_rust_modules_stay_under_250_lines() {
             }
         }
     }
+}
+
+/// Replays the way Chromium's Web Serial hands over an ESP32-C3 boot: many
+/// tiny chunks of ROM, bootloader and firmware log arriving back to back, and
+/// a debug loop that only starts reading commands once the app is up. Bytes
+/// written before then land in a RX FIFO nobody drains and are lost.
+struct BootingReader {
+    clock: Rc<Cell<f64>>,
+    chatter: VecDeque<(f64, Vec<u8>)>,
+    app_ready_at: f64,
+    answer: VecDeque<(f64, Vec<u8>)>,
+    reads: usize,
+    writes: usize,
+}
+
+impl BootingReader {
+    fn new(chatter: Vec<(f64, Vec<u8>)>, app_ready_at: f64) -> (Self, Rc<Cell<f64>>) {
+        let clock = Rc::new(Cell::new(0.0));
+        let reader = Self {
+            clock: Rc::clone(&clock),
+            chatter: chatter.into(),
+            app_ready_at,
+            answer: VecDeque::new(),
+            reads: 0,
+            writes: 0,
+        };
+        (reader, clock)
+    }
+
+    fn identity_response(&mut self, at: f64) {
+        self.answer.push_back((at, status_line().into_bytes()));
+        self.answer
+            .push_back((at + 1.0, b"[DBG] status complete\n".to_vec()));
+    }
+
+    fn next_due(&self) -> Option<f64> {
+        match (self.chatter.front(), self.answer.front()) {
+            (Some((chatter, _)), Some((answer, _))) => Some(chatter.min(*answer)),
+            (Some((chatter, _)), None) => Some(*chatter),
+            (None, Some((answer, _))) => Some(*answer),
+            (None, None) => None,
+        }
+    }
+}
+
+impl SerialChannel for BootingReader {
+    async fn write(&mut self, bytes: &[u8]) -> FlashResult<()> {
+        self.writes += 1;
+        let now = self.clock.get();
+        if bytes == b"status\n" && now >= self.app_ready_at && self.answer.is_empty() {
+            self.identity_response(now + 5.0);
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, timeout_ms: u32) -> FlashResult<Vec<u8>> {
+        self.reads += 1;
+        let deadline = self.clock.get() + f64::from(timeout_ms);
+        let Some(due) = self.next_due().filter(|due| *due <= deadline) else {
+            self.clock.set(deadline);
+            return Err(READ_TIMEOUT.into());
+        };
+        self.clock.set(due.max(self.clock.get()));
+        let from_chatter = self.chatter.front().is_some_and(|(at, _)| {
+            *at <= due && self.answer.front().is_none_or(|(a, _)| *at <= *a)
+        });
+        let (_, bytes) = if from_chatter {
+            self.chatter.pop_front()
+        } else {
+            self.answer.pop_front()
+        }
+        .expect("a due chunk exists");
+        Ok(bytes)
+    }
+}
+
+fn status_line() -> String {
+    format!(
+        "[DBG] status firmware_version=0.1.3 commit={} image_id={} activity=home heap_free=114228\n",
+        "ab".repeat(20),
+        "cd".repeat(32),
+    )
+}
+
+/// The captured shape of a real X3 boot as Chromium delivered it: 46 chunks,
+/// several of them a single byte, all inside the first 400ms.
+fn captured_boot_chatter() -> Vec<(f64, Vec<u8>)> {
+    let mut chatter = vec![
+        (
+            70.0,
+            b"I (207) esp_image: segment 1: paddr=006e5a38\r\n".to_vec(),
+        ),
+        (
+            73.2,
+            b"I (209) esp_image: segment 2: paddr=006e6fe0\r\n".to_vec(),
+        ),
+        (
+            80.5,
+            b"I (212) esp_image: segment 3: paddr=006e82e0".to_vec(),
+        ),
+        (80.6, b"\r\n".to_vec()),
+        (
+            87.9,
+            b"I (223) esp_image: segment 4: paddr=006f0020\r\n".to_vec(),
+        ),
+        (
+            188.8,
+            b"I (326) boot: Loaded app from partition at offset 0x650000\r\n".to_vec(),
+        ),
+        (
+            189.0,
+            b"I (326) boot: Disabling RNG early entropy source...\r\n".to_vec(),
+        ),
+        (212.5, b"\n[BOOT] ferris-reader".to_vec()),
+        (212.6, b" v0.1.3 on Xteink ESP32-C3\n".to_vec()),
+    ];
+    // The remainder of the log arrives as the byte-at-a-time dribble that made
+    // an attempt-counted budget expire in under half a second.
+    let dribble: [&[u8]; 20] = [
+        b"[HW] X",
+        b"3 probe: pass1=3",
+        b"(bq=true",
+        b" rtc=true",
+        b" imu=true) pass2=",
+        b"3(bq=true",
+        b" rtc=true",
+        b" imu=true); detected ",
+        b"Xteink X3",
+        b"\n",
+        b"[IMU] QMI8658 ready: accel x=",
+        b"1681",
+        b" y=1252",
+        b" z=-",
+        b"16795",
+        b" -> FaceUp",
+        b"\n",
+        b"[BAT] BQ27220: ",
+        b"100",
+        b"% 4310mV -30mA\n",
+    ];
+    for (index, bytes) in dribble.iter().enumerate() {
+        chatter.push((219.0 + index as f64 * 0.1, bytes.to_vec()));
+    }
+    chatter.push((377.4, b"[PANEL] UC8253 initialized (792x528)".to_vec()));
+    chatter.push((377.5, b"\n".to_vec()));
+    chatter.push((387.3, b"[SD] c".to_vec()));
+    chatter
+}
+
+#[tokio::test]
+async fn identity_query_outlasts_a_boot_log_delivered_in_tiny_chunks() {
+    let chatter = captured_boot_chatter();
+    assert!(chatter.len() > 20, "the capture must dribble, not stream");
+    let (mut reader, clock) = BootingReader::new(chatter, 5_400.0);
+
+    let identity = query_identity(&mut reader, || clock.get(), IDENTITY_BUDGET_MS)
+        .await
+        .unwrap();
+
+    assert_eq!(identity.firmware_version, "0.1.3");
+    assert_eq!(identity.commit, "ab".repeat(20));
+    assert_eq!(identity.image_id, "cd".repeat(32));
+    // The boot log alone burned more reads than the old 40-attempt budget had,
+    // and the answer only arrived seconds after the last of it.
+    assert!(reader.reads > 40, "reads: {}", reader.reads);
+    assert!(clock.get() >= 5_400.0, "gave up at {}ms", clock.get());
+}
+
+#[tokio::test]
+async fn identity_query_repeats_status_until_the_reader_listens() {
+    let (mut reader, clock) = BootingReader::new(captured_boot_chatter(), 5_400.0);
+
+    query_identity(&mut reader, || clock.get(), IDENTITY_BUDGET_MS)
+        .await
+        .unwrap();
+
+    // The first `status` is written into a RX FIFO the ROM loader never drains,
+    // so only a resend after the app came up can have produced the answer.
+    assert!(reader.writes > 1, "writes: {}", reader.writes);
+}
+
+#[tokio::test]
+async fn identity_query_gives_up_on_the_wall_clock_not_the_read_count() {
+    let never_ready = f64::INFINITY;
+    let (mut reader, clock) = BootingReader::new(captured_boot_chatter(), never_ready);
+
+    let error = query_identity(&mut reader, || clock.get(), IDENTITY_BUDGET_MS)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        "The reader firmware did not report a valid identity before the timeout."
+    );
+    assert!(
+        clock.get() >= IDENTITY_BUDGET_MS,
+        "gave up at {}ms",
+        clock.get()
+    );
+}
+
+#[tokio::test]
+async fn identity_query_survives_more_boot_log_than_it_retains() {
+    let mut chatter: Vec<(f64, Vec<u8>)> = (0..600)
+        .map(|index| (f64::from(index) * 4.0, vec![b'x'; 128]))
+        .collect();
+    chatter.push((2_500.0, b"\n".to_vec()));
+    let flooded: usize = chatter.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert!(flooded > 32 * 1024, "flood must exceed the retained window");
+    let (mut reader, clock) = BootingReader::new(chatter, 0.0);
+
+    let identity = query_identity(&mut reader, || clock.get(), IDENTITY_BUDGET_MS)
+        .await
+        .unwrap();
+
+    assert_eq!(identity.firmware_version, "0.1.3");
 }
