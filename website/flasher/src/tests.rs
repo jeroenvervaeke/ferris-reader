@@ -3393,3 +3393,32 @@ fn activation_outranks_the_records_already_on_the_reader() {
     // CrossPoint booted from app0, so ferris belongs in the other slot.
     assert_eq!(seeing.destination.offset, 0x65_0000);
 }
+
+/// The browser rejects the chooser identically whether the reader was cancelled
+/// or was never listed, so one message serves both. A reader running stock
+/// firmware stops presenting its USB interface once flashed and only returns
+/// when woken by hand - the one case where an empty chooser is not just a
+/// missing cable. Check the ordinary cause first, then that one.
+#[test]
+fn an_empty_chooser_explains_the_cable_before_the_wake_step() {
+    let ui = include_str!("browser/ui.rs");
+    let message = ui
+        .split("const EMPTY_CHOOSER: &str = \"")
+        .nth(1)
+        .expect("the message is a named constant so its wording can be checked")
+        .split('"')
+        .next()
+        .unwrap();
+
+    assert!(message.starts_with("Cancelled safely. Nothing was written."));
+    let cable = message.find("USB-C data cable").expect("names the cable");
+    let wake = message.find("press Reset").expect("names the wake step");
+    assert!(
+        cable < wake,
+        "check the cable before the wake step: {message}"
+    );
+    assert!(message.contains("3-5 seconds"), "{message}");
+    // A run-together continuation would leave doubled or missing spacing.
+    assert!(!message.contains("  "), "{message}");
+    assert!(ui.contains("self.message(EMPTY_CHOOSER);"));
+}

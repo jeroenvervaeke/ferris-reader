@@ -4,6 +4,12 @@ use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlProgressElement};
 use super::js::window;
 use crate::{FlashResult, Progress};
 
+/// Shown when the chooser closes without a port. The browser rejects it the
+/// same way whether the reader was cancelled or was never listed, so this has
+/// to serve both: check the ordinary cause first, then the one that is specific
+/// to these readers.
+const EMPTY_CHOOSER: &str = "Cancelled safely. Nothing was written. If your reader wasn't listed, check it is connected with a USB-C data cable; if it is, press Reset and hold the power button for 3-5 seconds to wake it, then try again.";
+
 #[derive(Clone)]
 pub(super) struct Ui {
     document: Document,
@@ -192,7 +198,12 @@ impl Ui {
         self.state("READY");
         self.step(2, "ready", "WAITING", "USB-C data cable · unlocked reader");
         self.step(3, "muted", "LOCKED", "No firmware was written");
-        self.message("Cancelled safely. Nothing was written; connect again whenever you're ready.");
+        // The browser rejects the chooser the same way whether the reader was
+        // cancelled or was never listed, so this has to serve both. A reader
+        // running stock firmware stops presenting its USB interface after being
+        // flashed and only comes back once it is woken by hand, which is the
+        // one case where an empty chooser is not simply a missing cable.
+        self.message(EMPTY_CHOOSER);
     }
 
     fn state(&self, text: &str) {
