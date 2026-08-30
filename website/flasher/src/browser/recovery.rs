@@ -3,10 +3,43 @@ use wasm_bindgen::JsValue;
 
 use super::js::{await_call, js_message, pause};
 use super::serial::{granted_ports, BrowserSerial};
-use crate::{FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT};
+use crate::{FlashResult, RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT};
 
 /// How many times a reopen waits for the reader to come back before giving up.
 const REOPEN_ATTEMPTS: u8 = 20;
+
+/// How many times the recovery sequence is repeated before giving up on it.
+const RECOVERY_ATTEMPTS: u8 = 3;
+
+/// Enter ROM download mode and prove the loader is answering before handing the
+/// session over. Whether the reader stays in download mode across the reopen
+/// depends on the DTR/RTS state the browser leaves behind at `open`, which the
+/// page cannot choose; when it lands back in the application instead, nothing
+/// downstream can parse its log output and every command times out. Repeating
+/// the sequence is what recovers it. On failure the port is closed, so callers
+/// only have to report the error.
+pub(super) async fn enter_recovery_confirmed(
+    serial: BrowserSerial,
+) -> FlashResult<RomSession<BrowserSerial>> {
+    let mut serial = serial;
+    let mut last_error = "The reader did not enter USB recovery mode.".to_owned();
+    for _ in 0..RECOVERY_ATTEMPTS {
+        if let Err(error) = serial.enter_recovery().await {
+            serial.close().await;
+            return Err(error);
+        }
+        let mut session = RomSession::new(serial);
+        match session.confirm_recovery().await {
+            Ok(()) => return Ok(session),
+            Err(error) => {
+                last_error = error;
+                serial = session.into_channel();
+            }
+        }
+    }
+    serial.close().await;
+    Err(last_error)
+}
 
 /// Open `port`, falling back to the already-granted port list when that handle
 /// is stale. `idle_signals` picks between a fresh session (the reader runs) and

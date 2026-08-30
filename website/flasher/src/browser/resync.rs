@@ -1,4 +1,4 @@
-use super::{close_only, serial::BrowserSerial};
+use super::{close_only, recovery::enter_recovery_confirmed, serial::BrowserSerial};
 use crate::{FlashResult, RecoveryAction, RetryInspection, RomSession};
 
 const RESYNC_ATTEMPTS: u8 = 3;
@@ -19,13 +19,9 @@ pub(super) async fn inspect_with_boot_resync(
         serial.close().await;
         reset?;
 
-        let mut connected = BrowserSerial::reopen(port.clone()).await?;
+        let connected = BrowserSerial::reopen(port.clone()).await?;
         connected.settle_normal_boot().await;
-        if let Err(error) = connected.enter_recovery().await {
-            return Err(close_only(connected, error).await);
-        }
-
-        let mut refreshed = RomSession::new(connected);
+        let mut refreshed = enter_recovery_confirmed(connected).await?;
         match refreshed.inspect_for_resume().await {
             Ok(RetryInspection::Action(action)) => return Ok((refreshed, action)),
             Ok(RetryInspection::StableBootMismatch) if attempt + 1 < RESYNC_ATTEMPTS => {

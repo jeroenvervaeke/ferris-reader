@@ -108,10 +108,17 @@ impl<C: SerialChannel> RomSession<C> {
             .ok_or_else(|| "OTA metadata read-back verification failed; retry safely.".into())
     }
 
+    /// Prove the ROM loader is answering. `inspect` does this on the way past;
+    /// callers that have to retry recovery entry need it as its own step.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) async fn confirm_recovery(&mut self) -> FlashResult<()> {
+        self.synchronize().await
+    }
+
     async fn synchronize(&mut self) -> FlashResult<()> {
         let mut payload = vec![0x07, 0x07, 0x12, 0x20];
         payload.extend([0x55; 32]);
-        let mut last_error = "The reader did not enter USB recovery mode.".to_owned();
+        let mut last_error = "no reply".to_owned();
 
         for _ in 0..5 {
             match self.command(SYNC, &payload, 0, 1_000).await {
@@ -119,7 +126,13 @@ impl<C: SerialChannel> RomSession<C> {
                 Err(error) => last_error = error,
             }
         }
-        Err(last_error)
+        // A reader still running its application answers nothing a SLIP command
+        // can parse, so the reads time out. Surfacing that raw timeout says the
+        // reader stopped responding, when what actually happened is that it
+        // never reached the ROM loader.
+        Err(format!(
+            "The reader did not enter USB recovery mode: {last_error}"
+        ))
     }
 
     async fn disable_watchdog(&mut self) -> FlashResult<()> {

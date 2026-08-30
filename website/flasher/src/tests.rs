@@ -2037,7 +2037,13 @@ fn browser_retry_is_one_click_and_pending_never_reboots_as_candidate() {
         .split("async fn close_only")
         .next()
         .unwrap();
-    assert!(preflight.contains("inspect_with_boot_resync(RomSession::new(serial))"));
+    assert!(preflight.contains("inspect_with_boot_resync(session)"));
+    // Recovery entry is proved before anything is inspected, so a reader that
+    // landed back in its application is retried instead of reported as silent.
+    assert!(
+        preflight.find("enter_recovery_confirmed(serial)").unwrap()
+            < preflight.find("inspect_with_boot_resync(session)").unwrap()
+    );
     assert!(!preflight.contains("serial.restart()"));
 }
 
@@ -2400,7 +2406,7 @@ fn browser_open_idles_the_reset_signals_before_any_recovery_sequence() {
 fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
     let source = include_str!("browser/recovery.rs");
     let recovery = source
-        .split("pub(super) async fn enter_recovery")
+        .split("pub(super) async fn enter_recovery(")
         .nth(1)
         .unwrap()
         .split("pub(super) async fn settle_normal_boot")
@@ -2424,7 +2430,7 @@ fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
         .split("async fn reopen_preserving_signals")
         .nth(1)
         .unwrap()
-        .split("pub(super) async fn enter_recovery")
+        .split("pub(super) async fn enter_recovery(")
         .next()
         .unwrap();
     assert!(reopen.contains("open_live(&port, false).await"));
@@ -3257,4 +3263,40 @@ fn a_clobbered_boot_record_points_at_cable_recovery() {
     assert!(error.contains("other firmware"), "{error}");
     assert!(error.contains("cable recovery"), "{error}");
     assert!(!error.contains("before installing"), "{error}");
+}
+
+/// A reader still running its application answers nothing a SLIP command can
+/// parse, so the reads simply time out. Reporting that raw timeout tells the
+/// user the reader stopped responding, when what happened is that it never
+/// reached the ROM loader - and the fix for that is to repeat the recovery
+/// sequence, not to reconnect the cable.
+struct SilentReader;
+
+impl SerialChannel for SilentReader {
+    async fn write(&mut self, _bytes: &[u8]) -> FlashResult<()> {
+        Ok(())
+    }
+
+    async fn read(&mut self, _timeout_ms: u32) -> FlashResult<Vec<u8>> {
+        Err(READ_TIMEOUT.into())
+    }
+}
+
+#[tokio::test]
+async fn a_reader_that_never_reaches_the_rom_loader_says_so() {
+    RomSession::new(MockReader::unlocked())
+        .confirm_recovery()
+        .await
+        .expect("a reader in the ROM loader answers");
+
+    let error = RomSession::new(SilentReader)
+        .confirm_recovery()
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.starts_with("The reader did not enter USB recovery mode"),
+        "{error}"
+    );
+    assert_ne!(error, READ_TIMEOUT);
 }
