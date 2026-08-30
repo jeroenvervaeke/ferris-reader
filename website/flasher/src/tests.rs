@@ -13,9 +13,9 @@ use crate::{
         IDENTITY_BUDGET_MS,
     },
     layout::{
-        legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records, OtaRecord,
-        PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_PENDING_VERIFY, OTA_VALID,
-        PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
+        legacy_ota_record, ota_crc, ota_record, parse_ota_record, parse_ota_records,
+        parse_stock_ota_records, OtaRecord, PartitionLayout, OTA_CRC_OFFSET, OTA_NEW,
+        OTA_PENDING_VERIFY, OTA_VALID, PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE, SECTOR_SIZE,
     },
     rom::{
         flash_parameters, operation_timeout, ATTACH_FLASH, FLASH_BEGIN, FLASH_DATA, FLASH_MD5,
@@ -23,8 +23,8 @@ use crate::{
         WRITE_REGISTER,
     },
     slip::{encode_frame, take_frame},
-    ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction, RetryInspection,
-    RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
+    BootProof, ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction,
+    RetryInspection, RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
 };
 
 const MOCK_SPI_BASE: u32 = 0x6000_2000;
@@ -1866,7 +1866,7 @@ fn bootloader_and_firmware_implement_the_health_handshake_in_order() {
     assert!(patch.contains("memcpy(&inverse_seq, &otadata->seq_label[0], sizeof(inverse_seq));"));
     assert!(patch.contains("otadata->ota_state == ESP_OTA_IMG_NEW &&"));
     assert!(patch.contains("(otadata->ota_seq & inverse_seq) != 0;"));
-    let ota_parser = include_str!("layout/ota.rs");
+    let ota_parser = include_str!("layout/records.rs");
     assert!(ota_parser.contains("(record.sequence & inverse_sequence != 0).then_some(record)"));
     assert!(patch.contains("bootloader_common_ota_select_valid(&otadata[i])"));
     let bridge_new = patch.find("if (ota_is_standard_new").unwrap();
@@ -2037,7 +2037,13 @@ fn browser_retry_is_one_click_and_pending_never_reboots_as_candidate() {
         .split("async fn close_only")
         .next()
         .unwrap();
-    assert!(preflight.contains("inspect_with_boot_resync(RomSession::new(serial))"));
+    assert!(preflight.contains("inspect_with_boot_resync(session)"));
+    // Recovery entry is proved before anything is inspected, so a reader that
+    // landed back in its application is retried instead of reported as silent.
+    assert!(
+        preflight.find("enter_recovery_confirmed(serial)").unwrap()
+            < preflight.find("inspect_with_boot_resync(session)").unwrap()
+    );
     assert!(!preflight.contains("serial.restart()"));
 }
 
@@ -2089,6 +2095,7 @@ async fn rollback_install_requires_the_original_candidate_and_old_boot_slot() {
         metadata_sector: 1,
         next_sequence: 4,
         chip_revision: 3,
+        boot_proof: BootProof::Retained,
         legacy: false,
     };
 
@@ -2399,7 +2406,7 @@ fn browser_open_idles_the_reset_signals_before_any_recovery_sequence() {
 fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
     let source = include_str!("browser/recovery.rs");
     let recovery = source
-        .split("pub(super) async fn enter_recovery")
+        .split("pub(super) async fn enter_recovery(")
         .nth(1)
         .unwrap()
         .split("pub(super) async fn settle_normal_boot")
@@ -2423,7 +2430,7 @@ fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
         .split("async fn reopen_preserving_signals")
         .nth(1)
         .unwrap()
-        .split("pub(super) async fn enter_recovery")
+        .split("pub(super) async fn enter_recovery(")
         .next()
         .unwrap();
     assert!(reopen.contains("open_live(&port, false).await"));
@@ -2678,7 +2685,7 @@ async fn retained_mismatch_without_a_stable_record_is_not_resumable() {
 }
 
 #[tokio::test]
-async fn invalid_retained_boot_records_are_rejected_before_writing() {
+async fn an_unreadable_boot_record_falls_back_to_the_derived_slot() {
     for mutation in 0..5 {
         let mut reader = MockReader::unlocked();
         match mutation {
@@ -2697,15 +2704,64 @@ async fn invalid_retained_boot_records_are_rejected_before_writing() {
         }
         let mut session = RomSession::new(reader);
 
-        let error = session.inspect().await.unwrap_err();
+        // Firmware that does not reserve the bootloader's RTC range overwrites
+        // this record, so refusing here would leave no route back from the
+        // browser. The OTA records plus the app header in that slot stand in.
+        let plan = session.inspect().await.expect("install stays possible");
 
-        assert!(
-            error.contains("retained boot record") || error.contains("unknown boot partition"),
-            "{error}"
+        assert_eq!(plan.boot_proof, BootProof::Derived, "mutation {mutation}");
+        assert_eq!(
+            plan.booted,
+            FlashRegion {
+                offset: 0x1_0000,
+                size: 0x64_0000,
+            },
+            "mutation {mutation}"
         );
+        assert_ne!(plan.destination, plan.booted, "mutation {mutation}");
         assert!(!session.channel.operations.contains(&FLASH_BEGIN));
         assert!(!session.channel.operations.contains(&FLASH_DATA));
     }
+}
+
+/// The fallback covers inspection only. Marking an image valid still demands a
+/// record this firmware wrote itself, so a reader can never be confirmed on the
+/// strength of a derived guess.
+#[tokio::test]
+async fn confirmation_still_demands_a_valid_retained_boot_record() {
+    let firmware = image(512);
+    let mut session = RomSession::new(MockReader::unlocked());
+    let plan = session.inspect().await.unwrap();
+    session.install(&plan, &firmware, |_| {}).await.unwrap();
+    let RecoveryAction::Confirm(confirmation) = session.inspect_for_retry().await.unwrap() else {
+        panic!("expected a confirmation plan after installing");
+    };
+    session.channel.set_booted(
+        confirmation.destination.offset,
+        confirmation.destination.size,
+    );
+    session.channel.set_healthy(true);
+    session.confirm(&confirmation, &firmware).await.unwrap();
+
+    let mut clobbered = RomSession::new(MockReader::unlocked());
+    let plan = clobbered.inspect().await.unwrap();
+    clobbered.install(&plan, &firmware, |_| {}).await.unwrap();
+    let RecoveryAction::Confirm(confirmation) = clobbered.inspect_for_retry().await.unwrap() else {
+        panic!("expected a confirmation plan after installing");
+    };
+    clobbered.channel.set_booted(
+        confirmation.destination.offset,
+        confirmation.destination.size,
+    );
+    clobbered.channel.set_healthy(true);
+    clobbered.channel.retained_boot[4] ^= 1;
+
+    let error = clobbered
+        .confirm(&confirmation, &firmware)
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("retained boot record"), "{error}");
 }
 
 #[tokio::test]
@@ -3207,4 +3263,133 @@ fn a_clobbered_boot_record_points_at_cable_recovery() {
     assert!(error.contains("other firmware"), "{error}");
     assert!(error.contains("cable recovery"), "{error}");
     assert!(!error.contains("before installing"), "{error}");
+}
+
+/// A reader still running its application answers nothing a SLIP command can
+/// parse, so the reads simply time out. Reporting that raw timeout tells the
+/// user the reader stopped responding, when what happened is that it never
+/// reached the ROM loader - and the fix for that is to repeat the recovery
+/// sequence, not to reconnect the cable.
+struct SilentReader;
+
+impl SerialChannel for SilentReader {
+    async fn write(&mut self, _bytes: &[u8]) -> FlashResult<()> {
+        Ok(())
+    }
+
+    async fn read(&mut self, _timeout_ms: u32) -> FlashResult<Vec<u8>> {
+        Err(READ_TIMEOUT.into())
+    }
+}
+
+#[tokio::test]
+async fn a_reader_that_never_reaches_the_rom_loader_says_so() {
+    RomSession::new(MockReader::unlocked())
+        .confirm_recovery()
+        .await
+        .expect("a reader in the ROM loader answers");
+
+    let error = RomSession::new(SilentReader)
+        .confirm_recovery()
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.starts_with("The reader did not enter USB recovery mode"),
+        "{error}"
+    );
+    assert_ne!(error, READ_TIMEOUT);
+}
+
+/// The two records read off an X4 after CrossPoint was installed over an
+/// earlier ferris install: our own legacy record, and CrossPoint's stock one.
+fn crosspoint_over_ferris_records() -> ([u8; 32], [u8; 32]) {
+    let mut legacy = [0xff; 32];
+    legacy[..4].copy_from_slice(&2_u32.to_le_bytes());
+    legacy[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(2).to_le_bytes());
+
+    let mut stock = [0xff; 32];
+    stock[..4].copy_from_slice(&3_u32.to_le_bytes());
+    stock[24..28].copy_from_slice(&OTA_NEW.to_le_bytes());
+    stock[OTA_CRC_OFFSET..].copy_from_slice(&ota_crc(3).to_le_bytes());
+    (legacy, stock)
+}
+
+/// Neither record can satisfy the hardened forms, so the rollback parser reads
+/// a populated `otadata` as blank. That is correct for the rollback path - it
+/// must not trust records it cannot verify - but a reader without the reviewed
+/// bootloader has to be read the way its own updater wrote it.
+#[test]
+fn stock_records_are_invisible_to_the_hardened_parser_but_not_the_stock_one() {
+    let (legacy, stock) = crosspoint_over_ferris_records();
+
+    assert_eq!(parse_ota_records(&legacy, &stock), [None, None]);
+
+    let records = parse_stock_ota_records(&legacy, &stock);
+    assert_eq!(
+        records,
+        [
+            Some(OtaRecord {
+                sequence: 2,
+                state: u32::MAX
+            }),
+            Some(OtaRecord {
+                sequence: 3,
+                state: OTA_NEW
+            }),
+        ]
+    );
+}
+
+/// Reading those records as absent made the installer pick a sequence that
+/// loses to the record actually in control: the write succeeded, verified, and
+/// the reader still booted its old firmware while the installer reported
+/// success. The activating sequence has to beat every sequence present.
+#[test]
+fn activation_outranks_the_records_already_on_the_reader() {
+    let (legacy, stock) = crosspoint_over_ferris_records();
+    let reader = MockReader::unlocked();
+    let start = PARTITION_TABLE_OFFSET as usize;
+    let layout =
+        PartitionLayout::parse(&reader.flash[start..start + PARTITION_TABLE_SIZE]).unwrap();
+    let booted = FlashRegion {
+        offset: 0x1_0000,
+        size: 0x64_0000,
+    };
+
+    let blind = layout
+        .retry_action(
+            parse_ota_records(&legacy, &stock),
+            3,
+            booted,
+            false,
+            true,
+            BootProof::Derived,
+        )
+        .unwrap();
+    let RecoveryAction::Install(blind) = blind else {
+        panic!("expected an install plan");
+    };
+    assert!(blind.next_sequence <= 3, "the bug: {}", blind.next_sequence);
+
+    let seeing = layout
+        .retry_action(
+            parse_stock_ota_records(&legacy, &stock),
+            3,
+            booted,
+            false,
+            true,
+            BootProof::Derived,
+        )
+        .unwrap();
+    let RecoveryAction::Install(seeing) = seeing else {
+        panic!("expected an install plan");
+    };
+    assert!(
+        seeing.next_sequence > 3,
+        "activation must outrank seq 3, got {}",
+        seeing.next_sequence
+    );
+    // CrossPoint booted from app0, so ferris belongs in the other slot.
+    assert_eq!(seeing.destination.offset, 0x65_0000);
 }

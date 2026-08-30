@@ -1,12 +1,12 @@
 use super::PartitionLayout;
-use crate::{ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction};
+use crate::{BootProof, ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction};
 
 pub(crate) const OTA_NEW: u32 = 0;
 pub(crate) const OTA_PENDING_VERIFY: u32 = 1;
 pub(crate) const OTA_VALID: u32 = 2;
 const OTA_UNDEFINED: u32 = u32::MAX;
-const OTA_INVALID: u32 = 3;
-const OTA_ABORTED: u32 = 4;
+pub(super) const OTA_INVALID: u32 = 3;
+pub(super) const OTA_ABORTED: u32 = 4;
 pub(crate) const OTA_CRC_OFFSET: usize = 28;
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -35,6 +35,7 @@ impl PartitionLayout {
         booted: FlashRegion,
         healthy: bool,
         legacy: bool,
+        boot_proof: BootProof,
     ) -> FlashResult<RecoveryAction> {
         let active = active_record(records)?;
         if legacy {
@@ -43,6 +44,7 @@ impl PartitionLayout {
                 chip_revision,
                 booted,
                 true,
+                boot_proof,
             )?));
         }
         if let Some((sector, record)) = active {
@@ -72,6 +74,7 @@ impl PartitionLayout {
             chip_revision,
             booted,
             false,
+            boot_proof,
         )?))
     }
 
@@ -81,6 +84,7 @@ impl PartitionLayout {
         chip_revision: u16,
         booted: FlashRegion,
         legacy: bool,
+        boot_proof: BootProof,
     ) -> FlashResult<InstallPlan> {
         let active_slot = active
             .map(|(_, record)| ((record.sequence - 1) % 2) as usize)
@@ -106,6 +110,7 @@ impl PartitionLayout {
             } else {
                 self.slots[active_slot]
             },
+            boot_proof,
             legacy,
             metadata_offset: self.metadata.offset,
             metadata_sector,
@@ -153,73 +158,6 @@ fn active_record(records: [Option<OtaRecord>; 2]) -> FlashResult<Option<(usize, 
         [None, Some(right)] => Ok(Some((1, right))),
         [None, None] => Ok(None),
     }
-}
-
-pub(crate) fn parse_ota_record(bytes: &[u8]) -> Option<OtaRecord> {
-    if bytes.len() < 32 {
-        return None;
-    }
-    let sequence = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let sequence_inverse = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let state_inverse = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let state = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
-    let stored_crc = u32::from_le_bytes(bytes[OTA_CRC_OFFSET..32].try_into().ok()?);
-    (sequence != 0
-        && sequence != u32::MAX
-        && state != OTA_INVALID
-        && state != OTA_ABORTED
-        && sequence_inverse == !sequence
-        && state_inverse == !state
-        && bytes[12..24].iter().all(|byte| *byte == u8::MAX)
-        && stored_crc != u32::MAX
-        && stored_crc == ota_crc(sequence))
-    .then_some(OtaRecord { sequence, state })
-}
-
-pub(crate) fn parse_ota_records(left: &[u8], right: &[u8]) -> [Option<OtaRecord>; 2] {
-    let bytes = [left, right];
-    let mut records = [parse_ota_record(left), parse_ota_record(right)];
-    for index in 0..2 {
-        records[index] = records[index].or_else(|| parse_pending_valid_bridge(bytes[index]));
-    }
-    for index in 0..2 {
-        records[index] =
-            records[index].or_else(|| parse_standard_new(bytes[index], records[1 - index]));
-    }
-    records
-}
-
-fn parse_pending_valid_bridge(bytes: &[u8]) -> Option<OtaRecord> {
-    let record = parse_standard_fields(bytes)?;
-    let inverse_sequence = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let inverse_state = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    (record.state == OTA_VALID
-        && inverse_sequence == !record.sequence
-        && inverse_state == !OTA_PENDING_VERIFY
-        && bytes[12..24].iter().all(|byte| *byte == u8::MAX))
-    .then_some(record)
-}
-
-fn parse_standard_new(bytes: &[u8], other: Option<OtaRecord>) -> Option<OtaRecord> {
-    let record = parse_standard_fields(bytes)?;
-    let inverse_sequence = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let other = other.filter(|record| record.state == OTA_VALID)?;
-    let next = other.sequence.checked_add(1)?;
-    if next == u32::MAX || record.sequence != next || record.state != OTA_NEW {
-        return None;
-    }
-    (record.sequence & inverse_sequence != 0).then_some(record)
-}
-
-fn parse_standard_fields(bytes: &[u8]) -> Option<OtaRecord> {
-    if bytes.len() < 32 {
-        return None;
-    }
-    let sequence = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let state = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
-    let crc = u32::from_le_bytes(bytes[OTA_CRC_OFFSET..32].try_into().ok()?);
-    (sequence != 0 && sequence != u32::MAX && crc != u32::MAX && crc == ota_crc(sequence))
-        .then_some(OtaRecord { sequence, state })
 }
 
 pub(crate) fn ota_record(sequence: u32, state: u32) -> [u8; 32] {

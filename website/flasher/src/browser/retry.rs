@@ -1,4 +1,4 @@
-use super::{release::Release, serial::BrowserSerial, ui::Ui};
+use super::{recovery::enter_recovery_confirmed, release::Release, serial::BrowserSerial, ui::Ui};
 use crate::{
     layout::{OTA_NEW, OTA_PENDING_VERIFY},
     ConfirmationPlan, FlashResult, RecoveryAction, RomSession,
@@ -50,15 +50,13 @@ pub(super) async fn continue_after_install(
     image: &[u8],
 ) -> FlashResult<bool> {
     ui.boot_verifying();
-    let mut serial = restart_and_verify(serial, release)
+    let serial = restart_and_verify(serial, release)
         .await
         .map_err(unconfirmed)?;
     ui.confirming();
-    if let Err(error) = serial.enter_recovery().await {
-        return Err(cleanup_unconfirmed(serial, error).await);
-    }
-
-    let mut session = RomSession::new(serial);
+    let mut session = enter_recovery_confirmed(serial)
+        .await
+        .map_err(unconfirmed)?;
     let action = match session.inspect_for_retry().await {
         Ok(action) => action,
         Err(error) => {

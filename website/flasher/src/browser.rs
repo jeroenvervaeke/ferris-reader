@@ -12,6 +12,7 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 use self::{
     js::js_message,
+    recovery::enter_recovery_confirmed,
     release::Release,
     resync::inspect_with_boot_resync,
     retry::{
@@ -21,7 +22,7 @@ use self::{
     serial::{browser_support, request_port, BrowserSerial},
     ui::Ui,
 };
-use crate::{FlashResult, RecoveryAction, RomSession};
+use crate::{FlashResult, RecoveryAction};
 
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
@@ -74,14 +75,12 @@ async fn install(ui: Ui, selection: Promise) -> FlashResult<bool> {
     let release = Release::fetch().await?;
     ui.downloading(&release.version);
     let image = release.download().await?;
-    let mut serial = BrowserSerial::open(port).await?;
+    let serial = BrowserSerial::open(port).await?;
 
     ui.checking();
-    if let Err(error) = serial.enter_recovery().await {
-        return Err(close_only(serial, error).await);
-    }
+    let session = enter_recovery_confirmed(serial).await?;
 
-    let (mut session, action) = inspect_with_boot_resync(RomSession::new(serial)).await?;
+    let (mut session, action) = inspect_with_boot_resync(session).await?;
     if let Err(error) = release.verify_image(&image, &action) {
         return Err(close_only(session.into_channel(), error).await);
     }

@@ -220,9 +220,11 @@ mod tests {
             .split_once("async fn close_only")
             .unwrap()
             .0;
+        // Recovery entry is proved, not assumed: a reader that landed back in
+        // its application is retried rather than reported as unresponsive.
         assert!(
             install.find("release.download").unwrap()
-                < install.find("serial.enter_recovery").unwrap()
+                < install.find("enter_recovery_confirmed(serial)").unwrap()
         );
         assert!(
             install.find("release.verify_image").unwrap()
