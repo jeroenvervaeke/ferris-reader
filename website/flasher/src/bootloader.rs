@@ -37,7 +37,7 @@ pub(crate) fn booted_region(
         || counter_and_flags & 0xffff == 0
         || counter_and_flags & 0xfffe_0000 != 0
     {
-        return Err("The rollback bootloader's retained boot record is invalid; boot the reader normally before installing.".into());
+        return Err("The rollback bootloader's retained boot record is invalid. Boot the reader normally and try again. If the reader has run other firmware, that firmware overwrote the record and only cable recovery can restore it.".into());
     }
     let healthy = words[3] == HEALTH_MARKER;
     slots

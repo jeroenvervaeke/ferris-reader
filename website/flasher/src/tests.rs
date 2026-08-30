@@ -3180,3 +3180,31 @@ async fn identity_query_survives_more_boot_log_than_it_retains() {
 
     assert_eq!(identity.firmware_version, "0.1.3");
 }
+
+/// A reader that has run third-party firmware comes back with this record: the
+/// other firmware does not reserve the RTC range the rollback bootloader owns,
+/// so it writes its own live data there. These are the words read off a real
+/// X3 in that state. The advice to boot normally cannot help - the next normal
+/// boot overwrites the record again - so the message has to name cable
+/// recovery as well.
+#[test]
+fn a_clobbered_boot_record_points_at_cable_recovery() {
+    let slots = [
+        FlashRegion {
+            offset: 0x1_0000,
+            size: 0x64_0000,
+        },
+        FlashRegion {
+            offset: 0x65_0000,
+            size: 0x64_0000,
+        },
+    ];
+    let clobbered = [0, 0x2455_b21f, 1, 0, 0x3be4_bee8];
+
+    let error = bootloader::booted_region(clobbered, slots).unwrap_err();
+
+    assert!(error.contains("retained boot record"), "{error}");
+    assert!(error.contains("other firmware"), "{error}");
+    assert!(error.contains("cable recovery"), "{error}");
+    assert!(!error.contains("before installing"), "{error}");
+}
