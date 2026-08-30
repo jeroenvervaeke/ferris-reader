@@ -2,17 +2,15 @@ use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsValue;
 
 use super::js::{
-    await_call, call, js_message, number_field, pause, promise_call, window, with_timeout,
+    await_call, call, js_message, now_ms, number_field, pause, promise_call, window, with_timeout,
 };
 use crate::{
-    identity::{parse_status_identity, FirmwareIdentity},
-    FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS,
+    identity::{self, FirmwareIdentity, IDENTITY_BUDGET_MS},
+    FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
 };
 
 const USB_VENDOR: u16 = 0x303a;
 const USB_PRODUCT: u16 = 0x1001;
-const MAX_STATUS_BYTES: usize = 32 * 1024;
-const READ_TIMEOUT: &str = "The reader stopped responding over USB.";
 
 pub(super) struct BrowserSerial {
     port: JsValue,
@@ -61,12 +59,24 @@ impl BrowserSerial {
                 return Err(error);
             }
         };
-        Ok(Self {
+        let mut serial = Self {
             port,
             reader,
             writer,
             pending_read: None,
-        })
+        };
+        // Chromium leaves DTR and RTS asserted after `open()`, but
+        // `enter_recovery` replays esptool's sequence, which assumes both are
+        // already idle. Without this its first step is itself a signal change,
+        // so the reader resets twice: once into a normal boot and only then
+        // into download mode. That stray boot runs the rollback bootloader,
+        // which aborts an installed-but-unconfirmed candidate before the
+        // flasher can confirm it.
+        if let Err(error) = serial.signals(false, false).await {
+            serial.close().await;
+            return Err(error);
+        }
+        Ok(serial)
     }
 
     pub(super) fn port_clone(&self) -> JsValue {
@@ -88,35 +98,7 @@ impl BrowserSerial {
     }
 
     pub(super) async fn query_identity(&mut self) -> FlashResult<FirmwareIdentity> {
-        self.query_identity_with(40, 500).await
-    }
-
-    async fn query_identity_with(
-        &mut self,
-        attempts: u8,
-        timeout_ms: u32,
-    ) -> FlashResult<FirmwareIdentity> {
-        let mut output = Vec::new();
-        for attempt in 0..attempts {
-            if attempt % 4 == 0 {
-                self.write(b"status\n").await?;
-            }
-            match self.read(timeout_ms).await {
-                Ok(bytes) if bytes.is_empty() => break,
-                Ok(bytes) => {
-                    if bytes.len() > MAX_STATUS_BYTES.saturating_sub(output.len()) {
-                        return Err("The reader firmware produced too much status output.".into());
-                    }
-                    output.extend(bytes);
-                    if let Some(identity) = parse_status_identity(&output)? {
-                        return Ok(identity);
-                    }
-                }
-                Err(error) if error == READ_TIMEOUT => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err("The reader firmware did not report a valid identity before the timeout.".into())
+        identity::query_identity(self, now_ms, IDENTITY_BUDGET_MS).await
     }
 
     pub(super) async fn enter_recovery(&mut self) -> FlashResult<()> {

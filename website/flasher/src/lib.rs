@@ -11,6 +11,11 @@ mod slip;
 
 pub type FlashResult<T> = Result<T, String>;
 
+/// Returned by [`SerialChannel::read`] when the read window elapsed with no
+/// bytes. Callers that poll compare against it to tell "nothing yet" apart
+/// from a real transport failure.
+pub(crate) const READ_TIMEOUT: &str = "The reader stopped responding over USB.";
+
 #[allow(async_fn_in_trait)]
 pub trait SerialChannel {
     async fn write(&mut self, bytes: &[u8]) -> FlashResult<()>;

@@ -69,6 +69,15 @@ pub(super) async fn with_timeout(
     Ok((!value.is_undefined()).then_some(value))
 }
 
+/// Monotonic milliseconds for wall-clock waits. `performance.now()` does not
+/// step with the system clock; `Date::now` is only the fallback for a window
+/// that somehow exposes no timing origin.
+pub(super) fn now_ms() -> f64 {
+    window()
+        .performance()
+        .map_or_else(js_sys::Date::now, |performance| performance.now())
+}
+
 pub(super) async fn pause(milliseconds: i32) {
     let delay = Promise::new(&mut |resolve, _| {
         let _ =
