@@ -2426,8 +2426,12 @@ fn browser_recovery_entry_reopens_without_disturbing_download_mode() {
         .split("pub(super) async fn enter_recovery")
         .next()
         .unwrap();
-    assert!(reopen.contains("Self::open_preserving_signals(port.clone()).await"));
+    assert!(reopen.contains("open_live(&port, false).await"));
     assert!(!reopen.contains("signals(false, false)"));
+    // A re-enumeration during recovery entry leaves the picker's handle bound
+    // to the device that went away, so a stale open falls back to the ports
+    // this origin is already permitted to use.
+    assert!(source.contains("for candidate in granted_ports().await"));
 }
 
 #[test]

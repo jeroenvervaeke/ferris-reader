@@ -1,5 +1,6 @@
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsValue;
+use wasm_bindgen_futures::JsFuture;
 
 use super::js::{
     await_call, call, js_message, now_ms, number_field, promise_call, window, with_timeout,
@@ -159,6 +160,27 @@ pub(super) fn browser_support() -> FlashResult<()> {
         return Err("Web Serial is unavailable. Use Chrome or Edge on a desktop computer.".into());
     }
     Ok(())
+}
+
+/// Ports this origin already has permission for. Recovery entry can
+/// re-enumerate the reader, and the handle the picker handed us stays bound to
+/// the instance that went away - it can never be reopened. The live instance
+/// shows up here instead, and needs no new user gesture because the permission
+/// is already granted.
+pub(super) async fn granted_ports() -> Vec<JsValue> {
+    let Ok(navigator) = Ok::<JsValue, ()>(window().navigator().into()) else {
+        return Vec::new();
+    };
+    let Ok(serial) = Reflect::get(&navigator, &"serial".into()) else {
+        return Vec::new();
+    };
+    let Ok(promise) = promise_call(&serial, "getPorts", &[]) else {
+        return Vec::new();
+    };
+    match JsFuture::from(promise).await {
+        Ok(ports) => Array::from(&ports).iter().collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub(super) fn request_port() -> FlashResult<Promise> {

@@ -2,17 +2,40 @@ use js_sys::{Object, Reflect};
 use wasm_bindgen::JsValue;
 
 use super::js::{await_call, js_message, pause};
-use super::serial::BrowserSerial;
+use super::serial::{granted_ports, BrowserSerial};
 use crate::{FlashResult, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT};
 
 /// How many times a reopen waits for the reader to come back before giving up.
 const REOPEN_ATTEMPTS: u8 = 20;
 
+/// Open `port`, falling back to the already-granted port list when that handle
+/// is stale. `idle_signals` picks between a fresh session (the reader runs) and
+/// preserving a reader that is already sitting in ROM download mode.
+async fn open_live(port: &JsValue, idle_signals: bool) -> FlashResult<BrowserSerial> {
+    let open = |candidate: JsValue| async move {
+        if idle_signals {
+            BrowserSerial::open(candidate).await
+        } else {
+            BrowserSerial::open_preserving_signals(candidate).await
+        }
+    };
+    let first = match open(port.clone()).await {
+        Ok(serial) => return Ok(serial),
+        Err(error) => error,
+    };
+    for candidate in granted_ports().await {
+        if let Ok(serial) = open(candidate).await {
+            return Ok(serial);
+        }
+    }
+    Err(first)
+}
+
 impl BrowserSerial {
     pub(super) async fn reopen(port: JsValue) -> FlashResult<Self> {
         let mut last_error = "The reader did not reconnect after restarting.".to_owned();
         for _ in 0..REOPEN_ATTEMPTS {
-            match Self::open(port.clone()).await {
+            match open_live(&port, true).await {
                 Ok(serial) => return Ok(serial),
                 Err(error) => last_error = error,
             }
@@ -31,7 +54,7 @@ impl BrowserSerial {
             // the instance that is going away: the open succeeds and every
             // read then fails as a lost device.
             pause(500).await;
-            let mut serial = match Self::open_preserving_signals(port.clone()).await {
+            let mut serial = match open_live(&port, false).await {
                 Ok(serial) => serial,
                 Err(error) => {
                     last_error = error;
