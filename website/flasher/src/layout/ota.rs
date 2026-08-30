@@ -1,5 +1,5 @@
 use super::PartitionLayout;
-use crate::{ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction};
+use crate::{BootProof, ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction};
 
 pub(crate) const OTA_NEW: u32 = 0;
 pub(crate) const OTA_PENDING_VERIFY: u32 = 1;
@@ -35,6 +35,7 @@ impl PartitionLayout {
         booted: FlashRegion,
         healthy: bool,
         legacy: bool,
+        boot_proof: BootProof,
     ) -> FlashResult<RecoveryAction> {
         let active = active_record(records)?;
         if legacy {
@@ -43,6 +44,7 @@ impl PartitionLayout {
                 chip_revision,
                 booted,
                 true,
+                boot_proof,
             )?));
         }
         if let Some((sector, record)) = active {
@@ -72,6 +74,7 @@ impl PartitionLayout {
             chip_revision,
             booted,
             false,
+            boot_proof,
         )?))
     }
 
@@ -81,6 +84,7 @@ impl PartitionLayout {
         chip_revision: u16,
         booted: FlashRegion,
         legacy: bool,
+        boot_proof: BootProof,
     ) -> FlashResult<InstallPlan> {
         let active_slot = active
             .map(|(_, record)| ((record.sequence - 1) % 2) as usize)
@@ -106,6 +110,7 @@ impl PartitionLayout {
             } else {
                 self.slots[active_slot]
             },
+            boot_proof,
             legacy,
             metadata_offset: self.metadata.offset,
             metadata_sector,

@@ -23,8 +23,8 @@ use crate::{
         WRITE_REGISTER,
     },
     slip::{encode_frame, take_frame},
-    ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction, RetryInspection,
-    RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
+    BootProof, ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, RecoveryAction,
+    RetryInspection, RomSession, SerialChannel, DOWNLOAD_MODE_SIGNALS, READ_TIMEOUT,
 };
 
 const MOCK_SPI_BASE: u32 = 0x6000_2000;
@@ -2089,6 +2089,7 @@ async fn rollback_install_requires_the_original_candidate_and_old_boot_slot() {
         metadata_sector: 1,
         next_sequence: 4,
         chip_revision: 3,
+        boot_proof: BootProof::Retained,
         legacy: false,
     };
 
@@ -2678,7 +2679,7 @@ async fn retained_mismatch_without_a_stable_record_is_not_resumable() {
 }
 
 #[tokio::test]
-async fn invalid_retained_boot_records_are_rejected_before_writing() {
+async fn an_unreadable_boot_record_falls_back_to_the_derived_slot() {
     for mutation in 0..5 {
         let mut reader = MockReader::unlocked();
         match mutation {
@@ -2697,15 +2698,64 @@ async fn invalid_retained_boot_records_are_rejected_before_writing() {
         }
         let mut session = RomSession::new(reader);
 
-        let error = session.inspect().await.unwrap_err();
+        // Firmware that does not reserve the bootloader's RTC range overwrites
+        // this record, so refusing here would leave no route back from the
+        // browser. The OTA records plus the app header in that slot stand in.
+        let plan = session.inspect().await.expect("install stays possible");
 
-        assert!(
-            error.contains("retained boot record") || error.contains("unknown boot partition"),
-            "{error}"
+        assert_eq!(plan.boot_proof, BootProof::Derived, "mutation {mutation}");
+        assert_eq!(
+            plan.booted,
+            FlashRegion {
+                offset: 0x1_0000,
+                size: 0x64_0000,
+            },
+            "mutation {mutation}"
         );
+        assert_ne!(plan.destination, plan.booted, "mutation {mutation}");
         assert!(!session.channel.operations.contains(&FLASH_BEGIN));
         assert!(!session.channel.operations.contains(&FLASH_DATA));
     }
+}
+
+/// The fallback covers inspection only. Marking an image valid still demands a
+/// record this firmware wrote itself, so a reader can never be confirmed on the
+/// strength of a derived guess.
+#[tokio::test]
+async fn confirmation_still_demands_a_valid_retained_boot_record() {
+    let firmware = image(512);
+    let mut session = RomSession::new(MockReader::unlocked());
+    let plan = session.inspect().await.unwrap();
+    session.install(&plan, &firmware, |_| {}).await.unwrap();
+    let RecoveryAction::Confirm(confirmation) = session.inspect_for_retry().await.unwrap() else {
+        panic!("expected a confirmation plan after installing");
+    };
+    session.channel.set_booted(
+        confirmation.destination.offset,
+        confirmation.destination.size,
+    );
+    session.channel.set_healthy(true);
+    session.confirm(&confirmation, &firmware).await.unwrap();
+
+    let mut clobbered = RomSession::new(MockReader::unlocked());
+    let plan = clobbered.inspect().await.unwrap();
+    clobbered.install(&plan, &firmware, |_| {}).await.unwrap();
+    let RecoveryAction::Confirm(confirmation) = clobbered.inspect_for_retry().await.unwrap() else {
+        panic!("expected a confirmation plan after installing");
+    };
+    clobbered.channel.set_booted(
+        confirmation.destination.offset,
+        confirmation.destination.size,
+    );
+    clobbered.channel.set_healthy(true);
+    clobbered.channel.retained_boot[4] ^= 1;
+
+    let error = clobbered
+        .confirm(&confirmation, &firmware)
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("retained boot record"), "{error}");
 }
 
 #[tokio::test]

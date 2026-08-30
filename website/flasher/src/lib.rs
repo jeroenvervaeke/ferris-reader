@@ -29,10 +29,24 @@ pub enum Progress {
     Activating,
 }
 
+/// How the installer established which app partition the reader last started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BootProof {
+    /// The rollback bootloader's CRC-protected RTC record named the partition.
+    Retained,
+    /// No trustworthy record was available, so the partition came from the OTA
+    /// records and was confirmed by the app header in that slot. This is how
+    /// every reader running the stock bootloader is read, and how a reader is
+    /// read once other firmware has overwritten the record - that firmware does
+    /// not reserve the RTC range the rollback bootloader owns.
+    Derived,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlan {
     destination: FlashRegion,
     booted: FlashRegion,
+    boot_proof: BootProof,
     legacy: bool,
     metadata_offset: u32,
     metadata_sector: u8,

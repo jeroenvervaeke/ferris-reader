@@ -1,14 +1,13 @@
+mod inspect;
+
 use crate::{
-    bootloader,
-    device::{check_security, validate_header, validate_image},
+    device::validate_image,
     layout::{
-        confirmation_is_current, legacy_ota_record, ota_record, parse_ota_records, OtaRecord,
-        PartitionLayout, OTA_CRC_OFFSET, OTA_NEW, OTA_VALID, PARTITION_TABLE_OFFSET,
-        PARTITION_TABLE_SIZE, SECTOR_SIZE,
+        confirmation_is_current, legacy_ota_record, ota_record, OTA_CRC_OFFSET, OTA_NEW, OTA_VALID,
+        SECTOR_SIZE,
     },
-    rom::{flash_parameters, ATTACH_FLASH, SECURITY_INFO, SET_FLASH_PARAMETERS, SYNC},
-    ConfirmationPlan, FlashRegion, FlashResult, InstallPlan, Progress, RecoveryAction,
-    RetryInspection, RomSession, SerialChannel,
+    rom::SYNC,
+    BootProof, ConfirmationPlan, FlashResult, InstallPlan, Progress, RomSession, SerialChannel,
 };
 
 impl<C: SerialChannel> RomSession<C> {
@@ -23,112 +22,6 @@ impl<C: SerialChannel> RomSession<C> {
         self.channel
     }
 
-    pub async fn inspect(&mut self) -> FlashResult<InstallPlan> {
-        match self.inspect_for_retry().await? {
-            RecoveryAction::Install(plan) => Ok(plan),
-            RecoveryAction::Confirm(_) => Err("The active firmware is not confirmed.".into()),
-        }
-    }
-
-    pub(crate) async fn inspect_for_retry(&mut self) -> FlashResult<RecoveryAction> {
-        match self.inspect_for_resume().await? {
-            RetryInspection::Action(action) => Ok(action),
-            RetryInspection::StableBootMismatch => Err("The bootloader selected one app partition but started another; use cable recovery.".into()),
-        }
-    }
-
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
-    pub(crate) async fn inspect_for_resume(&mut self) -> FlashResult<RetryInspection> {
-        let (layout, records, chip_revision, booted, healthy, legacy) =
-            self.inspect_state().await?;
-        let action = layout.retry_action(records, chip_revision, booted, healthy, legacy)?;
-        let expected = match &action {
-            RecoveryAction::Install(plan) => plan.booted,
-            RecoveryAction::Confirm(_) => return Ok(RetryInspection::Action(action)),
-        };
-        if booted != expected {
-            return if records.iter().any(Option::is_some) {
-                Ok(RetryInspection::StableBootMismatch)
-            } else {
-                Err("The bootloader selected one app partition but started another; use cable recovery.".into())
-            };
-        }
-        Ok(RetryInspection::Action(action))
-    }
-
-    async fn inspect_state(
-        &mut self,
-    ) -> FlashResult<(
-        PartitionLayout,
-        [Option<OtaRecord>; 2],
-        u16,
-        FlashRegion,
-        bool,
-        bool,
-    )> {
-        self.synchronize().await?;
-
-        let security = self.command(SECURITY_INFO, &[], 0, 3_000).await?;
-        check_security(&security)?;
-        let chip_revision = self.read_chip_revision().await?;
-        self.command(ATTACH_FLASH, &[0; 8], 0, 3_000).await?;
-        self.require_16_mib_flash().await?;
-        self.command(SET_FLASH_PARAMETERS, &flash_parameters(), 0, 3_000)
-            .await?;
-
-        let installed_bootloader = self
-            .read_flash(bootloader::OFFSET, bootloader::LENGTH)
-            .await?;
-        let legacy = bootloader::validate(&installed_bootloader).is_err();
-
-        let table = self
-            .read_flash(PARTITION_TABLE_OFFSET, PARTITION_TABLE_SIZE)
-            .await?;
-        let layout = PartitionLayout::parse(&table)?;
-        let records = self.read_ota_records(layout.metadata.offset).await?;
-        let (booted, healthy) = if legacy {
-            let booted = layout.booted_region(records)?;
-            let header = self.read_flash(booted.offset, 24).await?;
-            validate_header(&header, booted, chip_revision).map_err(|_| {
-                "The selected boot slot has no compatible ESP32-C3 app; use cable recovery."
-                    .to_owned()
-            })?;
-            (booted, false)
-        } else {
-            self.read_booted_region(layout.slots).await?
-        };
-        Ok((layout, records, chip_revision, booted, healthy, legacy))
-    }
-
-    async fn read_booted_region(
-        &mut self,
-        slots: [FlashRegion; 2],
-    ) -> FlashResult<(FlashRegion, bool)> {
-        let mut words = [0; bootloader::RETAINED_WORDS];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = self
-                .read_register(bootloader::RETAINED_BASE + index as u32 * 4)
-                .await?;
-        }
-        bootloader::booted_region(words, slots)
-    }
-
-    async fn require_booted_region(&mut self, expected: FlashRegion) -> FlashResult<()> {
-        let (booted, _) = self.read_booted_region([expected, expected]).await?;
-        (booted == expected)
-            .then_some(())
-            .ok_or_else(|| "The booted app partition changed; retry safely.".into())
-    }
-
-    async fn require_healthy_boot(&mut self, expected: FlashRegion) -> FlashResult<()> {
-        let (booted, healthy) = self.read_booted_region([expected, expected]).await?;
-        if booted == expected && healthy {
-            Ok(())
-        } else {
-            Err("The candidate firmware has not completed a verified status response.".into())
-        }
-    }
-
     pub async fn install<F>(
         &mut self,
         plan: &InstallPlan,
@@ -139,7 +32,10 @@ impl<C: SerialChannel> RomSession<C> {
         F: FnMut(Progress),
     {
         validate_image(image, plan.destination, plan.chip_revision)?;
-        if !plan.legacy {
+        // Only re-checkable when the reader actually published a boot record.
+        // With a derived slot there is nothing to re-read, and the header check
+        // in `derive_booted` is what stands behind the choice instead.
+        if !plan.legacy && plan.boot_proof == BootProof::Retained {
             self.require_booted_region(plan.booted).await?;
         }
         self.disable_watchdog().await?;
@@ -210,17 +106,6 @@ impl<C: SerialChannel> RomSession<C> {
         (self.read_flash(address, expected.len()).await?.as_slice() == expected)
             .then_some(())
             .ok_or_else(|| "OTA metadata read-back verification failed; retry safely.".into())
-    }
-
-    async fn read_ota_records(
-        &mut self,
-        metadata_offset: u32,
-    ) -> FlashResult<[Option<OtaRecord>; 2]> {
-        let first = self.read_flash(metadata_offset, 32).await?;
-        let second = self
-            .read_flash(metadata_offset + SECTOR_SIZE as u32, 32)
-            .await?;
-        Ok(parse_ota_records(&first, &second))
     }
 
     async fn synchronize(&mut self) -> FlashResult<()> {
