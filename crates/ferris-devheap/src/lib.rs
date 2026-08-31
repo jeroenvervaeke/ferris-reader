@@ -55,11 +55,10 @@ mod arena;
 mod interposer;
 mod registry;
 mod scope;
-#[cfg(test)]
-mod tests;
 
 pub use arena::Arena;
 pub use interposer::Interposer;
+pub use registry::owning_arena;
 pub use scope::{device_scope, exempt, limit_thread, thread_arena, DeviceScope};
 
 /// The device heap size: `esp_alloc::heap_allocator!(size: 256 * 1024)` in

@@ -25,6 +25,12 @@ pub(crate) fn register(arena: &'static Arena) {
     ARENA_COUNT.store(slot + 1, Ordering::Release);
 }
 
+/// The arena whose region contains `ptr`, if any — for test assertions like
+/// "this buffer landed in (or stayed out of) the device heap".
+pub fn owning_arena(ptr: *const u8) -> Option<&'static Arena> {
+    owner_of(ptr as usize)
+}
+
 /// The arena whose region contains `addr`, if any.
 pub(crate) fn owner_of(addr: usize) -> Option<&'static Arena> {
     if addr < WINDOW_LO.load(Ordering::Relaxed) || addr >= WINDOW_HI.load(Ordering::Relaxed) {
