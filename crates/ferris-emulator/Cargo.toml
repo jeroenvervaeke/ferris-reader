@@ -9,6 +9,10 @@ repository.workspace = true
 [dependencies]
 ferris-hal = { workspace = true }
 ferris-core = { workspace = true }
+# Device-heap replica for memory tests. A regular dependency (not dev-) because
+# the harness itself brackets app calls with its scopes — no-ops unless a test
+# binary installs the interposer and opts its thread in.
+ferris-devheap = { workspace = true }
 png = "0.18"
 
 [dev-dependencies]

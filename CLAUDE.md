@@ -220,6 +220,19 @@ that runs on device:
   degrades gracefully (skip the frame, show a placeholder, retry later) —
   never an infallible growth that can panic the executor.
 
+Memory behaviour is testable **on the host against the device's real
+allocator**: `crates/ferris-devheap` reroutes the app core's allocations (the
+emulator brackets every `App` call; host-only modelling is exempted) into a
+256 KB arena run by the exact `linked_list_allocator` version the firmware's
+`esp-alloc` LLFF heap wraps — real first-fit fragmentation, not byte counting.
+See `crates/ferris-emulator/tests/device_heap.rs` (whole reading session in
+the arena; refused allocations must degrade gracefully, infallible-alloc
+deaths abort with the failing size) next to the older counting/capping suites
+(`memory_budget`, `oom_survival`, `ui_alloc`), which remain as precise
+regression counters. Caveat: the 64-bit host makes pointer-dense structures
+up to 2× dearer, so a passing 256 KB arena is stricter than the device;
+`ferris_devheap::POINTER_WIDTH_HEADROOM` documents the escape hatch.
+
 ## Firmware clippy
 
 Run `cargo clippy` (not `--all-targets`) inside `firmware/`: it is `#![no_std]`

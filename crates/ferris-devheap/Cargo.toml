@@ -1,0 +1,15 @@
+[package]
+name = "ferris-devheap"
+description = "Host-side replica of the device heap: the firmware's exact allocator over a fixed arena, for memory tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Pinned to the exact version the firmware links (see `linked_list_allocator`
+# in firmware/Cargo.lock): esp-alloc's default LLFF heap is a thin passthrough
+# over this crate's first-fit `Heap`, so matching the version byte-for-byte is
+# what makes host fragmentation behave like device fragmentation. Bump the pin
+# only together with the firmware lockfile.
+linked_list_allocator = { version = "=0.10.6", default-features = false }
