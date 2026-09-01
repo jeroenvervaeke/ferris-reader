@@ -10,7 +10,7 @@ use esp_hal::gpio::{Input, Output};
 use esp_println::println;
 use ferris_hal::{
     resolve_ssd1677_refresh_mode, ssd1677_sequence, BusyHook, DeviceModel, EinkPanel, GrayPlane,
-    PackedFrame, PanelGeometry, RefreshMode, SleepingPanel, Ssd1677Profile,
+    PackedFrame, PanelGeometry, RefreshMode, SleepingPanel,
 };
 
 use super::bus::{EpdBus, PanelError, PanelResult};
@@ -235,7 +235,7 @@ impl<'d> Ssd1677X4Panel<'d> {
         if mode == RefreshMode::Half {
             self.bus.cmd_data(CMD_WRITE_TEMP, &[HALF_TEMP]).await?;
         }
-        Ok(ssd1677_sequence(Ssd1677Profile::X4, mode))
+        Ok(ssd1677_sequence(mode, self.is_screen_on))
     }
 
     async fn trigger_base(

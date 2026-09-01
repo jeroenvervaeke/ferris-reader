@@ -119,8 +119,9 @@ What it does on real hardware:
   X3 and X4 panel writes use 20 MHz by default. The optional
   `x4-panel-overclock` feature selects 40 MHz for X4 only; 40 MHz exceeds the
   SSD1677 write specification and must not be enabled without full pixel
-  validation. The X4 path uses the stock init and FULL/HALF/FAST sequences,
-  active-high BUSY,
+  validation. The X4 path uses the stock init and FULL/HALF sequences,
+  the validated `0x1C` fast-DU shortcut while the panel is powered (falling
+  back to the stock FAST sequence from power-down), active-high BUSY,
   dual-RAM differential refresh, and custom grayscale/revert LUTs. The X3
   path uses verbatim OEM init
   and waveform LUTs (byte-diffed against the SDK source), FULL/HALF/FAST

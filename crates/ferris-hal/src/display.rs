@@ -20,59 +20,40 @@ pub enum RefreshMode {
     Fast,
 }
 
-/// SSD1677 waveform profile used by the controller-specific mode decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ssd1677Profile {
-    X4,
-    Stock,
-}
-
-/// Resolve the first X4 base paint. Only a differential Fast refresh needs an
-/// absolute Full bootstrap; explicit Half and Full requests remain explicit.
+/// Return the SSD1677 display-update CTRL2 sequence for a base refresh.
+///
+/// Full and Half use the stock power-up → display → power-down sequences.
+/// Fast uses the validated X4 `0x1C` shortcut (load LUT + display), which
+/// skips the power-up and temperature phases — legal only while the charge
+/// pump is still on. From a powered-down panel (every Full/Half ends with
+/// disable-analog/clock) Fast falls back to the stock `0xFC` sequence, which
+/// powers the panel up itself and leaves it on.
 #[must_use]
-pub const fn resolve_initial_refresh_mode(
-    needs_initial_full: bool,
-    mode: RefreshMode,
-) -> RefreshMode {
-    if needs_initial_full {
-        match mode {
-            RefreshMode::Fast => RefreshMode::Full,
-            _ => mode,
-        }
-    } else {
-        mode
-    }
-}
-
-/// Return the SSD1677 display-update control sequence for a profile and mode.
-#[must_use]
-pub const fn ssd1677_sequence(profile: Ssd1677Profile, mode: RefreshMode) -> u8 {
+pub const fn ssd1677_sequence(mode: RefreshMode, screen_on: bool) -> u8 {
     match mode {
         RefreshMode::Full => 0xF7,
         RefreshMode::Half => 0xD7,
-        RefreshMode::Fast => match profile {
-            Ssd1677Profile::X4 => 0x1C,
-            Ssd1677Profile::Stock => 0xFC,
-        },
+        RefreshMode::Fast if screen_on => 0x1C,
+        RefreshMode::Fast => 0xFC,
     }
 }
 
-/// Keep a later differential refresh safe when the controller's dual-plane
-/// old-frame baseline is no longer valid.
+/// Resolve the mode for an SSD1677 base refresh.
+///
+/// The first paint promotes a differential Fast to an absolute Full
+/// bootstrap (explicit Half and Full requests remain explicit). Afterwards a
+/// Fast whose dual-plane old-frame baseline is no longer valid falls back to
+/// Half, so a differential refresh never diffs against stale controller RAM.
 #[must_use]
 pub const fn resolve_ssd1677_refresh_mode(
     needs_initial_full: bool,
     dual_plane_baseline_valid: bool,
     mode: RefreshMode,
 ) -> RefreshMode {
-    let mode = resolve_initial_refresh_mode(needs_initial_full, mode);
-    if !dual_plane_baseline_valid {
-        match mode {
-            RefreshMode::Fast => RefreshMode::Half,
-            _ => mode,
-        }
-    } else {
-        mode
+    match mode {
+        RefreshMode::Fast if needs_initial_full => RefreshMode::Full,
+        RefreshMode::Fast if !dual_plane_baseline_valid => RefreshMode::Half,
+        _ => mode,
     }
 }
 
@@ -322,27 +303,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_x4_only_promotes_fast() {
-        assert_eq!(
-            resolve_initial_refresh_mode(true, RefreshMode::Fast),
-            RefreshMode::Full
-        );
-        assert_eq!(
-            resolve_initial_refresh_mode(true, RefreshMode::Half),
-            RefreshMode::Half
-        );
-        assert_eq!(
-            resolve_initial_refresh_mode(true, RefreshMode::Full),
-            RefreshMode::Full
-        );
-        assert_eq!(
-            resolve_initial_refresh_mode(false, RefreshMode::Fast),
-            RefreshMode::Fast
-        );
+    fn initial_paint_promotes_only_fast_to_full() {
         assert_eq!(
             resolve_ssd1677_refresh_mode(true, false, RefreshMode::Fast),
             RefreshMode::Full
         );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Half),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Full),
+            RefreshMode::Full
+        );
+    }
+
+    #[test]
+    fn invalid_baseline_degrades_fast_to_half() {
         assert_eq!(
             resolve_ssd1677_refresh_mode(false, false, RefreshMode::Fast),
             RefreshMode::Half
@@ -362,22 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn ssd1677_sequences_keep_x4_fast_du_and_stock_modes() {
-        assert_eq!(
-            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Fast),
-            0x1C
-        );
-        assert_eq!(
-            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Full),
-            0xF7
-        );
-        assert_eq!(
-            ssd1677_sequence(Ssd1677Profile::X4, RefreshMode::Half),
-            0xD7
-        );
-        assert_eq!(
-            ssd1677_sequence(Ssd1677Profile::Stock, RefreshMode::Fast),
-            0xFC
-        );
+    fn fast_du_shortcut_requires_screen_on() {
+        assert_eq!(ssd1677_sequence(RefreshMode::Fast, true), 0x1C);
+        assert_eq!(ssd1677_sequence(RefreshMode::Fast, false), 0xFC);
+        assert_eq!(ssd1677_sequence(RefreshMode::Full, true), 0xF7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Full, false), 0xF7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Half, true), 0xD7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Half, false), 0xD7);
     }
 }
