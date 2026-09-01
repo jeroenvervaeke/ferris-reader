@@ -2564,7 +2564,20 @@ mod tests {
     }
 
     #[test]
-    fn deferred_frame_finishes_before_next_operation_and_finish_is_idempotent() {
+    fn deferred_frame_finishes_before_the_next_panel_operation() {
+        let geometry = DeviceModel::X3.geometry();
+        let bits = std::vec![0; geometry.frame_bytes()];
+        let frame = PackedFrame::new(&bits, geometry).expect("packed frame");
+        let mut panel = RecordingPanel::new(None);
+
+        ready(panel.trigger_frame(frame, RefreshMode::Fast)).expect("trigger");
+        ready(panel.push_frame(frame, RefreshMode::Half)).expect("drained push");
+
+        assert_eq!(panel.ops, [PanelOp::Base, PanelOp::Finish, PanelOp::Base]);
+    }
+
+    #[test]
+    fn finish_frame_is_idempotent() {
         let geometry = DeviceModel::X3.geometry();
         let bits = std::vec![0; geometry.frame_bytes()];
         let frame = PackedFrame::new(&bits, geometry).expect("packed frame");
@@ -2573,19 +2586,8 @@ mod tests {
         ready(panel.trigger_frame(frame, RefreshMode::Fast)).expect("trigger");
         ready(panel.finish_frame()).expect("first finish");
         ready(panel.finish_frame()).expect("idempotent finish");
-        ready(panel.trigger_frame(frame, RefreshMode::Fast)).expect("second trigger");
-        ready(panel.push_frame(frame, RefreshMode::Half)).expect("drained push");
 
-        assert_eq!(
-            panel.ops,
-            [
-                PanelOp::Base,
-                PanelOp::Finish,
-                PanelOp::Base,
-                PanelOp::Finish,
-                PanelOp::Base
-            ]
-        );
+        assert_eq!(panel.ops, [PanelOp::Base, PanelOp::Finish]);
     }
 
     #[test]
