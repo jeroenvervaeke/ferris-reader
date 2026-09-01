@@ -151,6 +151,11 @@ impl Emulator {
     /// absent → defaults) and every change an activity commits is
     /// persisted back to it.
     pub fn with_storage(profile: DeviceProfile, storage: Box<dyn Storage + Send>) -> Self {
+        // Boot allocates like the firmware boot does — pools and buffers are
+        // carved while the (possibly arena-limited) heap is whole (#53). The
+        // scope is a no-op unless a memory test armed a device arena; see
+        // `ferris-devheap`.
+        let _dev = ferris_devheap::device_scope();
         let env = HostEnv::new(storage);
         let factory = env.clone();
         let settings = env.with_sync(|s, _| Settings::load_from(s).unwrap_or_default());
@@ -247,6 +252,7 @@ impl Emulator {
     /// debug command (see [`ferris_core::App::open_gray_card`]). Presents the
     /// full gray sequence at once; `press(Button::Back)` leaves the card.
     pub fn open_gray_card(&mut self) {
+        let _dev = ferris_devheap::device_scope();
         let factory = self.env.clone();
         let env = self.env.clone();
         env.with_sync(|s, pool| self.app.open_gray_card(s, pool, &factory));
@@ -335,6 +341,7 @@ impl Emulator {
     /// separates the two so the shared presentation policy decides when the
     /// frame lands, exactly like the firmware loop.
     pub(crate) fn feed(&mut self, event: Event) {
+        let _dev = ferris_devheap::device_scope();
         let factory = self.env.clone();
         let env = self.env.clone();
         env.with_sync(|s, pool| self.app.handle_event(event, s, pool, &factory));
@@ -343,12 +350,14 @@ impl Emulator {
     /// One bounded background slice without presenting — the paced
     /// counterpart of [`Self::step_background`].
     pub(crate) fn background_slice(&mut self) {
+        let _dev = ferris_devheap::device_scope();
         self.decode_slice();
         let env = self.env.clone();
         env.with_sync(|s, pool| self.app.run_background(s, pool));
     }
 
     fn decode_slice(&mut self) {
+        let _dev = ferris_devheap::device_scope();
         while let Some(command) = self.app.take_decode_command() {
             self.decoder.command(command);
         }
@@ -400,6 +409,7 @@ impl Emulator {
     /// around a single present. `pub(crate)` so [`PacedEmulator`] runs the
     /// same tail when its presenter decides to present.
     pub(crate) fn settle(&mut self) {
+        let _dev = ferris_devheap::device_scope();
         // The real worker starts as soon as the UI publishes a command. Give
         // the deterministic shell that same command/result handoff before its
         // synchronous present; active builders still advance only through the
@@ -455,6 +465,7 @@ impl Emulator {
     }
 
     fn present(&mut self) {
+        let _dev = ferris_devheap::device_scope();
         let Some(PanelSlot::Awake(panel)) = self.panel.as_mut() else {
             // Deep asleep (steady state — entry paints before the slot
             // sleeps, wake transitions before this runs): swallowed events

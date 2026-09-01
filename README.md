@@ -55,6 +55,7 @@ and informed by the stock
 | ✅ | X3 battery gauge, RTC clock, sleep/wake, and boot-time orientation detection |
 | ✅ | X4 SSD1677 display, ADC battery reporting, hardware controls, and sleep/wake |
 | ✅ | Browser-based emulator with the real application core, keyboard/clickable controls, PNG snapshots, and deterministic UI-flow tests |
+| ✅ | Host memory tests that run the app core inside the device's 256 KB heap — the firmware's exact first-fit allocator, so fragmentation bugs fail on the emulator instead of freezing hardware |
 
 ### EPUB support
 

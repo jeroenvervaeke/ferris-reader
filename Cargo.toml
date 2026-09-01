@@ -6,6 +6,7 @@ members = [
     "crates/ferris-sdspi",
     "crates/ferris-blockstream",
     "crates/ferris-core",
+    "crates/ferris-devheap",
     "crates/ferris-emulator",
     "crates/ferris-debug",
     "crates/ferris-fontgen",
@@ -25,6 +26,7 @@ repository = "https://github.com/jeroenvervaeke/ferris-reader"
 ferris-hal = { path = "crates/ferris-hal" }
 ferris-input = { path = "crates/ferris-input" }
 ferris-core = { path = "crates/ferris-core" }
+ferris-devheap = { path = "crates/ferris-devheap" }
 ferris-emulator = { path = "crates/ferris-emulator" }
 embedded-graphics = "0.8"
 embassy-sync = "0.8"

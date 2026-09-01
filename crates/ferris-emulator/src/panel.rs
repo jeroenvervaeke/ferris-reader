@@ -78,19 +78,26 @@ impl EmulatedPanel {
             busy_ms: 0,
             sleeps: 0,
             record_history: true,
-            spare: Vec::new(),
+            // Pre-sized to its retire cap so retiring never allocates inside
+            // an app turn (see the devheap exemptions below).
+            spare: Vec::with_capacity(4),
         }
     }
 
     /// A buffer holding a copy of `bits`, recycled from [`spare`](Self::spare)
     /// when a retired one of the right size exists.
+    ///
+    /// Panel RAM is hardware on the device, not heap, so the fresh copy on a
+    /// spare miss is devheap-exempt (like every recorder allocation here — a
+    /// per-present frame copy the device never makes skewed the counting
+    /// tests' peaks and aborted the arena harness).
     fn buf_from(&mut self, bits: &[u8]) -> Vec<u8> {
         if let Some(pos) = self.spare.iter().position(|b| b.len() == bits.len()) {
             let mut buf = self.spare.swap_remove(pos);
             buf.copy_from_slice(bits);
             return buf;
         }
-        bits.to_vec()
+        ferris_devheap::exempt(|| bits.to_vec())
     }
 
     /// Retire a buffer for reuse (bounded — panels only juggle a few planes).
@@ -221,9 +228,12 @@ impl EinkPanel for EmulatedPanel {
             }
             self.frames.clear();
         }
-        self.frames.push(RecordedFrame {
-            bits: frame.bits().to_vec(),
-            mode,
+        // Host-side frame history — devheap-exempt, see `buf_from`.
+        ferris_devheap::exempt(|| {
+            self.frames.push(RecordedFrame {
+                bits: frame.bits().to_vec(),
+                mode,
+            });
         });
         Ok(())
     }
