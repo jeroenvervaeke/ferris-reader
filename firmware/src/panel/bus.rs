@@ -24,9 +24,6 @@
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
 
-use core::future::Future;
-use core::task::Poll;
-
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::spi::SpiBus;
@@ -335,66 +332,36 @@ impl<'d> EpdBus<'d> {
         Ok(())
     }
 
-    /// Wait for a refresh completion edge without waking once per millisecond.
+    /// Wait for refresh completion without waking once per millisecond.
     ///
     /// The refresh must first be observed at its active level; otherwise the
     /// idle level is indistinguishable from a completed refresh and the legacy
-    /// poller is safer. The edge future is polled once before the level is
-    /// checked again, so a completion in that narrow gap remains latched by
-    /// the GPIO interrupt.
+    /// poller is safer. The completion wait is a *level*-triggered GPIO
+    /// interrupt: a completion that lands between the level check and arming
+    /// the interrupt still asserts it immediately, so there is no
+    /// check-then-arm race.
     pub async fn wait_refresh_complete(&mut self, tag: &str) -> PanelResult {
-        let (active, completed) = match self.model {
-            DeviceModel::X3 => (Level::Low, Level::High),
-            DeviceModel::X4 => (Level::High, Level::Low),
+        let (active, completed_event) = match self.model {
+            DeviceModel::X3 => (Level::Low, Event::HighLevel),
+            DeviceModel::X4 => (Level::High, Event::LowLevel),
         };
         let start = Instant::now();
-        let active_seen = if self.busy.level() == active {
-            true
-        } else {
-            while self.busy.level() != active && start.elapsed() < Duration::from_millis(20) {
-                Timer::after(Duration::from_millis(1)).await;
+        while self.busy.level() != active {
+            if start.elapsed() >= Duration::from_millis(20) {
+                return self.wait_busy(tag).await;
             }
-            self.busy.level() == active
-        };
-        if !active_seen {
-            return self.wait_busy(tag).await;
+            Timer::after(Duration::from_millis(1)).await;
         }
 
-        let edge_event = match self.model {
-            DeviceModel::X3 => Event::RisingEdge,
-            DeviceModel::X4 => Event::FallingEdge,
-        };
-        let busy: *mut Input<'d> = &mut self.busy;
-        let mut edge = core::pin::pin!(self.busy.wait_for(edge_event));
-        // `Input` exposes the GPIO level through a shared borrow, while the
-        // edge future owns a mutable borrow until it completes. The future is
-        // only polled here and in `select`; this pointer is the one immediate
-        // level recheck required after its interrupt is armed.
-        let already_completed = core::future::poll_fn(|cx| {
-            if edge.as_mut().poll(cx).is_ready() {
-                Poll::Ready(true)
-            } else {
-                // SAFETY: `edge` and this read run on the same executor; the
-                // GPIO future does not access the Rust `Input` value after its
-                // poll returns pending.
-                let level = unsafe { (*busy).level() };
-                Poll::Ready(level == completed)
-            }
-        })
-        .await;
-        if already_completed {
-            println!(
-                "[PANEL] wait complete (edge): {} ({}ms)",
-                tag,
-                start.elapsed().as_millis()
-            );
-            return Ok(());
-        }
-
-        match select(edge, Timer::after(Duration::from_secs(30))).await {
+        match select(
+            self.busy.wait_for(completed_event),
+            Timer::after(Duration::from_secs(30)),
+        )
+        .await
+        {
             Either::First(()) => {
                 println!(
-                    "[PANEL] wait complete (edge): {} ({}ms)",
+                    "[PANEL] wait complete (irq): {} ({}ms)",
                     tag,
                     start.elapsed().as_millis()
                 );
