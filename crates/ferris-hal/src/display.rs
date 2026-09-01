@@ -20,6 +20,43 @@ pub enum RefreshMode {
     Fast,
 }
 
+/// Return the SSD1677 display-update CTRL2 sequence for a base refresh.
+///
+/// Full and Half use the stock power-up → display → power-down sequences.
+/// Fast uses the validated X4 `0x1C` shortcut (load LUT + display), which
+/// skips the power-up and temperature phases — legal only while the charge
+/// pump is still on. From a powered-down panel (every Full/Half ends with
+/// disable-analog/clock) Fast falls back to the stock `0xFC` sequence, which
+/// powers the panel up itself and leaves it on.
+#[must_use]
+pub const fn ssd1677_sequence(mode: RefreshMode, screen_on: bool) -> u8 {
+    match mode {
+        RefreshMode::Full => 0xF7,
+        RefreshMode::Half => 0xD7,
+        RefreshMode::Fast if screen_on => 0x1C,
+        RefreshMode::Fast => 0xFC,
+    }
+}
+
+/// Resolve the mode for an SSD1677 base refresh.
+///
+/// The first paint promotes a differential Fast to an absolute Full
+/// bootstrap (explicit Half and Full requests remain explicit). Afterwards a
+/// Fast whose dual-plane old-frame baseline is no longer valid falls back to
+/// Half, so a differential refresh never diffs against stale controller RAM.
+#[must_use]
+pub const fn resolve_ssd1677_refresh_mode(
+    needs_initial_full: bool,
+    dual_plane_baseline_valid: bool,
+    mode: RefreshMode,
+) -> RefreshMode {
+    match mode {
+        RefreshMode::Fast if needs_initial_full => RefreshMode::Full,
+        RefreshMode::Fast if !dual_plane_baseline_valid => RefreshMode::Half,
+        _ => mode,
+    }
+}
+
 /// One of the two 1bpp grayscale nudge planes (see [`EinkPanel`]'s grayscale
 /// contract). The names match the freeink-sdk convention: the LSB plane goes
 /// to the controller's "old" RAM (DTM1), the MSB plane to its "new" RAM
@@ -98,6 +135,24 @@ pub trait EinkPanel: Sized {
         frame: PackedFrame<'_>,
         mode: RefreshMode,
     ) -> Result<(), Self::Error>;
+
+    /// Issue a frame refresh and return after its activation command. The
+    /// caller may do CPU/RAM-only work, then must call [`finish_frame`](Self::finish_frame)
+    /// before any other panel or shared-bus operation. No SD or other shared-SPI
+    /// operation is legal while the refresh is pending.
+    async fn trigger_frame(
+        &mut self,
+        frame: PackedFrame<'_>,
+        mode: RefreshMode,
+    ) -> Result<(), Self::Error> {
+        self.push_frame(frame, mode).await
+    }
+
+    /// Complete a refresh started by [`trigger_frame`](Self::trigger_frame).
+    /// Blocking/default panels have nothing deferred to finish.
+    async fn finish_frame(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Present a frame while running one bounded unit of independent work in
     /// a controller-BUSY window.
@@ -240,5 +295,56 @@ impl<P: EinkPanel> PanelSlot<P> {
             (PanelSlot::Asleep(panel), false) => PanelSlot::Awake(panel.wake().await?),
             (slot, _) => slot,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_paint_promotes_only_fast_to_full() {
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Fast),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Half),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(true, false, RefreshMode::Full),
+            RefreshMode::Full
+        );
+    }
+
+    #[test]
+    fn invalid_baseline_degrades_fast_to_half() {
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Fast),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Half),
+            RefreshMode::Half
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, false, RefreshMode::Full),
+            RefreshMode::Full
+        );
+        assert_eq!(
+            resolve_ssd1677_refresh_mode(false, true, RefreshMode::Fast),
+            RefreshMode::Fast
+        );
+    }
+
+    #[test]
+    fn fast_du_shortcut_requires_screen_on() {
+        assert_eq!(ssd1677_sequence(RefreshMode::Fast, true), 0x1C);
+        assert_eq!(ssd1677_sequence(RefreshMode::Fast, false), 0xFC);
+        assert_eq!(ssd1677_sequence(RefreshMode::Full, true), 0xF7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Full, false), 0xF7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Half, true), 0xD7);
+        assert_eq!(ssd1677_sequence(RefreshMode::Half, false), 0xD7);
     }
 }

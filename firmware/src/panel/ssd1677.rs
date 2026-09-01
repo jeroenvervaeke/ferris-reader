@@ -9,8 +9,8 @@
 use esp_hal::gpio::{Input, Output};
 use esp_println::println;
 use ferris_hal::{
-    BusyHook, DeviceModel, EinkPanel, GrayPlane, PackedFrame, PanelGeometry, RefreshMode,
-    SleepingPanel,
+    resolve_ssd1677_refresh_mode, ssd1677_sequence, BusyHook, DeviceModel, EinkPanel, GrayPlane,
+    PackedFrame, PanelGeometry, RefreshMode, SleepingPanel,
 };
 
 use super::bus::{EpdBus, PanelError, PanelResult};
@@ -46,10 +46,6 @@ const CTRL1_BYPASS_RED: u8 = 0x40;
 const BORDER_INIT: u8 = 0x80;
 const BORDER_REFRESH: u8 = 0xC0;
 const HALF_TEMP: u8 = 0x5A;
-const SEQ_FULL: u8 = 0xF7;
-const SEQ_HALF: u8 = 0xD7;
-const SEQ_FAST: u8 = 0xFC;
-
 #[derive(Clone, Copy)]
 enum GrayState {
     Bw,
@@ -81,6 +77,9 @@ pub struct Ssd1677X4Panel<'d> {
     is_screen_on: bool,
     needs_initial_full: bool,
     gray: GrayState,
+    pending_refresh: bool,
+    bw_baseline_valid: bool,
+    red_baseline_valid: bool,
 }
 
 pub struct SleepingSsd1677X4Panel<'d> {
@@ -110,6 +109,9 @@ impl<'d> Ssd1677X4Panel<'d> {
             is_screen_on: false,
             needs_initial_full: true,
             gray: GrayState::Bw,
+            pending_refresh: false,
+            bw_baseline_valid: false,
+            red_baseline_valid: false,
         };
         panel.bus.reset().await;
         panel.init_controller().await?;
@@ -172,10 +174,9 @@ impl<'d> Ssd1677X4Panel<'d> {
         }
     }
 
-    async fn trigger_update(
+    async fn issue_update(
         &mut self,
         sequence: u8,
-        tag: &str,
         overlap: &mut Option<BusyHook<'_>>,
     ) -> PanelResult {
         self.bus
@@ -183,16 +184,41 @@ impl<'d> Ssd1677X4Panel<'d> {
             .await?;
         self.bus.cmd(CMD_MASTER_ACTIVATION).await?;
         Self::start_overlap(overlap);
-        self.bus.wait_busy(tag).await?;
         self.is_screen_on = sequence & 0x03 == 0;
         Ok(())
     }
 
-    async fn refresh_base(
+    async fn trigger_update(
         &mut self,
-        mode: RefreshMode,
+        sequence: u8,
+        tag: &str,
         overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
     ) -> PanelResult {
+        self.issue_update(sequence, overlap).await?;
+        if poll_busy {
+            self.bus.wait_busy(tag).await
+        } else {
+            self.bus.wait_refresh_complete(tag).await
+        }
+    }
+
+    async fn finish_pending_with(&mut self, poll_busy: bool) -> PanelResult {
+        if !self.pending_refresh {
+            return Ok(());
+        }
+        let result = if poll_busy {
+            self.bus.wait_busy("X4_DRF").await
+        } else {
+            self.bus.wait_refresh_complete("X4_DRF").await
+        };
+        if result.is_ok() {
+            self.pending_refresh = false;
+        }
+        result
+    }
+
+    async fn configure_base_refresh(&mut self, mode: RefreshMode) -> Result<u8, PanelError> {
         self.bus
             .cmd_data(
                 CMD_DISPLAY_UPDATE_CTRL1,
@@ -209,12 +235,28 @@ impl<'d> Ssd1677X4Panel<'d> {
         if mode == RefreshMode::Half {
             self.bus.cmd_data(CMD_WRITE_TEMP, &[HALF_TEMP]).await?;
         }
-        let sequence = match mode {
-            RefreshMode::Full => SEQ_FULL,
-            RefreshMode::Half => SEQ_HALF,
-            RefreshMode::Fast => SEQ_FAST,
-        };
-        self.trigger_update(sequence, "X4_DRF", overlap).await
+        Ok(ssd1677_sequence(mode, self.is_screen_on))
+    }
+
+    async fn trigger_base(
+        &mut self,
+        mode: RefreshMode,
+        overlap: &mut Option<BusyHook<'_>>,
+    ) -> PanelResult {
+        let sequence = self.configure_base_refresh(mode).await?;
+        self.issue_update(sequence, overlap).await?;
+        self.pending_refresh = true;
+        Ok(())
+    }
+
+    async fn refresh_base(
+        &mut self,
+        mode: RefreshMode,
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
+        self.trigger_base(mode, overlap).await?;
+        self.finish_pending_with(poll_busy).await
     }
 
     async fn load_lut(&mut self, lut: &[u8]) -> PanelResult {
@@ -231,28 +273,86 @@ impl<'d> Ssd1677X4Panel<'d> {
         lut: &[u8],
         tag: &str,
         overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
     ) -> PanelResult {
         self.load_lut(lut).await?;
         self.bus
             .cmd_data(CMD_DISPLAY_UPDATE_CTRL1, &[CTRL1_NORMAL])
             .await?;
         let sequence = if self.is_screen_on { 0x0C } else { 0xCC };
-        self.trigger_update(sequence, tag, overlap).await
+        self.trigger_update(sequence, tag, overlap, poll_busy).await
     }
 
-    async fn revert_gray(&mut self, overlap: &mut Option<BusyHook<'_>>) -> PanelResult {
+    async fn revert_gray(
+        &mut self,
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
         if self.gray.needs_revert() {
-            self.refresh_custom_lut(GRAY_REVERT_LUT, "X4_GRAY_REVERT", overlap)
+            self.refresh_custom_lut(GRAY_REVERT_LUT, "X4_GRAY_REVERT", overlap, poll_busy)
                 .await?;
             self.gray = GrayState::Bw;
+            self.bw_baseline_valid = false;
+            self.red_baseline_valid = false;
         }
+        Ok(())
+    }
+
+    fn resolve_mode(&mut self, mode: RefreshMode) -> RefreshMode {
+        let mode = resolve_ssd1677_refresh_mode(
+            self.needs_initial_full,
+            self.bw_baseline_valid && self.red_baseline_valid,
+            mode,
+        );
+        self.needs_initial_full = false;
+        mode
+    }
+
+    async fn prepare_base(
+        &mut self,
+        frame: PackedFrame<'_>,
+        requested_mode: RefreshMode,
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> Result<RefreshMode, PanelError> {
+        let mode = self.resolve_mode(requested_mode);
+        self.revert_gray(overlap, poll_busy).await?;
+        self.set_ram_area().await?;
+        self.bw_baseline_valid = false;
+        self.red_baseline_valid = false;
+        self.bus
+            .send_plane_x4(CMD_WRITE_RAM_BW, frame.bits())
+            .await?;
+        self.bw_baseline_valid = true;
+        if mode != RefreshMode::Fast {
+            self.bus
+                .send_plane_x4(CMD_WRITE_RAM_RED, frame.bits())
+                .await?;
+            self.red_baseline_valid = true;
+        }
+        Ok(mode)
+    }
+
+    async fn reseed_base(&mut self, frame: PackedFrame<'_>) -> PanelResult {
+        self.bw_baseline_valid = false;
+        self.red_baseline_valid = false;
+        self.set_ram_area().await?;
+        self.bus
+            .send_plane_x4(CMD_WRITE_RAM_BW, frame.bits())
+            .await?;
+        self.bw_baseline_valid = true;
+        self.bus
+            .send_plane_x4(CMD_WRITE_RAM_RED, frame.bits())
+            .await?;
+        self.red_baseline_valid = true;
+        self.gray = GrayState::Bw;
         Ok(())
     }
 
     async fn display_inner(
         &mut self,
         frame: PackedFrame<'_>,
-        mut mode: RefreshMode,
+        mode: RefreshMode,
         overlap: &mut Option<BusyHook<'_>>,
     ) -> PanelResult {
         assert_eq!(
@@ -260,33 +360,13 @@ impl<'d> Ssd1677X4Panel<'d> {
             GEOMETRY,
             "frame rendered for a different panel geometry"
         );
-        if self.needs_initial_full {
-            mode = RefreshMode::Full;
-            self.needs_initial_full = false;
-        }
-        self.revert_gray(overlap).await?;
-        self.set_ram_area().await?;
-        self.bus
-            .send_plane_x4(CMD_WRITE_RAM_BW, frame.bits())
-            .await?;
-        if mode != RefreshMode::Fast {
-            self.bus
-                .send_plane_x4(CMD_WRITE_RAM_RED, frame.bits())
-                .await?;
-        }
-        self.refresh_base(mode, overlap).await?;
-
+        self.finish_pending_with(false).await?;
+        let poll_busy = overlap.is_some();
+        let mode = self.prepare_base(frame, mode, overlap, poll_busy).await?;
+        self.refresh_base(mode, overlap, poll_busy).await?;
         // Single-buffer parity with the stock driver: seed both RAM planes for
         // the next differential refresh after activation.
-        self.set_ram_area().await?;
-        self.bus
-            .send_plane_x4(CMD_WRITE_RAM_BW, frame.bits())
-            .await?;
-        self.bus
-            .send_plane_x4(CMD_WRITE_RAM_RED, frame.bits())
-            .await?;
-        self.gray = GrayState::Bw;
-        Ok(())
+        self.reseed_base(frame).await
     }
 
     async fn display_overlapping(
@@ -314,6 +394,22 @@ impl<'d> EinkPanel for Ssd1677X4Panel<'d> {
         self.display_inner(frame, mode, &mut None).await
     }
 
+    async fn trigger_frame(&mut self, frame: PackedFrame<'_>, mode: RefreshMode) -> PanelResult {
+        assert_eq!(
+            frame.geometry(),
+            GEOMETRY,
+            "frame rendered for a different panel geometry"
+        );
+        self.finish_pending_with(false).await?;
+        let mut overlap = None;
+        let mode = self.prepare_base(frame, mode, &mut overlap, false).await?;
+        self.trigger_base(mode, &mut overlap).await
+    }
+
+    async fn finish_frame(&mut self) -> PanelResult {
+        self.finish_pending_with(false).await
+    }
+
     async fn push_frame_overlapping(
         &mut self,
         frame: PackedFrame<'_>,
@@ -338,6 +434,7 @@ impl<'d> EinkPanel for Ssd1677X4Panel<'d> {
     }
 
     async fn push_gray_plane(&mut self, plane: GrayPlane, frame: PackedFrame<'_>) -> PanelResult {
+        self.finish_pending_with(false).await?;
         assert_eq!(
             frame.geometry(),
             GEOMETRY,
@@ -348,6 +445,10 @@ impl<'d> EinkPanel for Ssd1677X4Panel<'d> {
             GrayPlane::Lsb => CMD_WRITE_RAM_BW,
             GrayPlane::Msb => CMD_WRITE_RAM_RED,
         };
+        match plane {
+            GrayPlane::Lsb => self.bw_baseline_valid = false,
+            GrayPlane::Msb => self.red_baseline_valid = false,
+        }
         self.bus.send_plane_x4_raw(command, frame.bits()).await?;
         if plane == GrayPlane::Lsb {
             self.gray = self.gray.write_lsb();
@@ -356,33 +457,43 @@ impl<'d> EinkPanel for Ssd1677X4Panel<'d> {
     }
 
     async fn refresh_gray(&mut self) -> PanelResult {
+        self.finish_pending_with(false).await?;
         if !self.gray.has_lsb() {
             println!("[PANEL] refresh_gray skipped: no LSB plane written");
             return Ok(());
         }
-        self.refresh_custom_lut(GRAY_LUT, "X4_GRAY", &mut None)
+        self.bw_baseline_valid = false;
+        self.red_baseline_valid = false;
+        self.refresh_custom_lut(GRAY_LUT, "X4_GRAY", &mut None, false)
             .await?;
         self.gray = GrayState::Active;
         Ok(())
     }
 
     async fn rebase_gray(&mut self, frame: PackedFrame<'_>) -> PanelResult {
+        self.finish_pending_with(false).await?;
         assert_eq!(
             frame.geometry(),
             GEOMETRY,
             "rebase frame rendered for a different panel geometry"
         );
         self.set_ram_area().await?;
-        // RED is the SSD1677's old-frame plane. Restoring it is sufficient:
-        // the next base present overwrites BW before the differential update.
+        self.bw_baseline_valid = false;
+        self.red_baseline_valid = false;
+        self.bus
+            .send_plane_x4(CMD_WRITE_RAM_BW, frame.bits())
+            .await?;
+        self.bw_baseline_valid = true;
         self.bus
             .send_plane_x4(CMD_WRITE_RAM_RED, frame.bits())
             .await?;
+        self.red_baseline_valid = true;
         self.gray = GrayState::Bw;
         Ok(())
     }
 
     async fn deep_sleep(mut self) -> Result<Self::Sleeping, Self::Error> {
+        self.finish_pending_with(false).await?;
         if self.is_screen_on {
             self.bus
                 .cmd_data(CMD_DISPLAY_UPDATE_CTRL1, &[CTRL1_BYPASS_RED])

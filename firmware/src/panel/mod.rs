@@ -198,14 +198,25 @@ impl<'d> Uc8253X3Panel<'d> {
         self.load_bank(bank).await
     }
 
-    async fn trigger_refresh(&mut self) -> PanelResult {
-        if !self.is_screen_on {
+    async fn trigger_refresh(
+        &mut self,
+        force_power_on: bool,
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
+        if !self.is_screen_on || force_power_on {
             self.bus.cmd(CMD_POWER_ON).await?;
+            Self::start_overlap(overlap);
             self.bus.wait_busy("X3_PON").await?;
             self.is_screen_on = true;
         }
         self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
-        self.bus.wait_busy("X3_DRF").await?;
+        Self::start_overlap(overlap);
+        if poll_busy {
+            self.bus.wait_busy("X3_DRF").await?;
+        } else {
+            self.bus.wait_refresh_complete("X3_DRF").await?;
+        }
         Ok(())
     }
 
@@ -266,7 +277,12 @@ impl<'d> Uc8253X3Panel<'d> {
     /// Boot conditioning (SDK: postConditionPasses): the last of the two
     /// initial full syncs gets one full-screen windowed NORMAL-bank settle
     /// pass.
-    async fn boot_conditioning_pass(&mut self, frame: &[u8]) -> PanelResult {
+    async fn boot_conditioning_pass(
+        &mut self,
+        frame: &[u8],
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
         let x_end = (GEOMETRY.width() - 1) as u16;
         let y_end = (GEOMETRY.height() - 1) as u16;
         let win = [
@@ -285,15 +301,20 @@ impl<'d> Uc8253X3Panel<'d> {
         self.bus.cmd_data(CMD_PARTIAL_WINDOW, &win).await?;
         self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         self.bus.cmd(CMD_PARTIAL_OUT).await?;
-        self.trigger_refresh().await
+        self.trigger_refresh(false, overlap, poll_busy).await
     }
 
     /// First differential after a full garbles on X3; spend a no-op fast
     /// settle of the just-displayed frame so the next diff is clean.
-    async fn post_full_settle_refresh(&mut self, frame: &[u8]) -> PanelResult {
+    async fn post_full_settle_refresh(
+        &mut self,
+        frame: &[u8],
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
         self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FAST).await?;
         self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
-        self.trigger_refresh().await?;
+        self.trigger_refresh(false, overlap, poll_busy).await?;
         self.bus.send_plane_flipped(CMD_DTM1, frame).await?;
         self.bus.cmd(CMD_DATA_STOP).await
     }
@@ -343,8 +364,9 @@ impl<'d> Uc8253X3Panel<'d> {
         // Stale gray waveform state (an interrupted gray sequence that never
         // rebased) must be scrubbed before a BW refresh can trust the planes
         // — Uc8253X3Driver::display's grayscaleRevert entry.
+        let poll_busy = overlap.is_some();
         if self.ram_state.needs_gray_scrub() {
-            self.scrub_white().await?;
+            self.scrub_white(overlap, poll_busy).await?;
         }
         let fast_mode = mode == RefreshMode::Fast;
         let half_mode = mode == RefreshMode::Half;
@@ -369,23 +391,16 @@ impl<'d> Uc8253X3Panel<'d> {
             self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         }
 
-        // A full sync re-powers the charge pump even if already on.
-        if !self.is_screen_on || do_full_sync {
-            self.bus.cmd(CMD_POWER_ON).await?;
-            Self::start_overlap(overlap);
-            self.bus.wait_busy("X3_PON").await?;
-            self.is_screen_on = true;
-        }
-        self.bus.cmd(CMD_DISPLAY_REFRESH).await?;
-        Self::start_overlap(overlap);
-        self.bus.wait_busy("X3_DRF").await?;
+        self.trigger_refresh(do_full_sync, overlap, poll_busy)
+            .await?;
 
         if !fast_mode {
             Timer::after(Duration::from_millis(200)).await;
         }
 
         if do_full_sync && self.initial_full_syncs_remaining == 1 {
-            self.boot_conditioning_pass(frame).await?;
+            self.boot_conditioning_pass(frame, overlap, poll_busy)
+                .await?;
         }
 
         // Sync DTM1 ("old" RAM) with the current frame for the next fast diff.
@@ -396,7 +411,8 @@ impl<'d> Uc8253X3Panel<'d> {
         self.ram_state = RamState::BwSynced;
 
         if do_full_sync {
-            self.post_full_settle_refresh(frame).await?;
+            self.post_full_settle_refresh(frame, overlap, poll_busy)
+                .await?;
         }
 
         if do_full_sync && self.initial_full_syncs_remaining > 0 {
@@ -407,13 +423,17 @@ impl<'d> Uc8253X3Panel<'d> {
 
     /// Scrub the panel to clean white with both planes white and the HALF bank,
     /// leaving DTM1 in sync for either grayscale recovery or a clean repaint.
-    async fn scrub_white(&mut self) -> PanelResult {
+    async fn scrub_white(
+        &mut self,
+        overlap: &mut Option<BusyHook<'_>>,
+        poll_busy: bool,
+    ) -> PanelResult {
         self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
-        self.trigger_refresh().await?;
+        self.trigger_refresh(false, overlap, poll_busy).await?;
         self.ram_state = RamState::BwSynced;
         Ok(())
     }
@@ -445,7 +465,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             frame.geometry() == GEOMETRY,
             "frame rendered for a different panel geometry"
         );
-        self.scrub_white().await?;
+        self.scrub_white(&mut None, false).await?;
         self.display(frame, RefreshMode::Half).await
     }
 
@@ -458,7 +478,7 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             frame.geometry() == GEOMETRY,
             "frame rendered for a different panel geometry"
         );
-        if let Err(error) = self.scrub_white().await {
+        if let Err(error) = self.scrub_white(&mut None, false).await {
             overlap();
             return Err(error);
         }
@@ -498,7 +518,8 @@ impl<'d> EinkPanel for Uc8253X3Panel<'d> {
             return Ok(());
         }
         self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::GC).await?;
-        self.trigger_refresh().await?;
+        let mut overlap = None;
+        self.trigger_refresh(false, &mut overlap, false).await?;
         self.ram_state = RamState::GrayActive;
         Ok(())
     }

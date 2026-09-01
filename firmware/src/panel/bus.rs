@@ -24,9 +24,10 @@
 //!   planes use bit=1 for white (the SDK clears them 0xFF = white), so every
 //!   plane byte is inverted on transmit.
 
+use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::spi::SpiBus;
-use esp_hal::gpio::{Input, Level, Output};
+use esp_hal::gpio::{Event, Input, Level, Output};
 use esp_hal::spi::master::Config;
 use esp_hal::spi::Mode;
 use esp_hal::time::Rate;
@@ -85,13 +86,15 @@ async fn lock_for_panel(
     PanelError,
 > {
     let mut spi = bus.lock().await;
+    let frequency_mhz = match model {
+        DeviceModel::X3 => 20,
+        DeviceModel::X4 if cfg!(feature = "x4-panel-overclock") => 40,
+        DeviceModel::X4 => 20,
+    };
     embassy_embedded_hal::SetConfig::set_config(
         &mut *spi,
         &Config::default()
-            .with_frequency(Rate::from_mhz(match model {
-                DeviceModel::X3 => 16,
-                DeviceModel::X4 => 5,
-            }))
+            .with_frequency(Rate::from_mhz(frequency_mhz))
             .with_mode(Mode::_0),
     )
     .map_err(|_| PanelError::Spi(esp_hal::spi::Error::Unsupported))?;
@@ -299,7 +302,7 @@ impl<'d> EpdBus<'d> {
                 }
             }
             println!(
-                "[PANEL] wait complete: {} ({}ms)",
+                "[PANEL] wait complete (poll): {} ({}ms)",
                 tag,
                 start.elapsed().as_millis()
             );
@@ -322,10 +325,52 @@ impl<'d> EpdBus<'d> {
             }
         }
         println!(
-            "[PANEL] wait complete: {} ({}ms)",
+            "[PANEL] wait complete (poll): {} ({}ms)",
             tag,
             start.elapsed().as_millis()
         );
         Ok(())
+    }
+
+    /// Wait for refresh completion without waking once per millisecond.
+    ///
+    /// The refresh must first be observed at its active level; otherwise the
+    /// idle level is indistinguishable from a completed refresh and the legacy
+    /// poller is safer. The completion wait is a *level*-triggered GPIO
+    /// interrupt: a completion that lands between the level check and arming
+    /// the interrupt still asserts it immediately, so there is no
+    /// check-then-arm race.
+    pub async fn wait_refresh_complete(&mut self, tag: &str) -> PanelResult {
+        let (active, completed_event) = match self.model {
+            DeviceModel::X3 => (Level::Low, Event::HighLevel),
+            DeviceModel::X4 => (Level::High, Event::LowLevel),
+        };
+        let start = Instant::now();
+        while self.busy.level() != active {
+            if start.elapsed() >= Duration::from_millis(20) {
+                return self.wait_busy(tag).await;
+            }
+            Timer::after(Duration::from_millis(1)).await;
+        }
+
+        match select(
+            self.busy.wait_for(completed_event),
+            Timer::after(Duration::from_secs(30)),
+        )
+        .await
+        {
+            Either::First(()) => {
+                println!(
+                    "[PANEL] wait complete (irq): {} ({}ms)",
+                    tag,
+                    start.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Either::Second(()) => {
+                println!("[PANEL] BUSY TIMEOUT: {tag} — panel hung");
+                Err(PanelError::BusyTimeout)
+            }
+        }
     }
 }

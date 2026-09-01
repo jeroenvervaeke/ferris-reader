@@ -25,7 +25,8 @@ mod storage;
 pub use clock::Clock;
 pub use device::{DeviceCapabilities, DeviceModel, PanelGeometry};
 pub use display::{
-    BusyHook, EinkPanel, GrayPlane, PackedFrame, PanelSlot, RefreshMode, SleepingPanel,
+    resolve_ssd1677_refresh_mode, ssd1677_sequence, BusyHook, EinkPanel, GrayPlane, PackedFrame,
+    PanelSlot, RefreshMode, SleepingPanel,
 };
 pub use input::{Button, InputEvent};
 pub use orientation::Orientation;
