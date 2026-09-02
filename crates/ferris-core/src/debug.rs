@@ -204,6 +204,20 @@ pub const SD_PATH_MAX: usize = 192;
 /// whole chunk line fits the firmware's command-line buffer).
 pub const PUT_CHUNK_MAX: usize = 96;
 
+// `SdPath`/`PutChunk` store their length in a `u8`; growing either cap past
+// 255 would silently truncate at the `as u8` casts in their parsers.
+const _: () = assert!(SD_PATH_MAX <= u8::MAX as usize);
+const _: () = assert!(PUT_CHUNK_MAX <= u8::MAX as usize);
+
+/// Raw bytes per emitted base64 line (`[SHOT]`/`[GET]`): a multiple of 3, so
+/// every line but a stream's last encodes without padding — the host
+/// concatenates the base64 across lines before decoding, and mid-stream `=`
+/// padding would break that. 57 bytes → 76 base64 chars. The one wire
+/// constant shared by [`write_shot`], the firmware's `get` streamer, and the
+/// host decoder's assumptions.
+pub const BASE64_LINE_BYTES: usize = 57;
+const _: () = assert!(BASE64_LINE_BYTES.is_multiple_of(3));
+
 fn hex_nibble(c: u8) -> Result<u8, &'static str> {
     match c {
         b'0'..=b'9' => Ok(c - b'0'),
@@ -615,11 +629,7 @@ pub fn write_shot<W: Write>(
         "[SHOT] begin w={width} h={height} stride={stride} bytes={}",
         bits.len()
     )?;
-    // 57 is a multiple of 3, so every chunk but the last encodes without
-    // padding; the host concatenates the base64 across lines before decoding,
-    // and mid-stream `=` padding would break that. 57 bytes -> 76 base64 chars.
-    const CHUNK: usize = 57;
-    for chunk in bits.chunks(CHUNK) {
+    for chunk in bits.chunks(BASE64_LINE_BYTES) {
         w.write_str("[SHOT] ")?;
         write_base64(w, chunk)?;
         w.write_str("\n")?;

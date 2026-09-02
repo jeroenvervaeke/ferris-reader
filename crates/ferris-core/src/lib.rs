@@ -47,19 +47,20 @@
 
 extern crate alloc;
 
-/// One compile-time-selected profiling scope. The literal names are matched by
-/// the firmware's fixed aggregate table; with `bench-profile` absent this
+/// One compile-time-selected profiling scope, named by a [`profile::Stage`]
+/// variant — a misspelled or removed stage is a build error, not a span the
+/// firmware's collector silently drops. With `bench-profile` absent this
 /// expands to nothing and pulls no profiling code into production firmware.
 #[cfg(feature = "bench-profile")]
 macro_rules! profile_scope {
-    ($name:literal) => {
-        let _profile_span = crate::profile::Scope::new($name);
+    ($stage:ident) => {
+        let _profile_span = crate::profile::Scope::new(crate::profile::Stage::$stage);
     };
 }
 
 #[cfg(not(feature = "bench-profile"))]
 macro_rules! profile_scope {
-    ($name:literal) => {};
+    ($stage:ident) => {};
 }
 
 pub(crate) use profile_scope;
@@ -67,54 +68,132 @@ pub(crate) use profile_scope;
 /// Minimal profiling hook used by benchmark firmware. This deliberately has
 /// tracing-style RAII spans without tracing-core's allocator and atomic
 /// dispatcher, neither of which is appropriate for the ESP32-C3 target.
-#[cfg(feature = "bench-profile")]
+///
+/// The [`profile::Stage`] vocabulary is compiled unconditionally (it is pure
+/// data the shells' no-op facades can still name); the hook machinery exists
+/// only under `bench-profile`.
 pub mod profile {
-    use core::cell::Cell;
+    macro_rules! stages {
+        ($($variant:ident => $name:literal,)+) => {
+            /// One profiled stage. A closed, compile-time set: collectors size
+            /// their aggregate tables by [`Stage::COUNT`] and index them by
+            /// discriminant — no name matching at runtime, and the span
+            /// vocabulary cannot drift from the collector's table (renames
+            /// and removals fail the build at the call site).
+            ///
+            /// Report *names* (the wire/JSON strings in profile records) stay
+            /// stable through [`Stage::name`], independent of variant order.
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[repr(u8)]
+            pub enum Stage {
+                $($variant),+
+            }
 
-    use critical_section::Mutex;
+            impl Stage {
+                /// Every stage, in discriminant order (declaration order).
+                pub const ALL: &'static [Stage] = &[$(Stage::$variant),+];
 
-    /// Firmware callbacks installed once, before the executor starts polling
-    /// application futures.
-    #[derive(Clone, Copy)]
-    pub struct Hooks {
-        pub enter: fn(&'static str),
-        pub exit: fn(&'static str),
+                /// How many stages exist — the collector's table size.
+                pub const COUNT: usize = Stage::ALL.len();
+
+                /// This stage's dense table index.
+                #[must_use]
+                pub const fn index(self) -> usize {
+                    self as usize
+                }
+
+                /// The stable report label for this stage.
+                #[must_use]
+                pub const fn name(self) -> &'static str {
+                    match self {
+                        $(Stage::$variant => $name),+
+                    }
+                }
+            }
+        };
     }
 
-    static HOOKS: Mutex<Cell<Option<Hooks>>> = Mutex::new(Cell::new(None));
-
-    /// Install the platform clock and aggregate collector callbacks.
-    pub fn set_hooks(hooks: Hooks) {
-        critical_section::with(|cs| HOOKS.borrow(cs).set(Some(hooks)));
+    stages! {
+        AppOpenBook => "app.open_book",
+        ReaderOpen => "reader.open",
+        BookOpenEpub => "book.open_epub",
+        ProgressLoad => "progress.load",
+        PagemapLoad => "pagemap.load",
+        PagemapPoll => "pagemap.poll",
+        PagerOpen => "pager.open",
+        PagerResume => "pager.resume",
+        PagerSeek => "pager.seek",
+        BuildPoll => "build.poll",
+        DecodeApply => "decode.apply",
+        XhtmlPush => "xhtml.push",
+        ImageInit => "image.init",
+        ImageStep => "image.step",
+        ImageLoad => "image.load",
+        PageImagesSync => "page_images.sync",
+        AppScene => "app.scene",
+        RenderExecute => "render.execute",
+        SdReadFile => "sd.read_file",
+        SdReadAt => "sd.read_at",
+        SdWriteFile => "sd.write_file",
+        SdWriteAt => "sd.write_at",
+        SdAppendFile => "sd.append_file",
+        SdMetadata => "sd.metadata",
     }
 
-    fn hooks() -> Option<Hooks> {
-        critical_section::with(|cs| HOOKS.borrow(cs).get())
-    }
+    #[cfg(feature = "bench-profile")]
+    pub use hooks::{set_hooks, Hooks, Scope};
 
-    /// A stage that reports its elapsed and self time when dropped.
-    pub struct Scope {
-        name: &'static str,
-        entered: bool,
-    }
+    #[cfg(feature = "bench-profile")]
+    mod hooks {
+        use core::cell::Cell;
 
-    impl Scope {
-        pub fn new(name: &'static str) -> Self {
-            let entered = if let Some(hooks) = hooks() {
-                (hooks.enter)(name);
-                true
-            } else {
-                false
-            };
-            Self { name, entered }
+        use critical_section::Mutex;
+
+        use super::Stage;
+
+        /// Firmware callbacks installed once, before the executor starts
+        /// polling application futures.
+        #[derive(Clone, Copy)]
+        pub struct Hooks {
+            pub enter: fn(Stage),
+            pub exit: fn(Stage),
         }
-    }
 
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            if self.entered {
-                if let Some(hooks) = hooks() {
-                    (hooks.exit)(self.name);
+        static HOOKS: Mutex<Cell<Option<Hooks>>> = Mutex::new(Cell::new(None));
+
+        /// Install the platform clock and aggregate collector callbacks.
+        pub fn set_hooks(hooks: Hooks) {
+            critical_section::with(|cs| HOOKS.borrow(cs).set(Some(hooks)));
+        }
+
+        fn hooks() -> Option<Hooks> {
+            critical_section::with(|cs| HOOKS.borrow(cs).get())
+        }
+
+        /// A stage that reports its elapsed and self time when dropped.
+        pub struct Scope {
+            stage: Stage,
+            entered: bool,
+        }
+
+        impl Scope {
+            pub fn new(stage: Stage) -> Self {
+                let entered = if let Some(hooks) = hooks() {
+                    (hooks.enter)(stage);
+                    true
+                } else {
+                    false
+                };
+                Self { stage, entered }
+            }
+        }
+
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                if self.entered {
+                    if let Some(hooks) = hooks() {
+                        (hooks.exit)(self.stage);
+                    }
                 }
             }
         }

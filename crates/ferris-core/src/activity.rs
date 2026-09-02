@@ -76,6 +76,30 @@ impl From<InputEvent> for Event {
     }
 }
 
+/// The data-free discriminant of a *live* activity — what a shell persists
+/// across deep sleep to pick a resume screen. Unlike [`ActivityKind`] it
+/// carries no payload (a resumed reader reopens through the saved reading
+/// place, not a stored path) and it distinguishes the settings pages the way
+/// the live instance does. Matching on this is exhaustive, so adding a screen
+/// forces every shell's resume mapping to say where it wakes up — the old
+/// `name()`-string round trip silently degraded unknown screens to Home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityTag {
+    Boot,
+    Home,
+    Library,
+    RecentBooks,
+    /// The main settings page.
+    Settings,
+    /// The developer settings page of the same activity.
+    DeveloperSettings,
+    ButtonRemap,
+    About,
+    GrayCard,
+    SetClock,
+    Reader,
+}
+
 /// Which activity to construct when navigating. A closed enum (rather than a
 /// dynamic registry) keeps navigation exhaustively checkable.
 ///

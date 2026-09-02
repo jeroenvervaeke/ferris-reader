@@ -82,7 +82,7 @@ impl BatteryReading {
 /// The anchors are the integer form of freeink-sdk's sampled LiPo curve. Linear
 /// interpolation keeps this cheap and deterministic on the ESP32-C3.
 #[must_use]
-pub fn x4_battery_percent(millivolts: u16) -> u8 {
+pub const fn x4_battery_percent(millivolts: u16) -> u8 {
     const CURVE: [(u16, u8); 10] = [
         (3_300, 0),
         (3_400, 6),
@@ -96,19 +96,22 @@ pub fn x4_battery_percent(millivolts: u16) -> u8 {
         (4_150, 100),
     ];
 
-    for pair in CURVE.windows(2) {
-        let [(lo_mv, lo_percent), (hi_mv, hi_percent)] = pair else {
-            unreachable!()
-        };
-        if millivolts <= *hi_mv {
-            if millivolts <= *lo_mv {
-                return *lo_percent;
+    // An index walk instead of `windows(2)`: `const fn`-compatible, and every
+    // segment destructure is total — no panic path in the binary.
+    let mut i = 0;
+    while i + 1 < CURVE.len() {
+        let (lo_mv, lo_percent) = CURVE[i];
+        let (hi_mv, hi_percent) = CURVE[i + 1];
+        if millivolts <= hi_mv {
+            if millivolts <= lo_mv {
+                return lo_percent;
             }
             return lo_percent
-                + (((millivolts - lo_mv) as u32 * u32::from(hi_percent - lo_percent)
-                    + u32::from(hi_mv - lo_mv) / 2)
-                    / u32::from(hi_mv - lo_mv)) as u8;
+                + (((millivolts - lo_mv) as u32 * ((hi_percent - lo_percent) as u32)
+                    + ((hi_mv - lo_mv) as u32) / 2)
+                    / ((hi_mv - lo_mv) as u32)) as u8;
         }
+        i += 1;
     }
     100
 }

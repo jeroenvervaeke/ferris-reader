@@ -258,7 +258,7 @@ impl Pager {
         body_font: Font,
         storage: &mut dyn Storage,
     ) -> Self {
-        crate::profile_scope!("pager.open");
+        crate::profile_scope!(PagerOpen);
         // Every per-page buffer takes its full capacity now, fallibly, on the
         // open-time heap — after this the pager never allocates: page turns
         // reuse these buffers, and the layout loop treats their capacity as a
@@ -383,7 +383,7 @@ impl Pager {
         target: Position,
         starts: &[Position],
     ) {
-        crate::profile_scope!("pager.resume");
+        crate::profile_scope!(PagerResume);
         let idx = match starts.binary_search(&target) {
             Ok(idx) => idx,
             Err(insert) => {
@@ -436,7 +436,7 @@ impl Pager {
     /// [`resume`]: Self::resume
     /// [`prev_page`]: Self::prev_page
     pub fn seek(&mut self, storage: &mut dyn Storage, target: Position) {
-        crate::profile_scope!("pager.seek");
+        crate::profile_scope!(PagerSeek);
         self.back.clear();
         self.layout(storage, target);
     }

@@ -694,7 +694,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.read_dir_inner(path, visit));
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -706,7 +711,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.read_file_inner(path, buf));
-        crate::profile::record_duration(profile_token, "sd.read_file", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdReadFile,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.read_us, start);
         if let Ok(n) = result {
             account_bytes(&STATS.read_bytes, n);
@@ -721,7 +731,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.read_at_inner(path, offset, buf));
-        crate::profile::record_duration(profile_token, "sd.read_at", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdReadAt,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.read_us, start);
         if let Ok(n) = result {
             account_bytes(&STATS.read_bytes, n);
@@ -740,7 +755,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.len_inner(path));
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -752,7 +772,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.write_file_inner(path, bytes));
-        crate::profile::record_duration(profile_token, "sd.write_file", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdWriteFile,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.write_us, start);
         if result.is_ok() {
             account_bytes(&STATS.write_bytes, bytes.len());
@@ -771,7 +796,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.append_file_inner(path, bytes));
-        crate::profile::record_duration(profile_token, "sd.append_file", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdAppendFile,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.write_us, start);
         if result.is_ok() {
             account_bytes(&STATS.write_bytes, bytes.len());
@@ -790,7 +820,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.write_at_inner(path, offset, bytes));
-        crate::profile::record_duration(profile_token, "sd.write_at", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdWriteAt,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.write_us, start);
         if result.is_ok() {
             account_bytes(&STATS.write_bytes, bytes.len());
@@ -812,7 +847,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.create_dir_inner(path));
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -824,7 +864,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.remove_file_inner(path));
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -836,7 +881,12 @@ impl Storage for SyncSdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = embassy_futures::block_on(ready.exists_inner(path));
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), true);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            true,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -1005,7 +1055,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.read_file_inner(path, buf).await;
-        crate::profile::record_duration(profile_token, "sd.read_file", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdReadFile,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.read_us, start);
         if let Ok(n) = result {
             account_bytes(&STATS.read_bytes, n);
@@ -1025,7 +1080,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.read_at_inner(path, offset, buf).await;
-        crate::profile::record_duration(profile_token, "sd.read_at", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdReadAt,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.read_us, start);
         if let Ok(n) = result {
             account_bytes(&STATS.read_bytes, n);
@@ -1040,7 +1100,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.len_inner(path).await;
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -1052,7 +1117,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.write_file_inner(path, bytes).await;
-        crate::profile::record_duration(profile_token, "sd.write_file", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdWriteFile,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.write_us, start);
         if result.is_ok() {
             account_bytes(&STATS.write_bytes, bytes.len());
@@ -1067,7 +1137,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.append_file_inner(path, bytes).await;
-        crate::profile::record_duration(profile_token, "sd.append_file", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdAppendFile,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.write_us, start);
         if result.is_ok() {
             account_bytes(&STATS.write_bytes, bytes.len());
@@ -1082,7 +1157,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.create_dir_inner(path).await;
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.meta_us, start);
         result
     }
@@ -1094,7 +1174,12 @@ impl ferris_hal::AsyncStorage for SdFs {
         let profile_token = crate::profile::token();
         let start = embassy_time::Instant::now();
         let result = ready.exists_inner(path).await;
-        crate::profile::record_duration(profile_token, "sd.metadata", start.elapsed(), false);
+        crate::profile::record_duration(
+            profile_token,
+            ferris_core::profile::Stage::SdMetadata,
+            start.elapsed(),
+            false,
+        );
         account(&STATS.meta_us, start);
         result
     }

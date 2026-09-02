@@ -437,7 +437,7 @@ pub fn open_epub<E: DecodeEnv>(
     pool: &mut inflate::InflatePool,
     env: E,
 ) -> Result<Prepared, EpubError> {
-    crate::profile_scope!("book.open_epub");
+    crate::profile_scope!(BookOpenEpub);
     let force = matches!(options.cache, CachePolicy::Rebuild);
     let len = storage.len(epub_path)?;
     let key = cache_key(epub_path, len);
@@ -848,10 +848,11 @@ pub(crate) fn read_cache_state(marker: &str, storage: &mut dyn Storage) -> Cache
 /// The cache file path for section `index` within `dir` (`<dir>/<index>.fbk`).
 /// Shared with the reader/document so both agree on the layout.
 pub(crate) fn section_file(dir: &str, index: usize) -> String {
+    use core::fmt::Write as _;
     let mut s = String::from(dir);
-    s.push('/');
-    s.push_str(&index.to_string());
-    s.push_str(".fbk");
+    // Format the index straight into the path — no temporary `to_string`
+    // allocation (this runs per section probe on the resume path).
+    let _ = write!(s, "/{index}.fbk");
     s
 }
 
@@ -895,10 +896,9 @@ fn decimal_digits(mut value: usize) -> usize {
 }
 
 fn target_fragment_file(dir: &str, index: usize) -> String {
+    use core::fmt::Write as _;
     let mut s = String::from(dir);
-    s.push('/');
-    s.push_str(&index.to_string());
-    s.push_str(".frg");
+    let _ = write!(s, "/{index}.frg");
     s
 }
 
@@ -1065,20 +1065,26 @@ fn cache_file(key: &str, ext: &str) -> String {
 /// ponytail: 32-bit FNV over path+len. Collisions are astronomically unlikely
 /// for a personal library; widen the key if a huge shared library ever needs
 /// it, and add a content sample if same-length edits must invalidate.
-fn cache_key(path: &str, len: u64) -> String {
+fn cache_key(path: &str, len: u64) -> heapless::String<8> {
     let mut hash = fnv32(path.as_bytes());
     for byte in len.to_le_bytes() {
         hash ^= byte as u32;
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    let mut key = String::new();
+    // Exactly 8 hex chars: an inline buffer, not a heap allocation per open.
+    let mut key = heapless::String::new();
     for shift in (0..8).rev() {
-        let nibble = (hash >> (shift * 4)) & 0xf;
-        // `nibble` is masked to 0..16, so `from_digit` always succeeds; the
-        // fallback keeps it panic-free without an `expect`.
-        key.push(char::from_digit(nibble, 16).unwrap_or('0'));
+        let _ = key.push(hex_digit(hash >> (shift * 4)));
     }
     key
+}
+
+/// The lowercase hex digit of `value`'s low nibble — the one digit-formatter
+/// shared by the cache-key, data-spill, and image-bucket name builders (the
+/// mask keeps it total; the fallback is unreachable and panic-free).
+pub(crate) fn hex_digit(value: u32) -> char {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    HEX.get((value & 0xF) as usize).map_or('0', |&b| b as char)
 }
 
 /// Parse a `data:` image's synthetic href (see `epub::xhtml::data_href`):
@@ -1106,9 +1112,7 @@ fn data_spill_path(dir: &str, counter: u32) -> String {
     let mut s = String::from(dir);
     s.push_str("/d");
     for shift in (0..7).rev() {
-        let nibble = (counter >> (shift * 4)) & 0xF;
-        // Masked to 0..16, so `from_digit` always succeeds.
-        s.push(char::from_digit(nibble, 16).unwrap_or('0'));
+        s.push(hex_digit(counter >> (shift * 4)));
     }
     s.push_str(".src");
     s

@@ -36,10 +36,10 @@ const CMD_MAX: usize = {
 /// The bounded command bytes kept across interrupted receive futures.
 pub(crate) type CommandLine = heapless::Vec<u8, CMD_MAX>;
 
-/// Bytes read from the card per `get` iteration before base64-encoding. A
-/// multiple of 57 (= 3×19), so every emitted `[GET]` line but the file's last
-/// is exactly 57 bytes → 76 padding-free base64 chars the host concatenates.
-const GET_CHUNK: usize = 570;
+/// Bytes read from the card per `get` iteration before base64-encoding: ten
+/// full base64 lines, so every emitted `[GET]` line but the file's last is
+/// padding-free (see [`debug::BASE64_LINE_BYTES`]).
+const GET_CHUNK: usize = 10 * debug::BASE64_LINE_BYTES;
 
 /// A `put` upload in progress: where the bytes go and how many have landed.
 /// Lives across loop iterations (one `putc` per command line), cleared by
@@ -274,7 +274,9 @@ pub(crate) fn handle_transfer(
                         match storage.read_at(p, offset, &mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                for slice in buf.get(..n).unwrap_or(&[]).chunks(57) {
+                                for slice in
+                                    buf.get(..n).unwrap_or(&[]).chunks(debug::BASE64_LINE_BYTES)
+                                {
                                     let _ = tx.write_str("[GET] ");
                                     let _ = debug::write_base64(tx, slice);
                                     let _ = tx.write_str("\n");

@@ -259,7 +259,11 @@ impl<'d> Ssd1677X4Panel<'d> {
         self.finish_pending_with(poll_busy).await
     }
 
-    async fn load_lut(&mut self, lut: &[u8]) -> PanelResult {
+    /// Load one 110-byte LUT bank: 105 waveform bytes, then VGH, the three
+    /// source voltages, and VCOM. The array type makes the split offsets
+    /// compile-time-checked against the banks in this file — a mis-sized LUT
+    /// constant fails the build instead of slicing at runtime.
+    async fn load_lut(&mut self, lut: &[u8; 110]) -> PanelResult {
         self.bus.cmd_data(CMD_WRITE_LUT, &lut[..105]).await?;
         self.bus.cmd_data(CMD_GATE_VOLTAGE, &lut[105..106]).await?;
         self.bus
@@ -270,7 +274,7 @@ impl<'d> Ssd1677X4Panel<'d> {
 
     async fn refresh_custom_lut(
         &mut self,
-        lut: &[u8],
+        lut: &[u8; 110],
         tag: &str,
         overlap: &mut Option<BusyHook<'_>>,
         poll_busy: bool,

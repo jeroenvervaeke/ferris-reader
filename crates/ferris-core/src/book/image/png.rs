@@ -731,6 +731,11 @@ impl RowAssembler {
         sink: RowSink<'_>,
     ) -> Result<(), ImageError> {
         let filter = self.pending.first().copied().ok_or(ImageError::Corrupt)?;
+        // Validate once, out of the loop: the per-byte match below then has no
+        // error arm (and no early-return path) in the row's hot path.
+        if filter > 4 {
+            return Err(ImageError::Corrupt);
+        }
         let step = format.step();
         // Unfilter into `prev` (which still holds the previous raw row until
         // each byte is consumed: read `prev[i]` before overwriting it).
@@ -756,8 +761,8 @@ impl RowAssembler {
                 1 => x.wrapping_add(a),
                 2 => x.wrapping_add(b),
                 3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => x.wrapping_add(paeth(a, b, c)),
-                _ => return Err(ImageError::Corrupt),
+                // `filter <= 4` was checked before the loop.
+                _ => x.wrapping_add(paeth(a, b, c)),
             };
             // `prev[i]` was read as `b`/`c` above; it now becomes this row's
             // raw byte. Bytes at `< i` already hold the current row (used as
@@ -811,44 +816,70 @@ impl RowAssembler {
     }
 
     /// Convert the just-unfiltered raw row (`prev`) to 8-bit luminance.
+    ///
+    /// The pixel format is fixed for the whole image, so this dispatches on
+    /// `(color, depth)` **once** and runs a per-format pixel loop — the old
+    /// shape re-matched the pair on every pixel. Each `per_px` closure is
+    /// monomorphized through [`fill_luma_with`], so the sub-byte arms see a
+    /// constant `depth` and their shift/mask math folds.
     fn fill_luma(
         &mut self,
         format: &PixelFormat,
         palette: &[[u8; 3]],
         palette_alpha: &[u8],
     ) -> Result<(), ImageError> {
-        let width = self.width;
-        for x in 0..width {
-            let l = match (format.color, format.depth) {
-                // Grayscale, sub-byte: scale the sample to 8 bits.
-                (0, d @ (1 | 2 | 4)) => scale_sample(self.bits(x, d)?, d),
-                (0, 8) => self.raw(x)?,
-                (0, 16) => self.raw(x * 2)?,
-                (2, 8) => luma_rgb(self.raw(x * 3)?, self.raw(x * 3 + 1)?, self.raw(x * 3 + 2)?),
-                (2, 16) => luma_rgb(self.raw(x * 6)?, self.raw(x * 6 + 2)?, self.raw(x * 6 + 4)?),
-                (3, d) => {
-                    let index = if d == 8 {
-                        self.raw(x)?
-                    } else {
-                        self.bits(x, d)?
-                    } as usize;
-                    let [r, g, b] = palette.get(index).copied().unwrap_or([0, 0, 0]);
-                    let l = luma_rgb(r, g, b);
-                    let alpha = palette_alpha.get(index).copied().unwrap_or(255);
-                    over_white(l, alpha)
-                }
-                (4, 8) => over_white(self.raw(x * 2)?, self.raw(x * 2 + 1)?),
-                (4, 16) => over_white(self.raw(x * 4)?, self.raw(x * 4 + 2)?),
-                (6, 8) => over_white(
-                    luma_rgb(self.raw(x * 4)?, self.raw(x * 4 + 1)?, self.raw(x * 4 + 2)?),
-                    self.raw(x * 4 + 3)?,
-                ),
-                (6, 16) => over_white(
-                    luma_rgb(self.raw(x * 8)?, self.raw(x * 8 + 2)?, self.raw(x * 8 + 4)?),
-                    self.raw(x * 8 + 6)?,
-                ),
-                _ => return Err(ImageError::Corrupt),
-            };
+        match (format.color, format.depth) {
+            // Grayscale, sub-byte: scale the sample to 8 bits.
+            (0, d @ (1 | 2 | 4)) => self.fill_luma_with(|s, x| Ok(scale_sample(s.bits(x, d)?, d))),
+            (0, 8) => self.fill_luma_with(|s, x| s.raw(x)),
+            (0, 16) => self.fill_luma_with(|s, x| s.raw(x * 2)),
+            (2, 8) => self.fill_luma_with(|s, x| {
+                Ok(luma_rgb(
+                    s.raw(x * 3)?,
+                    s.raw(x * 3 + 1)?,
+                    s.raw(x * 3 + 2)?,
+                ))
+            }),
+            (2, 16) => self.fill_luma_with(|s, x| {
+                Ok(luma_rgb(
+                    s.raw(x * 6)?,
+                    s.raw(x * 6 + 2)?,
+                    s.raw(x * 6 + 4)?,
+                ))
+            }),
+            (3, d) => self.fill_luma_with(|s, x| {
+                let index = if d == 8 { s.raw(x)? } else { s.bits(x, d)? } as usize;
+                let [r, g, b] = palette.get(index).copied().unwrap_or([0, 0, 0]);
+                let l = luma_rgb(r, g, b);
+                let alpha = palette_alpha.get(index).copied().unwrap_or(255);
+                Ok(over_white(l, alpha))
+            }),
+            (4, 8) => self.fill_luma_with(|s, x| Ok(over_white(s.raw(x * 2)?, s.raw(x * 2 + 1)?))),
+            (4, 16) => self.fill_luma_with(|s, x| Ok(over_white(s.raw(x * 4)?, s.raw(x * 4 + 2)?))),
+            (6, 8) => self.fill_luma_with(|s, x| {
+                Ok(over_white(
+                    luma_rgb(s.raw(x * 4)?, s.raw(x * 4 + 1)?, s.raw(x * 4 + 2)?),
+                    s.raw(x * 4 + 3)?,
+                ))
+            }),
+            (6, 16) => self.fill_luma_with(|s, x| {
+                Ok(over_white(
+                    luma_rgb(s.raw(x * 8)?, s.raw(x * 8 + 2)?, s.raw(x * 8 + 4)?),
+                    s.raw(x * 8 + 6)?,
+                ))
+            }),
+            _ => Err(ImageError::Corrupt),
+        }
+    }
+
+    /// Run one per-pixel luminance conversion over the row. A separate fn so
+    /// every [`fill_luma`] arm gets its own inlined copy of the loop.
+    fn fill_luma_with(
+        &mut self,
+        per_px: impl Fn(&Self, usize) -> Result<u8, ImageError>,
+    ) -> Result<(), ImageError> {
+        for x in 0..self.width {
+            let l = per_px(self, x)?;
             *self.luma.get_mut(x).ok_or(ImageError::Corrupt)? = l;
         }
         Ok(())

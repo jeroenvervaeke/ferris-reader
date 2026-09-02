@@ -216,9 +216,15 @@ impl<'d> EpdBus<'d> {
             let row = &frame[source_row * stride..(source_row + 1) * stride];
             let start = in_batch * stride;
             if let Some(dst) = batch.get_mut(start..start + stride) {
-                for (dst, src) in dst.iter_mut().zip(row) {
+                // `invert` is fixed for the whole frame; branch once per row,
+                // not once per byte (~50K byte-level branches per plane push).
+                if invert {
                     // BW frames: core bit=1 black -> controller bit=1 white.
-                    *dst = if invert { !*src } else { *src };
+                    for (dst, src) in dst.iter_mut().zip(row) {
+                        *dst = !*src;
+                    }
+                } else {
+                    dst.copy_from_slice(row);
                 }
             }
             in_batch += 1;
@@ -243,17 +249,21 @@ impl<'d> EpdBus<'d> {
         result.map_err(PanelError::Spi)
     }
 
-    /// EpdBus::fillPlane. 0xFF = all white in UC8253 plane polarity.
-    pub async fn fill_plane(&mut self, ram_cmd: u8, fill: u8) -> PanelResult {
+    /// EpdBus::fillPlane with all-white rows (0xFF in UC8253 plane polarity —
+    /// the only fill any caller uses). The batch is a `static` in flash: the
+    /// old per-call `[fill; 1600]` materialized and memset a 1.6 KB constant
+    /// on the stack of an already stack-critical future, on every call.
+    pub async fn fill_white_plane(&mut self, ram_cmd: u8) -> PanelResult {
+        // Same batching as plane sends: fewer, larger DMA transfers.
+        const BATCH_ROWS: usize = 16;
+        static WHITE: [u8; MAX_STRIDE * BATCH_ROWS] = [0xFF; MAX_STRIDE * BATCH_ROWS];
+        let batch = &WHITE;
         self.cmd(ram_cmd).await?;
         let geometry = self.model.geometry();
         let stride = geometry.stride();
         let mut spi = lock_for_panel(self.bus, self.model).await?;
         self.cs.set_low();
         self.dc.set_high();
-        // Same batching as plane sends: fewer, larger DMA transfers.
-        const BATCH_ROWS: usize = 16;
-        let batch = [fill; MAX_STRIDE * BATCH_ROWS];
         let mut result = Ok(());
         let mut remaining = geometry.height() as usize;
         while remaining > 0 {

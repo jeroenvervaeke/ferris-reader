@@ -55,7 +55,7 @@ pub enum Ink {
 impl Ink {
     /// Whether this tone needs the grayscale pass (i.e. is not pure B/W).
     #[must_use]
-    pub fn is_gray(self) -> bool {
+    pub const fn is_gray(self) -> bool {
         matches!(self, Ink::LightGray | Ink::DarkGray)
     }
 
@@ -67,10 +67,10 @@ impl Ink {
     ///
     /// White always maps to `Off`, so white-over-ink knockouts also *unflag*
     /// the pixels they cover in the plane passes.
-    fn for_pass(self, pass: RenderPass) -> BinaryColor {
+    const fn for_pass(self, pass: RenderPass) -> BinaryColor {
         let on = match pass {
-            RenderPass::Bw => self != Ink::White,
-            RenderPass::GrayLsb => self == Ink::DarkGray,
+            RenderPass::Bw => !matches!(self, Ink::White),
+            RenderPass::GrayLsb => matches!(self, Ink::DarkGray),
             RenderPass::GrayMsb => self.is_gray(),
         };
         if on {
@@ -90,6 +90,21 @@ pub enum RenderPass {
     Bw,
     GrayLsb,
     GrayMsb,
+}
+
+impl RenderPass {
+    /// [`Ink::for_pass`] precomputed over the whole 4-level palette, indexed
+    /// by 2-bit pixel level (0 black … 3 white): hoists the level→ink→pass
+    /// lowering out of the per-pixel image/glyph blit loops, where `pass` is
+    /// invariant for the entire element list.
+    const fn level_on(self) -> [bool; 4] {
+        [
+            matches!(ink_for_level(0).for_pass(self), BinaryColor::On),
+            matches!(ink_for_level(1).for_pass(self), BinaryColor::On),
+            matches!(ink_for_level(2).for_pass(self), BinaryColor::On),
+            matches!(ink_for_level(3).for_pass(self), BinaryColor::On),
+        ]
+    }
 }
 
 /// Logical screen size in pixels. A named pair so width and height can't be
@@ -247,30 +262,49 @@ pub enum ToneMap {
 
 impl ToneMap {
     /// Remap every pixel of the packed 2bpp `bytes` in place (black and white
-    /// always keep their level). `Keep` touches nothing.
+    /// always keep their level). `Keep` touches nothing. Each variant runs its
+    /// own loop over a `const fn` byte remap with constant gray targets, so
+    /// the per-pixel work compiles to straight-line bit ops — no per-byte
+    /// dispatch, no indirect call.
     pub fn apply(self, bytes: &mut [u8]) {
-        let map: fn(u8) -> u8 = match self {
-            ToneMap::Keep => return,
-            ToneMap::Collapse => |level| if level == 1 { 0 } else { 3 },
-            ToneMap::Darken => |_| 0,
-        };
-        for byte in bytes {
-            let mut remapped = 0u8;
-            for field in 0..4 {
-                let level = match (*byte >> (field * 2)) & 0b11 {
-                    gray @ (1 | 2) => map(gray),
-                    keep => keep,
-                };
-                remapped |= level << (field * 2);
+        match self {
+            ToneMap::Keep => {}
+            ToneMap::Collapse => {
+                for byte in bytes {
+                    *byte = remap_grays(*byte, 0, 3);
+                }
             }
-            *byte = remapped;
+            ToneMap::Darken => {
+                for byte in bytes {
+                    *byte = remap_grays(*byte, 0, 0);
+                }
+            }
         }
     }
 }
 
-/// Whether any of a packed byte's 4 pixels is a gray level (1 or 2).
-pub(crate) fn packed_byte_has_gray(byte: u8) -> bool {
-    (0..4).any(|shift| matches!((byte >> (shift * 2)) & 0b11, 1 | 2))
+/// One packed 2bpp byte with its dark-gray (1) fields rewritten to `dark_to`
+/// and light-gray (2) fields to `light_to`; black and white keep their level.
+const fn remap_grays(byte: u8, dark_to: u8, light_to: u8) -> u8 {
+    let mut remapped = 0u8;
+    let mut field = 0;
+    while field < 4 {
+        let level = match (byte >> (field * 2)) & 0b11 {
+            1 => dark_to,
+            2 => light_to,
+            keep => keep,
+        };
+        remapped |= level << (field * 2);
+        field += 1;
+    }
+    remapped
+}
+
+/// Whether any of a packed byte's 4 pixels is a gray level (1 or 2) — exactly
+/// the fields whose two bits differ (`01`/`10`), tested branch-free since this
+/// scans the whole pixel buffer at [`GrayImage::new`].
+pub(crate) const fn packed_byte_has_gray(byte: u8) -> bool {
+    ((byte >> 1) ^ byte) & 0b0101_0101 != 0
 }
 
 /// The 2-bit level of pixel `x` within one packed 2bpp row (MSB-first, 4
@@ -284,7 +318,7 @@ pub(crate) fn packed_row_level(row: &[u8], x: u16) -> u8 {
 
 /// The [`Ink`] a 2-bit level renders as.
 #[must_use]
-pub(crate) fn ink_for_level(level: u8) -> Ink {
+pub(crate) const fn ink_for_level(level: u8) -> Ink {
     match level {
         0 => Ink::Black,
         1 => Ink::DarkGray,
@@ -554,7 +588,7 @@ pub(crate) fn execute_with_text_aa(
     scratch: &mut alloc::vec::Vec<u8>,
     text_antialias: bool,
 ) -> bool {
-    crate::profile_scope!("render.execute");
+    crate::profile_scope!(RenderExecute);
     execute_pass_with_text_aa(
         elements,
         fb,
@@ -1126,6 +1160,7 @@ fn blit_image_row(
     w: u32,
     pass: RenderPass,
 ) {
+    let level_on = pass.level_on();
     for dx in 0..w {
         let px = x + dx as i32;
         if px < 0 {
@@ -1133,8 +1168,11 @@ fn blit_image_row(
         }
         let sx =
             ((u64::from(dx) * u64::from(src_w)) / u64::from(w)).min(u64::from(src_w - 1)) as u16;
-        let color = ink_for_level(packed_row_level(row, sx)).for_pass(pass);
-        fb.set_pixel(px as u32, py as u32, color == BinaryColor::On);
+        let on = level_on
+            .get(usize::from(packed_row_level(row, sx)))
+            .copied()
+            .unwrap_or(false);
+        fb.set_pixel(px as u32, py as u32, on);
     }
 }
 
@@ -1213,6 +1251,13 @@ fn draw_aa_text(
     let ascent = i32::from(aa.ascent());
     let descent = i32::from(aa.descent());
     let baseline = y + (ascent - descent + 1) / 2 + descent;
+    // This pass's bit for each glyph alpha (1 light gray, 2 dark gray,
+    // 3 black), hoisted out of the per-pixel loop; alpha 0 is transparent.
+    let alpha_on = [
+        matches!(Ink::LightGray.for_pass(pass), BinaryColor::On),
+        matches!(Ink::DarkGray.for_pass(pass), BinaryColor::On),
+        matches!(Ink::Black.for_pass(pass), BinaryColor::On),
+    ];
 
     for ch in text.chars() {
         let Some(glyph) = aa.glyph(ch) else {
@@ -1222,16 +1267,14 @@ fn draw_aa_text(
         let top = baseline - (i32::from(glyph.height) + i32::from(glyph.y_off));
         for gy in 0..glyph.height {
             for gx in 0..glyph.width {
-                let ink = match glyph.alpha(gx, gy) {
-                    1 => Ink::LightGray,
-                    2 => Ink::DarkGray,
-                    3 => Ink::Black,
-                    _ => continue,
+                let alpha = glyph.alpha(gx, gy);
+                let Some(on) = alpha_on.get(usize::from(alpha).wrapping_sub(1)).copied() else {
+                    continue; // alpha 0: transparent
                 };
                 let px = left + i32::from(gx);
                 let py = top + i32::from(gy);
                 if px >= 0 && py >= 0 {
-                    fb.set_pixel(px as u32, py as u32, ink.for_pass(pass) == BinaryColor::On);
+                    fb.set_pixel(px as u32, py as u32, on);
                 }
             }
         }
@@ -1477,6 +1520,53 @@ mod tests {
                 msb,
                 "{ink:?} in GrayMsb"
             );
+        }
+    }
+
+    #[test]
+    fn packed_gray_helpers_match_the_per_field_reference() {
+        // The branchless byte probe and the constant-target remap must agree
+        // with the naive per-field definition for every packed byte.
+        for byte in 0..=u8::MAX {
+            let fields = (0..4).map(|f| (byte >> (f * 2)) & 0b11);
+            assert_eq!(
+                packed_byte_has_gray(byte),
+                fields.clone().any(|level| matches!(level, 1 | 2)),
+                "has_gray({byte:#04x})"
+            );
+            for (dark_to, light_to) in [(0, 3), (0, 0)] {
+                let expected = fields
+                    .clone()
+                    .enumerate()
+                    .map(|(f, level)| {
+                        let level = match level {
+                            1 => dark_to,
+                            2 => light_to,
+                            keep => keep,
+                        };
+                        level << (f * 2)
+                    })
+                    .fold(0, |acc, bits| acc | bits);
+                assert_eq!(
+                    remap_grays(byte, dark_to, light_to),
+                    expected,
+                    "remap({byte:#04x}, {dark_to}, {light_to})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn level_on_tables_match_ink_for_pass() {
+        for pass in [RenderPass::Bw, RenderPass::GrayLsb, RenderPass::GrayMsb] {
+            let table = pass.level_on();
+            for level in 0..4u8 {
+                assert_eq!(
+                    table.get(usize::from(level)).copied(),
+                    Some(ink_for_level(level).for_pass(pass) == BinaryColor::On),
+                    "{pass:?} level {level}"
+                );
+            }
         }
     }
 

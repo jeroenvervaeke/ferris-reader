@@ -265,9 +265,9 @@ impl<'d> Uc8253X3Panel<'d> {
 
         // UC8253 has no auto-write RAM clear: fill both planes white so the
         // first differential refresh diffs against white, not stale content.
-        self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+        self.bus.fill_white_plane(CMD_DTM1).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
-        self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
+        self.bus.fill_white_plane(CMD_DTM2).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
 
         self.is_screen_on = false;
@@ -378,7 +378,7 @@ impl<'d> Uc8253X3Panel<'d> {
         if do_full_sync {
             // FULL OEM bank from a white DTM1 baseline.
             self.load_bank_cdi(CDI_DIFFERENTIAL, &luts::FULL).await?;
-            self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+            self.bus.fill_white_plane(CMD_DTM1).await?;
             self.bus.cmd(CMD_DATA_STOP).await?;
             self.bus.send_plane_flipped(CMD_DTM2, frame).await?;
         } else if do_half_sync {
@@ -428,9 +428,9 @@ impl<'d> Uc8253X3Panel<'d> {
         overlap: &mut Option<BusyHook<'_>>,
         poll_busy: bool,
     ) -> PanelResult {
-        self.bus.fill_plane(CMD_DTM1, 0xFF).await?;
+        self.bus.fill_white_plane(CMD_DTM1).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
-        self.bus.fill_plane(CMD_DTM2, 0xFF).await?;
+        self.bus.fill_white_plane(CMD_DTM2).await?;
         self.bus.cmd(CMD_DATA_STOP).await?;
         self.load_bank_cdi(CDI_SCRUB, &luts::HALF).await?;
         self.trigger_refresh(false, overlap, poll_busy).await?;
