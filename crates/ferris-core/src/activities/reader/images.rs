@@ -236,7 +236,7 @@ impl ReaderActivity {
     /// loaded, so the caller can repaint the placeholder into the real
     /// picture.
     pub(super) fn sync_page_images(&mut self, storage: &mut dyn Storage) -> bool {
-        crate::profile_scope!("page_images.sync");
+        crate::profile_scope!(PageImagesSync);
         if self.image_dir.is_none() {
             return false;
         }

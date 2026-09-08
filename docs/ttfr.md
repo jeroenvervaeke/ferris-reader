@@ -954,6 +954,41 @@ reported Medium/B&W-small user settings. Their storage work remained within
 waveform-policy change. Four candidate samples were 1,159–1,219 ms Fast opens;
 the fifth was the expected periodic Full cleanup at 3,456 ms.
 
+### Compile-time lowering review
+
+The review branch moved the font header parse, the tone/ink lowering, the
+per-pass level tables, and the profiler's stage vocabulary to compile time, and
+hoisted loop-invariant work out of the PNG/GIF/dither and panel plane-push
+loops. TTFR is storage-bound, so the expected result was neutrality; a same-day
+five-run A/B on the X3 (master `c22fc80` control, branch `701d689` candidate,
+same card and fixture) confirmed it:
+
+| Path | Control | Candidate |
+| --- | ---: | ---: |
+| Direct cold readable / complete | [1,379 / 3,126 ms](../benchmarks/ttfr/results/2026-09-02T122740Z-xteink-x3-pg30155-images-cache-disabled.json) | [1,377 / 3,114 ms](../benchmarks/ttfr/results/2026-09-02T120328Z-xteink-x3-pg30155-images-cache-disabled.json) |
+| Direct warm | [1,552 ms](../benchmarks/ttfr/results/2026-09-02T122731Z-xteink-x3-pg30155-images-cache-enabled.json) | [1,542 ms](../benchmarks/ttfr/results/2026-09-02T121306Z-xteink-x3-pg30155-images-cache-enabled.json) |
+
+Storage work matched within 4 ms per phase. The production path was recorded
+for the candidate only, under the reported Medium/B&W-small/smoothing-on user
+settings: cold [1,758 / 4,687 ms](../benchmarks/ttfr/results/2026-09-02T123148Z-xteink-x3-pg30155-images-cache-disabled-production.json)
+and warm [985 ms](../benchmarks/ttfr/results/2026-09-02T121049Z-xteink-x3-pg30155-images-cache-enabled-production.json).
+Their gap to the 2026-08-11 production candidates above includes the panel
+optimizations merged since, so it is not attributable to this branch.
+
+The matching profiles ([cold](../benchmarks/ttfr/profiles/2026-09-02T122116Z-xteink-x3-pg30155-images-cache-disabled.json),
+[warm](../benchmarks/ttfr/profiles/2026-09-02T122440Z-xteink-x3-pg30155-images-cache-enabled.json))
+are the first taken with the aggregate table in RTC fast RAM; the report still
+shows `ram_bytes=596 capacity=24`, and `sd.write_at` is aggregated again (its
+name had been missing from the old string table). No profile control exists
+for master because its `bench-profile` image no longer fits the stack budget.
+
+Two operational notes from this series. With Pre-decode books on and Disable
+cache off, the boot-time pre-decode pass holds the decoder busy for about two
+minutes after a flash, and every benchmark command is refused with `reader
+cleanup pending` until it drains. And the production `ttfr` command confirms
+whatever Library row is selected — leave the fixture highlighted, or the run
+waits forever inside a directory.
+
 ## Deterministic host benchmark
 
 Run:

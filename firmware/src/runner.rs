@@ -978,7 +978,9 @@ pub async fn run_app<'d, P: EinkPanel>(
                     tx.begin();
                     if tocbench.is_some() || ttfr.is_some() {
                         let _ = writeln!(tx, "[TTFR] error: benchmark already running");
-                    } else if app.current_activity() != "library" {
+                    } else if app.current_activity_tag()
+                        != ferris_core::activity::ActivityTag::Library
+                    {
                         let _ = writeln!(tx, "[TTFR] error: open the Library first");
                     } else if app.reader_cleanup_pending() {
                         // The host retries this outside the timed interval.
@@ -1420,7 +1422,8 @@ pub async fn run_app<'d, P: EinkPanel>(
             tx.flush();
         }
         if sleeping {
-            let resume = crate::power::ResumeState::capture(app.current_activity(), app.rotation());
+            let resume =
+                crate::power::ResumeState::capture(app.current_activity_tag(), app.rotation());
             drop(env);
             drop(app);
             tx.begin();

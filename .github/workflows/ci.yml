@@ -56,6 +56,11 @@ jobs:
   # target is pinned in firmware/rust-toolchain.toml (rustup auto-installs it).
   # clippy is NOT --all-targets here: no_main means the test harness fails to
   # build (see CLAUDE.md). `just bin` is the release-path regression check.
+  # The bench-profile build must *link*, not just pass clippy: the stack
+  # budget (firmware/stack-budget.x) is a linker assert over what DRAM the
+  # statics leave for the executor stack, and the profiling feature is the
+  # configuration that has historically tipped it — clippy never links, so
+  # only a real build catches it.
   firmware:
     name: firmware — clippy, app binary
     runs-on: ubuntu-24.04
@@ -72,6 +77,10 @@ jobs:
           tool: just@1.48.0,espflash@4.5.0
       - name: clippy
         run: cargo clippy --release -- -D warnings
+      - name: clippy (bench-profile)
+        run: cargo clippy --release --features bench-profile -- -D warnings
       - name: build app binary
         working-directory: ${{ github.workspace }}
         run: just bin
+      - name: build bench-profile binary (links the stack-budget assert)
+        run: cargo build --locked --release --features bench-profile

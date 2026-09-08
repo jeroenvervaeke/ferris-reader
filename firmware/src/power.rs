@@ -11,6 +11,7 @@ use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::sleep::{RtcioWakeupSource, TimerWakeupSource, WakeupLevel};
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::timer::systimer::{SystemTimer, Unit, UnitConfig};
+use ferris_core::activity::ActivityTag;
 use ferris_core::Rotation;
 use ferris_hal::{counter_words, resume_counter_without_skipping_alarm, uart_tx_idle};
 use portable_atomic::AtomicU32;
@@ -48,15 +49,23 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
-    pub fn capture(activity: &str, rotation: Rotation) -> Self {
+    /// Map the live screen to its wake-up screen. Exhaustive over
+    /// [`ActivityTag`], so a new core screen fails this build until it says
+    /// where it resumes (the old `name()`-string match silently fell back to
+    /// Home).
+    pub fn capture(activity: ActivityTag, rotation: Rotation) -> Self {
         let activity = match activity {
-            "library" => ResumeActivity::Library,
-            "recent-books" => ResumeActivity::RecentBooks,
-            "settings" | "remap" | "set-clock" => ResumeActivity::Settings,
-            "developer" => ResumeActivity::DeveloperSettings,
-            "about" => ResumeActivity::About,
-            "reader" => ResumeActivity::Reader,
-            _ => ResumeActivity::Home,
+            ActivityTag::Library => ResumeActivity::Library,
+            ActivityTag::RecentBooks => ResumeActivity::RecentBooks,
+            // Sub-screens of Settings resume at Settings.
+            ActivityTag::Settings | ActivityTag::ButtonRemap | ActivityTag::SetClock => {
+                ResumeActivity::Settings
+            }
+            ActivityTag::DeveloperSettings => ResumeActivity::DeveloperSettings,
+            ActivityTag::About => ResumeActivity::About,
+            ActivityTag::Reader => ResumeActivity::Reader,
+            // Transient/debug screens wake at Home.
+            ActivityTag::Boot | ActivityTag::Home | ActivityTag::GrayCard => ResumeActivity::Home,
         };
         Self { activity, rotation }
     }

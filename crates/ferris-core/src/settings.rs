@@ -336,12 +336,16 @@ fn role_from_byte(byte: u8) -> Option<Button> {
     FRONT_POSITIONS.get(byte as usize).copied()
 }
 
-/// The persisted index of a reading size — its position in [`ReadSize::ALL`],
-/// the same order [`Settings::decode`] reads back. A missing size (can't happen:
-/// `ALL` is exhaustive) stores as the first.
-fn read_size_index(size: ReadSize) -> u8 {
-    ReadSize::ALL.iter().position(|&s| s == size).unwrap_or(0) as u8
-}
+/// The persisted reading-size byte is [`ReadSize::index`]; [`Settings::decode`]
+/// maps it back positionally through [`ReadSize::ALL`]. This pins the two
+/// orderings together, so reordering either can't silently change the on-disk
+/// meaning.
+const _: () = assert!(
+    ReadSize::ALL[0].index() == 0
+        && ReadSize::ALL[1].index() == 1
+        && ReadSize::ALL[2].index() == 2
+        && ReadSize::ALL[3].index() == 3
+);
 
 /// The four preset layouts v1 could store, as roles-in-physical-order.
 /// Kept only to migrate v1 blobs.
@@ -365,14 +369,17 @@ impl Settings {
     pub fn encode(&self) -> SettingsBytes {
         let mut bytes = SettingsBytes::new();
         let roles = self.front_buttons.roles();
-        let payload = [
+        // The explicit type ties the array to PAYLOAD_LEN: adding a field
+        // without growing the constant (and its size assert below) is a
+        // compile error, not a silently drifted length byte.
+        let payload: [u8; PAYLOAD_LEN] = [
             roles[0] as u8,
             roles[1] as u8,
             roles[2] as u8,
             roles[3] as u8,
             self.refresh_frequency as u8,
             self.disable_cache as u8,
-            read_size_index(self.font_size),
+            self.font_size.index(),
             self.image_tones as u8,
             self.text_antialias as u8,
             self.inactivity_timeout as u8,
@@ -665,7 +672,7 @@ mod tests {
         blob.extend(roles.iter().map(|&r| r as u8));
         blob.push(RefreshFrequency::Every30 as u8);
         blob.push(1); // disable_cache = on
-        blob.push(read_size_index(ReadSize::ExtraLarge)); // font size
+        blob.push(ReadSize::ExtraLarge.index()); // font size
         blob.push(ImageTones::BwAll as u8);
         blob.push(1); // text antialias = on
         blob.push(InactivityTimeout::Minutes15 as u8);

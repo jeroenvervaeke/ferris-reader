@@ -284,7 +284,7 @@ impl ImageBuild {
         path: &str,
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<Self, ImageError> {
-        crate::profile_scope!("image.init");
+        crate::profile_scope!(ImageInit);
         let deflated = matches!(source, Source::Deflated { .. });
         let mut reader = ByteReader::new(source, pool)?;
         let mut temp_source = None;
@@ -371,7 +371,7 @@ impl ImageBuild {
         storage: &mut dyn Storage,
         pool: &mut crate::book::inflate::InflatePool,
     ) -> Result<StepState, ImageError> {
-        crate::profile_scope!("image.step");
+        crate::profile_scope!(ImageStep);
         let Self {
             reader,
             build,
@@ -468,8 +468,7 @@ pub fn load_alt(dir: &str, id: ImageId, storage: &mut dyn Storage) -> Option<Str
 pub fn bucket_dir(dir: &str, id: ImageId) -> String {
     let mut s = String::from(dir);
     s.push('/');
-    // Masked to 0..16, so `from_digit` always succeeds.
-    s.push(char::from_digit(id.raw() & 0xF, 16).unwrap_or('0'));
+    s.push(crate::book::hex_digit(id.raw()));
     s
 }
 
@@ -486,6 +485,9 @@ pub(super) struct Manifest {
 const MANIFEST_MAGIC: &[u8; 4] = b"FMI\x01";
 const MANIFEST_RECORD: usize = 16;
 const MANIFEST_MAX_RECORDS: usize = 4096;
+
+/// Largest well-formed manifest file: magic plus the record cap.
+const MANIFEST_MAX_BYTES: usize = MANIFEST_MAGIC.len() + MANIFEST_RECORD * MANIFEST_MAX_RECORDS;
 
 impl Manifest {
     pub(super) fn empty(dir: &str) -> Self {
@@ -511,9 +513,8 @@ impl Manifest {
             Err(StorageError::NotFound) => return manifest,
             Err(_) => return manifest,
         };
-        let max = MANIFEST_MAGIC.len() + MANIFEST_RECORD * MANIFEST_MAX_RECORDS;
         if len < MANIFEST_MAGIC.len()
-            || len > max
+            || len > MANIFEST_MAX_BYTES
             || !(len - MANIFEST_MAGIC.len()).is_multiple_of(MANIFEST_RECORD)
         {
             manifest.reset(storage);
@@ -816,7 +817,7 @@ fn scan_has_gray(path: &str, width: u16, height: u16, storage: &mut dyn Storage)
 /// malformed, or its pixel payload exceeds `budget` bytes (the caller's
 /// remaining page-image allowance).
 pub fn load(dir: &str, id: ImageId, budget: usize, storage: &mut dyn Storage) -> Option<GrayImage> {
-    crate::profile_scope!("image.load");
+    crate::profile_scope!(ImageLoad);
     let path = fim_path(dir, id);
     let len = storage.len(&path).ok()?;
     let payload = (len as usize).checked_sub(FIM_HEADER)?;
@@ -1333,14 +1334,16 @@ impl GrayWriter {
 
     /// Average the current bucket into one target row, dither, pack, append.
     fn flush_row(&mut self) {
-        let ty = self.target_y;
+        // The Bayer row is fixed for this whole target row; look it up once
+        // instead of per pixel.
+        let bayer_row = bayer_row(self.target_y);
         let rows = self.rows_in_bucket.max(1);
         let mut packed = 0u8;
         for tx in 0..self.target_w {
             let count = self.col_count.get(tx).copied().unwrap_or(1).max(1) * rows;
             let sum = self.acc.get(tx).copied().unwrap_or(0);
             let luma = (sum / count).min(255) as u8;
-            let level = dither_level(luma, tx, ty);
+            let level = dither_level_in_row(luma, tx, bayer_row);
             packed = (packed << 2) | level;
             if tx % 4 == 3 {
                 self.out.push(packed);
@@ -1366,12 +1369,20 @@ const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 
 /// dithering: `floor(luma × 3⁄255 + bayer⁄16)` in integer form, so a flat
 /// mid-tone becomes the spatial mix of the two adjacent levels whose average
 /// is that tone.
+#[cfg(test)]
 fn dither_level(luma: u8, x: usize, y: usize) -> u8 {
-    let t = BAYER
-        .get(y % 4)
-        .and_then(|row| row.get(x % 4))
-        .copied()
-        .unwrap_or(0) as u32;
+    dither_level_in_row(luma, x, bayer_row(y))
+}
+
+/// The threshold row for output row `y` — hoisted out of the per-pixel loop by
+/// [`ImageWriter::flush_row`], which processes a whole row at one `y`.
+fn bayer_row(y: usize) -> &'static [u8; 4] {
+    BAYER.get(y % 4).unwrap_or(&BAYER[0])
+}
+
+/// [`dither_level`] with the Bayer row already resolved.
+fn dither_level_in_row(luma: u8, x: usize, row: &[u8; 4]) -> u8 {
+    let t = row.get(x % 4).copied().unwrap_or(0) as u32;
     ((u32::from(luma) * 48 + t * 255) / 4080).min(3) as u8
 }
 

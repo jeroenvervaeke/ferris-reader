@@ -416,7 +416,7 @@ impl Builder {
         &mut self,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Result<Step, EpubError>> {
-        crate::profile_scope!("build.poll");
+        crate::profile_scope!(BuildPoll);
         let polled = match self.machine.poll_slice(cx) {
             core::task::Poll::Ready(polled) => polled,
             core::task::Poll::Pending => return core::task::Poll::Pending,

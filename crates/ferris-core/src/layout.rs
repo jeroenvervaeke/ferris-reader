@@ -764,14 +764,17 @@ fn layout_column<'a>(
     rect: Rect,
     out: &mut ElementSink<'a>,
 ) {
-    let total: u32 = {
-        let content: u32 = children.iter().map(|c| c.measure(rect.w)).sum();
-        content + spacing.saturating_mul(gaps(children.len()))
-    };
     let mut y = match main_align {
         MainAlign::Start => rect.y,
-        // Center the stacked block; never push it above the rect top.
-        MainAlign::Center => rect.y + (rect.h.saturating_sub(total) / 2) as i32,
+        // Center the stacked block; never push it above the rect top. Only
+        // centering needs the whole stack's height up front — `measure`
+        // recurses into each subtree, so the common `Start` case (every
+        // standard screen) must not pay for a measuring pre-pass it ignores.
+        MainAlign::Center => {
+            let content: u32 = children.iter().map(|c| c.measure(rect.w)).sum();
+            let total = content + spacing.saturating_mul(gaps(children.len()));
+            rect.y + (rect.h.saturating_sub(total) / 2) as i32
+        }
     };
     for child in children {
         let h = child.measure(rect.w);

@@ -535,7 +535,7 @@ impl ReaderActivity {
         resume_override: Option<Position>,
         storage: &mut dyn Storage,
     ) -> Self {
-        crate::profile_scope!("reader.open");
+        crate::profile_scope!(ReaderOpen);
         let settings = *settings;
         let disable_cache = settings.disable_cache;
         let font_size = settings.font_size;

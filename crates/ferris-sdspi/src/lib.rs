@@ -47,6 +47,15 @@ pub enum Response {
     Data(usize),
 }
 
+impl Response {
+    /// The largest `Data(len)` any protocol state emits: the CMD6 switch
+    /// status ([`SWITCH_STATUS_LEN`]; CMD9's CSD is 16). Block payloads never
+    /// travel through a `Response` — transports read them straight into the
+    /// caller's buffer — so shells size their response scratch with this, not
+    /// [`BLOCK_LEN`].
+    pub const MAX_DATA_LEN: usize = SWITCH_STATUS_LEN;
+}
+
 /// One synchronous instruction from the protocol core to its I/O shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -95,17 +104,18 @@ impl Command {
     }
 
     /// Encode the six bytes sent on an SD SPI bus, including CRC7.
-    pub fn frame(self) -> [u8; 6] {
-        let mut frame = [
+    pub const fn frame(self) -> [u8; 6] {
+        // `const fn` (like `new`): a command with constant index/argument —
+        // all of init's — folds to its six literal wire bytes at compile time
+        // instead of re-running the 40-step CRC7 loop per transmission.
+        let head = [
             0x40 | self.index,
             (self.argument >> 24) as u8,
             (self.argument >> 16) as u8,
             (self.argument >> 8) as u8,
             self.argument as u8,
-            0,
         ];
-        frame[5] = crc7(&frame[..5]);
-        frame
+        [head[0], head[1], head[2], head[3], head[4], crc7(&head)]
     }
 }
 
@@ -595,17 +605,21 @@ fn parse_csd_size(csd: &[u8]) -> Result<u64, Error> {
 }
 
 /// Perform the command CRC7 and append the mandatory end bit.
-pub fn crc7(data: &[u8]) -> u8 {
+pub const fn crc7(data: &[u8]) -> u8 {
     let mut crc = 0u8;
-    for &byte in data {
-        let mut byte = byte;
-        for _ in 0..8 {
+    let mut i = 0;
+    while i < data.len() {
+        let mut byte = data[i];
+        let mut bit = 0;
+        while bit < 8 {
             crc <<= 1;
             if ((byte ^ crc) & 0x80) != 0 {
                 crc ^= 0x09;
             }
             byte <<= 1;
+            bit += 1;
         }
+        i += 1;
     }
     (crc << 1) | 1
 }

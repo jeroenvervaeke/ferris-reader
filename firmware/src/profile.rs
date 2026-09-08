@@ -15,36 +15,9 @@ mod enabled {
     use critical_section::Mutex;
     use embassy_time::Duration;
 
-    const MAX_DEPTH: usize = 8;
+    use ferris_core::profile::Stage;
 
-    /// The only stages accepted by the collector. Keeping this list static
-    /// puts all labels in flash and makes RAM usage independent of callsites.
-    pub const STAGE_NAMES: [&str; 24] = [
-        "app.open_book",
-        "reader.open",
-        "content.resolve",
-        "book.open_epub",
-        "progress.load",
-        "pagemap.load",
-        "pagemap.poll",
-        "pager.open",
-        "pager.resume",
-        "pager.seek",
-        "build.poll",
-        "decode.apply",
-        "xhtml.push",
-        "image.init",
-        "image.step",
-        "image.load",
-        "page_images.sync",
-        "app.scene",
-        "render.execute",
-        "sd.read_file",
-        "sd.read_at",
-        "sd.write_file",
-        "sd.append_file",
-        "sd.metadata",
-    ];
+    const MAX_DEPTH: usize = 8;
 
     #[derive(Clone, Copy)]
     struct Stat {
@@ -61,6 +34,19 @@ mod enabled {
             inclusive_us: 0,
             self_us: 0,
             min_us: u32::MAX,
+            max_us: 0,
+        };
+
+        /// All-zero — only for [`State::ZERO`], the boot image of the
+        /// `.rtc_fast.bss` static. `min_us` lacks its `u32::MAX` sentinel
+        /// here, which is fine: with `calls == 0` the stat is never reported,
+        /// and `reset()` rewrites every slot with [`Stat::EMPTY`] before a
+        /// measurement can land.
+        const ZERO: Self = Self {
+            calls: 0,
+            inclusive_us: 0,
+            self_us: 0,
+            min_us: 0,
             max_us: 0,
         };
 
@@ -91,7 +77,7 @@ mod enabled {
     struct State {
         active: bool,
         epoch: u32,
-        stats: [Stat; STAGE_NAMES.len()],
+        stats: [Stat; Stage::COUNT],
         stack: [Frame; MAX_DEPTH],
         depth: u8,
         skipped_depth: u8,
@@ -101,10 +87,17 @@ mod enabled {
     }
 
     impl State {
-        const NEW: Self = Self {
+        /// The all-zero image the `.rtc_fast.bss` static boots as. It must
+        /// stay byte-for-byte zero: the linker section is NOLOAD, so what the
+        /// static actually holds at boot is whatever `esp-riscv-rt`'s
+        /// `__pre_init` zero-fill leaves — this initializer exists so the
+        /// source says the same thing. Semantically valid because everything
+        /// gates on `active == false` until `start()` calls `reset()`, which
+        /// rewrites all of it (including `Stat::EMPTY`'s `min_us` sentinel).
+        const ZERO: Self = Self {
             active: false,
             epoch: 0,
-            stats: [Stat::EMPTY; STAGE_NAMES.len()],
+            stats: [Stat::ZERO; Stage::COUNT],
             stack: [Frame::EMPTY; MAX_DEPTH],
             depth: 0,
             skipped_depth: 0,
@@ -125,11 +118,19 @@ mod enabled {
         }
     }
 
-    static STATE: Mutex<RefCell<State>> = Mutex::new(RefCell::new(State::NEW));
-
-    fn stage_index(name: &str) -> Option<usize> {
-        STAGE_NAMES.iter().position(|candidate| *candidate == name)
-    }
+    /// The aggregate table lives in RTC fast RAM, not main DRAM: the ~600
+    /// bytes it needs were exactly what pushed the bench-profile image below
+    /// the 29,000-byte `.stack` budget (production leaves only ~512 bytes of
+    /// slack), while the 8 KB RTC region holds nothing but the 0x18-byte
+    /// bootloader record at its link-asserted top. `esp-riscv-rt` (`rtc-ram`,
+    /// on via esp-hal's `esp32c3` feature) zero-fills `.rtc_fast.bss` on
+    /// every boot — deep-sleep wakes included — so the state never carries
+    /// garbage; `State::ZERO` documents (and must match) that boot image.
+    /// esp-hal's `#[ram(unstable(rtc_fast, zeroed))]` spells the same section
+    /// but demands `bytemuck::Zeroable`, which `Mutex<RefCell<..>>` can't
+    /// implement, hence the raw section attribute.
+    #[link_section = ".rtc_fast.bss"]
+    static STATE: Mutex<RefCell<State>> = Mutex::new(RefCell::new(State::ZERO));
 
     fn now_us() -> u32 {
         embassy_time::Instant::now().as_micros() as u32
@@ -139,16 +140,8 @@ mod enabled {
         critical_section::with(|cs| f(&mut STATE.borrow_ref_mut(cs)))
     }
 
-    fn enter(name: &'static str) {
+    fn enter(stage: Stage) {
         let started_us = now_us();
-        let Some(index) = stage_index(name) else {
-            with_state(|state| {
-                if state.active {
-                    state.callsite_overflow = state.callsite_overflow.saturating_add(1);
-                }
-            });
-            return;
-        };
         with_state(|state| {
             if !state.active {
                 return;
@@ -159,7 +152,7 @@ mod enabled {
                 return;
             }
             state.stack[usize::from(state.depth)] = Frame {
-                stage: index as u8,
+                stage: stage.index() as u8,
                 started_us,
                 child_us: 0,
             };
@@ -167,11 +160,9 @@ mod enabled {
         });
     }
 
-    fn exit(name: &'static str) {
+    fn exit(stage: Stage) {
         let finished_us = now_us();
-        let Some(index) = stage_index(name) else {
-            return;
-        };
+        let index = stage.index();
         with_state(|state| {
             if !state.active {
                 return;
@@ -223,19 +214,12 @@ mod enabled {
     /// current span; async operations include time while their parent future
     /// was yielded and therefore must not be subtracted from that poll's self
     /// time.
-    pub fn record_duration(token: u32, name: &'static str, elapsed: Duration, nested: bool) {
+    pub fn record_duration(token: u32, stage: Stage, elapsed: Duration, nested: bool) {
         if token == 0 {
             return;
         }
         let elapsed_us = u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX);
-        let Some(index) = stage_index(name) else {
-            with_state(|state| {
-                if state.active {
-                    state.callsite_overflow = state.callsite_overflow.saturating_add(1);
-                }
-            });
-            return;
-        };
+        let index = stage.index();
         with_state(|state| {
             if !state.active || state.epoch != token {
                 return;
@@ -253,16 +237,17 @@ mod enabled {
             out,
             "[PROF] begin version=1 ram_bytes={} capacity={} depth={}",
             core::mem::size_of::<State>(),
-            STAGE_NAMES.len(),
+            Stage::COUNT,
             MAX_DEPTH
         );
         let mut emitted = 0usize;
-        for (index, name) in STAGE_NAMES.iter().enumerate() {
-            let stat = with_state(|state| state.stats[index]);
+        for stage in Stage::ALL {
+            let stat = with_state(|state| state.stats[stage.index()]);
             if stat.calls == 0 {
                 continue;
             }
             emitted += 1;
+            let name = stage.name();
             let _ = writeln!(
                 out,
                 "[PROF] stage name={name} calls={} inclusive_us={} self_us={} min_us={} max_us={}",
@@ -303,7 +288,7 @@ pub fn token() -> u32 {
 #[cfg(not(feature = "bench-profile"))]
 pub fn record_duration(
     _token: u32,
-    _name: &'static str,
+    _stage: ferris_core::profile::Stage,
     _elapsed: embassy_time::Duration,
     _nested: bool,
 ) {

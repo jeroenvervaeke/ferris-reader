@@ -11,7 +11,12 @@ const RESPONSE_POLL_BYTES: usize = 128;
 const DATA_POLL_BYTES: usize = 4096;
 const BUSY_POLL_BYTES: usize = 100_000;
 const MAX_INIT_POLLS: u16 = 10_000;
-const MAX_RESPONSE: usize = BLOCK_LEN + 4;
+/// Response scratch bound: the widest command response plus token and CRC16.
+/// This was `BLOCK_LEN + 4` (516 bytes) — but block payloads are read straight
+/// into the caller's aligned buffer, never through a `RawResponse`, so 448 of
+/// those bytes were pure waste: memset to 0xFF on every command and carried in
+/// the stack-critical read/write future frames.
+const MAX_RESPONSE: usize = Response::MAX_DATA_LEN + 4;
 
 /// SD transport failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -57,6 +57,14 @@ const PAGEMAP_FORMAT: u8 = 6;
 /// two `u16` geometry fields, the `u32` entry count, and a `u32` checksum.
 const HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 2 + 2 + 4 + 4;
 
+/// Byte offsets of the header fields shared by the read and write paths (the
+/// leading format/cache/font bytes are addressed 0..=2 directly).
+const OFF_WIDTH: usize = 4;
+const OFF_HEIGHT: usize = 6;
+const OFF_COUNT: usize = 8;
+const OFF_CHECKSUM: usize = 12;
+const _: () = assert!(OFF_CHECKSUM + 4 == HEADER_BYTES);
+
 /// Bytes per page-start entry: a `u64` block offset and a `u32` within-block
 /// offset, little-endian.
 const ENTRY_BYTES: usize = 8 + 4;
@@ -69,6 +77,13 @@ const ENTRY_BYTES: usize = 8 + 4;
 /// deflate peak). Stream entries to the file in chunks if books past this ever
 /// need mapping.
 const MAX_MAP_PAGES: usize = 4096;
+
+/// A sane ceiling for the map file: a full header plus the entry cap.
+/// Anything larger is foreign and rejected rather than allocated for. The
+/// assert is the 32-bit-device overflow reasoning `load` used to carry in a
+/// comment: `count <= MAX_MAP_PAGES` keeps `count * ENTRY_BYTES` in `usize`.
+const MAX_FILE_BYTES: usize = HEADER_BYTES + MAX_MAP_PAGES * ENTRY_BYTES;
+const _: () = assert!(MAX_FILE_BYTES <= u32::MAX as usize);
 
 /// Page starts advanced per background build step — bounded so a build slice
 /// stays short and input keeps flowing, the same interleaving the decode uses.
@@ -96,13 +111,10 @@ impl PageMap {
     /// rebuilds.
     #[must_use]
     pub fn load(cache_dir: &str, key: MapKey, storage: &mut dyn Storage) -> Option<PageMap> {
-        crate::profile_scope!("pagemap.load");
+        crate::profile_scope!(PagemapLoad);
         let path = map_path(cache_dir);
         let len = storage.len(&path).ok()?;
-        // A sane ceiling: a full header plus the entry cap. Anything larger is
-        // foreign and rejected rather than allocated for.
-        let max = HEADER_BYTES + MAX_MAP_PAGES * ENTRY_BYTES;
-        if len < HEADER_BYTES as u64 || len > max as u64 {
+        if len < HEADER_BYTES as u64 || len > MAX_FILE_BYTES as u64 {
             return None;
         }
         let mut buf = Vec::new();
@@ -117,22 +129,23 @@ impl PageMap {
         if *bytes.get(2)? != key.font_size {
             return None;
         }
-        if u16_at(bytes, 4)? != key.content_width || u16_at(bytes, 6)? != key.page_height {
+        if u16_at(bytes, OFF_WIDTH)? != key.content_width
+            || u16_at(bytes, OFF_HEIGHT)? != key.page_height
+        {
             return None;
         }
-        let count = u32_at(bytes, 8)? as usize;
+        let count = u32_at(bytes, OFF_COUNT)? as usize;
         if count > MAX_MAP_PAGES {
-            // More entries than a build ever writes: corrupt or foreign. Rejecting
-            // here also keeps `count * ENTRY_BYTES` below from overflowing `usize`
-            // on the 32-bit device.
+            // More entries than a build ever writes: corrupt or foreign (and
+            // the `MAX_FILE_BYTES` assert covers `count * ENTRY_BYTES` below).
             return None;
         }
         let expected = HEADER_BYTES + count * ENTRY_BYTES;
         if bytes.len() != expected {
             return None;
         }
-        let stored_checksum = u32_at(bytes, 12)?;
-        buf.get_mut(12..16)?.fill(0);
+        let stored_checksum = u32_at(bytes, OFF_CHECKSUM)?;
+        buf.get_mut(OFF_CHECKSUM..OFF_CHECKSUM + 4)?.fill(0);
         if super::fnv32(buf.get(..n)?) != stored_checksum {
             return None;
         }
@@ -185,7 +198,7 @@ pub fn save(
         out.extend_from_slice(&start.within.to_le_bytes());
     }
     let checksum = super::fnv32(&out);
-    out.get_mut(12..16)
+    out.get_mut(OFF_CHECKSUM..OFF_CHECKSUM + 4)
         .ok_or(StorageError::Io)?
         .copy_from_slice(&checksum.to_le_bytes());
     invalidate(cache_dir, storage)?;
@@ -259,7 +272,7 @@ impl MapBuilder {
     /// Advance the build by [`PAGES_PER_STEP`] pages.
     /// [`step`](MapBuilder::step) with a real waker (the decode task's entry).
     pub fn poll_step(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<StepState> {
-        crate::profile_scope!("pagemap.poll");
+        crate::profile_scope!(PagemapPoll);
         match self.machine.poll_slice(cx) {
             core::task::Poll::Ready(polled) => core::task::Poll::Ready(self.absorb(polled)),
             core::task::Poll::Pending => core::task::Poll::Pending,

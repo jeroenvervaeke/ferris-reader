@@ -14,7 +14,8 @@ use alloc::vec::Vec;
 use ferris_hal::{Button, Clock, DeviceModel, InputEvent};
 
 use crate::activity::{
-    Activity, ActivityKind, ButtonLabels, Ctx, Event, Outcome, RenderRequest, SideButtons,
+    Activity, ActivityKind, ActivityTag, ButtonLabels, Ctx, Event, Outcome, RenderRequest,
+    SideButtons,
 };
 use crate::layout::Widget;
 use crate::render::RenderCtx;
@@ -153,26 +154,41 @@ impl SettingsActivity {
     }
 
     /// The rows that apply to this device, in display order. "Set clock" is
-    /// omitted on models without an RTC (the X4).
-    fn items(&self) -> heapless::Vec<Item, 10> {
-        let mut items = heapless::Vec::new();
+    /// omitted on models without an RTC (the X4) — it sits last in the const
+    /// list exactly so that model difference is a slice, not a per-call
+    /// rebuild of the whole list.
+    fn items(&self) -> &'static [Item] {
+        const DEVELOPER_ITEMS: &[Item] = &[Item::DisableCache];
+        const MAIN_ITEMS: &[Item] = &[
+            Item::FrontButtons,
+            Item::FontSize,
+            Item::TextAntialias,
+            Item::ImageTones,
+            Item::RefreshFrequency,
+            Item::InactivityTimeout,
+            Item::LightSleepDelay,
+            Item::PredecodeBooks,
+            Item::Developer,
+            Item::SetClock,
+        ];
         if self.page == Page::Developer {
-            let _ = items.push(Item::DisableCache);
-            return items;
+            return DEVELOPER_ITEMS;
         }
-        let _ = items.push(Item::FrontButtons);
-        let _ = items.push(Item::FontSize);
-        let _ = items.push(Item::TextAntialias);
-        let _ = items.push(Item::ImageTones);
-        let _ = items.push(Item::RefreshFrequency);
-        let _ = items.push(Item::InactivityTimeout);
-        let _ = items.push(Item::LightSleepDelay);
-        let _ = items.push(Item::PredecodeBooks);
-        let _ = items.push(Item::Developer);
         if self.model.caps().rtc {
-            let _ = items.push(Item::SetClock);
+            return MAIN_ITEMS;
         }
-        items
+        match MAIN_ITEMS.split_last() {
+            Some((_, without_clock)) => without_clock,
+            None => MAIN_ITEMS,
+        }
+    }
+
+    /// Which page this instance shows, as the shells' resume discriminant.
+    pub(crate) fn tag(&self) -> ActivityTag {
+        match self.page {
+            Page::Main => ActivityTag::Settings,
+            Page::Developer => ActivityTag::DeveloperSettings,
+        }
     }
 
     /// Called by the app when a child activity (the wizard) committed new
@@ -258,7 +274,7 @@ impl SettingsActivity {
             return;
         }
         for item in items {
-            let value = self.value_text(item);
+            let value = self.value_text(*item);
             self.values.push(value);
         }
     }
@@ -346,10 +362,10 @@ impl Activity for SettingsActivity {
     fn on_event(&mut self, _ctx: Ctx, event: Event) -> Outcome {
         match event {
             Event::Action(InputEvent::Press(Button::Right)) => {
-                self.select(cycle(&self.items(), self.selected, Direction::Forward))
+                self.select(cycle(self.items(), self.selected, Direction::Forward))
             }
             Event::Action(InputEvent::Press(Button::Left)) => {
-                self.select(cycle(&self.items(), self.selected, Direction::Backward))
+                self.select(cycle(self.items(), self.selected, Direction::Backward))
             }
             Event::Action(InputEvent::Press(Button::Up)) => self.adjust(Direction::Backward),
             Event::Action(InputEvent::Press(Button::Down)) => self.adjust(Direction::Forward),

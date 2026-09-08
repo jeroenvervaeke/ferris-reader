@@ -82,7 +82,7 @@ impl ReadSize {
     /// enum's memory discriminant) so reordering the variants can't silently
     /// change the on-disk meaning.
     #[must_use]
-    pub fn index(self) -> u8 {
+    pub const fn index(self) -> u8 {
         match self {
             ReadSize::Small => 0,
             ReadSize::Medium => 1,
@@ -244,33 +244,28 @@ pub(crate) fn needs_supplement(ch: char) -> bool {
 /// Only the reading roles honour `slant` (they have italic faces); the UI roles
 /// draw upright regardless. `Mono` has no u8g2 face and must be handled by the
 /// caller.
-pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRenderer {
-    let bold = weight == Weight::Bold;
-    let renderer = match font {
-        Font::Title if bold => title_bold_font(),
-        Font::Title => title_font(),
+pub(crate) const fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRenderer {
+    let bold = matches!(weight, Weight::Bold);
+    match font {
+        Font::Title if bold => TITLE_BOLD,
+        Font::Title => TITLE,
         // Headings are already a bold face; bold weight leaves them as-is.
-        Font::Heading => heading_font(),
-        Font::Body if bold => body_bold_font(),
-        Font::Body => body_font(),
-        Font::Medium if bold => medium_bold_font(),
-        Font::Medium => medium_font(),
-        Font::Small if bold => small_bold_font(),
-        Font::Small => small_font(),
+        Font::Heading => HEADING,
+        Font::Body if bold => BODY_BOLD,
+        Font::Body => BODY,
+        Font::Medium if bold => MEDIUM_BOLD,
+        Font::Medium => MEDIUM,
+        Font::Small if bold => SMALL_BOLD,
+        Font::Small => SMALL,
         Font::Reading(size) => reading_font(size, weight, slant),
         Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
             reading_heading_font(reading_heading_size(font), slant)
         }
         Font::Mono | Font::ReadingCode => {
-            unreachable!("monospace roles have no u8g2 face; caller handles them")
+            // `unreachable!` carries a formatter and can't be used in const fn.
+            panic!("monospace roles have no u8g2 face; caller handles them")
         }
-    };
-    // A glyph missing from the face must not kill the whole line.
-    // `render_aligned` sizes the string before drawing, so without this one
-    // unknown char errors that pass and the entire line silently never inks
-    // (observed on device: any text carrying an em dash drew nothing at all).
-    // Skip the glyph instead; the rest of the line renders.
-    renderer.with_ignore_unknown_chars(true)
+    }
 }
 
 /// The **supplement face** paired with a reading role: General Punctuation
@@ -285,15 +280,15 @@ pub(crate) fn font_renderer(font: Font, weight: Weight, slant: Slant) -> FontRen
 /// renderer reports a missing glyph as an error (no ignore flag), so callers
 /// can probe for coverage; [`crate::render`] adds the ignore flag for
 /// painting.
-pub(crate) fn supplement_renderer(
+pub(crate) const fn supplement_renderer(
     font: Font,
     weight: Weight,
     slant: Slant,
 ) -> Option<FontRenderer> {
     use supplement_fonts::*;
-    let italic = slant == Slant::Italic;
+    let italic = matches!(slant, Slant::Italic);
     let (size, bold) = match font {
-        Font::Reading(size) => (size, weight == Weight::Bold),
+        Font::Reading(size) => (size, matches!(weight, Weight::Bold)),
         // Headings draw in the bold face a step larger (see
         // `reading_heading_font`); the supplement follows the same ladder.
         Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
@@ -331,10 +326,16 @@ pub(crate) fn supplement_renderer(
 }
 
 /// One generated 2-bit reading face. The asset has a sorted `(codepoint,
-/// offset)` index, so glyph lookup is allocation-free and logarithmic.
+/// offset)` index, so glyph lookup is allocation-free and logarithmic. The
+/// header (magic, metrics, glyph count) is validated and decoded once, in the
+/// `const` constructor — a malformed committed font asset fails the *build*,
+/// and lookups never re-read it.
 #[derive(Clone, Copy)]
 pub(crate) struct AaFont {
     data: &'static [u8],
+    count: u16,
+    ascent: i8,
+    descent: i8,
 }
 
 impl AaFont {
@@ -342,25 +343,32 @@ impl AaFont {
     const INDEX_LEN: usize = 4;
 
     const fn new(data: &'static [u8]) -> Self {
-        Self { data }
+        match data {
+            [b'F', b'A', b'A', b'2', ascent, descent, count_hi, count_lo, ..] => Self {
+                data,
+                count: u16::from_be_bytes([*count_hi, *count_lo]),
+                ascent: *ascent as i8,
+                descent: *descent as i8,
+            },
+            // Only reachable at const-eval time: every `AaFont` is built from a
+            // committed asset in [`aa_fonts`], so this is a build failure, not
+            // a device panic.
+            _ => panic!("malformed AA font header"),
+        }
     }
 
     pub(crate) fn ascent(self) -> i8 {
-        self.data.get(4).copied().unwrap_or_default() as i8
+        self.ascent
     }
 
     pub(crate) fn descent(self) -> i8 {
-        self.data.get(5).copied().unwrap_or_default() as i8
+        self.descent
     }
 
     pub(crate) fn glyph(self, ch: char) -> Option<AaGlyph> {
-        if self.data.get(..4) != Some(b"FAA2") {
-            return None;
-        }
-        let count = usize::from(read_u16(self.data.get(6..8)?)?);
         let encoding = u16::try_from(ch as u32).ok()?;
         let mut low = 0;
-        let mut high = count;
+        let mut high = usize::from(self.count);
         while low < high {
             let mid = low + (high - low) / 2;
             let entry = self.index(mid)?;
@@ -380,8 +388,7 @@ impl AaFont {
     }
 
     fn index(self, index: usize) -> Option<(u16, u16)> {
-        let count = usize::from(read_u16(self.data.get(6..8)?)?);
-        if index >= count {
+        if index >= usize::from(self.count) {
             return None;
         }
         let start = Self::HEADER_LEN.checked_add(index.checked_mul(Self::INDEX_LEN)?)?;
@@ -441,11 +448,11 @@ impl AaGlyph {
 /// The generated anti-aliased face paired with a reading role. Its glyph
 /// advances deliberately remain the existing Luxi/supplement advances, so
 /// enabling AA never repaginates a book.
-pub(crate) fn aa_font(font: Font, weight: Weight, slant: Slant) -> Option<AaFont> {
+pub(crate) const fn aa_font(font: Font, weight: Weight, slant: Slant) -> Option<AaFont> {
     use aa_fonts::*;
-    let italic = slant == Slant::Italic;
+    let italic = matches!(slant, Slant::Italic);
     let (size, bold) = match font {
-        Font::Reading(size) => (size, weight == Weight::Bold),
+        Font::Reading(size) => (size, matches!(weight, Weight::Bold)),
         Font::ReadingTitle(_) | Font::ReadingHeading(_) | Font::ReadingSubheading(_) => {
             return Some(match (reading_heading_size(font), italic) {
                 (ReadSize::Small, false) => B12,
@@ -538,53 +545,72 @@ mod supplement_fonts {
     supplement_font!(FerrisSupBI24, "ferris_supBI24.u8g2font");
 }
 
-/// Titles / headers: ~25 px cap height.
-fn title_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_inr24_mf>()
+/// The primary faces as `const` renderers: the u8g2 header parse
+/// (`FontRenderer::new` and the ignore flag are `const fn`) happens once at
+/// compile time instead of on every measurement/paint call.
+///
+/// All primaries carry `with_ignore_unknown_chars(true)`: a glyph missing from
+/// the face must not kill the whole line. `render_aligned` sizes the string
+/// before drawing, so without this one unknown char errors that pass and the
+/// entire line silently never inks (observed on device: any text carrying an
+/// em dash drew nothing at all). Skip the glyph instead; the rest of the line
+/// renders.
+macro_rules! primary_font {
+    ($(#[$doc:meta])* $name:ident, $face:ty) => {
+        $(#[$doc])*
+        const $name: FontRenderer =
+            FontRenderer::new::<$face>().with_ignore_unknown_chars(true);
+    };
 }
 
-/// Bold title, for the bold weight of the title role.
-fn title_bold_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_inb24_mf>()
-}
-
-/// Section headings (`Block::Heading`): a bold face between body and title.
-/// One size for every heading level today — level→size is the upgrade path
-/// once structured documents drive it (see [`crate::doc::Block::Heading`]).
-fn heading_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_inb19_mf>()
-}
-
-/// List row labels and reading surfaces: ~16 px cap height.
-fn body_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_inr16_mf>()
-}
-
-/// Bold body, for bold inline runs on a reading surface.
-fn body_bold_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_inb16_mf>()
-}
-
-/// Prompts and helper sentences: ~14 px proportional — readable at arm's
-/// length without competing with row labels.
-fn medium_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_helvR14_tf>()
-}
-
-/// Bold medium, for emphasis in prompts.
-fn medium_bold_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_helvB14_tf>()
-}
-
-/// Small print (footers, row values, sheet tabs): ~11 px.
-fn small_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_helvR10_tf>()
-}
-
-/// Bold small print.
-fn small_bold_font() -> FontRenderer {
-    FontRenderer::new::<fonts::u8g2_font_helvB10_tf>()
-}
+primary_font!(
+    /// Titles / headers: ~25 px cap height.
+    TITLE,
+    fonts::u8g2_font_inr24_mf
+);
+primary_font!(
+    /// Bold title, for the bold weight of the title role.
+    TITLE_BOLD,
+    fonts::u8g2_font_inb24_mf
+);
+primary_font!(
+    /// Section headings (`Block::Heading`): a bold face between body and title.
+    /// One size for every heading level today — level→size is the upgrade path
+    /// once structured documents drive it (see [`crate::doc::Block::Heading`]).
+    HEADING,
+    fonts::u8g2_font_inb19_mf
+);
+primary_font!(
+    /// List row labels and reading surfaces: ~16 px cap height.
+    BODY,
+    fonts::u8g2_font_inr16_mf
+);
+primary_font!(
+    /// Bold body, for bold inline runs on a reading surface.
+    BODY_BOLD,
+    fonts::u8g2_font_inb16_mf
+);
+primary_font!(
+    /// Prompts and helper sentences: ~14 px proportional — readable at arm's
+    /// length without competing with row labels.
+    MEDIUM,
+    fonts::u8g2_font_helvR14_tf
+);
+primary_font!(
+    /// Bold medium, for emphasis in prompts.
+    MEDIUM_BOLD,
+    fonts::u8g2_font_helvB14_tf
+);
+primary_font!(
+    /// Small print (footers, row values, sheet tabs): ~11 px.
+    SMALL,
+    fonts::u8g2_font_helvR10_tf
+);
+primary_font!(
+    /// Bold small print.
+    SMALL_BOLD,
+    fonts::u8g2_font_helvB10_tf
+);
 
 /// The book body face: Luxi serif at the reading size, in the requested
 /// weight/slant. Unlike the UI Integral face this family carries regular, bold,
@@ -594,11 +620,11 @@ fn small_bold_font() -> FontRenderer {
 /// (em dash, curly quotes, ellipsis) and Greek come from the paired
 /// [`supplement_renderer`] face instead, since no bundled u8g2 face carries
 /// them.
-fn reading_font(size: ReadSize, weight: Weight, slant: Slant) -> FontRenderer {
+const fn reading_font(size: ReadSize, weight: Weight, slant: Slant) -> FontRenderer {
     use fonts::*;
-    let bold = weight == Weight::Bold;
-    let italic = slant == Slant::Italic;
-    match (size, bold, italic) {
+    let bold = matches!(weight, Weight::Bold);
+    let italic = matches!(slant, Slant::Italic);
+    let renderer = match (size, bold, italic) {
         (ReadSize::Small, false, false) => FontRenderer::new::<u8g2_font_lubR12_tf>(),
         (ReadSize::Small, true, false) => FontRenderer::new::<u8g2_font_lubB12_tf>(),
         (ReadSize::Small, false, true) => FontRenderer::new::<u8g2_font_lubI12_tf>(),
@@ -615,14 +641,18 @@ fn reading_font(size: ReadSize, weight: Weight, slant: Slant) -> FontRenderer {
         (ReadSize::ExtraLarge, true, false) => FontRenderer::new::<u8g2_font_lubB24_tf>(),
         (ReadSize::ExtraLarge, false, true) => FontRenderer::new::<u8g2_font_lubI24_tf>(),
         (ReadSize::ExtraLarge, true, true) => FontRenderer::new::<u8g2_font_lubBI24_tf>(),
-    }
+    };
+    // The same ignore-unknown flag every primary face carries (see
+    // [`primary_font!`]) — these renderers reach callers via [`font_renderer`].
+    renderer.with_ignore_unknown_chars(true)
 }
 
 /// A concrete book heading face. Bold always; italic only when an emphasis span
-/// inside a heading calls for it.
-fn reading_heading_font(size: ReadSize, slant: Slant) -> FontRenderer {
+/// inside a heading calls for it. Carries the primary faces' ignore-unknown
+/// flag, like [`reading_font`].
+const fn reading_heading_font(size: ReadSize, slant: Slant) -> FontRenderer {
     use fonts::*;
-    match (size, slant == Slant::Italic) {
+    let renderer = match (size, matches!(slant, Slant::Italic)) {
         (ReadSize::Small, false) => FontRenderer::new::<u8g2_font_lubB12_tf>(),
         (ReadSize::Small, true) => FontRenderer::new::<u8g2_font_lubBI12_tf>(),
         (ReadSize::Medium, false) => FontRenderer::new::<u8g2_font_lubB14_tf>(),
@@ -631,10 +661,11 @@ fn reading_heading_font(size: ReadSize, slant: Slant) -> FontRenderer {
         (ReadSize::Large, true) => FontRenderer::new::<u8g2_font_lubBI18_tf>(),
         (ReadSize::ExtraLarge, false) => FontRenderer::new::<u8g2_font_lubB24_tf>(),
         (ReadSize::ExtraLarge, true) => FontRenderer::new::<u8g2_font_lubBI24_tf>(),
-    }
+    };
+    renderer.with_ignore_unknown_chars(true)
 }
 
-fn reading_heading_size(font: Font) -> ReadSize {
+const fn reading_heading_size(font: Font) -> ReadSize {
     match font {
         Font::ReadingTitle(ReadSize::Small) => ReadSize::Large,
         Font::ReadingTitle(_) => ReadSize::ExtraLarge,
@@ -642,7 +673,7 @@ fn reading_heading_size(font: Font) -> ReadSize {
         Font::ReadingHeading(_) => ReadSize::Large,
         Font::ReadingSubheading(ReadSize::Small) => ReadSize::Small,
         Font::ReadingSubheading(_) => ReadSize::Medium,
-        _ => unreachable!("only reading heading roles have a heading size"),
+        _ => panic!("only reading heading roles have a heading size"),
     }
 }
 

@@ -134,6 +134,25 @@ impl ActivityState {
         self.as_dyn().name()
     }
 
+    /// The data-free discriminant of this live activity (see
+    /// [`ActivityTag`](crate::activity::ActivityTag)).
+    pub fn tag(&self) -> crate::activity::ActivityTag {
+        use crate::activity::ActivityTag;
+        match self {
+            ActivityState::Boot(_) => ActivityTag::Boot,
+            ActivityState::Home(_) => ActivityTag::Home,
+            ActivityState::Library(_) => ActivityTag::Library,
+            ActivityState::RecentBooks(_) => ActivityTag::RecentBooks,
+            // Distinguishes the main and developer pages, like `name()`.
+            ActivityState::Settings(a) => a.tag(),
+            ActivityState::ButtonRemap(_) => ActivityTag::ButtonRemap,
+            ActivityState::About(_) => ActivityTag::About,
+            ActivityState::GrayCard(_) => ActivityTag::GrayCard,
+            ActivityState::SetClock(_) => ActivityTag::SetClock,
+            ActivityState::Reader(_) => ActivityTag::Reader,
+        }
+    }
+
     pub fn on_event(&mut self, ctx: Ctx, event: Event) -> Outcome {
         self.as_dyn_mut().on_event(ctx, event)
     }

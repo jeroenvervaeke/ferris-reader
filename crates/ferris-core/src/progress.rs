@@ -59,7 +59,7 @@ impl Progress {
     /// a fallback over existing bookmarks. A readable file truncated at the
     /// size cap or corrupt past some point keeps the places it can still parse.
     pub fn load(storage: &mut dyn Storage) -> Result<Self, StorageError> {
-        crate::profile_scope!("progress.load");
+        crate::profile_scope!(ProgressLoad);
         // Heap, not stack: this runs on the firmware main-task stack alongside
         // the SD block cache during the same call (see the same note in
         // `RecentBooks::load`). Fallibly: the reader autosaves places *during*
@@ -173,7 +173,7 @@ impl Progress {
     pub(crate) fn set_with_percent(&mut self, path: &str, pos: Position, percent: Option<u8>) {
         use core::fmt::Write;
 
-        let mut prefix = heapless::String::<48>::new();
+        let mut prefix = heapless::String::<MAX_PREFIX_BYTES>::new();
         // Keep this flat: retaining Position's nested formatter measurably
         // regresses X3 TTFR.
         if write!(

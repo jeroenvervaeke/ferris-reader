@@ -86,7 +86,7 @@ impl ReaderActivity {
         done_after: usize,
         storage: &mut dyn Storage,
     ) -> Background {
-        crate::profile_scope!("decode.apply");
+        crate::profile_scope!(DecodeApply);
         let step = match result {
             Ok(step) => step,
             Err(error) => {

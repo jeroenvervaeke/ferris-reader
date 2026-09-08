@@ -110,9 +110,16 @@ pub(super) fn begin(
     let writer = GrayWriter::new(canvas_width, canvas_height, max_width, path)?;
     let mut row = bytes(frame.width)?;
     row.clear();
+    // Fixed for the frame's whole life: checked once here instead of on every
+    // emitted pixel.
+    let frame_pixels = frame
+        .width
+        .checked_mul(frame.height)
+        .ok_or(ImageError::TooLarge)?;
     Ok(GifBuild {
         writer,
         frame,
+        frame_pixels,
         palette,
         transparent,
         background,
@@ -132,6 +139,8 @@ pub(super) fn begin(
 pub(super) struct GifBuild {
     writer: GrayWriter,
     frame: Frame,
+    /// `frame.width * frame.height`, overflow-checked at construction.
+    frame_pixels: usize,
     palette: Vec<[u8; 3]>,
     transparent: Option<u8>,
     background: u8,
@@ -192,12 +201,7 @@ impl GifBuild {
                 continue;
             }
             if code == self.lzw.end {
-                let expected = self
-                    .frame
-                    .width
-                    .checked_mul(self.frame.height)
-                    .ok_or(ImageError::TooLarge)?;
-                if self.decoded != expected || !self.row.is_empty() {
+                if self.decoded != self.frame_pixels || !self.row.is_empty() {
                     return Err(ImageError::Corrupt);
                 }
                 self.temp.finish(storage)?;
@@ -209,13 +213,7 @@ impl GifBuild {
     }
 
     fn emit(&mut self, index: u8, storage: &mut dyn Storage) -> Result<(), ImageError> {
-        if self.decoded
-            >= self
-                .frame
-                .width
-                .checked_mul(self.frame.height)
-                .ok_or(ImageError::TooLarge)?
-        {
+        if self.decoded >= self.frame_pixels {
             return Err(ImageError::Corrupt);
         }
         let luma = if self.transparent == Some(index) {

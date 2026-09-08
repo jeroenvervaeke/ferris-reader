@@ -590,7 +590,7 @@ impl App {
         _pool: &mut crate::book::InflatePool,
         _env: &dyn crate::book::EnvFactory,
     ) -> bool {
-        crate::profile_scope!("app.open_book");
+        crate::profile_scope!(AppOpenBook);
         if self.sleeping || self.closing_reader.is_some() {
             return false;
         }
@@ -940,6 +940,14 @@ impl App {
     #[must_use]
     pub fn current_activity(&self) -> &'static str {
         self.top().name()
+    }
+
+    /// Typed discriminant of the activity currently on top of the stack —
+    /// what the firmware persists for resume-after-sleep, so it never has to
+    /// reverse-map [`current_activity`](Self::current_activity)'s strings.
+    #[must_use]
+    pub fn current_activity_tag(&self) -> crate::activity::ActivityTag {
+        self.top().tag()
     }
 
     /// One-line internal state of the active screen for the `status` debug
@@ -1341,7 +1349,7 @@ impl App {
     /// carries no clear element; `execute` clears to white before drawing.
     #[must_use]
     pub fn scene(&self, dimensions: Dimensions) -> Vec<Element<'_>> {
-        crate::profile_scope!("app.scene");
+        crate::profile_scope!(AppScene);
         /// Elements the busiest realistic frame produces (a dense reading
         /// page plus chrome measures ~50); one up-front reserve at this
         /// count keeps every push below allocation.
