@@ -114,6 +114,17 @@ mod tests {
     }
 
     #[test]
+    fn hides_benchmark_placeholder_until_measured() {
+        // #242 flips this once the chart shows measured TTFR results.
+        for marker in [
+            r#"<section class="benchmarks" id="benchmarks" hidden>"#,
+            r##"<a href="#benchmarks" hidden>Benchmarks</a>"##,
+        ] {
+            assert!(PAGE.contains(marker), "benchmarks not hidden: {marker}");
+        }
+    }
+
+    #[test]
     fn ships_the_rust_web_installer_controls() {
         for marker in [
             "<script type=\"module\" src=\"flasher.js\"></script>",
