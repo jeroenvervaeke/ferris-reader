@@ -45,7 +45,7 @@
       <a href="#technical">Technical reading</a>
       <a href="#features">Features</a>
       <a href="#pipeline">How it works</a>
-      <a href="#benchmarks">Benchmarks</a>
+      <a href="#benchmarks" hidden>Benchmarks</a>
       <a href="https://github.com/jeroenvervaeke/ferris-reader">GitHub ↗</a>
     </nav>
     <a class="nav-install" href="#install">Install X3 / X4</a>
@@ -199,7 +199,8 @@
       </div>
     </section>
 
-    <section class="benchmarks" id="benchmarks">
+    <!-- Hidden until #242 replaces the placeholder bars with measured results. -->
+    <section class="benchmarks" id="benchmarks" hidden>
       <div class="section-heading reveal">
         <p class="eyebrow">04 / MEASURED ON THE GLASS</p>
         <h2>No synthetic victory laps.</h2>
@@ -222,7 +223,7 @@
 
     <section class="pipeline blueprint-grid" id="pipeline">
       <div class="pipeline-intro reveal">
-        <p class="eyebrow">05 / ASYNC DECODE PIPELINE</p>
+        <p class="eyebrow">04 / ASYNC DECODE PIPELINE</p>
         <h2>Start reading now.<br>The rest catches up.</h2>
         <p>Work is split into bounded slices. The foreground stays responsive while Ferris builds a reusable SD-card cache behind it.</p>
       </div>
@@ -260,7 +261,7 @@
     </section>
 
     <section class="roadmap">
-      <div class="roadmap-head reveal"><span>06 / PROJECT STATUS</span><h2>What ships, and what’s next.</h2></div>
+      <div class="roadmap-head reveal"><span>05 / PROJECT STATUS</span><h2>What ships, and what’s next.</h2></div>
       <div class="roadmap-items reveal">
         <article><span>SHIPPED / 01</span><h3>Xteink X3 + X4</h3><p>Both Xteink X3 and X4 are fully supported. One firmware image detects the attached hardware at boot.</p></article>
         <article><span>WIP / 02</span><h3>Wi-Fi + Calibre</h3><p>Wireless library syncing through a companion Calibre plugin is under development.</p></article>
@@ -269,7 +270,7 @@
 
     <section class="install blueprint-grid" id="install">
       <div class="install-copy reveal">
-        <p class="eyebrow">07 / WEB FLASHER</p>
+        <p class="eyebrow">06 / WEB FLASHER</p>
         <h2>From browser to book<br>in one cable.</h2>
         <p>Connect an unlocked Xteink X3 or X4 over USB-C. The installer verifies compatibility before it writes anything.</p>
         <div class="safety-note"><b>Safety<br>first</b><span>USB-locked units are refused. On supported readers, the current firmware stays in its recovery slot until the new image passes an on-device checksum.</span></div>

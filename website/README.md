@@ -147,5 +147,6 @@ gated provisioning path from the repository root:
 ```
 
 USB-locked or encrypted readers are intentionally unsupported because the
-browser cannot guarantee this recovery path. Benchmark bars remain visibly
-marked as placeholders.
+browser cannot guarantee this recovery path. The benchmark section stays
+hidden until #242 publishes measured results; preview it with
+`?view=benchmarks`.
