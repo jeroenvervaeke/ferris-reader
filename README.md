@@ -13,7 +13,8 @@ reader UI in a desktop emulator—no hardware required.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Features](#-features) · [Try it](#-try-it) · [Devices](#-devices) ·
-[Architecture](#-architecture) · [Documentation](#-documentation)
+[Architecture](#-architecture) · [Documentation](#-documentation) ·
+[Xteink store ↗](https://go.sjv.io/c/7767965/3930529/54011)
 
 </div>
 

@@ -116,6 +116,16 @@ mod tests {
     }
 
     #[test]
+    fn marks_every_xteink_store_affiliate_link_sponsored() {
+        const URL: &str = "https://go.sjv.io/c/7767965/3930529/54011";
+        let sponsored = format!(r#"<a href="{URL}" rel="sponsored">"#);
+
+        // Search engines require affiliate links to be marked, so no copy may omit it.
+        assert_eq!(PAGE.matches(URL).count(), 2, "nav and footer links");
+        assert_eq!(PAGE.matches(&sponsored).count(), 2, "unsponsored copy");
+    }
+
+    #[test]
     fn hides_benchmark_placeholder_until_measured() {
         // #242 flips this once the chart shows measured TTFR results.
         for marker in [
