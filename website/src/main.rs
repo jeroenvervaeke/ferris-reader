@@ -100,6 +100,8 @@ mod tests {
             r#"<meta name="twitter:title" content="Ferris Reader — Xteink X3 &amp; X4 firmware">"#,
             r#"<meta name="twitter:description" content="Fast, open-source Rust firmware for technical books on Xteink X3 and X4 e-readers.">"#,
             r#"<meta name="twitter:image" content="https://ferrisreader.com/assets/social-card.png">"#,
+            // Impact's verifier matches its snippet literally, quotes and `value=` included.
+            r#"<meta name='impact-site-verification' value='92c6724e-f027-4d02-8cab-4be621d5e78d'>"#,
         ] {
             assert!(PAGE.contains(tag), "missing metadata: {tag}");
         }
