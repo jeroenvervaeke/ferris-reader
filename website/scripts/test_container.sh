@@ -49,7 +49,7 @@ status() {
 mkdir "$context"
 tar -C "$root" --exclude=website/target --exclude=scripts/__pycache__ \
     --exclude=website/public/firmware --exclude=website/.env \
-    -cf "$temporary/context.tar" Cargo.toml Cargo.lock crates website
+    -cf "$temporary/context.tar" Cargo.toml Cargo.lock crates testdata/books website
 tar -C "$context" -xf "$temporary/context.tar"
 docker build -t "$image" -f "$context/website/Dockerfile" "$context"
 
@@ -74,7 +74,7 @@ for path in / /app.js /emulator.js /flasher.js \
     /wasm/ferris_reader_web_flasher_bg.wasm \
     /wasm/ferris_reader_web_emulator.js \
     /wasm/ferris_reader_web_emulator_bg.wasm \
-    "/library/Einstein%20-%20Relativity.epub" \
+    /library/pg30155-images.epub \
     /firmware/release.json; do
     cache_control=$(curl -fsSI "http://127.0.0.1:$port$path" \
         | tr -d '\r' \

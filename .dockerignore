@@ -5,6 +5,7 @@
 !Cargo.toml
 !Cargo.lock
 !crates
+!testdata/books
 !website
 website/target
 website/public/firmware

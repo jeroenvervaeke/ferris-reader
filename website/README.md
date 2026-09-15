@@ -21,9 +21,11 @@ with host threads.
 "Try your own EPUB" writes a visitor's file onto the same in-memory card and
 opens it; the bytes never leave the browser tab.
 
-The books are unmodified Project Gutenberg downloads; `public/library/README.md`
-records provenance and licence, and the page tests refuse a library list that
-disagrees with the directory. The crate's own tests boot the bundled library
+The books come from the shared test-book corpus `testdata/books` (one copy
+for the tests and the site), served under `/library` from `LIBRARY_DIR`
+(default `../testdata/books`, i.e. `cargo run` from `website/`; the image sets
+`/app/library`). Its README records provenance and licence; the page tests
+refuse a library list naming a file that is not in the corpus. The crate's own tests boot the bundled library
 and open every book to content, so a book the reader cannot decode fails CI
 rather than the demo. Because the crate path-depends on `crates/`, the Docker
 image builds from the repository root (`docker build -f website/Dockerfile .`,
@@ -67,6 +69,7 @@ secrets the release workflow reads:
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | — | Read-only credentials; every request is SigV4-signed. |
 | `S3_REGION` | `us-east-1` | Signing region. |
 | `S3_PREFIX` | `firmware` | Key prefix of the release folders. The release workflow reads the same name as a secret; change both together. |
+| `LIBRARY_DIR` | `../testdata/books` | Directory served under `/library` for the live emulator's books. Must exist at startup. |
 | `FIRMWARE_TTL_SECONDS` | `300` | How long a promoted release is cached, so also how long a new release takes to appear. |
 
 Addressing is path-style (`<endpoint>/<bucket>/<key>`), which is what RustFS

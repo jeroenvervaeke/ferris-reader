@@ -235,24 +235,25 @@ impl WebEmulator {
 mod tests {
     use super::*;
 
-    /// The books the page seeds, in the order the library lists them
-    /// (case-insensitive by name); `emulator.js` fetches the same files.
+    /// The books the page seeds from the shared corpus (`testdata/books`), in
+    /// the order the library lists their card names (case-insensitive);
+    /// `emulator.js` maps the same files to the same names.
     const LIBRARY: &[(&str, &[u8])] = &[
         (
             "/Bottone - Induction Coils.epub",
-            include_bytes!("../../public/library/Bottone - Induction Coils.epub"),
+            include_bytes!("../../../testdata/books/pg54221.epub"),
         ),
         (
             "/Collins - Radio Hand Book.epub",
-            include_bytes!("../../public/library/Collins - Radio Hand Book.epub"),
+            include_bytes!("../../../testdata/books/pg6934.epub"),
         ),
         (
             "/Einstein - Relativity.epub",
-            include_bytes!("../../public/library/Einstein - Relativity.epub"),
+            include_bytes!("../../../testdata/books/pg30155-images.epub"),
         ),
         (
             "/McPherson - Chemistry.epub",
-            include_bytes!("../../public/library/McPherson - Chemistry.epub"),
+            include_bytes!("../../../testdata/books/pg20848.epub"),
         ),
     ];
 

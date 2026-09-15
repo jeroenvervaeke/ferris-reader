@@ -28,8 +28,11 @@ COPY --from=builder /app/website/target/release/ferris-reader-website /usr/local
 # object store named by S3_ENDPOINT (see README.md).
 COPY website/public ./public
 COPY --from=builder /wasm ./public/wasm
+# The live emulator's books: the same corpus the tests use.
+COPY testdata/books ./library
 
 ENV BIND=0.0.0.0:8080
+ENV LIBRARY_DIR=/app/library
 EXPOSE 8080
 USER 65532:65532
 

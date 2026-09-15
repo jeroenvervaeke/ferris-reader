@@ -16,13 +16,20 @@ const CSP: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font
 
 /// The firmware routes come from the release object store when one is
 /// configured, and from `public/firmware` otherwise, which is how a local
-/// build serves a bundle staged by `scripts/web_release.py`.
-fn app(public_dir: impl AsRef<Path>, store: Option<firmware::ReleaseStore>) -> Router {
+/// build serves a bundle staged by `scripts/web_release.py`. The live
+/// emulator's books are served under `/library` straight from the test-book
+/// corpus (`testdata/books`), so the site and the tests share one copy.
+fn app(
+    public_dir: impl AsRef<Path>,
+    library_dir: impl AsRef<Path>,
+    store: Option<firmware::ReleaseStore>,
+) -> Router {
     let router = match store {
         Some(store) => Router::new().merge(firmware::router(store)),
         None => Router::new(),
     };
     router
+        .nest_service("/library", ServeDir::new(library_dir))
         .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
         .layer(SetResponseHeaderLayer::overriding(
             CONTENT_SECURITY_POLICY,
@@ -41,6 +48,13 @@ async fn main() -> io::Result<()> {
         .parse::<SocketAddr>()
         .expect("BIND must be an IP address and port, for example 0.0.0.0:8080");
     let public_dir = env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".into());
+    let library_dir = env::var("LIBRARY_DIR").unwrap_or_else(|_| "../testdata/books".into());
+    if !Path::new(&library_dir).is_dir() {
+        eprintln!(
+            "library: {library_dir} is not a directory (set LIBRARY_DIR to the test-book corpus)"
+        );
+        process::exit(1);
+    }
     let store = firmware::ReleaseStore::from_env().unwrap_or_else(|error| {
         eprintln!("firmware: {error}");
         process::exit(1)
@@ -59,7 +73,7 @@ async fn main() -> io::Result<()> {
         }
         println!("Ferris Reader website serving firmware from {public_dir}");
     }
-    let app = app(public_dir, store);
+    let app = app(public_dir, library_dir, store);
     let listener = TcpListener::bind(address).await?;
     println!("Ferris Reader website listening on http://{address}");
     axum::serve(listener, app).await
@@ -67,6 +81,8 @@ async fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     const APP_JS: &str = include_str!("../public/app.js");
     const CSS: &str = include_str!("../public/styles.css");
     const EMULATOR_LOADER: &str = include_str!("../public/emulator.js");
@@ -190,7 +206,6 @@ mod tests {
         assert!(EMULATOR_LOADER.contains("could not start"));
         assert!(EMULATOR_LOADER
             .contains("uploadButton.addEventListener('click', () => upload.click())"));
-        assert!(EMULATOR_LOADER.contains("const OPEN_AT_START = 'Einstein - Relativity.epub';"));
         assert!(!PAGE.contains("emulator-hint"));
         assert!(
             !CSS.contains("--orange")
@@ -201,15 +216,10 @@ mod tests {
                     .contains("--orange")
         );
 
-        // The page seeds exactly the books shipped under public/library.
-        let mut shipped: Vec<String> =
-            std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/public/library"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .filter(|name| name.ends_with(".epub"))
-                .collect();
-        shipped.sort();
-        let listed: Vec<String> = EMULATOR_LOADER
+        // Every book the page seeds exists in the shared test-book corpus, and
+        // the card names it gives them are unique.
+        let corpus = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/books"));
+        let entries: Vec<(String, String)> = EMULATOR_LOADER
             .split_once("const LIBRARY = [")
             .unwrap()
             .1
@@ -217,11 +227,26 @@ mod tests {
             .unwrap()
             .0
             .lines()
-            .filter_map(|line| line.trim().strip_prefix('\'')?.strip_suffix("',"))
-            .map(str::to_owned)
+            .filter_map(|line| {
+                let file = line.split_once("file: '")?.1.split_once('\'')?.0;
+                let name = line.split_once("name: '")?.1.split_once('\'')?.0;
+                Some((file.to_owned(), name.to_owned()))
+            })
             .collect();
-        assert_eq!(listed, shipped);
-        assert!(!shipped.is_empty());
+        assert!(entries.len() >= 4, "{entries:?}");
+        for (file, name) in &entries {
+            assert!(
+                corpus.join(file).is_file(),
+                "{file} is not in testdata/books"
+            );
+            assert!(name.ends_with(".epub"), "{name}");
+        }
+        let mut names: Vec<&str> = entries.iter().map(|(_, name)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), entries.len(), "duplicate card names");
+        assert!(EMULATOR_LOADER.contains("const OPEN_AT_START = 'Einstein - Relativity.epub';"));
+        assert!(names.contains(&"Einstein - Relativity.epub"));
     }
 
     #[test]

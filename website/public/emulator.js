@@ -6,13 +6,14 @@
 const BOOT_SPLASH_MS = 800;
 const HEARTBEAT_MS = 10_000;
 const LONG_PRESS_MS = 600;
-// Public-domain technical books from Project Gutenberg; provenance and
-// licence in library/README.md. Paths become the emulated SD card's root.
+// Public-domain technical books from the shared test-book corpus
+// (testdata/books, served under /library; provenance in its README).
+// `name` is the file name on the emulated SD card's root.
 const LIBRARY = [
-  'Bottone - Induction Coils.epub',
-  'Collins - Radio Hand Book.epub',
-  'Einstein - Relativity.epub',
-  'McPherson - Chemistry.epub',
+  { file: 'pg54221.epub', name: 'Bottone - Induction Coils.epub' },
+  { file: 'pg6934.epub', name: 'Collins - Radio Hand Book.epub' },
+  { file: 'pg30155-images.epub', name: 'Einstein - Relativity.epub' },
+  { file: 'pg20848.epub', name: 'McPherson - Chemistry.epub' },
 ];
 // Opened right after boot so the demo starts on a page, not a menu.
 const OPEN_AT_START = 'Einstein - Relativity.epub';
@@ -74,11 +75,11 @@ const loadLibrary = async SdCard => {
   let received = 0;
   const report = () => setStatus(`Loading library… ${megabytes(received)}`);
   report();
-  const books = await Promise.all(LIBRARY.map(path => download(path, length => {
+  const books = await Promise.all(LIBRARY.map(book => download(book.file, length => {
     received += length;
     report();
   })));
-  books.forEach((bytes, index) => card.put(`/${LIBRARY[index]}`, bytes));
+  books.forEach((bytes, index) => card.put(`/${LIBRARY[index].name}`, bytes));
   return card;
 };
 
@@ -237,7 +238,7 @@ const start = async () => {
     await new Promise(resolve => setTimeout(resolve, BOOT_SPLASH_MS));
     emulator.finish_boot();
     feedClock();
-    emulator.open_library_entry(LIBRARY.indexOf(OPEN_AT_START));
+    emulator.open_library_entry(LIBRARY.findIndex(book => book.name === OPEN_AT_START));
     paint();
     schedulePump();
   } catch (error) {
