@@ -47,10 +47,11 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo fmt --manifest-path website/Cargo.toml --all --check
           cargo clippy --manifest-path website/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --manifest-path website/Cargo.toml -p ferris-reader-web-flasher --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path website/Cargo.toml -p ferris-reader-web-flasher -p ferris-reader-web-emulator --target wasm32-unknown-unknown -- -D warnings
           cargo test --manifest-path website/Cargo.toml --workspace --all-targets
-          cargo build --manifest-path website/Cargo.toml --locked --release -p ferris-reader-web-flasher --target wasm32-unknown-unknown
+          cargo build --manifest-path website/Cargo.toml --locked --release -p ferris-reader-web-flasher -p ferris-reader-web-emulator --target wasm32-unknown-unknown
           wasm-bindgen --target web --out-dir /tmp/ferris-reader-wasm website/target/wasm32-unknown-unknown/release/ferris_reader_web_flasher.wasm
+          wasm-bindgen --target web --out-dir /tmp/ferris-reader-wasm website/target/wasm32-unknown-unknown/release/ferris_reader_web_emulator.wasm
 
   # Firmware workspace (firmware/): riscv32imc, no_std/no_main. The riscv
   # target is pinned in firmware/rust-toolchain.toml (rustup auto-installs it).

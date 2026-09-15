@@ -1,0 +1,13 @@
+# Build context for website/Dockerfile (built from the repository root because
+# the live emulator's wasm crate path-depends on crates/). Everything else
+# stays out so a local build never uploads target/ or personal books.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!testdata/books
+!website
+website/target
+website/public/firmware
+website/.env
+**/__pycache__

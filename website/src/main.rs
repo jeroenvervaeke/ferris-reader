@@ -16,13 +16,20 @@ const CSP: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; font
 
 /// The firmware routes come from the release object store when one is
 /// configured, and from `public/firmware` otherwise, which is how a local
-/// build serves a bundle staged by `scripts/web_release.py`.
-fn app(public_dir: impl AsRef<Path>, store: Option<firmware::ReleaseStore>) -> Router {
+/// build serves a bundle staged by `scripts/web_release.py`. The live
+/// emulator's books are served under `/library` straight from the test-book
+/// corpus (`testdata/books`), so the site and the tests share one copy.
+fn app(
+    public_dir: impl AsRef<Path>,
+    library_dir: impl AsRef<Path>,
+    store: Option<firmware::ReleaseStore>,
+) -> Router {
     let router = match store {
         Some(store) => Router::new().merge(firmware::router(store)),
         None => Router::new(),
     };
     router
+        .nest_service("/library", ServeDir::new(library_dir))
         .fallback_service(ServeDir::new(public_dir).append_index_html_on_directories(true))
         .layer(SetResponseHeaderLayer::overriding(
             CONTENT_SECURITY_POLICY,
@@ -41,6 +48,13 @@ async fn main() -> io::Result<()> {
         .parse::<SocketAddr>()
         .expect("BIND must be an IP address and port, for example 0.0.0.0:8080");
     let public_dir = env::var("PUBLIC_DIR").unwrap_or_else(|_| "public".into());
+    let library_dir = env::var("LIBRARY_DIR").unwrap_or_else(|_| "../testdata/books".into());
+    if !Path::new(&library_dir).is_dir() {
+        eprintln!(
+            "library: {library_dir} is not a directory (set LIBRARY_DIR to the test-book corpus)"
+        );
+        process::exit(1);
+    }
     let store = firmware::ReleaseStore::from_env().unwrap_or_else(|error| {
         eprintln!("firmware: {error}");
         process::exit(1)
@@ -59,7 +73,7 @@ async fn main() -> io::Result<()> {
         }
         println!("Ferris Reader website serving firmware from {public_dir}");
     }
-    let app = app(public_dir, store);
+    let app = app(public_dir, library_dir, store);
     let listener = TcpListener::bind(address).await?;
     println!("Ferris Reader website listening on http://{address}");
     axum::serve(listener, app).await
@@ -67,8 +81,11 @@ async fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     const APP_JS: &str = include_str!("../public/app.js");
     const CSS: &str = include_str!("../public/styles.css");
+    const EMULATOR_LOADER: &str = include_str!("../public/emulator.js");
     const FLASHER_LOADER: &str = include_str!("../public/flasher.js");
     const PAGE: &str = include_str!("../public/index.html");
     const ORCHESTRATOR: &str = include_str!("../flasher/src/browser.rs");
@@ -156,6 +173,83 @@ mod tests {
     }
 
     #[test]
+    fn ships_the_live_emulator() {
+        for marker in [
+            r#"<button class="button button-primary" id="emulator-launch" type="button">"#,
+            r#"<canvas id="emulator-screen" width="528" height="792" hidden"#,
+            r#"id="emulator-overlay" role="status" aria-live="polite" hidden"#,
+            r#"<div class="emulated-device idle" id="emulator-device" tabindex="-1" role="group""#,
+            r#"<svg class="x3-shell" viewBox="0 0 710 1035" role="group" aria-label="Xteink X3 buttons">"#,
+            r#"id="emulator-fullscreen" type="button" hidden"#,
+            r#"<input id="emulator-upload" type="file" accept=".epub,.txt,.md" multiple hidden>"#,
+            r#"<button class="button button-secondary" id="emulator-upload-button" type="button">"#,
+            "Nothing is uploaded.",
+        ] {
+            assert!(PAGE.contains(marker), "missing emulator marker: {marker}");
+        }
+        for button in ["power", "up", "down", "back", "confirm", "left", "right"] {
+            let control = format!(
+                r#"<g data-button="{button}" role="button" tabindex="-1" aria-disabled="true" aria-label="#
+            );
+            assert_eq!(PAGE.matches(&control).count(), 1, "{button} control");
+        }
+        // Every emulator CTA reaches the live experience; the prototype's
+        // dead link and localhost chrome are gone.
+        assert!(!PAGE.contains(r##"href="#""##));
+        assert!(!PAGE.contains("localhost"));
+        assert_eq!(
+            PAGE.matches(r##"href="#emulator""##).count(),
+            3,
+            "nav, hero, scroll cue"
+        );
+        assert!(EMULATOR_LOADER.contains("import('/wasm/ferris_reader_web_emulator.js')"));
+        assert!(EMULATOR_LOADER.contains("could not start"));
+        assert!(EMULATOR_LOADER
+            .contains("uploadButton.addEventListener('click', () => upload.click())"));
+        assert!(!PAGE.contains("emulator-hint"));
+        assert!(
+            !CSS.contains("--orange")
+                || !CSS
+                    .split("Live emulator")
+                    .nth(1)
+                    .unwrap()
+                    .contains("--orange")
+        );
+
+        // Every book the page seeds exists in the shared test-book corpus, and
+        // the card names it gives them are unique.
+        let corpus = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/books"));
+        let entries: Vec<(String, String)> = EMULATOR_LOADER
+            .split_once("const LIBRARY = [")
+            .unwrap()
+            .1
+            .split_once("];")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| {
+                let file = line.split_once("file: '")?.1.split_once('\'')?.0;
+                let name = line.split_once("name: '")?.1.split_once('\'')?.0;
+                Some((file.to_owned(), name.to_owned()))
+            })
+            .collect();
+        assert!(entries.len() >= 4, "{entries:?}");
+        for (file, name) in &entries {
+            assert!(
+                corpus.join(file).is_file(),
+                "{file} is not in testdata/books"
+            );
+            assert!(name.ends_with(".epub"), "{name}");
+        }
+        let mut names: Vec<&str> = entries.iter().map(|(_, name)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), entries.len(), "duplicate card names");
+        assert!(EMULATOR_LOADER.contains("const OPEN_AT_START = 'Einstein - Relativity.epub';"));
+        assert!(names.contains(&"Einstein - Relativity.epub"));
+    }
+
+    #[test]
     fn page_has_no_remote_or_inline_runtime_content() {
         let mut rest = PAGE;
         let mut scripts = Vec::new();
@@ -171,6 +265,7 @@ mod tests {
             scripts,
             [
                 r#"<script defer src="app.js">"#,
+                r#"<script type="module" src="emulator.js">"#,
                 r#"<script type="module" src="flasher.js">"#,
             ]
         );
@@ -185,6 +280,9 @@ mod tests {
         assert!(!APP_JS.contains("https:"));
         assert!(!FLASHER_LOADER.contains("http:"));
         assert!(!FLASHER_LOADER.contains("https:"));
+        assert!(!EMULATOR_LOADER.contains("http:"));
+        assert!(!EMULATOR_LOADER.contains("https:"));
+        assert!(!EMULATOR_LOADER.contains(".style"));
         assert!(!CSS.contains("@import"));
         assert!(!CSS.contains("http:"));
         assert!(!CSS.contains("https:"));

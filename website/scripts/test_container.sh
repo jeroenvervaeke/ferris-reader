@@ -8,6 +8,7 @@ set -eu
 # refuses to serve from the object store.
 
 site=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$site/.." && pwd)
 temporary=$(mktemp -d)
 context="$temporary/context"
 image="ferris-reader-website-smoke-$$"
@@ -43,11 +44,14 @@ status() {
     curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$1"
 }
 
+# The image builds from the repository root: the live emulator's wasm crate
+# path-depends on crates/ (see website/Dockerfile and the root .dockerignore).
 mkdir "$context"
-tar -C "$site" --exclude=target --exclude=scripts/__pycache__ --exclude=public/firmware \
-    -cf "$temporary/context.tar" .
+tar -C "$root" --exclude=website/target --exclude=scripts/__pycache__ \
+    --exclude=website/public/firmware --exclude=website/.env \
+    -cf "$temporary/context.tar" Cargo.toml Cargo.lock crates testdata/books website
 tar -C "$context" -xf "$temporary/context.tar"
-docker build -t "$image" "$context"
+docker build -t "$image" -f "$context/website/Dockerfile" "$context"
 
 # A staged local bundle is served straight from the image directory, which is
 # the path a developer runs against.
@@ -65,9 +69,12 @@ if [ "$csp" != "$expected_csp" ]; then
     exit 1
 fi
 
-for path in / /app.js /flasher.js \
+for path in / /app.js /emulator.js /flasher.js \
     /wasm/ferris_reader_web_flasher.js \
     /wasm/ferris_reader_web_flasher_bg.wasm \
+    /wasm/ferris_reader_web_emulator.js \
+    /wasm/ferris_reader_web_emulator_bg.wasm \
+    /library/pg30155-images.epub \
     /firmware/release.json; do
     cache_control=$(curl -fsSI "http://127.0.0.1:$port$path" \
         | tr -d '\r' \
