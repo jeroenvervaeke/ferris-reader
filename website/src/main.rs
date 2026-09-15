@@ -69,6 +69,7 @@ async fn main() -> io::Result<()> {
 mod tests {
     const APP_JS: &str = include_str!("../public/app.js");
     const CSS: &str = include_str!("../public/styles.css");
+    const EMULATOR_LOADER: &str = include_str!("../public/emulator.js");
     const FLASHER_LOADER: &str = include_str!("../public/flasher.js");
     const PAGE: &str = include_str!("../public/index.html");
     const ORCHESTRATOR: &str = include_str!("../flasher/src/browser.rs");
@@ -156,6 +157,74 @@ mod tests {
     }
 
     #[test]
+    fn ships_the_live_emulator() {
+        for marker in [
+            r#"<button class="button button-primary" id="emulator-launch" type="button">"#,
+            r#"<canvas id="emulator-screen" width="528" height="792" hidden"#,
+            r#"id="emulator-overlay" role="status" aria-live="polite" hidden"#,
+            r#"<div class="emulated-device idle" id="emulator-device" tabindex="-1" role="group""#,
+            r#"<svg class="x3-shell" viewBox="0 0 710 1035" role="group" aria-label="Xteink X3 buttons">"#,
+            r#"id="emulator-fullscreen" type="button" hidden"#,
+            r#"<input id="emulator-upload" type="file" accept=".epub,.txt,.md" multiple hidden>"#,
+            r#"<button class="button button-secondary" id="emulator-upload-button" type="button">"#,
+            "Nothing is uploaded.",
+        ] {
+            assert!(PAGE.contains(marker), "missing emulator marker: {marker}");
+        }
+        for button in ["power", "up", "down", "back", "confirm", "left", "right"] {
+            let control = format!(
+                r#"<g data-button="{button}" role="button" tabindex="-1" aria-disabled="true" aria-label="#
+            );
+            assert_eq!(PAGE.matches(&control).count(), 1, "{button} control");
+        }
+        // Every emulator CTA reaches the live experience; the prototype's
+        // dead link and localhost chrome are gone.
+        assert!(!PAGE.contains(r##"href="#""##));
+        assert!(!PAGE.contains("localhost"));
+        assert_eq!(
+            PAGE.matches(r##"href="#emulator""##).count(),
+            3,
+            "nav, hero, scroll cue"
+        );
+        assert!(EMULATOR_LOADER.contains("import('/wasm/ferris_reader_web_emulator.js')"));
+        assert!(EMULATOR_LOADER.contains("could not start"));
+        assert!(EMULATOR_LOADER
+            .contains("uploadButton.addEventListener('click', () => upload.click())"));
+        assert!(EMULATOR_LOADER.contains("const OPEN_AT_START = 'Einstein - Relativity.epub';"));
+        assert!(!PAGE.contains("emulator-hint"));
+        assert!(
+            !CSS.contains("--orange")
+                || !CSS
+                    .split("Live emulator")
+                    .nth(1)
+                    .unwrap()
+                    .contains("--orange")
+        );
+
+        // The page seeds exactly the books shipped under public/library.
+        let mut shipped: Vec<String> =
+            std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/public/library"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.ends_with(".epub"))
+                .collect();
+        shipped.sort();
+        let listed: Vec<String> = EMULATOR_LOADER
+            .split_once("const LIBRARY = [")
+            .unwrap()
+            .1
+            .split_once("];")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('\'')?.strip_suffix("',"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(listed, shipped);
+        assert!(!shipped.is_empty());
+    }
+
+    #[test]
     fn page_has_no_remote_or_inline_runtime_content() {
         let mut rest = PAGE;
         let mut scripts = Vec::new();
@@ -171,6 +240,7 @@ mod tests {
             scripts,
             [
                 r#"<script defer src="app.js">"#,
+                r#"<script type="module" src="emulator.js">"#,
                 r#"<script type="module" src="flasher.js">"#,
             ]
         );
@@ -185,6 +255,9 @@ mod tests {
         assert!(!APP_JS.contains("https:"));
         assert!(!FLASHER_LOADER.contains("http:"));
         assert!(!FLASHER_LOADER.contains("https:"));
+        assert!(!EMULATOR_LOADER.contains("http:"));
+        assert!(!EMULATOR_LOADER.contains("https:"));
+        assert!(!EMULATOR_LOADER.contains(".style"));
         assert!(!CSS.contains("@import"));
         assert!(!CSS.contains("http:"));
         assert!(!CSS.contains("https:"));

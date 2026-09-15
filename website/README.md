@@ -1,8 +1,33 @@
 # Ferris Reader website
 
-The site is self-contained under `website/` and served by a minimal Axum binary.
-Its browser installer is Rust compiled to WebAssembly; only the generated
-`wasm-bindgen` loader is JavaScript.
+The site lives under `website/` and is served by a minimal Axum binary. Its
+browser installer and its live emulator are Rust compiled to WebAssembly; the
+only hand-written JavaScript is the page glue (`public/app.js`,
+`public/emulator.js`, `public/flasher.js`).
+
+## Live emulator
+
+`emulator/` wraps the headless `ferris-emulator` harness (the same
+`ferris_core::App` the firmware runs) in a `wasm-bindgen` facade. Nothing runs
+server-side: pressing "Launch live emulator" fetches the wasm module and the
+books under `public/library/`, seeds them onto an in-memory SD card, and boots
+an emulated X3 in the visitor's browser. `public/emulator.js` is the shell —
+it owns the boot splash, the dwell heartbeat, the wall clock, inactivity
+sleep, and pumps background decoding in time-budgeted batches of bounded
+slices (yielding through a `MessageChannel`, which the browser's nested-timer
+clamp does not throttle), the roles `crates/ferris-emulator/src/main.rs` plays
+with host threads.
+
+"Try your own EPUB" writes a visitor's file onto the same in-memory card and
+opens it; the bytes never leave the browser tab.
+
+The books are unmodified Project Gutenberg downloads; `public/library/README.md`
+records provenance and licence, and the page tests refuse a library list that
+disagrees with the directory. The crate's own tests boot the bundled library
+and open every book to content, so a book the reader cannot decode fails CI
+rather than the demo. Because the crate path-depends on `crates/`, the Docker
+image builds from the repository root (`docker build -f website/Dockerfile .`,
+scoped by the root `.dockerignore`).
 
 ## Firmware
 
@@ -87,9 +112,12 @@ Run locally:
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.127 --locked
-cargo build --release -p ferris-reader-web-flasher --target wasm32-unknown-unknown
+cargo build --release -p ferris-reader-web-flasher -p ferris-reader-web-emulator \
+  --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir public/wasm \
   target/wasm32-unknown-unknown/release/ferris_reader_web_flasher.wasm
+wasm-bindgen --target web --out-dir public/wasm \
+  target/wasm32-unknown-unknown/release/ferris_reader_web_emulator.wasm
 cargo run
 ```
 
@@ -99,7 +127,7 @@ Open <http://127.0.0.1:8080/>. Override the listener or static directory with
 Run with Docker from the repository root:
 
 ```bash
-docker build -t ferris-reader-website website
+docker build -t ferris-reader-website -f website/Dockerfile .
 docker run --rm -p 8080:8080 \
   -e S3_ENDPOINT=https://s3.example.com \
   -e S3_BUCKET=ferris-reader \

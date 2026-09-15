@@ -75,6 +75,8 @@ img { display: block; max-width: 100%; }
   --banner-size: 300px;
   position: fixed;
   z-index: 30;
+  /* Decorative: must never intercept the live emulator's bottom keys underneath it on narrow screens. */
+  pointer-events: none;
   bottom: 0;
   right: 0;
   width: var(--banner-size);
@@ -392,11 +394,11 @@ h1 em { color: #a9c9ef; font-style: normal; }
 .window-bar { height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-bottom: 1px solid #52779d; font: 8px var(--mono); color: #7899b8; }
 .window-bar i { width: 7px; height: 7px; border: 1px solid #7999b8; border-radius: 50%; }
 .window-bar span { margin-left: 8px; }
-.emulated-device { position: relative; width: min(62%, 390px); margin: 45px auto; padding: 32px 28px 58px; border: 1px solid #6485a4; border-radius: 22px; background: #111820; }
-.emulated-screen { aspect-ratio: 528 / 792; overflow: hidden; background: white; }
+/* The X3 shell is the emulator's own SVG (crates/ferris-emulator/src/index.html): exact key geometry, screen at 97,80 528×792 of 710×1035. */
+.emulated-device { position: relative; width: min(72%, 440px); margin: 34px auto; outline: none; }
+.emulated-device svg { display: block; width: 100%; height: auto; filter: drop-shadow(0 18px 30px rgba(0,0,0,.45)); }
+.emulated-screen { position: absolute; left: 13.662%; top: 7.729%; width: 74.366%; height: 76.522%; overflow: hidden; background: white; }
 .emulated-screen img { width: 100%; height: 100%; object-fit: cover; }
-.device-controls { position: absolute; left: 50%; bottom: 24px; display: flex; gap: 17px; transform: translateX(-50%); }
-.device-controls span { width: 26px; height: 5px; border-radius: 3px; background: #59636b; }
 .emulator-readout { display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 16px; border-top: 1px solid #52779d; color: #7f9fbd; font: 8px var(--mono); }
 
 .install { display: grid; grid-template-columns: .8fr 1.2fr; gap: clamp(50px, 10vw, 160px); align-items: center; padding: clamp(90px, 11vw, 170px) var(--page-pad); background-color: #174b91; }
@@ -504,3 +506,28 @@ footer span { color: #849bb2; font-size: 12px; }
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+
+/* Live emulator (#emulator): the Rust core compiled to WebAssembly drives the canvas. */
+.emulator-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
+.emulator-copy .button { margin-top: 0; cursor: pointer; }
+.emulator-note { margin-top: 14px; color: #7f9fbd; font: 10px/1.7 var(--mono); letter-spacing: .04em; }
+.emulator-copy .button:disabled { cursor: progress; opacity: .7; transform: none; }
+.window-fullscreen { margin-left: auto; padding: 5px 9px; border: 1px solid #52779d; background: transparent; color: #9fb3c8; font: 8px var(--mono); letter-spacing: .1em; text-transform: uppercase; cursor: pointer; }
+.window-fullscreen:hover { border-color: #9fb3c8; color: #e3edf7; }
+.emulated-screen canvas { display: block; width: 100%; height: 100%; }
+.emulator-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(241,239,230,.94); color: #1d2a3c; font: 11px/1.7 var(--mono); text-align: center; }
+.emulator-overlay.failed { color: #a51d1d; }
+.x3-shell .case { fill: #17181a; stroke: #777b80; stroke-width: 3; }
+.x3-shell .bezel { fill: #090a0b; stroke: #3b3d40; stroke-width: 3; }
+.x3-shell .key { fill: #202124; stroke: #73767b; stroke-width: 2; transition: fill .15s; }
+.x3-shell .hit { fill: transparent; }
+.x3-shell [data-button] { cursor: pointer; outline: none; }
+.x3-shell [data-button]:hover .key, .x3-shell [data-button]:focus .key { fill: #555a60; stroke: #c9cdd2; }
+.x3-shell [data-button]:active .key { fill: #8b9096; }
+/* Keys are inert until the emulator is running. */
+.emulated-device.idle [data-button] { pointer-events: none; }
+.emulator-readout b { color: #d9e6f5; font-weight: 500; }
+.emulator-window:fullscreen { display: grid; grid-template-rows: auto 1fr auto; border: 0; background: #15283b; }
+.emulator-window:fullscreen .emulated-device { width: min(90vw, calc((100vh - 140px) * 710 / 1035)); margin: 20px auto; }
+/* The page's display rules (img, .button) would otherwise beat the hidden attribute the shell toggles. */
+.emulator [hidden] { display: none; }

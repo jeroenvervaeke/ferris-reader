@@ -29,6 +29,7 @@
   <link rel="preload" href="/assets/fonts/IBM-Plex-Mono-Bold.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <script defer src="app.js"></script>
+  <script type="module" src="emulator.js"></script>
   <script type="module" src="flasher.js"></script>
 </head>
 <body>
@@ -136,16 +137,37 @@
       <div class="emulator-copy reveal">
         <p class="eyebrow">01 / TRY BEFORE FLASHING</p>
         <h2>Try the reader before you install it.</h2>
-        <p>The emulator runs the same deterministic application state machine as the firmware. Browse a library, open a technical EPUB, and test the controls without touching your X3 or X4.</p>
-        <a class="button button-primary" href="#">Launch live emulator <span>↗</span></a>
-      </div>
-      <div class="emulator-window reveal" aria-label="Ferris Reader emulator preview">
-        <div class="window-bar"><i></i><i></i><i></i><span>localhost / ferris-emulator / x3</span></div>
-        <div class="emulated-device">
-          <div class="emulated-screen"><img src="assets/einstein-cover.png" alt="Ferris Reader emulator showing an illustrated EPUB cover"></div>
-          <div class="device-controls"><span></span><span></span><span></span><span></span></div>
+        <p>The emulator runs the same deterministic application state machine as the firmware, compiled to WebAssembly and running entirely in your browser. Browse a library of public-domain technical books, open one, and work the controls without touching your X3 or X4.</p>
+        <div class="emulator-actions">
+          <button class="button button-primary" id="emulator-launch" type="button">Launch live emulator <span>↗</span></button>
+          <input id="emulator-upload" type="file" accept=".epub,.txt,.md" multiple hidden>
+          <button class="button button-secondary" id="emulator-upload-button" type="button">Try your own EPUB <span>＋</span></button>
         </div>
-        <div class="emulator-readout"><span>ACTIVITY reader</span><span>ROTATION portrait</span><span>REFRESH fast</span></div>
+        <p class="emulator-note">Your file stays in this browser tab. Nothing is uploaded.</p>
+      </div>
+      <div class="emulator-window reveal" id="emulator-window" aria-label="Ferris Reader live emulator">
+        <div class="window-bar"><i></i><i></i><i></i><span>ferrisreader.com / emulator / x3</span><button class="window-fullscreen" id="emulator-fullscreen" type="button" hidden>Fullscreen</button></div>
+        <div class="emulated-device idle" id="emulator-device" tabindex="-1" role="group" aria-label="Emulated Xteink X3">
+          <svg class="x3-shell" viewBox="0 0 710 1035" role="group" aria-label="Xteink X3 buttons">
+            <rect class="case" x="35" y="25" width="640" height="972" rx="30"/>
+            <rect class="bezel" x="82" y="65" width="558" height="822" rx="12"/>
+            <circle cx="160" cy="27" r="3" fill="#08090a"/>
+            <rect x="295" y="20" width="120" height="10" rx="4" fill="#08090a"/>
+            <g data-button="power" role="button" tabindex="-1" aria-disabled="true" aria-label="Power"><title>Power (P)</title><rect class="hit" x="515" y="0" width="120" height="60"/><rect class="key" x="535" y="17" width="80" height="13" rx="5"/></g>
+            <g data-button="up" role="button" tabindex="-1" aria-disabled="true" aria-label="Previous page side button"><title>Previous page (Arrow Up)</title><rect class="hit" x="0" y="170" width="80" height="130"/><rect class="key" x="27" y="194" width="12" height="82" rx="5"/></g>
+            <g data-button="down" role="button" tabindex="-1" aria-disabled="true" aria-label="Next page side button"><title>Next page (Arrow Down)</title><rect class="hit" x="630" y="170" width="80" height="130"/><rect class="key" x="671" y="194" width="12" height="82" rx="5"/></g>
+            <g data-button="back" role="button" tabindex="-1" aria-disabled="true" aria-label="Back"><title>Back (Backspace / Esc)</title><rect class="hit" x="152" y="930" width="100" height="105"/><rect class="key" x="162" y="984" width="80" height="17" rx="6"/></g>
+            <g data-button="confirm" role="button" tabindex="-1" aria-disabled="true" aria-label="Confirm"><title>OK / Confirm (Enter)</title><rect class="hit" x="252" y="930" width="100" height="105"/><rect class="key" x="253" y="984" width="80" height="17" rx="6"/></g>
+            <g data-button="left" role="button" tabindex="-1" aria-disabled="true" aria-label="Previous page"><title>Previous page (Arrow Left)</title><rect class="hit" x="378" y="930" width="100" height="105"/><rect class="key" x="388" y="984" width="80" height="17" rx="6"/></g>
+            <g data-button="right" role="button" tabindex="-1" aria-disabled="true" aria-label="Next page"><title>Next page (Arrow Right)</title><rect class="hit" x="478" y="930" width="100" height="105"/><rect class="key" x="480" y="984" width="80" height="17" rx="6"/></g>
+          </svg>
+          <div class="emulated-screen">
+            <img id="emulator-poster" src="assets/einstein-cover.png" alt="Ferris Reader emulator showing an illustrated EPUB cover">
+            <canvas id="emulator-screen" width="528" height="792" hidden aria-label="Emulated e-ink panel"></canvas>
+            <div class="emulator-overlay" id="emulator-overlay" role="status" aria-live="polite" hidden><span id="emulator-status"></span></div>
+          </div>
+        </div>
+        <div class="emulator-readout"><span>ACTIVITY <b id="emulator-activity">off</b></span><span>REFRESH <b id="emulator-refresh">—</b></span><span>DEVICE xteink x3 · 528 × 792</span></div>
       </div>
     </section>
 
